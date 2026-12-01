@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh-Hans</string>
+	<key>CFBundleDisplayName</key>
+	<string>九号骑行仪表g</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.5.1</string>
+	<key>CFBundleVersion</key>
+	<string>10</string>
+	<key>LSRequiresIPhoneOS</key>
+	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>用于通过低功耗蓝牙只读连接您的彦阳保护板（YYBMS），在仪表盘实时显示电机功率、电池电量、电压、温度与告警状态。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>用于通过九号仪表 Wi-Fi 热点（UDP 5012/5013）将战机导航 HUD 画面实时推流到九号全彩仪表。</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>用于计算实时车速、航向、本次里程，以及配合高德 Web 服务进行电动自行车骑行导航与偏航重算。</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>建议设为“始终允许”，以便手机锁屏放进口袋骑行时持续更新车速、导航指引并向九号仪表推流。</string>
+	<key>NSMotionUsageDescription</key>
+	<string>用于以 50Hz 读取六轴惯导数据，与 GPS 融合计算低延迟车速及实时加减速 G 值 / m/s²。</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+	</dict>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+		<string>bluetooth-central</string>
+		<string>location</string>
+	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationPortrait</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+</dict>
+</plist>

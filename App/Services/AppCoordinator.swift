@@ -1,0 +1,868 @@
+import CoreGraphics
+import Foundation
+import NavHUDCore
+import SwiftUI
+import UIKit
+
+/// 隔离的高频遥测数值存储（4Hz 节流 + Equatable 去重），仅由局部数据卡片观察，
+/// 彻底避免触发首页 ScrollView、设置页 Form 与列表页的 SwiftUI 全量重绘。
+@MainActor
+final class LiveMetricsStore: ObservableObject {
+    struct Metrics: Equatable {
+        var powerWatts: Int? = nil
+        var peakPowerWatts: Int = 0
+        var peakRegenWatts: Int = 0
+        var longitudinalG: Double = 0
+        var socPercent: Int? = nil
+        var voltageVolts: Double? = nil
+        var tripDistanceKm: Double = 0
+        var maxSpeedKmh: Double = 0
+        var bmsHasAlarm: Bool = false
+        var activeBMSReading: YYBMSReading? = nil
+        var navTurnSummary: String = ""
+        var navRemainingSummary: String = ""
+        var navETASummary: String = ""
+    }
+
+    @Published private(set) var metrics = Metrics()
+
+    func updateIfChanged(_ next: Metrics) {
+        if metrics != next {
+            metrics = next
+        }
+    }
+}
+
+/// 全局状态协调器（ProMotion 120Hz 零卡顿架构）：
+/// - 核心设置与导航交互状态保留在 `AppCoordinator`（低频变化，滚动时零 `objectWillChange`）
+/// - 15Hz HUD 预览渲染完全移至后台串行队列 `previewRenderQueue` + 在途丢帧背压保护 + `CALayer` 直出
+/// - 非首页且非全屏时自动暂停预览渲染，零后台浪费
+/// - 首页与详情页数字卡片通过独立 `LiveMetricsStore` 按 4Hz 节流刷新
+@MainActor
+final class AppCoordinator: ObservableObject {
+    // MARK: - Low-Frequency Published State (Never mutates at 15Hz!)
+    @Published var settings: AppSettings {
+        didSet {
+            saveSettings()
+            if oldValue.screenSize != settings.screenSize {
+                settings.targetIP = settings.screenSize.defaultTargetIP
+                settings.targetFPS = settings.screenSize.recommendedFPS
+            }
+            if oldValue.mockModeEnabled != settings.mockModeEnabled {
+                handleMockModeToggle()
+            }
+            if oldValue.gpsLagPreset != settings.gpsLagPreset || oldValue.bumpFilterLevel != settings.bumpFilterLevel {
+                telemetryManager.updateFusionConfig(
+                    lagPreset: settings.gpsLagPreset,
+                    bumpFilter: settings.bumpFilterLevel
+                )
+            }
+            if oldValue.bmsCurrentPolarity != settings.bmsCurrentPolarity {
+                bmsManager.setCurrentPolarity(settings.bmsCurrentPolarity)
+                appendLog("彦阳电流方向模式已切换：\(settings.bmsCurrentPolarity.title)")
+            }
+            if oldValue.themeStyle.prefersLightMap != settings.themeStyle.prefersLightMap,
+               let coord = telemetryManager.currentSnapshot().lastCoordinateWGS84 {
+                maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
+            }
+            scheduleImmediateFrameRender()
+        }
+    }
+
+    @Published var amapKeyInput: String = ""
+    @Published private(set) var amapKeyStatus: String = "未配置高德 Web 服务 Key"
+    @Published private(set) var isVerifyingKey: Bool = false
+
+    @Published var searchQuery: String = ""
+    @Published private(set) var searchResults: [POITip] = []
+    @Published private(set) var isSearchingPOI: Bool = false
+    @Published private(set) var recentDestinations: [RecentDestination] = []
+    @Published private(set) var navStatusBanner: String? = nil
+    @Published private(set) var isNavigating: Bool = false
+    @Published private(set) var activeRouteDestinationName: String? = nil
+
+    @Published private(set) var castTelemetry = NinebotCastEngine.CastTelemetry()
+    @Published private(set) var diagnosticAlertCount: Int = 0
+    @Published private(set) var diagnosticEntryCount: Int = 0
+
+    // MARK: - Isolated High-Frequency Stores & Subsystems
+    let previewHub = HUDPreviewSurfaceHub()
+    let metricsStore = LiveMetricsStore()
+    let bmsManager = YYBMSBluetoothManager()
+    let telemetryManager = LiveTelemetryManager()
+    let diagnosticStore: DiagnosticStore
+
+    var activeTabIndex: Int = 0 {
+        didSet {
+            if activeTabIndex == 0 || activeTabIndex == 2 {
+                scheduleImmediateFrameRender()
+            }
+        }
+    }
+
+    var isFullScreenPresented: Bool = false {
+        didSet {
+            if isFullScreenPresented {
+                scheduleImmediateFrameRender()
+            }
+        }
+    }
+
+    private let amapService = AmapWebService()
+    private let navEngine = NavigationEngine()
+    private let castEngine = NinebotCastEngine()
+    private let previewRenderer = FighterHUDRenderer()
+    private let mockSimulator = MockRideSimulator()
+    private let displayAnimator = DisplayTelemetryAnimator()
+    private var lastFrameTickUptime: TimeInterval = 0
+
+    private let previewRenderQueue = DispatchQueue(label: "com.ninebotfighterhud.preview.render", qos: .userInteractive)
+    private var isPreviewRenderInFlight = false
+
+    private let defaults = UserDefaults.standard
+    private let settingsKey = "ninebot.fighterhud.settings.v1"
+    private let migratedBatteryKey = "ninebot.fighterhud.migrated_v031_battery_54v90ah"
+    private let recentsKey = "ninebot.fighterhud.recents.v1"
+
+    private var frameTimer: DispatchSourceTimer?
+    private var peakTracker = YYBMSPeakTracker()
+    private var latestMockReading: YYBMSReading?
+    private var lastMetricsPublishedAt: TimeInterval = 0
+    private var lastPreviewRenderedAt: TimeInterval = 0
+    private var lastMapFetchLocation: GeoCoordinate?
+    private var lastMapFetchAt: TimeInterval = 0
+    private var isFetchingMap = false
+    private var isRerouting = false
+    private let animStartUptime = ProcessInfo.processInfo.systemUptime
+    private var lastHealthAuditAt: TimeInterval = 0
+    private var avgPreviewRenderMs: Double = 0
+    private var amapRequestSuccessCount: Int = 0
+    private var amapRequestFailCount: Int = 0
+    private var amapLastErrorCode: String?
+    private var amapLastErrorMessage: String?
+
+    init() {
+        let diagURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
+            .appendingPathComponent("Diagnostics", isDirectory: true)
+            .appendingPathComponent("session-latest.jsonl")
+        self.diagnosticStore = DiagnosticStore(maxEntries: 1500, persistenceURL: diagURL)
+
+        if let data = defaults.data(forKey: settingsKey),
+           var decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
+            if !defaults.bool(forKey: migratedBatteryKey) {
+                if decoded.batteryNominalVoltage == 72.0 && decoded.batteryCapacityAh == 30.0 {
+                    decoded.batteryNominalVoltage = 54.0
+                    decoded.batteryCapacityAh = 90.0
+                }
+                defaults.set(true, forKey: migratedBatteryKey)
+            }
+            self.settings = decoded
+        } else {
+            defaults.set(true, forKey: migratedBatteryKey)
+            self.settings = AppSettings()
+        }
+
+        if let data = defaults.data(forKey: recentsKey),
+           let decoded = try? JSONDecoder().decode([RecentDestination].self, from: data) {
+            self.recentDestinations = decoded
+        }
+
+        let storedKey = KeychainStore.loadAmapKey()
+        self.amapKeyInput = storedKey
+        if !storedKey.isEmpty {
+            self.amapKeyStatus = "已安全保存高德 Web 服务 Key（钥匙串加密）"
+        }
+
+        setupCallbacks()
+        bmsManager.setCurrentPolarity(settings.bmsCurrentPolarity)
+        telemetryManager.updateFusionConfig(
+            lagPreset: settings.gpsLagPreset,
+            bumpFilter: settings.bumpFilterLevel
+        )
+        recordDiagnostic(
+            level: .info,
+            category: .system,
+            code: "APP_LAUNCH",
+            message: "九号骑行仪表g 启动完成",
+            metadata: [
+                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.1",
+                "theme": settings.themeStyle.rawValue,
+                "screen": settings.screenSize.rawValue,
+                "mock": settings.mockModeEnabled ? "1" : "0"
+            ]
+        )
+        startFrameScheduler()
+
+        if !settings.mockModeEnabled {
+            telemetryManager.requestPermissionAndStart()
+            if bmsManager.boundDeviceID != nil {
+                bmsManager.start()
+            }
+        }
+        refreshDiagnosticBadge()
+        scheduleImmediateFrameRender()
+    }
+
+    deinit {
+        frameTimer?.cancel()
+    }
+
+    // MARK: - Setup
+
+    private func setupCallbacks() {
+        bmsManager.onReading = { [weak self] reading in
+            guard let self, !self.settings.mockModeEnabled else { return }
+            self.peakTracker.ingest(reading)
+        }
+        bmsManager.onLog = { [weak self] msg in
+            let level: DiagnosticLevel = (msg.contains("失败") || msg.contains("超时") || msg.contains("未授权") || msg.contains("关闭")) ? .warn : .info
+            self?.recordDiagnostic(level: level, category: .bms, code: "BMS_STATE", message: msg)
+        }
+
+        telemetryManager.onGPSLocationUpdate = { [weak self] coord, speedKmh in
+            guard let self, !self.settings.mockModeEnabled else { return }
+            let uptime = ProcessInfo.processInfo.systemUptime
+            if let reroute = self.navEngine.updateLocation(wgs84: coord, speedKmh: speedKmh, uptime: uptime) {
+                self.triggerAutoReroute(reroute)
+            }
+            self.maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: uptime)
+        }
+        telemetryManager.onDiagnosticEvent = { [weak self] level, code, msg, meta in
+            Task { @MainActor [weak self] in
+                self?.recordDiagnostic(level: level, category: .telemetry, code: code, message: msg, metadata: meta)
+            }
+        }
+
+        castEngine.onTelemetryUpdate = { [weak self] telemetry in
+            guard let self, self.castTelemetry != telemetry else { return }
+            let wasPortWarn = self.castTelemetry.portOccupiedWarning
+            let wasConnected = self.castTelemetry.instrumentConnected
+            self.castTelemetry = telemetry
+            if telemetry.portOccupiedWarning && !wasPortWarn {
+                self.recordDiagnostic(level: .error, category: .cast, code: "CAST_PORT_BUSY", message: "检测到 5012/5013 端口被占用（疑似后台挂着官方九号出行）")
+            }
+            if telemetry.instrumentConnected != wasConnected {
+                self.recordDiagnostic(
+                    level: telemetry.instrumentConnected ? .info : .warn,
+                    category: .cast,
+                    code: telemetry.instrumentConnected ? "CAST_LINK_UP" : "CAST_LINK_WAIT",
+                    message: telemetry.instrumentConnected ? "九号仪表 5013 心跳握手成功" : "九号仪表心跳中断，等待重新握手",
+                    metadata: telemetry.rttMilliseconds.map { ["rttMs": "\($0)"] } ?? [:]
+                )
+            }
+        }
+        castEngine.onLog = { [weak self] msg in
+            let level: DiagnosticLevel = (msg.contains("异常") || msg.contains("失败") || msg.contains("重建") || msg.contains("占用")) ? .warn : .info
+            self?.recordDiagnostic(level: level, category: .cast, code: "CAST_EVENT", message: msg)
+        }
+    }
+
+    /// 30Hz 轻量状态调度器：每 33ms 步进临界阻尼动画器并推送给投屏引擎（消除 15Hz 采样错相滞后），
+    /// 首页预览离屏渲染维持 15Hz 节流、数字卡片维持 4Hz 节流，零额外 CPU/GPU 负担且绝不阻塞滚动。
+    private func startFrameScheduler() {
+        frameTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(4))
+        timer.setEventHandler { [weak self] in
+            self?.onFrameTick(forceMetrics: false)
+        }
+        timer.resume()
+        frameTimer = timer
+    }
+
+    func scheduleImmediateFrameRender() {
+        onFrameTick(forceMetrics: true)
+    }
+
+    private func onFrameTick(forceMetrics: Bool) {
+        let now = Date()
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let tickDt = lastFrameTickUptime > 0 ? min(0.15, max(0.016, uptime - lastFrameTickUptime)) : (1.0 / 15.0)
+        lastFrameTickUptime = uptime
+        let elapsed = uptime - animStartUptime
+        var state: HUDRenderState
+        let activeBMS: YYBMSReading?
+
+        if settings.mockModeEnabled {
+            let mock = mockSimulator.step(
+                dt: tickDt,
+                maxSpeedScale: settings.maxSpeedScale,
+                includeDemoNavigation: !isNavigating
+            )
+            latestMockReading = mock.bmsReading
+            peakTracker.ingest(mock.bmsReading)
+            activeBMS = mock.bmsReading
+            let rangeKm = YYBMSPeakTracker.estimateRangeKm(
+                reading: mock.bmsReading,
+                nominalVoltage: settings.batteryNominalVoltage,
+                configuredCapacityAh: settings.batteryCapacityAh,
+                whPerKm: settings.whPerKm
+            )
+            state = HUDRenderState(
+                themeStyle: settings.themeStyle,
+                timestamp: now,
+                speedKmh: mock.speedKmh,
+                maxSpeedScale: settings.maxSpeedScale,
+                longitudinalG: mock.longitudinalG,
+                accelerationUnit: settings.accelerationUnit,
+                powerWatts: mock.bmsReading.power,
+                peakPowerWatts: peakTracker.peakOutputWatts,
+                peakRegenWatts: peakTracker.peakRegenWatts,
+                maxPowerWatts: settings.maxPowerWatts,
+                maxRegenWatts: settings.maxRegenWatts,
+                tripDistanceKm: mock.tripDistanceKm,
+                maxSpeedKmh: mock.maxSpeedKmh,
+                avgSpeedKmh: mock.avgSpeedKmh,
+                rideDurationSeconds: mock.rideDurationSeconds,
+                socPercent: mock.bmsReading.soc,
+                voltageVolts: mock.bmsReading.voltage,
+                currentAmps: mock.bmsReading.current,
+                estimatedRangeKm: rangeKm,
+                mosTemperatureC: mock.bmsReading.mosTemperature,
+                maxBatteryTemperatureC: mock.bmsReading.maxBatteryTemperature,
+                cellDeltaVolts: mock.bmsReading.cellDelta,
+                bmsHasAlarm: mock.bmsReading.hasAlarm,
+                bmsAlarmSummary: mock.bmsReading.alarmSummary,
+                bmsConnected: true,
+                gpsLocked: true,
+                sourceBadge: .mock,
+                headingDegrees: mock.headingDegrees,
+                navState: isNavigating ? navEngine.hudState : mock.navState,
+                navDisplayMode: settings.navDisplayMode,
+                cyclingRouteMode: settings.cyclingRouteMode,
+                safeAreaMode: settings.safeAreaMode,
+                animationTime: elapsed
+            )
+        } else {
+            let telemetry = telemetryManager.currentSnapshot()
+            let bms = bmsManager.freshReading
+            activeBMS = bms
+            let rangeKm = YYBMSPeakTracker.estimateRangeKm(
+                reading: bms,
+                nominalVoltage: settings.batteryNominalVoltage,
+                configuredCapacityAh: settings.batteryCapacityAh,
+                whPerKm: settings.whPerKm
+            )
+            state = HUDRenderState(
+                themeStyle: settings.themeStyle,
+                timestamp: now,
+                speedKmh: telemetry.displaySpeedKmh,
+                maxSpeedScale: settings.maxSpeedScale,
+                longitudinalG: telemetry.longitudinalG,
+                accelerationUnit: settings.accelerationUnit,
+                powerWatts: bms?.power,
+                peakPowerWatts: peakTracker.peakOutputWatts,
+                peakRegenWatts: peakTracker.peakRegenWatts,
+                maxPowerWatts: settings.maxPowerWatts,
+                maxRegenWatts: settings.maxRegenWatts,
+                tripDistanceKm: telemetry.tripDistanceKm,
+                maxSpeedKmh: telemetry.maxSpeedKmh,
+                avgSpeedKmh: telemetry.avgSpeedKmh,
+                rideDurationSeconds: telemetry.rideDurationSeconds,
+                socPercent: bms?.soc,
+                voltageVolts: bms?.voltage,
+                currentAmps: bms?.current,
+                estimatedRangeKm: rangeKm,
+                mosTemperatureC: bms?.mosTemperature,
+                maxBatteryTemperatureC: bms?.maxBatteryTemperature,
+                cellDeltaVolts: bms?.cellDelta,
+                bmsHasAlarm: bms?.hasAlarm ?? false,
+                bmsAlarmSummary: bms?.alarmSummary,
+                bmsConnected: bms != nil,
+                gpsLocked: telemetry.gpsLocked,
+                sourceBadge: bms != nil ? .yybms : .gpsOnly,
+                headingDegrees: telemetry.headingDegrees,
+                navState: navEngine.hudState,
+                navDisplayMode: settings.navDisplayMode,
+                cyclingRouteMode: settings.cyclingRouteMode,
+                safeAreaMode: settings.safeAreaMode,
+                animationTime: elapsed
+            )
+        }
+
+        // 0. 显示层临界阻尼动画器（速度无过冲平滑 + 彦阳功率 35ms 快起 / 160ms 慢落）
+        let animated = displayAnimator.step(
+            targetSpeedKmh: state.speedKmh,
+            targetLongitudinalG: state.longitudinalG,
+            targetPowerWatts: state.powerWatts,
+            dt: tickDt
+        )
+        state.speedKmh = animated.speedKmh
+        state.longitudinalG = animated.longitudinalG
+        state.powerWatts = animated.powerWatts
+
+        // 1. 始终把最新纯值状态交给后台投屏引擎（零主线程渲染开销）
+        castEngine.updateHUDState(state)
+
+        // 2. 4Hz 节流刷新独立数字卡片 Store（绝不触发 AppCoordinator 重绘）
+        if forceMetrics || (uptime - lastMetricsPublishedAt) >= 0.25 {
+            lastMetricsPublishedAt = uptime
+            let nav = state.navState
+            metricsStore.updateIfChanged(LiveMetricsStore.Metrics(
+                powerWatts: state.powerWatts,
+                peakPowerWatts: state.peakPowerWatts,
+                peakRegenWatts: state.peakRegenWatts,
+                longitudinalG: (state.longitudinalG * 100).rounded() / 100.0,
+                socPercent: state.socPercent,
+                voltageVolts: state.voltageVolts.map { ($0 * 10).rounded() / 10.0 },
+                tripDistanceKm: (state.tripDistanceKm * 10).rounded() / 10.0,
+                maxSpeedKmh: (state.maxSpeedKmh * 10).rounded() / 10.0,
+                bmsHasAlarm: state.bmsHasAlarm,
+                activeBMSReading: activeTabIndex == 2 ? activeBMS : nil,
+                navTurnSummary: nav.isNavigating ? "\(nav.formattedTurnDistance) · \(nav.maneuver.chineseVerb) \(nav.roadName)" : "",
+                navRemainingSummary: nav.isNavigating ? nav.formattedRemainingDistance : "",
+                navETASummary: nav.isNavigating ? nav.formattedETA : ""
+            ))
+        }
+
+        // 2.5 每 2 秒静默刷新健康异常角标（只有告警数变化才触发 @Published，零额外重绘）
+        if uptime - lastHealthAuditAt >= 2.0 {
+            lastHealthAuditAt = uptime
+            refreshDiagnosticBadge()
+        }
+
+        // 3. 仅当首页预览或全屏预览可见时，按 15Hz 节流在后台串行队列异步离屏渲染并直出 CALayer
+        let shouldRenderPreview = isFullScreenPresented || (activeTabIndex == 0 && previewHub.hasVisibleSurface)
+        guard shouldRenderPreview || forceMetrics else { return }
+        guard forceMetrics || (uptime - lastPreviewRenderedAt) >= 0.064 else { return }
+
+        guard !isPreviewRenderInFlight else { return } // 背压保护：上一帧尚未画完直接丢弃，绝不堆积
+        lastPreviewRenderedAt = uptime
+        isPreviewRenderInFlight = true
+
+        // 卡片预览采用适中分辨率（640x362）大幅降低内存带宽与发热；全屏横屏采用原尺寸高清渲染
+        let targetWidth: Int
+        let targetHeight: Int
+        if isFullScreenPresented {
+            targetWidth = settings.screenSize.pixelWidth
+            targetHeight = settings.screenSize.pixelHeight
+        } else {
+            let ratio = Double(settings.screenSize.pixelWidth) / Double(settings.screenSize.pixelHeight)
+            targetWidth = min(settings.screenSize.pixelWidth, 640)
+            targetHeight = max(200, Int((Double(targetWidth) / ratio).rounded()))
+        }
+
+        let renderer = self.previewRenderer
+        previewRenderQueue.async { [weak self] in
+            let renderStart = ProcessInfo.processInfo.systemUptime
+            let cgImage = renderer.renderImage(state: state, width: targetWidth, height: targetHeight)
+            let renderMs = (ProcessInfo.processInfo.systemUptime - renderStart) * 1000.0
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.isPreviewRenderInFlight = false
+                if self.avgPreviewRenderMs <= 0.1 {
+                    self.avgPreviewRenderMs = renderMs
+                } else {
+                    self.avgPreviewRenderMs = self.avgPreviewRenderMs * 0.85 + renderMs * 0.15
+                }
+                if let cgImage {
+                    self.previewHub.present(cgImage)
+                }
+            }
+        }
+    }
+
+    private func handleMockModeToggle() {
+        if settings.mockModeEnabled {
+            appendLog("已开启模拟骑行与彦阳模拟功率模式（无车调试）")
+        } else {
+            latestMockReading = nil
+            telemetryManager.requestPermissionAndStart()
+            if bmsManager.boundDeviceID != nil { bmsManager.start() }
+            appendLog("已切回实车 GPS + IMU + 彦阳保护板实时遥测")
+        }
+    }
+
+    // MARK: - Casting & Controls
+
+    func handleScenePhaseChange(_ phase: ScenePhase) {
+        guard !settings.mockModeEnabled else { return }
+        switch phase {
+        case .background:
+            if !castTelemetry.isCasting {
+                telemetryManager.pauseForBackground()
+            }
+        case .active:
+            telemetryManager.resumeFromBackgroundIfNeeded()
+            scheduleImmediateFrameRender()
+        default:
+            break
+        }
+    }
+
+    func toggleCasting() {
+        if castTelemetry.isCasting {
+            castEngine.stop()
+            telemetryManager.setBackgroundLocationEnabled(false)
+        } else {
+            if let wifiIP = NetworkInterfaceDiscovery.wifiIPv4Address(),
+               let inferred = NetworkInterfaceDiscovery.inferredGatewayIP(from: wifiIP),
+               inferred == "192.168.169.1" || inferred == "192.168.1.1" || inferred == "192.168.49.1" {
+                appendLog("检测到仪表 Wi-Fi 网卡：\(wifiIP)（建议仪表 IP：\(inferred)）")
+            }
+            if !settings.mockModeEnabled {
+                telemetryManager.setBackgroundLocationEnabled(true)
+            }
+            castEngine.start(settings: settings)
+        }
+    }
+
+    func resetTrip() {
+        telemetryManager.resetTrip()
+        mockSimulator.resetTrip()
+        peakTracker.reset()
+        appendLog("单次行程数据与峰值功率已清零")
+        scheduleImmediateFrameRender()
+    }
+
+    func cycleNextTheme() {
+        let all = HUDThemeStyle.allCases
+        guard let idx = all.firstIndex(of: settings.themeStyle) else { return }
+        settings.themeStyle = all[(idx + 1) % all.count]
+        appendLog("已切换仪表主题：\(settings.themeStyle.title)（\(settings.themeStyle.englishTag)）")
+    }
+
+    // MARK: - Amap Web Service Navigation
+
+    func saveAndVerifyAmapKey() {
+        let trimmed = amapKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            try KeychainStore.saveAmapKey(trimmed)
+        } catch {
+            amapKeyStatus = error.localizedDescription
+            return
+        }
+        guard !trimmed.isEmpty else {
+            amapKeyStatus = "已清除高德 Key"
+            return
+        }
+        isVerifyingKey = true
+        amapKeyStatus = "正在验证高德 Web 服务 Key…"
+        Task {
+            do {
+                let message = try await amapService.verifyKey(trimmed)
+                self.amapKeyStatus = message
+                self.recordAmapSuccess(code: "AMAP_KEY_OK", message: "高德 Web 服务 Key 校验通过")
+            } catch {
+                self.amapKeyStatus = error.localizedDescription
+                self.recordAmapFailure(error, action: "Key 校验")
+            }
+            self.isVerifyingKey = false
+        }
+    }
+
+    func performPOISearch() {
+        let key = KeychainStore.loadAmapKey()
+        let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            searchResults = []
+            return
+        }
+        isSearchingPOI = true
+        let nearGCJ02 = telemetryManager.currentSnapshot().lastCoordinateWGS84.map(CoordinateTransform.wgs84ToGCJ02)
+        Task {
+            do {
+                let tips = try await amapService.searchInputTips(keywords: query, nearGCJ02: nearGCJ02, apiKey: key)
+                self.searchResults = tips
+                self.navStatusBanner = tips.isEmpty ? "未找到匹配地点" : nil
+                self.recordAmapSuccess(code: "AMAP_POI_OK", message: "目的地联想命中 \(tips.count) 条结果")
+            } catch {
+                self.navStatusBanner = error.localizedDescription
+                self.recordAmapFailure(error, action: "目的地搜索")
+            }
+            self.isSearchingPOI = false
+        }
+    }
+
+    func startNavigation(to destination: POITip) {
+        let recent = RecentDestination(name: destination.name, address: destination.address.isEmpty ? destination.district : destination.address, location: destination.location)
+        recordRecentDestination(recent)
+        startNavigation(to: destination.location, name: destination.name)
+    }
+
+    func startNavigation(to recent: RecentDestination) {
+        recordRecentDestination(recent)
+        startNavigation(to: recent.location, name: recent.name)
+    }
+
+    func startNavigation(to destinationGCJ02: GeoCoordinate, name: String) {
+        let key = KeychainStore.loadAmapKey()
+        guard !key.isEmpty else {
+            navStatusBanner = "请先配置并保存高德「Web服务」Key"
+            return
+        }
+        guard let live = telemetryManager.currentSnapshot().lastCoordinateWGS84 else {
+            navStatusBanner = "正在等待手机 GPS 定位锁定，请移至室外或开启模拟模式"
+            return
+        }
+        let originGCJ02 = CoordinateTransform.wgs84ToGCJ02(live)
+        navStatusBanner = "正在规划\(settings.cyclingRouteMode.title)路线…"
+        let mode = settings.cyclingRouteMode
+
+        Task {
+            do {
+                let route = try await amapService.planRoute(
+                    from: originGCJ02,
+                    to: destinationGCJ02,
+                    destinationName: name,
+                    mode: mode,
+                    apiKey: key
+                )
+                self.navEngine.startNavigation(route: route)
+                self.isNavigating = true
+                self.activeRouteDestinationName = route.destinationName
+                self.navStatusBanner = "导航中：前往 \(name)（\(String(format: "%.1f", route.totalDistanceMeters / 1000)) km）"
+                self.recordAmapSuccess(code: "AMAP_ROUTE_OK", message: "已开航：\(name) · \(mode.title)（\(String(format: "%.1f", route.totalDistanceMeters / 1000)) km）")
+                self.maybeRefreshDarkMapSnapshot(wgs84: live, uptime: ProcessInfo.processInfo.systemUptime, force: true)
+                self.scheduleImmediateFrameRender()
+            } catch {
+                self.navStatusBanner = error.localizedDescription
+                self.recordAmapFailure(error, action: "路线规划")
+            }
+        }
+    }
+
+    func stopNavigation() {
+        navEngine.stopNavigation()
+        isNavigating = false
+        activeRouteDestinationName = nil
+        navStatusBanner = "已结束导航，切回自由巡航战术雷达"
+        appendLog("已停止导航")
+        scheduleImmediateFrameRender()
+    }
+
+    private func triggerAutoReroute(_ trigger: NavigationEngine.RerouteTrigger) {
+        guard !isRerouting else { return }
+        let key = KeychainStore.loadAmapKey()
+        guard !key.isEmpty else { return }
+        isRerouting = true
+        navStatusBanner = "检测到偏航，正在自动重算路线…"
+        appendLog("触发偏航自动重算")
+
+        Task {
+            defer { self.isRerouting = false }
+            do {
+                let route = try await amapService.planRoute(
+                    from: trigger.originGCJ02,
+                    to: trigger.destinationGCJ02,
+                    destinationName: trigger.destinationName,
+                    mode: trigger.mode,
+                    apiKey: key
+                )
+                self.navEngine.startNavigation(route: route)
+                self.navStatusBanner = "偏航重算完成：继续前往 \(trigger.destinationName)"
+                self.recordAmapSuccess(code: "AMAP_REROUTE_OK", message: "偏航自动重算完成")
+            } catch {
+                self.navStatusBanner = "偏航重算暂不可用，保持雷达引导"
+                self.recordAmapFailure(error, action: "偏航重算")
+            }
+        }
+    }
+
+    private func maybeRefreshDarkMapSnapshot(wgs84: GeoCoordinate, uptime: TimeInterval, force: Bool = false) {
+        guard settings.navDisplayMode == .darkStreetMap,
+              settings.themeStyle.hasMiniMap,
+              isNavigating,
+              !isFetchingMap else { return }
+        let gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
+        let movedEnough = lastMapFetchLocation.map { CoordinateTransform.distanceMeters(from: $0, to: gcj) >= 35.0 } ?? true
+        guard force || (movedEnough && uptime - lastMapFetchAt >= 2.5) else { return }
+
+        isFetchingMap = true
+        lastMapFetchAt = uptime
+        lastMapFetchLocation = gcj
+        let useLightMap = settings.themeStyle.prefersLightMap
+
+        Task {
+            defer { self.isFetchingMap = false }
+            if let snap = await amapService.fetchDarkStreetSnapshot(centerGCJ02: gcj, zoom: 17, lightMode: useLightMap) {
+                self.navEngine.updateMapSnapshot(snap.image, centerGCJ02: gcj, metersPerPixel: snap.metersPerPixel, isWeakNetwork: false)
+            } else {
+                self.navEngine.updateMapSnapshot(nil, centerGCJ02: gcj, metersPerPixel: 1.2, isWeakNetwork: true)
+            }
+        }
+    }
+
+    // MARK: - Persistence & Logging
+
+    private func saveSettings() {
+        if let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: settingsKey)
+        }
+    }
+
+    private func recordRecentDestination(_ item: RecentDestination) {
+        var list = recentDestinations.filter { $0.name != item.name }
+        list.insert(item, at: 0)
+        recentDestinations = Array(list.prefix(10))
+        if let data = try? JSONEncoder().encode(recentDestinations) {
+            defaults.set(data, forKey: recentsKey)
+        }
+    }
+
+    // MARK: - Diagnostics & Export
+
+    func appendLog(_ message: String) {
+        recordDiagnostic(level: .info, category: .system, code: "EVENT", message: message)
+    }
+
+    func recordDiagnostic(
+        level: DiagnosticLevel = .info,
+        category: DiagnosticCategory,
+        code: String,
+        message: String,
+        metadata: [String: String] = [:]
+    ) {
+        diagnosticStore.record(
+            level: level,
+            category: category,
+            code: code,
+            message: message,
+            metadata: metadata
+        )
+        let count = diagnosticStore.allEntries().count
+        if diagnosticEntryCount != count {
+            diagnosticEntryCount = count
+        }
+        if level >= .warn {
+            refreshDiagnosticBadge()
+        }
+    }
+
+    private func recordAmapSuccess(code: String, message: String) {
+        amapRequestSuccessCount += 1
+        amapLastErrorCode = nil
+        amapLastErrorMessage = nil
+        recordDiagnostic(level: .info, category: .nav, code: code, message: message)
+        refreshDiagnosticBadge()
+    }
+
+    private func recordAmapFailure(_ error: Error, action: String) {
+        amapRequestFailCount += 1
+        if case let AmapError.apiError(code, msg) = error {
+            amapLastErrorCode = code
+            amapLastErrorMessage = msg
+            recordDiagnostic(
+                level: .error,
+                category: .nav,
+                code: "AMAP_\(code)",
+                message: "\(action)失败：\(error.localizedDescription)",
+                metadata: ["infocode": code]
+            )
+        } else if case let AmapError.httpStatus(status) = error {
+            amapLastErrorCode = "HTTP_\(status)"
+            amapLastErrorMessage = "HTTP \(status)"
+            recordDiagnostic(
+                level: .error,
+                category: .nav,
+                code: "AMAP_HTTP_\(status)",
+                message: "\(action)返回 HTTP \(status)"
+            )
+        } else {
+            amapLastErrorCode = "NET"
+            amapLastErrorMessage = error.localizedDescription
+            recordDiagnostic(
+                level: .warn,
+                category: .nav,
+                code: "AMAP_NET",
+                message: "\(action)网络受阻：\(error.localizedDescription)"
+            )
+        }
+        refreshDiagnosticBadge()
+    }
+
+    func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
+        var snap = DiagnosticHealthSnapshot()
+        let info = Bundle.main.infoDictionary
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "0.5.1"
+        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "10"
+        snap.deviceModel = UIDevice.current.model
+        snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
+        snap.screenSizeTitle = settings.screenSize.title
+        snap.themeTitle = "\(settings.themeStyle.title) (\(settings.themeStyle.englishTag))"
+        snap.mockModeEnabled = settings.mockModeEnabled
+
+        // 投屏链路
+        snap.isCasting = castTelemetry.isCasting
+        snap.castStatusText = castTelemetry.statusText
+        snap.instrumentConnected = castTelemetry.instrumentConnected
+        snap.localWiFiIP = NetworkInterfaceDiscovery.wifiIPv4Address() ?? castTelemetry.localWiFiIP
+        snap.targetIP = settings.targetIP
+        snap.targetFPS = settings.effectiveFPS
+        snap.rttMilliseconds = castTelemetry.rttMilliseconds
+        snap.sentFrames = castTelemetry.sentFrames
+        snap.encoderErrorCount = castTelemetry.encoderErrorCount
+        snap.congestionLevel = castTelemetry.congestionLevel
+        snap.effectiveBitrateKbps = castTelemetry.effectiveBitrateKbps
+        snap.portOccupiedWarning = castTelemetry.portOccupiedWarning
+        snap.avgPreviewRenderMs = avgPreviewRenderMs
+
+        // 彦阳保护板
+        snap.bmsPhase = bmsManager.phase.rawValue
+        snap.bmsBoundName = bmsManager.boundDeviceName
+        snap.bmsActiveChannel = bmsManager.activeChannelDescription
+        snap.bmsProtocolName = bmsManager.activeProtocolName
+        snap.bmsPacketsReceived = bmsManager.packetsReceivedCount
+        snap.bmsCRCErrorCount = bmsManager.crcErrorCount
+        snap.bmsHasAlarm = bmsManager.freshReading?.hasAlarm ?? false
+        snap.bmsAlarmSummary = bmsManager.freshReading?.alarmSummary
+        snap.bmsLastValidAgeSeconds = bmsManager.lastValidAgeSeconds
+        snap.bmsRecentHexFrames = bmsManager.recentRawHexFrames
+
+        // 高德导航
+        let storedKey = KeychainStore.loadAmapKey()
+        snap.amapKeyConfigured = !storedKey.isEmpty
+        snap.amapKeyMasked = DiagnosticDoctor.maskKey(storedKey)
+        snap.amapKeyStatus = amapKeyStatus
+        snap.amapRequestSuccessCount = amapRequestSuccessCount
+        snap.amapRequestFailCount = amapRequestFailCount
+        snap.amapLastErrorCode = amapLastErrorCode
+        snap.amapLastErrorMessage = amapLastErrorMessage
+        snap.isNavigating = isNavigating
+
+        // 定位与惯导
+        let telDiag = telemetryManager.diagnosticInfo()
+        snap.locationAuthStatus = telDiag.locationAuthStatus
+        snap.gpsLocked = telDiag.gpsLocked
+        snap.gpsHorizontalAccuracy = telDiag.horizontalAccuracy
+        snap.gpsSpeedAccuracy = telDiag.speedAccuracy
+        snap.imuActive = telDiag.imuActive
+        snap.imuForwardBiasG = telDiag.imuForwardBiasG
+        snap.isStationaryLocked = telDiag.isStationaryLocked
+        snap.bumpIntensity = telDiag.bumpIntensity
+        snap.effectiveLagSec = telDiag.effectiveLagSec
+
+        return snap
+    }
+
+    func currentFindings() -> [DiagnosticFinding] {
+        DiagnosticDoctor.evaluate(snapshot: currentHealthSnapshot())
+    }
+
+    func refreshDiagnosticBadge() {
+        let count = currentFindings().filter { $0.severity >= .warning }.count
+        if diagnosticAlertCount != count {
+            diagnosticAlertCount = count
+        }
+    }
+
+    func buildDiagnosticMarkdown() -> String {
+        diagnosticStore.buildMarkdownSummary(snapshot: currentHealthSnapshot())
+    }
+
+    func exportDiagnosticReportURL() -> URL? {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("NinebotDiagExports", isDirectory: true)
+        return try? diagnosticStore.exportFullReportFile(snapshot: currentHealthSnapshot(), directory: dir)
+    }
+
+    func exportDiagnosticJSONURL() -> URL? {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("NinebotDiagExports", isDirectory: true)
+        return try? diagnosticStore.exportJSONBundleFile(snapshot: currentHealthSnapshot(), directory: dir)
+    }
+
+    func clearDiagnosticLogs() {
+        diagnosticStore.clear()
+        diagnosticEntryCount = 0
+        recordDiagnostic(level: .info, category: .system, code: "LOG_CLEARED", message: "已清空历史诊断日志")
+    }
+}

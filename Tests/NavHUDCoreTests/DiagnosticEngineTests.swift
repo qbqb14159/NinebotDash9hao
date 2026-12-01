@@ -1,0 +1,87 @@
+import Foundation
+import XCTest
+@testable import NavHUDCore
+
+final class DiagnosticEngineTests: XCTestCase {
+    func testSmartDoctorDetectsPortConflictSubnetMismatchAndAmap10009() {
+        var snap = DiagnosticHealthSnapshot()
+        snap.isCasting = true
+        snap.portOccupiedWarning = true
+        snap.localWiFiIP = "192.168.169.10"
+        snap.targetIP = "192.168.1.1"
+        snap.amapKeyConfigured = true
+        snap.amapLastErrorCode = "10009"
+        snap.amapLastErrorMessage = "USERKEY_PLAT_NOMATCH"
+        snap.bmsCRCErrorCount = 8
+        snap.locationAuthStatus = "已拒绝"
+        snap.imuActive = false
+
+        let findings = DiagnosticDoctor.evaluate(snapshot: snap)
+        let ids = Set(findings.map(\.id))
+
+        XCTAssertTrue(ids.contains("cast_port_busy"))
+        XCTAssertTrue(ids.contains("cast_subnet_mismatch"))
+        XCTAssertTrue(ids.contains("nav_amap_err_10009"))
+        XCTAssertTrue(ids.contains("bms_crc_err"))
+        XCTAssertTrue(ids.contains("gps_denied"))
+        XCTAssertTrue(ids.contains("imu_inactive"))
+        XCTAssertEqual(findings.first?.severity, .critical)
+
+        let amapFinding = findings.first { $0.id == "nav_amap_err_10009" }
+        XCTAssertTrue(amapFinding?.suggestedFix.contains("Web服务") == true)
+    }
+
+    func testSensitiveKeyMaskingPersistenceAndExportFiles() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("NinebotDiagTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let logFile = tmpDir.appendingPathComponent("session.jsonl")
+        let secretKey = "0123456789abcdef0123456789abcdef"
+
+        let store = DiagnosticStore(maxEntries: 50, persistenceURL: logFile)
+        store.record(
+            level: .error,
+            category: .nav,
+            code: "AMAP_10001",
+            message: "请求失败 key=\(secretKey)",
+            metadata: ["rawKey": secretKey]
+        )
+        store.record(
+            level: .info,
+            category: .bms,
+            code: "BMS_OK",
+            message: "彦阳保护板 YYBMS B 已连接"
+        )
+
+        // 1. 验证高德 32 位 Key 已被自动脱敏
+        let entries = store.allEntries()
+        XCTAssertEqual(entries.count, 2)
+        XCTAssertFalse(entries[0].message.contains(secretKey))
+        XCTAssertTrue(entries[0].message.contains("0123****cdef"))
+        XCTAssertEqual(entries[0].metadata["rawKey"], "0123****cdef")
+
+        // 2. 验证持久化落盘，新建实例重启后仍能找回历史现场
+        let reopened = DiagnosticStore(maxEntries: 50, persistenceURL: logFile)
+        XCTAssertEqual(reopened.allEntries().count, 2)
+        XCTAssertEqual(reopened.filteredEntries(category: .bms).count, 1)
+        XCTAssertEqual(reopened.filteredEntries(minLevel: .warn).count, 1)
+
+        // 3. 验证 TXT 与 JSON 报告导出
+        var snap = DiagnosticHealthSnapshot()
+        snap.appVersion = "0.3.0"
+        snap.buildNumber = "3"
+        snap.bmsRecentHexFrames = ["FFE1 RX: 01 03 9E 00 4A (5B)"]
+
+        let txtURL = try reopened.exportFullReportFile(snapshot: snap, directory: tmpDir)
+        let txtContent = try String(contentsOf: txtURL, encoding: .utf8)
+        XCTAssertTrue(txtContent.contains("自动体检结论"))
+        XCTAssertTrue(txtContent.contains("YYBMS 最近原始报文 HEX"))
+        XCTAssertFalse(txtContent.contains(secretKey))
+
+        let jsonURL = try reopened.exportJSONBundleFile(snapshot: snap, directory: tmpDir)
+        let jsonData = try Data(contentsOf: jsonURL)
+        let jsonObj = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+        XCTAssertEqual(jsonObj?["appVersion"] as? String, "0.3.0")
+        XCTAssertEqual((jsonObj?["entries"] as? [[String: Any]])?.count, 2)
+    }
+}

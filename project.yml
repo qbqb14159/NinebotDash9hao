@@ -1,0 +1,35 @@
+name: NinebotFighterHUD
+options:
+  bundleIdPrefix: com.ninebotfighterhud
+  deploymentTarget:
+    iOS: "16.0"
+  developmentLanguage: zh-Hans
+packages:
+  NinebotFighterHUDCore:
+    path: .
+targets:
+  NinebotFighterHUD:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: App
+        excludes:
+          - Info.plist
+      - path: LICENSES
+        buildPhase: resources
+    dependencies:
+      - package: NinebotFighterHUDCore
+        product: NavHUDCore
+    settings:
+      base:
+        PRODUCT_NAME: NinebotFighterHUD
+        PRODUCT_BUNDLE_IDENTIFIER: com.ninebotfighterhud.app
+        INFOPLIST_FILE: App/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        CODE_SIGN_STYLE: Automatic
+        SUPPORTS_MACCATALYST: NO
