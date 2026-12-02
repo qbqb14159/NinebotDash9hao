@@ -4,6 +4,7 @@ import SwiftUI
 struct CockpitHomeView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
     @State private var showFullScreenHUD = false
+    @State private var showThemeGallery = false
     @State private var showDiagnostics = false
 
     var body: some View {
@@ -72,6 +73,10 @@ struct CockpitHomeView: View {
             }
             .fullScreenCover(isPresented: $showFullScreenHUD) {
                 FullScreenHUDView()
+                    .environmentObject(coordinator)
+            }
+            .sheet(isPresented: $showThemeGallery) {
+                ThemeGalleryView()
                     .environmentObject(coordinator)
             }
         }
@@ -183,12 +188,23 @@ struct CockpitHomeView: View {
 
     private var themeSelectorCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            NativeCardHeader(
-                title: "仪表皮肤（10 套 · 全系导航热插拔）",
-                systemImage: "paintpalette.fill",
-                trailingText: coordinator.settings.themeStyle.title,
-                tint: .indigo
-            )
+            HStack {
+                NativeCardHeader(
+                    title: "仪表皮肤（\(HUDThemeStyle.allCases.count) 套）",
+                    systemImage: "paintpalette.fill",
+                    tint: .indigo
+                )
+                Button {
+                    showThemeGallery = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("全部主题")
+                        Image(systemName: "chevron.right")
+                    }
+                    .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderless)
+            }
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 10) {
@@ -268,6 +284,14 @@ struct CockpitHomeView: View {
             Toggle(isOn: $coordinator.settings.mockModeEnabled) {
                 Label("模拟骑行 & 模拟功率（无车调试）", systemImage: "waveform.path.ecg")
                     .font(.subheadline)
+            }
+
+            if coordinator.settings.mockModeEnabled {
+                Toggle(isOn: $coordinator.settings.mockRainPreviewEnabled) {
+                    Label("模拟下雨提醒横幅预览", systemImage: "cloud.rain.fill")
+                        .font(.subheadline)
+                }
+                .tint(.cyan)
             }
 
             Divider()

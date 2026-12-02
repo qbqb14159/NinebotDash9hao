@@ -23,6 +23,9 @@ public final class NavigationEngine {
 
     private var offRouteSince: TimeInterval?
     private var lastRerouteTriggeredAt: TimeInterval = -.infinity
+    private var arrivedSinceUptime: TimeInterval?
+    /// 抵达终点持续 3 秒自动结束导航标志（供 AppCoordinator 同步收起状态）
+    public private(set) var didAutoArrive: Bool = false
 
     public init(
         offRouteThresholdMeters: Double = 45.0,
@@ -38,6 +41,8 @@ public final class NavigationEngine {
         activeRoute = route
         currentStepIndex = 0
         offRouteSince = nil
+        arrivedSinceUptime = nil
+        didAutoArrive = false
         let firstStep = route.steps.first
         let nextStep = route.steps.count > 1 ? route.steps[1] : nil
         // 高德 v5 API 规范：steps[i].action 是骑完第 i 段路末尾即将执行的转向动作，nextStep.roadName 是转弯后进入的路名
@@ -99,6 +104,15 @@ public final class NavigationEngine {
         // 检查是否到达终点（25 米以内）
         let distToDest = CoordinateTransform.distanceMeters(from: gcj, to: route.destination)
         if distToDest <= 25.0 {
+            if let since = arrivedSinceUptime {
+                if (uptime - since) >= 3.0 {
+                    didAutoArrive = true
+                    stopNavigation()
+                    return nil
+                }
+            } else {
+                arrivedSinceUptime = uptime
+            }
             hudState.isNavigating = true
             hudState.maneuver = .destination
             hudState.distanceToTurnMeters = distToDest
@@ -108,6 +122,8 @@ public final class NavigationEngine {
             hudState.remainingDurationSeconds = 0
             hudState.isOffRoute = false
             return nil
+        } else {
+            arrivedSinceUptime = nil
         }
 
         // 在当前及后续 2 个 step 内寻找最近路段

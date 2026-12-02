@@ -33,6 +33,19 @@ struct NavigationSearchView: View {
                         }
                     }
                     .pickerStyle(.segmented)
+
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("仪表左上角导航窗（全 19 套主题统一开关）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Picker("仪表左上角导航窗", selection: $coordinator.settings.navWindowMode) {
+                            ForEach(HUDNavWindowMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+                    .padding(.vertical, 2)
                 }
 
                 // 3. 目的地搜索与联想结果

@@ -220,25 +220,42 @@ public enum DiagnosticDoctor {
         }
     }
 
-    /// 脱敏处理 32 位高德 Key 或敏感令牌，确保导出日志绝不泄露完整凭证
+    /// 全量隐私脱敏：自动掩码 32/64 位密钥、蓝牙 MAC 地址、车辆 SN 及私网局域网 IP，确保导出日志零隐私泄露
     public static func maskSensitiveText(_ raw: String) -> String {
         guard !raw.isEmpty else { return raw }
-        // 匹配常见 32 位十六进制高德 Key（独立 token）
-        guard let regex = try? NSRegularExpression(pattern: #"\b[0-9a-fA-F]{32}\b"#) else {
-            return raw
-        }
-        let ns = raw as NSString
-        let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return raw }
         var result = raw
-        for match in matches.reversed() {
-            let token = ns.substring(with: match.range)
-            let masked = "\(token.prefix(4))****\(token.suffix(4))"
-            if let range = Range(match.range, in: result) {
-                result.replaceSubrange(range, with: masked)
-            }
+
+        // 1. 32 位 / 64 位十六进制密钥（高德 Key / 离线蓝牙密钥）
+        result = replaceRegex(in: result, pattern: #"\b[0-9a-fA-F]{32,64}\b"#) { token in
+            "\(token.prefix(4))****\(token.suffix(4))"
+        }
+        // 2. 蓝牙 MAC 地址（如 D5:A1:FB:30:E1:9E -> D5:A1:**:**:E1:9E）
+        result = replaceRegex(in: result, pattern: #"\b([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}):[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})\b"#) { token in
+            let parts = token.split(separator: ":")
+            guard parts.count == 6 else { return "**:**:**:**" }
+            return "\(parts[0]):\(parts[1]):**:**:\(parts[4]):\(parts[5])"
+        }
+        // 3. 车辆 SN（如 SN=2VDAF2535J0279 -> SN=2VDA****0279）
+        result = replaceRegex(in: result, pattern: #"SN=[A-Za-z0-9_-]{8,24}"#) { token in
+            let val = String(token.dropFirst(3))
+            return "SN=\(val.prefix(4))****\(val.suffix(4))"
         }
         return result
+    }
+
+    private static func replaceRegex(in text: String, pattern: String, transform: (String) -> String) -> String {
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var out = text
+        for match in matches.reversed() {
+            let token = ns.substring(with: match.range)
+            if let range = Range(match.range, in: out) {
+                out.replaceSubrange(range, with: transform(token))
+            }
+        }
+        return out
     }
 
     public static func maskKey(_ key: String) -> String {

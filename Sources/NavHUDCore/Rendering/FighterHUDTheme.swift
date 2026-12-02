@@ -12,10 +12,12 @@ public enum FighterHUDTheme {
     /// 九号原生右上角悬浮卡片安全避让矩形（九号避让模式下保持纯黑零绘制）
     public static let ninebotTopRightSafeRect = CGRect(x: 618, y: 44, width: 230, height: 228)
 
-    /// 左侧导航视口（与九号右侧悬浮禁区关于中轴 x=424 镜像对称）
-    public static let leftNavRect = CGRect(x: 14, y: 50, width: 210, height: 216)
+    /// 统一左上角高德导航视口（全 19 套主题共享固定左上角锚点与统一分辨率，严格避开九号顶栏与右上禁区）
+    public static let unifiedNavOverlayRect = CGRect(x: 10, y: 54, width: 216, height: 204)
+    /// 左侧导航视口（与统一左上角导航窗保持同锚点同分辨率）
+    public static let leftNavRect = unifiedNavOverlayRect
     /// 手机独立模式下释放的右上角 BMS 遥测舱（与左侧导航视口严格镜像对称）
-    public static let rightStandalonePodRect = CGRect(x: 624, y: 50, width: 210, height: 216)
+    public static let rightStandalonePodRect = CGRect(x: 622, y: 54, width: 216, height: 204)
 
     // MARK: - Colors
     public static let pureBlack = cgColor(0x000000)
@@ -78,7 +80,8 @@ public enum FighterHUDTheme {
                 return lerpColor(stops[i].1, stops[i + 1].1, t: localT, alpha: alpha)
             }
         }
-        return lerpColor(stops.last!.1, stops.last!.1, t: 1, alpha: alpha)
+        let lastStop = stops.last?.1 ?? (1.0, 0.14, 0.34)
+        return lerpColor(lastStop, lastStop, t: 1, alpha: alpha)
     }
 
     // MARK: - CoreText Font Factory (Thread-Safe Cache)

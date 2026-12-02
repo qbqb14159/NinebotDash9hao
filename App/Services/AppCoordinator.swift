@@ -65,6 +65,16 @@ final class AppCoordinator: ObservableObject {
                 vehicleBLEManager.tirePressureEnabled = settings.ninebotTirePressureEnabled
                 appendLog("九号原厂胎压/胎温读取已\(settings.ninebotTirePressureEnabled ? "开启" : "关闭")")
             }
+            if oldValue.mockRainPreviewEnabled != settings.mockRainPreviewEnabled && settings.mockRainPreviewEnabled {
+                mockRainPreviewSinceUptime = ProcessInfo.processInfo.systemUptime
+            }
+            if oldValue.weatherAlertEnabled != settings.weatherAlertEnabled {
+                if !settings.weatherAlertEnabled {
+                    weatherState = WeatherHUDState()
+                } else if let coord = telemetryManager.currentSnapshot().lastCoordinateWGS84 {
+                    maybeRefreshWeather(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
+                }
+            }
             if oldValue.themeStyle.prefersLightMap != settings.themeStyle.prefersLightMap,
                let coord = telemetryManager.currentSnapshot().lastCoordinateWGS84 {
                 maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
@@ -92,6 +102,7 @@ final class AppCoordinator: ObservableObject {
     @Published var dismissedUpdateVersion: String? = nil
     @Published private(set) var isCheckingUpdate: Bool = false
     @Published private(set) var updateCheckStatusText: String = "尚未检查"
+    @Published private(set) var weatherState = WeatherHUDState()
 
     // MARK: - Isolated High-Frequency Stores & Subsystems
     let previewHub = HUDPreviewSurfaceHub()
@@ -117,7 +128,16 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
+    var isThemeGalleryPresented: Bool = false {
+        didSet {
+            if isThemeGalleryPresented {
+                scheduleImmediateFrameRender()
+            }
+        }
+    }
+
     private let amapService = AmapWebService()
+    private let weatherService = AmapWeatherService()
     private let navEngine = NavigationEngine()
     private let castEngine = NinebotCastEngine()
     private let previewRenderer = FighterHUDRenderer()
@@ -149,6 +169,12 @@ final class AppCoordinator: ObservableObject {
     private var amapRequestFailCount: Int = 0
     private var amapLastErrorCode: String?
     private var amapLastErrorMessage: String?
+    private var lastWeatherFetchAt: TimeInterval = 0
+    private var lastWeatherFetchSucceeded: Bool = false
+    private var lastRegeoCoord: GeoCoordinate?
+    private var cachedAdcode: String?
+    private var isFetchingWeather: Bool = false
+    private var mockRainPreviewSinceUptime: TimeInterval = 0
 
     init() {
         let diagURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
@@ -195,7 +221,7 @@ final class AppCoordinator: ObservableObject {
             code: "APP_LAUNCH",
             message: "九号骑行仪表g 启动完成",
             metadata: [
-                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0",
+                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0",
                 "theme": settings.themeStyle.rawValue,
                 "screen": settings.screenSize.rawValue,
                 "mock": settings.mockModeEnabled ? "1" : "0"
@@ -241,7 +267,7 @@ final class AppCoordinator: ObservableObject {
         }
         defer { isCheckingUpdate = false }
 
-        let currentVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0"
+        let currentVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
         do {
             if let info = try await AppUpdateChecker.fetchUpdateIfAvailable(currentVersion: currentVer) {
                 availableUpdate = info
@@ -290,7 +316,15 @@ final class AppCoordinator: ObservableObject {
             if let reroute = self.navEngine.updateLocation(wgs84: coord, speedKmh: speedKmh, uptime: uptime) {
                 self.triggerAutoReroute(reroute)
             }
+            if self.navEngine.didAutoArrive && self.isNavigating {
+                self.isNavigating = false
+                self.activeRouteDestinationName = nil
+                self.navStatusBanner = "已到达目的地，导航已自动结束"
+                self.appendLog("已抵达目的地（≤25m 保持 3 秒），自动结束导航")
+                self.scheduleImmediateFrameRender()
+            }
             self.maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: uptime)
+            self.maybeRefreshWeather(wgs84: coord, uptime: uptime)
         }
         telemetryManager.onDiagnosticEvent = { [weak self] level, code, msg, meta in
             Task { @MainActor [weak self] in
@@ -348,6 +382,18 @@ final class AppCoordinator: ObservableObject {
         var state: HUDRenderState
         let activeBMS: YYBMSReading?
 
+        let effectiveWeather: WeatherHUDState
+        if settings.mockModeEnabled && settings.mockRainPreviewEnabled {
+            if mockRainPreviewSinceUptime <= 0 {
+                mockRainPreviewSinceUptime = uptime
+            }
+            effectiveWeather = WeatherHUDState.sampleRainPreview(since: mockRainPreviewSinceUptime)
+        } else if settings.weatherAlertEnabled {
+            effectiveWeather = weatherState
+        } else {
+            effectiveWeather = WeatherHUDState()
+        }
+
         if settings.mockModeEnabled {
             let mock = mockSimulator.step(
                 dt: tickDt,
@@ -394,14 +440,18 @@ final class AppCoordinator: ObservableObject {
                 headingDegrees: mock.headingDegrees,
                 navState: isNavigating ? navEngine.hudState : mock.navState,
                 navDisplayMode: settings.navDisplayMode,
+                navWindowMode: settings.navWindowMode,
                 cyclingRouteMode: settings.cyclingRouteMode,
                 safeAreaMode: settings.safeAreaMode,
+                weatherState: effectiveWeather,
+                nowUptime: uptime,
                 animationTime: elapsed
             )
         } else {
             let telemetry = telemetryManager.currentSnapshot()
             let bms = bmsManager.freshReading
             let resolvedSpeedKmh = (settings.preferNinebotBLESpeed ? vehicleBLEManager.freshVehicleSpeedKmh : nil) ?? telemetry.displaySpeedKmh
+            let resolvedTripKm = vehicleBLEManager.freshVehicleTripDistanceKm ?? telemetry.tripDistanceKm
             activeBMS = bms
             let rangeKm = YYBMSPeakTracker.estimateRangeKm(
                 reading: bms,
@@ -421,7 +471,7 @@ final class AppCoordinator: ObservableObject {
                 peakRegenWatts: peakTracker.peakRegenWatts,
                 maxPowerWatts: settings.maxPowerWatts,
                 maxRegenWatts: settings.maxRegenWatts,
-                tripDistanceKm: telemetry.tripDistanceKm,
+                tripDistanceKm: resolvedTripKm,
                 maxSpeedKmh: telemetry.maxSpeedKmh,
                 avgSpeedKmh: telemetry.avgSpeedKmh,
                 rideDurationSeconds: telemetry.rideDurationSeconds,
@@ -441,8 +491,11 @@ final class AppCoordinator: ObservableObject {
                 headingDegrees: telemetry.headingDegrees,
                 navState: navEngine.hudState,
                 navDisplayMode: settings.navDisplayMode,
+                navWindowMode: settings.navWindowMode,
                 cyclingRouteMode: settings.cyclingRouteMode,
                 safeAreaMode: settings.safeAreaMode,
+                weatherState: effectiveWeather,
+                nowUptime: uptime,
                 animationTime: elapsed
             )
         }
@@ -488,8 +541,8 @@ final class AppCoordinator: ObservableObject {
             refreshDiagnosticBadge()
         }
 
-        // 3. 仅当首页预览或全屏预览可见时，按 15Hz 节流在后台串行队列异步离屏渲染并直出 CALayer
-        let shouldRenderPreview = isFullScreenPresented || (activeTabIndex == 0 && previewHub.hasVisibleSurface)
+        // 3. 仅当首页预览、全屏预览或主题库可见时，按 15Hz 节流在后台串行队列异步离屏渲染并直出 CALayer
+        let shouldRenderPreview = isFullScreenPresented || isThemeGalleryPresented || (activeTabIndex == 0 && previewHub.hasVisibleSurface)
         guard shouldRenderPreview || forceMetrics else { return }
         guard forceMetrics || (uptime - lastPreviewRenderedAt) >= 0.064 else { return }
 
@@ -734,7 +787,7 @@ final class AppCoordinator: ObservableObject {
 
     private func maybeRefreshDarkMapSnapshot(wgs84: GeoCoordinate, uptime: TimeInterval, force: Bool = false) {
         guard settings.navDisplayMode == .darkStreetMap,
-              settings.themeStyle.hasMiniMap,
+              settings.navWindowMode != .off,
               isNavigating,
               !isFetchingMap else { return }
         let gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
@@ -752,6 +805,61 @@ final class AppCoordinator: ObservableObject {
                 self.navEngine.updateMapSnapshot(snap.image, centerGCJ02: gcj, metersPerPixel: snap.metersPerPixel, isWeakNetwork: false)
             } else {
                 self.navEngine.updateMapSnapshot(nil, centerGCJ02: gcj, metersPerPixel: 1.2, isWeakNetwork: true)
+            }
+        }
+    }
+
+    private func maybeRefreshWeather(wgs84: GeoCoordinate, uptime: TimeInterval, force: Bool = false) {
+        guard settings.weatherAlertEnabled, !isFetchingWeather else { return }
+        let key = KeychainStore.loadAmapKey().trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+
+        let interval = lastWeatherFetchSucceeded
+            ? AmapWeatherService.refreshIntervalSeconds
+            : AmapWeatherService.failureRetrySeconds
+        guard force || lastWeatherFetchAt <= 0 || (uptime - lastWeatherFetchAt) >= interval else { return }
+
+        let gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
+        let needRegeo = cachedAdcode == nil
+            || lastRegeoCoord.map { CoordinateTransform.distanceMeters(from: $0, to: gcj) >= AmapWeatherService.regeoMoveThresholdMeters } ?? true
+
+        isFetchingWeather = true
+        lastWeatherFetchAt = uptime
+        let prevState = weatherState
+        let existingAdcode = cachedAdcode
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isFetchingWeather = false }
+
+            var adcode = existingAdcode
+            if needRegeo {
+                if let resolved = await self.weatherService.fetchAdcode(gcj02: gcj, apiKey: key) {
+                    adcode = resolved
+                    self.cachedAdcode = resolved
+                    self.lastRegeoCoord = gcj
+                }
+            }
+            guard let finalAdcode = adcode else {
+                self.lastWeatherFetchSucceeded = false
+                return
+            }
+            let (live, forecast) = await self.weatherService.fetchWeather(adcode: finalAdcode, apiKey: key)
+            guard live != nil || forecast != nil else {
+                self.lastWeatherFetchSucceeded = false
+                return
+            }
+            let nowUptime = ProcessInfo.processInfo.systemUptime
+            let next = AmapWeatherService.buildHUDState(
+                live: live,
+                forecast: forecast,
+                previous: prevState,
+                nowUptime: nowUptime
+            )
+            self.weatherState = next
+            self.lastWeatherFetchSucceeded = true
+            if next.rainAlertActive && next.alertText != prevState.alertText {
+                self.appendLog("高德天气提醒：\(next.alertText)")
             }
         }
     }

@@ -131,7 +131,7 @@ extension FighterHUDRenderer {
                 ctx.strokePath()
 
                 ctx.addPath(routePath)
-                ctx.setStrokeColor(FighterHUDTheme.hudWhite.copy(alpha: 0.9)!)
+                ctx.setStrokeColor(FighterHUDTheme.hudWhite.copy(alpha: 0.9) ?? FighterHUDTheme.hudWhite)
                 ctx.setLineWidth(1.8)
                 ctx.strokePath()
                 ctx.restoreGState()
@@ -243,9 +243,9 @@ extension FighterHUDRenderer {
         }
     }
 
-    /// 纯表盘皮肤导航视口热插拔：开启高德导航时在左侧安全区平滑浮现无框暗角导航窗，结束导航后自动恢复纯粹表盘
+    /// 全主题统一左上角高德导航视口（固定在左上角、统一 216×204 分辨率，严格避让九号顶栏与右上悬浮卡）
     func drawHotPlugNavOverlay(state: HUDRenderState, in ctx: CGContext) {
-        let rect = CGRect(x: 10, y: 66, width: 212, height: 222)
+        let rect = FighterHUDTheme.unifiedNavOverlayRect
         let rgb = state.themeStyle.accentRGB
         let accent = CGColor(
             colorSpace: colorSpace,
@@ -333,25 +333,27 @@ extension FighterHUDRenderer {
             drawRightStandaloneBMSPod(state: state, in: ctx)
         }
 
-        // 左侧升级为 3D 金属拉丝「圆形导航地图/雷达表盘」
-        let mapCenter = CGPoint(x: 118, y: 164)
-        let mapRadius: CGFloat = 94
-        let mapRect = CGRect(x: mapCenter.x - mapRadius, y: mapCenter.y - mapRadius, width: mapRadius * 2, height: mapRadius * 2)
-        drawThemedMiniMapViewport(
-            state: state,
-            in: mapRect,
-            style: MiniMapStyle(
-                accentColor: FighterHUDTheme.hudCyan,
-                borderColor: FighterHUDTheme.cgColor(0x8FA3BA, alpha: 0.85),
-                isLight: false,
-                isCircular: true
-            ),
-            in: ctx
-        )
-        // 外圈精工金属双环
-        ctx.setStrokeColor(FighterHUDTheme.cgColor(0x364354, alpha: 0.85))
-        ctx.setLineWidth(1.5)
-        ctx.strokeEllipse(in: mapRect.insetBy(dx: 4, dy: 4))
+        // 左侧升级为 3D 金属拉丝「圆形导航地图/雷达表盘」（按统一左上角导航窗开关控制）
+        if state.shouldShowNavWindow {
+            let navBox = FighterHUDTheme.unifiedNavOverlayRect
+            let diameter = min(navBox.width, navBox.height)
+            let mapRect = CGRect(x: navBox.midX - diameter / 2, y: navBox.midY - diameter / 2, width: diameter, height: diameter)
+            drawThemedMiniMapViewport(
+                state: state,
+                in: mapRect,
+                style: MiniMapStyle(
+                    accentColor: FighterHUDTheme.hudCyan,
+                    borderColor: FighterHUDTheme.cgColor(0x8FA3BA, alpha: 0.85),
+                    isLight: false,
+                    isCircular: true
+                ),
+                in: ctx
+            )
+            // 外圈精工金属双环
+            ctx.setStrokeColor(FighterHUDTheme.cgColor(0x364354, alpha: 0.85))
+            ctx.setLineWidth(1.5)
+            ctx.strokeEllipse(in: mapRect.insetBy(dx: 4, dy: 4))
+        }
 
         // 中置 3D 精工大车速表盘（表内同时融入实时功率弧读数与 G 值）
         drawCentralGTSpeedDial(state: state, includePowerInCenter: true, in: ctx)
@@ -550,17 +552,19 @@ extension FighterHUDRenderer {
         ctx.setFillColor(FighterHUDTheme.cgColor(0x1E7AE8, alpha: 0.7))
         ctx.fill(CGRect(x: 24, y: 80, width: 578, height: 1.5))
 
-        // 左侧常驻 M 蓝框导航小地图窗（x: 24...224, y: 90...276）
-        drawThemedMiniMapViewport(
-            state: state,
-            in: CGRect(x: 24, y: 90, width: 200, height: 186),
-            style: MiniMapStyle(
-                accentColor: FighterHUDTheme.cgColor(0x00AEEF),
-                borderColor: FighterHUDTheme.cgColor(0x1E6AE8, alpha: 0.72),
-                cornerRadius: 12
-            ),
-            in: ctx
-        )
+        // 左侧统一左上角高德导航小地图窗
+        if state.shouldShowNavWindow {
+            drawThemedMiniMapViewport(
+                state: state,
+                in: FighterHUDTheme.unifiedNavOverlayRect,
+                style: MiniMapStyle(
+                    accentColor: FighterHUDTheme.cgColor(0x00AEEF),
+                    borderColor: FighterHUDTheme.cgColor(0x1E6AE8, alpha: 0.72),
+                    cornerRadius: 12
+                ),
+                in: ctx
+            )
+        }
 
         // 中部巨幅斜体速度（x: 234...440）
         ctx.saveGState()
@@ -694,17 +698,19 @@ extension FighterHUDRenderer {
         // 顶部 MotoGP 22 格 LED 功率灯带
         drawMotoGPLedPowerStrip(state: state, x: 24, y: 54, width: 578, in: ctx)
 
-        // 左侧常驻杜卡迪橙红赛道小地图窗（x: 24...230, y: 94...292）
-        drawThemedMiniMapViewport(
-            state: state,
-            in: CGRect(x: 24, y: 94, width: 206, height: 198),
-            style: MiniMapStyle(
-                accentColor: FighterHUDTheme.hudOrange,
-                borderColor: FighterHUDTheme.cgColor(0xFF4524, alpha: 0.60),
-                cornerRadius: 12
-            ),
-            in: ctx
-        )
+        // 左侧统一左上角杜卡迪橙红赛道小地图窗
+        if state.shouldShowNavWindow {
+            drawThemedMiniMapViewport(
+                state: state,
+                in: FighterHUDTheme.unifiedNavOverlayRect,
+                style: MiniMapStyle(
+                    accentColor: FighterHUDTheme.hudOrange,
+                    borderColor: FighterHUDTheme.cgColor(0xFF4524, alpha: 0.60),
+                    cornerRadius: 12
+                ),
+                in: ctx
+            )
+        }
 
         // 左下紧凑赛道 G-Force 遥测卡（y: 302...418）
         let gCard = CGRect(x: 24, y: 302, width: 206, height: 116)
@@ -737,7 +743,8 @@ extension FighterHUDRenderer {
         ctx.setFillColor(FighterHUDTheme.cgColor(0x0D1422, alpha: 0.94))
         ctx.fillPath()
         ctx.addPath(CGPath(roundedRect: pCard, cornerWidth: 14, cornerHeight: 14, transform: nil))
-        ctx.setStrokeColor((isRegen ? FighterHUDTheme.hudEmerald : FighterHUDTheme.hudOrange).copy(alpha: 0.55)!)
+        let barBase = isRegen ? FighterHUDTheme.hudEmerald : FighterHUDTheme.hudOrange
+        ctx.setStrokeColor(barBase.copy(alpha: 0.55) ?? barBase)
         ctx.setLineWidth(1.5)
         ctx.strokePath()
 
@@ -854,17 +861,19 @@ extension FighterHUDRenderer {
         drawText(state.sourceBadge.rawValue, at: CGPoint(x: 50, y: 64), font: FighterHUDTheme.font(.boldDisplay, size: 12), color: FighterHUDTheme.hudSoftWhite, alignment: .left, in: ctx)
         drawText("K I N E T I K •", at: CGPoint(x: 428, y: 64), font: FighterHUDTheme.font(.boldDisplay, size: 14), color: FighterHUDTheme.hudCrimson, alignment: .center, in: ctx)
 
-        // 左侧常驻红白机能框小地图（x: 34...240, y: 90...286）
-        drawThemedMiniMapViewport(
-            state: state,
-            in: CGRect(x: 34, y: 90, width: 206, height: 196),
-            style: MiniMapStyle(
-                accentColor: FighterHUDTheme.hudCrimson,
-                borderColor: FighterHUDTheme.cgColor(0xFF2452, alpha: 0.65),
-                cornerRadius: 10
-            ),
-            in: ctx
-        )
+        // 左侧统一左上角红白机能框小地图
+        if state.shouldShowNavWindow {
+            drawThemedMiniMapViewport(
+                state: state,
+                in: FighterHUDTheme.unifiedNavOverlayRect,
+                style: MiniMapStyle(
+                    accentColor: FighterHUDTheme.hudCrimson,
+                    borderColor: FighterHUDTheme.cgColor(0xFF2452, alpha: 0.65),
+                    cornerRadius: 10
+                ),
+                in: ctx
+            )
+        }
 
         // 左下极速/里程精简数据
         drawInlineRow(label: "极速 / 均速", value: String(format: "%.0f / %.0f", state.maxSpeedKmh, state.avgSpeedKmh), x: 36, width: 202, y: 298, valueColor: FighterHUDTheme.hudWhite, in: ctx)
@@ -944,18 +953,20 @@ extension FighterHUDRenderer {
             ctx.addPath(p); ctx.setStrokeColor(cardBorder); ctx.setLineWidth(1.2); ctx.strokePath()
         }
 
-        // 左上常驻「亮色白天清晰街景小地图」（x: 18...218, y: 54...254）
-        drawThemedMiniMapViewport(
-            state: state,
-            in: CGRect(x: 18, y: 54, width: 200, height: 200),
-            style: MiniMapStyle(
-                accentColor: brightBlue,
-                borderColor: cardBorder,
-                isLight: true,
-                cornerRadius: 16
-            ),
-            in: ctx
-        )
+        // 左上统一「亮色白天清晰街景小地图」
+        if state.shouldShowNavWindow {
+            drawThemedMiniMapViewport(
+                state: state,
+                in: FighterHUDTheme.unifiedNavOverlayRect,
+                style: MiniMapStyle(
+                    accentColor: brightBlue,
+                    borderColor: cardBorder,
+                    isLight: true,
+                    cornerRadius: 16
+                ),
+                in: ctx
+            )
+        }
 
         // 左下电池卡（y: 266...382）
         let leftBot = CGRect(x: 18, y: 266, width: 200, height: 116)
@@ -1158,7 +1169,7 @@ extension FighterHUDRenderer {
         ctx.setFillColor(FighterHUDTheme.cgColor(0x0C0D12, alpha: 0.94))
         ctx.fillPath()
         ctx.addPath(CGPath(roundedRect: leftPod, cornerWidth: 14, cornerHeight: 14, transform: nil))
-        ctx.setStrokeColor(giallo.copy(alpha: 0.45)!)
+        ctx.setStrokeColor(giallo.copy(alpha: 0.45) ?? giallo)
         ctx.setLineWidth(1.4)
         ctx.strokePath()
 
@@ -1186,7 +1197,7 @@ extension FighterHUDRenderer {
         ctx.setFillColor(FighterHUDTheme.cgColor(0x0C0D12, alpha: 0.94))
         ctx.fillPath()
         ctx.addPath(CGPath(roundedRect: rightPod, cornerWidth: 14, cornerHeight: 14, transform: nil))
-        ctx.setStrokeColor(rosso.copy(alpha: 0.45)!)
+        ctx.setStrokeColor(rosso.copy(alpha: 0.45) ?? rosso)
         ctx.setLineWidth(1.4)
         ctx.strokePath()
 

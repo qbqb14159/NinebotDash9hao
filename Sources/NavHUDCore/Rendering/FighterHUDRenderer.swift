@@ -119,11 +119,13 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
 
-        // 3. 按当前主题渲染主画面（统一 848×480 坐标系）
+        // 3. 按当前主题渲染主画面（统一 848×480 坐标系，共 19 套皮肤）
         switch state.themeStyle {
         case .fighterNav:
             drawCenterAmbientGlow(state: state, in: ctx)
-            drawLeftNavigationViewport(state: state, in: ctx)
+            if state.shouldShowNavWindow {
+                drawLeftNavigationViewport(state: state, in: ctx)
+            }
             if state.safeAreaMode == .phoneStandalone {
                 drawRightStandaloneBMSPod(state: state, in: ctx)
             }
@@ -149,16 +151,40 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             drawWarpTunnelTheme(state: state, in: ctx)
         case .bladeSport:
             drawBladeSportTheme(state: state, in: ctx)
+        case .apexDial:
+            drawApexDialTheme(state: state, in: ctx)
+        case .cyberSport:
+            drawCyberSportTheme(state: state, in: ctx)
+        case .hyperdrive:
+            drawHyperdriveTheme(state: state, in: ctx)
+        case .moon:
+            drawMoonTheme(state: state, in: ctx)
+        case .lightDots:
+            drawLightDotsTheme(state: state, in: ctx)
+        case .pocketArcade:
+            drawPocketArcadeTheme(state: state, in: ctx)
+        case .coinOp:
+            drawCoinOpTheme(state: state, in: ctx)
+        case .windline:
+            drawWindlineTheme(state: state, in: ctx)
+        case .orbitalPost:
+            drawOrbitalPostTheme(state: state, in: ctx)
         }
 
-        // 3.4 纯表盘主题导航视口热插拔：未导航保持纯粹表盘，开启导航时左侧自动浮现无框暗角导航窗
-        if !state.themeStyle.hasMiniMap && state.navState.isNavigating {
+        // 3.4 全主题统一左上角高德导航窗（无内建专属小地图的主题按 navWindowMode 统一叠加）
+        if !state.themeStyle.hasBuiltInStyledMiniMap && state.shouldShowNavWindow {
             drawHotPlugNavOverlay(state: state, in: ctx)
         }
 
-        // 3.5 原厂胎压/胎温紧凑无框副条（仅在开启开关且收到实车有效传感器数据时绘制，无传感器零像素占位）
+        // 3.5 高德天气下雨提醒无框横幅（12 秒渐隐 / 10 分钟复现，严格避让顶栏、左上导航窗与右上九号悬浮卡）
+        let weatherBannerAlpha = state.weatherState.bannerAlpha(at: state.nowUptime)
+        if weatherBannerAlpha > 0.01 {
+            drawWeatherAlertBanner(state.weatherState, alpha: CGFloat(weatherBannerAlpha), state: state, in: ctx)
+        }
+
+        // 3.6 原厂胎压/胎温紧凑无框副条（仅在开启开关且收到实车有效传感器数据时绘制，无传感器零像素占位）
         if let tp = state.tirePressure, tp.hasSamples {
-            drawCompactTirePressureStrip(tp, state: state, in: ctx)
+            drawCompactTirePressureStrip(tp, state: state, yOffset: weatherBannerAlpha > 0.01 ? 78 : 50, in: ctx)
         }
 
         // 4. 硬安全区守卫：九号避让模式下强制清理顶部原生栏与右上悬浮卡区域，确保全主题零像素越界
@@ -171,7 +197,45 @@ public final class FighterHUDRenderer: @unchecked Sendable {
 
     // MARK: - Ambient Glow
 
-    private func drawCompactTirePressureStrip(_ tp: TirePressureReading, state: HUDRenderState, in ctx: CGContext) {
+    private func drawWeatherAlertBanner(_ weather: WeatherHUDState, alpha: CGFloat, state: HUDRenderState, in ctx: CGContext) {
+        let bannerRect = CGRect(x: 236, y: 48, width: 372, height: 24)
+        let isLight = state.themeStyle.prefersLightMap
+        let isHeavy = weather.liveWeather.contains("暴雨") || weather.liveWeather.contains("雷") || weather.liveWeather.contains("冰雹") || weather.alertText.contains("暴雨")
+
+        ctx.saveGState()
+        ctx.setAlpha(alpha)
+
+        let bgColor: CGColor
+        if isHeavy {
+            bgColor = FighterHUDTheme.cgColor(0xD97706, alpha: 0.90)
+        } else if isLight {
+            bgColor = FighterHUDTheme.cgColor(0x0284C7, alpha: 0.90)
+        } else {
+            bgColor = FighterHUDTheme.cgColor(0x0C4A6E, alpha: 0.88)
+        }
+        let path = CGPath(roundedRect: bannerRect, cornerWidth: 12, cornerHeight: 12, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(bgColor)
+        ctx.fillPath()
+
+        ctx.addPath(path)
+        ctx.setStrokeColor(FighterHUDTheme.cgColor(isHeavy ? 0xFDE047 : 0x38BDF8, alpha: 0.72))
+        ctx.setLineWidth(1.0)
+        ctx.strokePath()
+
+        drawText(
+            weather.alertText,
+            at: CGPoint(x: bannerRect.midX, y: bannerRect.minY + 4.5),
+            font: FighterHUDTheme.font(.semiboldUI, size: 12),
+            color: FighterHUDTheme.hudWhite,
+            alignment: .center,
+            maxWidth: bannerRect.width - 18,
+            in: ctx
+        )
+        ctx.restoreGState()
+    }
+
+    private func drawCompactTirePressureStrip(_ tp: TirePressureReading, state: HUDRenderState, yOffset: CGFloat = 50, in ctx: CGContext) {
         var parts: [String] = []
         if tp.frontPressureBar != nil || tp.frontTemperatureC != nil {
             let p = tp.frontPressureBar.map { String(format: "%.1fbar", $0) } ?? "--"
@@ -188,7 +252,7 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         let text = parts.joined(separator: "  ·  ")
         let isAlert = tp.hasPressureOrTempAlert
         let isLight = state.themeStyle.prefersLightMap
-        let pillRect = CGRect(x: 294, y: 50, width: 260, height: 22)
+        let pillRect = CGRect(x: 294, y: yOffset, width: 260, height: 22)
 
         ctx.saveGState()
         let bgColor: CGColor

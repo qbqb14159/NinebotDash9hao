@@ -48,6 +48,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     @Published private(set) var discoveredVehicles: [DiscoveredVehicle] = []
     @Published private(set) var isScanning: Bool = false
     @Published private(set) var liveVehicleSpeedKmh: Double?
+    @Published private(set) var liveVehicleTripDistanceKm: Double?
     @Published private(set) var liveTirePressure: TirePressureReading?
     @Published private(set) var pairingNotice: String?
     @Published private(set) var isWaitingForPButton: Bool = false
@@ -102,8 +103,9 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private var keepaliveReplyCount: Int = 0
     private var dashboardExitedThisSession: Bool = false
 
-    // 新鲜车速与胎压时间戳
+    // 新鲜车速、单次里程与胎压时间戳
     private var lastSpeedUptime: TimeInterval = 0
+    private var lastTripDistanceUptime: TimeInterval = 0
     private var lastTirePressureUptime: TimeInterval = 0
     private var pollTickCount: UInt64 = 0
 
@@ -124,6 +126,13 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         guard connectionState.isAuthenticated, let speed = liveVehicleSpeedKmh else { return nil }
         let age = ProcessInfo.processInfo.systemUptime - lastSpeedUptime
         return age <= 3.0 ? speed : nil
+    }
+
+    /// 15 秒内新鲜的原车单次里程（DIS 0x01:0xB9，断开或超时自动回退 GPS 里程）
+    var freshVehicleTripDistanceKm: Double? {
+        guard connectionState.isAuthenticated, let trip = liveVehicleTripDistanceKm else { return nil }
+        let age = ProcessInfo.processInfo.systemUptime - lastTripDistanceUptime
+        return age <= 15.0 ? trip : nil
     }
 
     /// 75 秒内新鲜的原厂胎压/胎温读数（关闭开关、无传感器或超时自动返回 nil，零占位隐藏）
@@ -381,9 +390,12 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
             return
         }
 
-        let bleName = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            ? peripheral.name!
-            : fallbackName
+        let bleName: String
+        if let rawName = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty {
+            bleName = rawName
+        } else {
+            bleName = fallbackName
+        }
 
         do {
             let newSession = try NinebotV2ReadOnlySession(bleName: bleName, sn: effectiveSN, bleKey: effectiveKeyData)
@@ -551,6 +563,14 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                     liveVehicleSpeedKmh = kmh
                     lastSpeedUptime = ProcessInfo.processInfo.systemUptime
                 }
+                // 只读单次里程应答：DIS 0x01:0xB9（u16 LE * 0.01 km）
+                if resp.sourceBoard == NinebotVehicleBLEConstants.disBoard
+                    && resp.command == 0x04
+                    && resp.register == NinebotVehicleBLEConstants.tripDistanceRegister,
+                   let tripKm = NinebotRegisterResponse.decodeTripDistanceKm(from: resp.payload) {
+                    liveVehicleTripDistanceKm = tripKm
+                    lastTripDistanceUptime = ProcessInfo.processInfo.systemUptime
+                }
                 // 只读原厂胎压/胎温应答：BLE 0x04:0x8A（10 字节）
                 if resp.sourceBoard == NinebotVehicleBLEConstants.bleBoard
                     && resp.command == 0x04
@@ -666,6 +686,17 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                 return
             }
         }
+        // 每 25 拍（5 秒）穿插一次原车单次里程只读查询（DIS 0x01:0xB9, 2B）
+        if pollTickCount == 5 || pollTickCount % 25 == 0 {
+            if let (wire, _) = try? session.makeReadRegisterFrame(
+                board: NinebotVehicleBLEConstants.disBoard,
+                register: NinebotVehicleBLEConstants.tripDistanceRegister,
+                readLength: 2
+            ) {
+                writeFrame(wire)
+                return
+            }
+        }
         if let (wire, _) = try? session.makeReadRegisterFrame(
             board: NinebotVehicleBLEConstants.disBoard,
             register: NinebotVehicleBLEConstants.speedRegister,
@@ -701,9 +732,20 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         handshakePhase = .none
         accumulator.reset()
         liveVehicleSpeedKmh = nil
+        liveVehicleTripDistanceKm = nil
         liveTirePressure = nil
+        lastSpeedUptime = 0
+        lastTripDistanceUptime = 0
+        lastTirePressureUptime = 0
         pollTickCount = 0
         stopPollTimer()
+    }
+
+    deinit {
+        reconnectWorkItem?.cancel()
+        handshakeTimeoutWorkItem?.cancel()
+        projectionRetryWorkItem?.cancel()
+        pollTimer?.cancel()
     }
 
     private func scheduleReconnect() {

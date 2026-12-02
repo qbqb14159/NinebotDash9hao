@@ -7,8 +7,8 @@ struct SettingsView: View {
 
     private var appVersionText: String {
         let info = Bundle.main.infoDictionary
-        let ver = info?["CFBundleShortVersionString"] as? String ?? "0.9.0"
-        let build = info?["CFBundleVersion"] as? String ?? "14"
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "1.0.0"
+        let build = info?["CFBundleVersion"] as? String ?? "15"
         return "v\(ver) (Build \(build))"
     }
 
@@ -165,6 +165,18 @@ struct SettingsView: View {
 
                     Toggle("等红灯低帧排空（清车机缓冲防发糊）", isOn: $coordinator.settings.idleLowFPSDrainEnabled)
                     Toggle("锁屏静音后台保活（放兜里不中断）", isOn: $coordinator.settings.lockScreenKeepAlive)
+                    Toggle(isOn: $coordinator.settings.weatherAlertEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("高德天气与下雨提醒横幅")
+                            Text(
+                                coordinator.weatherState.liveWeather.isEmpty
+                                    ? "复用高德 Key · 15 分钟静默刷新 · 雨天 12 秒渐隐"
+                                    : "当前实况：\(coordinator.weatherState.liveWeather)\(coordinator.weatherState.temperatureC.map { String(format: " %.0f°C", $0) } ?? "")"
+                            )
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        }
+                    }
                 }
 
                 // 3. 表盘刻度与速度融合（不重复显示仪表皮肤切换，皮肤在首页切换）

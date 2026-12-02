@@ -157,9 +157,34 @@ public enum HUDSafeAreaMode: String, CaseIterable, Codable, Sendable, Identifiab
     }
 }
 
-/// 10 套内置旗舰 5 寸仪表 UI 皮肤（全系支持高德导航热插拔与无框暗角融合）：
-/// - 6 套常驻专属小地图窗（含暗黑/亮色街景 + 战术雷达 + 简易大箭头）
-/// - 4 套纯表盘竞速/科幻皮肤（平时纯净满屏大表盘，开导航自动热插拔无框导航窗）
+/// 全主题统一左上角高德导航窗开关（固定在左上角、统一分辨率，对全部 19 套主题生效）
+public enum HUDNavWindowMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case autoOnNav = "auto"
+    case alwaysOn = "always"
+    case off = "off"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .autoOnNav: return "导航时自动显示"
+        case .alwaysOn: return "始终常驻显示"
+        case .off: return "关闭（纯表盘）"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .autoOnNav: return "导航自动"
+        case .alwaysOn: return "常驻显示"
+        case .off: return "关闭"
+        }
+    }
+}
+
+/// 19 套内置旗舰 5 寸 / 7 寸仪表 UI 皮肤（全系支持统一左上角导航窗开关 + 胎压 + 下雨横幅）：
+/// - 官方经典（13 套）：战机导航、超跑导航、宝马 M、杜卡迪赛道、动能竞速、极简高亮、纯血超跑、跃马黄表、曲速穿梭、锋线竞速、钛曜巨盘、运动霓虹、超维引擎
+/// - 创意精选（6 套）：月球、光点、掌上街机、投币乐园、风线、轨道哨站
 public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case fighterNav = "fighterNav"
     case gtCockpit = "gtCockpit"
@@ -171,16 +196,40 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
     case scuderiaYellow = "scuderiaYellow"
     case warpTunnel = "warpTunnel"
     case bladeSport = "bladeSport"
+    case apexDial = "apexDial"
+    case cyberSport = "cyberSport"
+    case hyperdrive = "hyperdrive"
+    case moon = "moon"
+    case lightDots = "lightDots"
+    case pocketArcade = "pocketArcade"
+    case coinOp = "coinOp"
+    case windline = "windline"
+    case orbitalPost = "orbitalPost"
 
     public var id: String { rawValue }
 
-    /// 是否带常驻导航小地图窗（其余纯表盘皮肤在开启导航时自动热插拔无框导航窗）
-    public var hasMiniMap: Bool {
+    /// 是否属于社区创意系列（供主题画廊分组浏览）
+    public var isCreativeSeries: Bool {
         switch self {
-        case .pureGT, .scuderiaYellow, .warpTunnel, .bladeSport: return false
-        default: return true
+        case .moon, .lightDots, .pocketArcade, .coinOp, .windline, .orbitalPost:
+            return true
+        default:
+            return false
         }
     }
+
+    /// 是否有专属定制风格化小地图窗（其余由统一左上角无框导航窗按开关呈现）
+    public var hasBuiltInStyledMiniMap: Bool {
+        switch self {
+        case .fighterNav, .gtCockpit, .bmwMSport, .ducatiTrack, .kinetikRed, .daylightPro:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// 兼容旧调用方
+    public var hasMiniMap: Bool { hasBuiltInStyledMiniMap }
 
     /// 地图底图偏好（极简高亮使用原生亮色街景，其余暗黑街景）
     public var prefersLightMap: Bool {
@@ -199,6 +248,15 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .scuderiaYellow: return "跃马黄表"
         case .warpTunnel: return "曲速穿梭"
         case .bladeSport: return "锋线竞速"
+        case .apexDial: return "钛曜巨盘"
+        case .cyberSport: return "运动霓虹"
+        case .hyperdrive: return "超维引擎"
+        case .moon: return "月球"
+        case .lightDots: return "光点"
+        case .pocketArcade: return "掌上街机"
+        case .coinOp: return "投币乐园"
+        case .windline: return "风线"
+        case .orbitalPost: return "轨道哨站"
         }
     }
 
@@ -210,25 +268,43 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .ducatiTrack: return "TRACK EVO"
         case .kinetikRed: return "KINETIK"
         case .daylightPro: return "DAYLIGHT"
-        case .pureGT: return "PURE GT · 热插拔"
-        case .scuderiaYellow: return "SCUDERIA · 热插拔"
-        case .warpTunnel: return "WARP TUNNEL · 3D"
-        case .bladeSport: return "BLADE SPORT · 机车"
+        case .pureGT: return "PURE GT"
+        case .scuderiaYellow: return "SCUDERIA"
+        case .warpTunnel: return "WARP 3D"
+        case .bladeSport: return "BLADE TFT"
+        case .apexDial: return "APEX DIAL"
+        case .cyberSport: return "CYBER NEON"
+        case .hyperdrive: return "HYPERDRIVE"
+        case .moon: return "MOON HALO"
+        case .lightDots: return "LIGHT DOTS"
+        case .pocketArcade: return "ARCADE"
+        case .coinOp: return "COIN-OP"
+        case .windline: return "WINDLINE"
+        case .orbitalPost: return "ORBITAL"
         }
     }
 
     public var tagline: String {
         switch self {
-        case .fighterNav: return "常驻小地图 · 无框暗黑街景 + 倒 V 掠翼光刃"
-        case .gtCockpit: return "常驻小地图 · 左侧圆形雷达地图表盘 + 金属红针"
-        case .bmwMSport: return "常驻小地图 · M 蓝地图窗 + 经典折线功率带"
-        case .ducatiTrack: return "常驻小地图 · 碳纤赛道地图 + 22 格 LED 功率灯"
-        case .kinetikRed: return "常驻小地图 · 红白机能地图 + 240° 开放功率弧"
-        case .daylightPro: return "常驻小地图 · 亮色街景白底黑字 · 烈日首选"
-        case .pureGT: return "纯表盘 · 3D 金属双圆表（开导航自动热插拔）"
-        case .scuderiaYellow: return "纯表盘 · 法拉利跃马黄大表盘（开导航自动热插拔）"
-        case .warpTunnel: return "3D 透视曲速隧道 + 随速星流光束 + 等离子推进带"
-        case .bladeSport: return "黑底橙红重机 TFT · 经典斜坡折线功率条与峰值灯"
+        case .fighterNav: return "战机 HUD · 无框暗黑街景 + 倒 V 掠翼光刃"
+        case .gtCockpit: return "超跑座舱 · 金属红针大表盘 + 圆形雷达地图"
+        case .bmwMSport: return "M-Sport · M 蓝电光与经典折线爬坡功率带"
+        case .ducatiTrack: return "杜卡迪赛道 · 22 格 LED 功率灯 + G 值遥测"
+        case .kinetikRed: return "动能竞速 · 红白高对比 + 240° 开放功率弧"
+        case .daylightPro: return "极简高亮 · 白底黑字烈日防反光首选"
+        case .pureGT: return "纯血超跑 · 3D 金属拉丝功率/车速双圆表"
+        case .scuderiaYellow: return "跃马黄表 · 法拉利 Giallo Modena 大表盘"
+        case .warpTunnel: return "曲速穿梭 · 3D 透视八角隧道 + 随速星流光束"
+        case .bladeSport: return "锋线竞速 · 黑底橙红重机斜坡折线功率条"
+        case .apexDial: return "钛曜巨盘 · 克制原厂风钛灰朱红超大单表盘"
+        case .cyberSport: return "运动霓虹 · 赛博青紫双弧与分段电光能量轨"
+        case .hyperdrive: return "超维引擎 · 科幻双翼对称矢量与中心核心环"
+        case .moon: return "月球 · 极简纯黑随负荷变色月面光环"
+        case .lightDots: return "光点 · 恒定节拍金色脉冲星阵"
+        case .pocketArcade: return "掌上街机 · 复古 8-bit 像素荧光座舱"
+        case .coinOp: return "投币乐园 · 紫晶霓虹棋盘复古街机台"
+        case .windline: return "风线 · 极简空气动力流线随速飘带"
+        case .orbitalPost: return "轨道哨站 · 航天器遥测轨道标尺与雷达弧"
         }
     }
 
@@ -244,6 +320,15 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .scuderiaYellow: return (1.0, 0.80, 0.0)
         case .warpTunnel: return (0.45, 0.72, 1.0)
         case .bladeSport: return (1.0, 0.38, 0.12)
+        case .apexDial: return (0.92, 0.28, 0.22)
+        case .cyberSport: return (0.72, 0.35, 1.0)
+        case .hyperdrive: return (0.0, 0.95, 0.78)
+        case .moon: return (0.85, 0.88, 0.96)
+        case .lightDots: return (1.0, 0.78, 0.24)
+        case .pocketArcade: return (0.20, 0.95, 0.48)
+        case .coinOp: return (0.82, 0.36, 1.0)
+        case .windline: return (0.36, 0.84, 1.0)
+        case .orbitalPost: return (0.98, 0.62, 0.18)
         }
     }
 }
@@ -349,6 +434,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var ninebotTFTProjectionMode: NinebotTFTProjectionMode = .simpleNavi
     public var preferNinebotBLESpeed: Bool = true
     public var ninebotTirePressureEnabled: Bool = true
+    public var navWindowMode: HUDNavWindowMode = .autoOnNav
+    public var weatherAlertEnabled: Bool = true
+    public var mockRainPreviewEnabled: Bool = false
 
     public init() {}
 
@@ -379,6 +467,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         ninebotTFTProjectionMode = try c.decodeIfPresent(NinebotTFTProjectionMode.self, forKey: .ninebotTFTProjectionMode) ?? .simpleNavi
         preferNinebotBLESpeed = try c.decodeIfPresent(Bool.self, forKey: .preferNinebotBLESpeed) ?? true
         ninebotTirePressureEnabled = try c.decodeIfPresent(Bool.self, forKey: .ninebotTirePressureEnabled) ?? true
+        navWindowMode = try c.decodeIfPresent(HUDNavWindowMode.self, forKey: .navWindowMode) ?? .autoOnNav
+        weatherAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .weatherAlertEnabled) ?? true
+        mockRainPreviewEnabled = try c.decodeIfPresent(Bool.self, forKey: .mockRainPreviewEnabled) ?? false
     }
 
     public var effectiveFPS: Int {
@@ -438,11 +529,23 @@ public struct HUDRenderState: Sendable {
     /// 导航与底图
     public var navState: NavHUDState
     public var navDisplayMode: NavDisplayMode
+    public var navWindowMode: HUDNavWindowMode
     public var cyclingRouteMode: CyclingRouteMode
     public var safeAreaMode: HUDSafeAreaMode
+    public var weatherState: WeatherHUDState
+    public var nowUptime: TimeInterval
 
     /// 动画相位（秒，用于微妙雷达扫描与红线脉冲）
     public var animationTime: TimeInterval
+
+    /// 统一判定当前帧是否需要在左上角显示高德导航窗（全 19 套主题统一受 `navWindowMode` 控制）
+    public var shouldShowNavWindow: Bool {
+        switch navWindowMode {
+        case .off: return false
+        case .alwaysOn: return true
+        case .autoOnNav: return navState.isNavigating
+        }
+    }
 
     public init(
         themeStyle: HUDThemeStyle = .fighterNav,
@@ -476,8 +579,11 @@ public struct HUDRenderState: Sendable {
         headingDegrees: Double = 0,
         navState: NavHUDState = .freeCruise(),
         navDisplayMode: NavDisplayMode = .darkStreetMap,
+        navWindowMode: HUDNavWindowMode = .autoOnNav,
         cyclingRouteMode: CyclingRouteMode = .electrobike,
         safeAreaMode: HUDSafeAreaMode = .ninebotAvoidance,
+        weatherState: WeatherHUDState = WeatherHUDState(),
+        nowUptime: TimeInterval = 0,
         animationTime: TimeInterval = 0
     ) {
         self.themeStyle = themeStyle
@@ -511,8 +617,11 @@ public struct HUDRenderState: Sendable {
         self.headingDegrees = headingDegrees
         self.navState = navState
         self.navDisplayMode = navDisplayMode
+        self.navWindowMode = navWindowMode
         self.cyclingRouteMode = cyclingRouteMode
         self.safeAreaMode = safeAreaMode
+        self.weatherState = weatherState
+        self.nowUptime = nowUptime
         self.animationTime = animationTime
     }
 

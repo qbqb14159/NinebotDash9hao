@@ -9,7 +9,8 @@ public enum NinebotVehicleBLEConstants {
     public static let bleBoard: UInt8 = 0x04
     public static let disBoard: UInt8 = 0x01
     public static let tftBoard: UInt8 = 0x23
-    public static let speedRegister: UInt8 = 0x26       // DIS 0x01:0x26 -> u16 LE * 0.1 km/h
+    public static let speedRegister: UInt8 = 0x26        // DIS 0x01:0x26 -> u16 LE * 0.1 km/h
+    public static let tripDistanceRegister: UInt8 = 0xB9 // DIS 0x01:0xB9 -> u16 LE * 0.01 km
     public static let tirePressureRegister: UInt8 = 0x8A // BLE 0x04:0x8A -> 10B rTirePressureRealTimeInfo
 }
 
@@ -278,6 +279,14 @@ public struct NinebotRegisterResponse: Sendable, Equatable {
         let u16 = UInt16(payload[payload.startIndex]) | (UInt16(payload[payload.startIndex + 1]) << 8)
         guard u16 <= 3000 else { return nil }
         return Double(u16) * 0.1
+    }
+
+    /// 解析 DIS `0x01:0xB9` 原车单次里程（u16 LE * 0.01 km，过滤 0xFFFF 无效哨兵）
+    public static func decodeTripDistanceKm(from payload: Data) -> Double? {
+        guard payload.count >= 2 else { return nil }
+        let u16 = UInt16(payload[payload.startIndex]) | (UInt16(payload[payload.startIndex + 1]) << 8)
+        guard u16 != 0xFFFF else { return nil }
+        return Double(u16) * 0.01
     }
 }
 
