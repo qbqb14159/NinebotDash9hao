@@ -93,4 +93,23 @@ final class NinebotBLEProtocolTests: XCTestCase {
         XCTAssertEqual(all[0], frame1)
         XCTAssertEqual(all[1], frame2)
     }
+
+    func testTirePressureRegisterDecodingAndAlertThresholds() throws {
+        // 后 2.6bar (130), 前 2.4bar (120), 后 30°C (70), 前 25°C (65)
+        let normal = try XCTUnwrap(TirePressureReading.decode(Data([0, 0, 130, 120, 70, 65, 0, 0, 0, 0])))
+        XCTAssertTrue(normal.hasSamples)
+        XCTAssertEqual(normal.frontPressureBar ?? 0, 2.4, accuracy: 0.001)
+        XCTAssertEqual(normal.rearPressureBar ?? 0, 2.6, accuracy: 0.001)
+        XCTAssertEqual(normal.frontTemperatureC ?? 0, 25.0, accuracy: 0.001)
+        XCTAssertEqual(normal.rearTemperatureC ?? 0, 30.0, accuracy: 0.001)
+        XCTAssertFalse(normal.hasPressureOrTempAlert)
+
+        // 无胎压传感器（全 0）自动折叠无样本
+        let empty = try XCTUnwrap(TirePressureReading.decode(Data(repeating: 0, count: 10)))
+        XCTAssertFalse(empty.hasSamples)
+
+        // 低胎压 1.5bar (75) 触发告警
+        let low = try XCTUnwrap(TirePressureReading.decode(Data([0, 0, 125, 75, 65, 65, 0, 0, 0, 0])))
+        XCTAssertTrue(low.hasPressureOrTempAlert)
+    }
 }

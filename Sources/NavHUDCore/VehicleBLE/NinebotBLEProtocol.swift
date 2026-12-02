@@ -9,7 +9,57 @@ public enum NinebotVehicleBLEConstants {
     public static let bleBoard: UInt8 = 0x04
     public static let disBoard: UInt8 = 0x01
     public static let tftBoard: UInt8 = 0x23
-    public static let speedRegister: UInt8 = 0x26 // DIS 0x01:0x26 -> u16 LE * 0.1 km/h
+    public static let speedRegister: UInt8 = 0x26       // DIS 0x01:0x26 -> u16 LE * 0.1 km/h
+    public static let tirePressureRegister: UInt8 = 0x8A // BLE 0x04:0x8A -> 10B rTirePressureRealTimeInfo
+}
+
+/// 九号原厂胎压与胎温实时读数（来自 BLE 板 `0x04` 寄存器 `0x8A`，10 字节；0 表示未安装传感器）
+public struct TirePressureReading: Equatable, Codable, Sendable {
+    public static let payloadLength: Int = 10
+
+    public var frontPressureBar: Double?
+    public var frontTemperatureC: Double?
+    public var rearPressureBar: Double?
+    public var rearTemperatureC: Double?
+
+    public init(
+        frontPressureBar: Double? = nil,
+        frontTemperatureC: Double? = nil,
+        rearPressureBar: Double? = nil,
+        rearTemperatureC: Double? = nil
+    ) {
+        self.frontPressureBar = frontPressureBar
+        self.frontTemperatureC = frontTemperatureC
+        self.rearPressureBar = rearPressureBar
+        self.rearTemperatureC = rearTemperatureC
+    }
+
+    public var hasSamples: Bool {
+        frontPressureBar != nil || frontTemperatureC != nil
+            || rearPressureBar != nil || rearTemperatureC != nil
+    }
+
+    public var hasPressureOrTempAlert: Bool {
+        let pressures = [frontPressureBar, rearPressureBar].compactMap { $0 }
+        let temps = [frontTemperatureC, rearTemperatureC].compactMap { $0 }
+        if pressures.contains(where: { $0 < 1.8 || $0 > 3.2 }) { return true }
+        if temps.contains(where: { $0 >= 65.0 }) { return true }
+        return false
+    }
+
+    public static func decode(_ data: Data) -> TirePressureReading? {
+        guard data.count >= payloadLength else { return nil }
+        let b = Array(data.prefix(6))
+        func sample(_ idx: Int) -> Double? {
+            b[idx] == 0 ? nil : Double(b[idx])
+        }
+        return TirePressureReading(
+            frontPressureBar: sample(3).map { $0 / 50.0 },
+            frontTemperatureC: sample(5).map { $0 - 40.0 },
+            rearPressureBar: sample(2).map { $0 / 50.0 },
+            rearTemperatureC: sample(4).map { $0 - 40.0 }
+        )
+    }
 }
 
 /// 九号彩屏仪表 `0x23:0x71` 开屏模式（`0x01` 标准投屏层，部分固件备用 `0x02` 兼容导航容器）

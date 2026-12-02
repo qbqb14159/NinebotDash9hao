@@ -15,10 +15,10 @@
 
 ### 核心特性
 
-1. **8 套 5 寸像素级定制仪表皮肤（`848×480`）**
-   - **6 套导航小窗皮肤**：战机导航（Fighter NAV）、超跑双环（GT Cockpit）、BMW M Sport、杜卡迪赛道（Ducati Track）、红翼战机（Kinetik Red）、白昼高亮（Daylight Pro）。
-   - **2 套无地图纯表盘皮肤**：纯血 GT 双圆表（Pure GT）、跃马黄表（Scuderia Yellow）。
-   - 全系严格避让九号仪表顶部状态栏与右上悬浮卡片，并支持手机横屏独立预览模式。
+1. **10 套 5 寸像素级定制仪表皮肤（`848×480` · 全系导航热插拔）**
+   - **6 套常驻导航小窗皮肤**：战机导航（Fighter NAV）、超跑导航（GT NAV）、宝马 M 导航（M-SPORT）、杜卡迪赛道（Track Evo）、动能竞速（Kinetik）、极简高亮（Daylight）。
+   - **4 套纯表盘竞速/科幻皮肤**：纯血超跑（Pure GT）、跃马黄表（Scuderia）、**曲速穿梭（WarpTunnel 3D 透视隧道）**、**锋线竞速（Blade Sport 重机斜坡折线功率条）**。
+   - **无框暗角融合 + 导航热插拔**：暗黑导航窗四边纯黑暗角羽化去边框；纯表盘皮肤平时保持纯净大表盘，开启高德导航时左侧自动热插拔浮现无框导航窗，结束导航即时还原；全系严格避让九号顶部与右上安全区。
 
 2. **九号低延迟无线投屏**
    - Wi-Fi `en0` 网卡绑定 + 蜂窝网络导航并存，连九号无网热点时手机流量不断网。
@@ -59,7 +59,7 @@
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-0.6.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   产物输出至 `dist/NinebotFighterHUD-0.8.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
 
 2. **使用 Xcode 编译运行**：
    打开 `NinebotFighterHUD.xcodeproj`，在 `Signing & Capabilities` 中选择你的 Apple ID / Team 后真机编译运行。
@@ -75,6 +75,8 @@
 
 完整变更记录亦见 [CHANGELOG.md](CHANGELOG.md)：
 
+- **v0.8.0（Build 13）**：新增 **曲速穿梭（WarpTunnel 3D 透视隧道）** 与 **锋线竞速（Blade Sport 重机斜坡折线功率条）** 两套皮肤（总数达 10 套）；全系升级无框纯黑暗角融合与纯表盘皮肤导航视口热插拔；全面精简清理 App 内 3 处重复设置项（导航样式归「导航」页、避让模式归「设置」页、彦阳电流极性归「电池」页）。
+- **v0.7.0（Build 12）**：新增九号原厂胎压/胎温只读监测（`BLE 0x04:0x8A`，设置可开关，无传感器自动零占位隐藏，异常高低压/高温变色告警）；iOS H.264 编码升级 `vImage` Full-Range NV12 SIMD 转换消除车机黑底发灰；新增「使用指南与常见问题」及离线蓝牙凭证免费开源指路（`NinebotKey`）。
 - **v0.6.0（Build 11）**：新增「免九号出行自动开屏（路线 A）」——支持导入用户自有 32 位离线蓝牙凭证（仅本机 Keychain 加密保存），采用只读 V2 协议（`0x5B → 0x5D`，绝不发 `0x5C` 写密钥、不顶掉官方无感解锁）+ 闭合白名单 `0x23:0x71` 自动唤醒仪表投屏、探活保活与优雅退屏，并支持优先显示原车蓝牙霍尔实时车速（`DIS 0x01:0x26`），蓝牙断开自动无缝回退 GPS+IMU。
 - **v0.5.1（Build 10）**：修复行驶中途打开 App 首次 GPS 坐标系混用问题；显示层临界阻尼弹簧提速（`omega: 14.5 → 26.0`，零过冲）、50Hz 残差追赶提速（`0.14s → 0.08s`）、状态步进提频至 30Hz 消除加减速慢半拍；修复 3～5 km/h 平顺慢溜误触发 ZUPT 归零。
 - **v0.5.0（Build 9）**：在保持 8 套仪表盘皮肤零改动前提下，全 App 界面重绘为 Apple 原生 HIG 风格；新增 **跟随系统 / 浅色 / 深色** 外观切换；重绘 1024×1024 原生风格 App 图标。

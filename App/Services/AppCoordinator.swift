@@ -61,6 +61,10 @@ final class AppCoordinator: ObservableObject {
                 bmsManager.setCurrentPolarity(settings.bmsCurrentPolarity)
                 appendLog("彦阳电流方向模式已切换：\(settings.bmsCurrentPolarity.title)")
             }
+            if oldValue.ninebotTirePressureEnabled != settings.ninebotTirePressureEnabled {
+                vehicleBLEManager.tirePressureEnabled = settings.ninebotTirePressureEnabled
+                appendLog("九号原厂胎压/胎温读取已\(settings.ninebotTirePressureEnabled ? "开启" : "关闭")")
+            }
             if oldValue.themeStyle.prefersLightMap != settings.themeStyle.prefersLightMap,
                let coord = telemetryManager.currentSnapshot().lastCoordinateWGS84 {
                 maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
@@ -176,6 +180,7 @@ final class AppCoordinator: ObservableObject {
 
         setupCallbacks()
         bmsManager.setCurrentPolarity(settings.bmsCurrentPolarity)
+        vehicleBLEManager.tirePressureEnabled = settings.ninebotTirePressureEnabled
         telemetryManager.updateFusionConfig(
             lagPreset: settings.gpsLagPreset,
             bumpFilter: settings.bumpFilterLevel
@@ -186,7 +191,7 @@ final class AppCoordinator: ObservableObject {
             code: "APP_LAUNCH",
             message: "九号骑行仪表g 启动完成",
             metadata: [
-                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0",
+                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.8.0",
                 "theme": settings.themeStyle.rawValue,
                 "screen": settings.screenSize.rawValue,
                 "mock": settings.mockModeEnabled ? "1" : "0"
@@ -380,6 +385,7 @@ final class AppCoordinator: ObservableObject {
                 bmsConnected: bms != nil,
                 gpsLocked: telemetry.gpsLocked,
                 sourceBadge: bms != nil ? .yybms : .gpsOnly,
+                tirePressure: settings.ninebotTirePressureEnabled ? vehicleBLEManager.freshTirePressure : nil,
                 headingDegrees: telemetry.headingDegrees,
                 navState: navEngine.hudState,
                 navDisplayMode: settings.navDisplayMode,
@@ -789,8 +795,8 @@ final class AppCoordinator: ObservableObject {
     func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
         var snap = DiagnosticHealthSnapshot()
         let info = Bundle.main.infoDictionary
-        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "0.6.0"
-        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "11"
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "0.8.0"
+        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "13"
         snap.deviceModel = UIDevice.current.model
         snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         snap.screenSizeTitle = settings.screenSize.title

@@ -157,9 +157,9 @@ public enum HUDSafeAreaMode: String, CaseIterable, Codable, Sendable, Identifiab
     }
 }
 
-/// 8 套内置旗舰 5 寸仪表 UI 皮肤：
+/// 10 套内置旗舰 5 寸仪表 UI 皮肤（全系支持高德导航热插拔与无框暗角融合）：
 /// - 6 套常驻专属小地图窗（含暗黑/亮色街景 + 战术雷达 + 简易大箭头）
-/// - 2 套纯净无地图竞速皮肤（极简满屏大表盘）
+/// - 4 套纯表盘竞速/科幻皮肤（平时纯净满屏大表盘，开导航自动热插拔无框导航窗）
 public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case fighterNav = "fighterNav"
     case gtCockpit = "gtCockpit"
@@ -169,13 +169,15 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
     case daylightPro = "daylightPro"
     case pureGT = "pureGT"
     case scuderiaYellow = "scuderiaYellow"
+    case warpTunnel = "warpTunnel"
+    case bladeSport = "bladeSport"
 
     public var id: String { rawValue }
 
-    /// 是否带常驻导航小地图窗
+    /// 是否带常驻导航小地图窗（其余纯表盘皮肤在开启导航时自动热插拔无框导航窗）
     public var hasMiniMap: Bool {
         switch self {
-        case .pureGT, .scuderiaYellow: return false
+        case .pureGT, .scuderiaYellow, .warpTunnel, .bladeSport: return false
         default: return true
         }
     }
@@ -195,6 +197,8 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .daylightPro: return "极简高亮"
         case .pureGT: return "纯血超跑"
         case .scuderiaYellow: return "跃马黄表"
+        case .warpTunnel: return "曲速穿梭"
+        case .bladeSport: return "锋线竞速"
         }
     }
 
@@ -206,8 +210,10 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .ducatiTrack: return "TRACK EVO"
         case .kinetikRed: return "KINETIK"
         case .daylightPro: return "DAYLIGHT"
-        case .pureGT: return "PURE GT · 无地图"
-        case .scuderiaYellow: return "SCUDERIA · 无地图"
+        case .pureGT: return "PURE GT · 热插拔"
+        case .scuderiaYellow: return "SCUDERIA · 热插拔"
+        case .warpTunnel: return "WARP TUNNEL · 3D"
+        case .bladeSport: return "BLADE SPORT · 机车"
         }
     }
 
@@ -219,8 +225,10 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .ducatiTrack: return "常驻小地图 · 碳纤赛道地图 + 22 格 LED 功率灯"
         case .kinetikRed: return "常驻小地图 · 红白机能地图 + 240° 开放功率弧"
         case .daylightPro: return "常驻小地图 · 亮色街景白底黑字 · 烈日首选"
-        case .pureGT: return "纯净无地图 · 3D 金属拉丝功率/车速双圆表"
-        case .scuderiaYellow: return "纯净无地图 · 法拉利跃马黄转速功率大表盘"
+        case .pureGT: return "纯表盘 · 3D 金属双圆表（开导航自动热插拔）"
+        case .scuderiaYellow: return "纯表盘 · 法拉利跃马黄大表盘（开导航自动热插拔）"
+        case .warpTunnel: return "3D 透视曲速隧道 + 随速星流光束 + 等离子推进带"
+        case .bladeSport: return "黑底橙红重机 TFT · 经典斜坡折线功率条与峰值灯"
         }
     }
 
@@ -234,6 +242,8 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .daylightPro: return (0.12, 0.50, 1.0)
         case .pureGT: return (0.86, 0.20, 0.28)
         case .scuderiaYellow: return (1.0, 0.80, 0.0)
+        case .warpTunnel: return (0.45, 0.72, 1.0)
+        case .bladeSport: return (1.0, 0.38, 0.12)
         }
     }
 }
@@ -338,6 +348,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var ninebotBLEAutoWakeEnabled: Bool = true
     public var ninebotTFTProjectionMode: NinebotTFTProjectionMode = .simpleNavi
     public var preferNinebotBLESpeed: Bool = true
+    public var ninebotTirePressureEnabled: Bool = true
 
     public init() {}
 
@@ -367,6 +378,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         ninebotBLEAutoWakeEnabled = try c.decodeIfPresent(Bool.self, forKey: .ninebotBLEAutoWakeEnabled) ?? true
         ninebotTFTProjectionMode = try c.decodeIfPresent(NinebotTFTProjectionMode.self, forKey: .ninebotTFTProjectionMode) ?? .simpleNavi
         preferNinebotBLESpeed = try c.decodeIfPresent(Bool.self, forKey: .preferNinebotBLESpeed) ?? true
+        ninebotTirePressureEnabled = try c.decodeIfPresent(Bool.self, forKey: .ninebotTirePressureEnabled) ?? true
     }
 
     public var effectiveFPS: Int {
@@ -418,6 +430,7 @@ public struct HUDRenderState: Sendable {
     public var bmsConnected: Bool
     public var gpsLocked: Bool
     public var sourceBadge: TelemetrySourceBadge
+    public var tirePressure: TirePressureReading?
 
     /// 航向（0..<360°，0=北）
     public var headingDegrees: Double
@@ -459,6 +472,7 @@ public struct HUDRenderState: Sendable {
         bmsConnected: Bool = false,
         gpsLocked: Bool = false,
         sourceBadge: TelemetrySourceBadge = .gpsOnly,
+        tirePressure: TirePressureReading? = nil,
         headingDegrees: Double = 0,
         navState: NavHUDState = .freeCruise(),
         navDisplayMode: NavDisplayMode = .darkStreetMap,
@@ -493,6 +507,7 @@ public struct HUDRenderState: Sendable {
         self.bmsConnected = bmsConnected
         self.gpsLocked = gpsLocked
         self.sourceBadge = sourceBadge
+        self.tirePressure = tirePressure
         self.headingDegrees = headingDegrees
         self.navState = navState
         self.navDisplayMode = navDisplayMode

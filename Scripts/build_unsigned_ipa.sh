@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="NinebotFighterHUD"
-VERSION="0.6.0"
-BUILD_NUMBER="11"
+VERSION="0.8.0"
+BUILD_NUMBER="13"
 BUNDLE_ID="com.ninebotfighterhud.app"
 MIN_IOS="16.0"
 
@@ -93,6 +93,7 @@ echo "==> [3/6] 编译与链接 ${APP_NAME} (minos ${MIN_IOS}, sdk ${SDK_VERSION
     -module-name "$APP_NAME" \
     -Xlinker -platform_version -Xlinker ios -Xlinker "$MIN_IOS" -Xlinker "$SDK_VERSION" \
     -Xlinker -rpath -Xlinker @executable_path/Frameworks \
+    -framework Accelerate \
     -framework SwiftUI \
     -framework UIKit \
     -framework Foundation \

@@ -150,7 +150,7 @@ struct CockpitHomeView: View {
     private var themeSelectorCard: some View {
         VStack(alignment: .leading, spacing: 10) {
             NativeCardHeader(
-                title: "仪表皮肤（6 导航图 + 2 纯表盘）",
+                title: "仪表皮肤（10 套 · 全系导航热插拔）",
                 systemImage: "paintpalette.fill",
                 trailingText: coordinator.settings.themeStyle.title,
                 tint: .indigo
@@ -233,26 +233,6 @@ struct CockpitHomeView: View {
 
             Toggle(isOn: $coordinator.settings.mockModeEnabled) {
                 Label("模拟骑行 & 模拟功率（无车调试）", systemImage: "waveform.path.ecg")
-                    .font(.subheadline)
-            }
-
-            Divider()
-
-            Toggle(isOn: Binding(
-                get: { coordinator.settings.navDisplayMode == .simpleArrow },
-                set: { coordinator.settings.navDisplayMode = $0 ? .simpleArrow : .darkStreetMap }
-            )) {
-                Label("简易导航模式（强光超大箭头）", systemImage: "arrow.turn.up.left")
-                    .font(.subheadline)
-            }
-
-            Divider()
-
-            Toggle(isOn: Binding(
-                get: { coordinator.settings.safeAreaMode == .phoneStandalone },
-                set: { coordinator.settings.safeAreaMode = $0 ? .phoneStandalone : .ninebotAvoidance }
-            )) {
-                Label("手机独立模式（释放右上角 BMS 舱）", systemImage: "iphone.landscape")
                     .font(.subheadline)
             }
 

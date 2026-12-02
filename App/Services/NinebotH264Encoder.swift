@@ -1,4 +1,5 @@
-// VideoToolbox hardware H.264 Baseline encoder adapted from CarWithin.
+// VideoToolbox hardware H.264 Baseline encoder with Full-Range NV12 SIMD conversion (eliminates washed-out grays on TFT).
+import Accelerate
 import AVFoundation
 import Foundation
 import NavHUDCore
@@ -95,7 +96,11 @@ private let h264OutputCallback: VTCompressionOutputCallback = { reference, _, st
 final class NinebotH264Encoder {
     private var session: VTCompressionSession?
     private let callbackBox = H264CallbackBox()
+    private let width: Int
+    private let height: Int
     private let fps: Int
+    private var nv12Pool: CVPixelBufferPool?
+    private var vImageConversionInfo: vImage_ARGBToYpCbCr?
 
     init(
         width: Int,
@@ -105,11 +110,50 @@ final class NinebotH264Encoder {
         profileLevel: CFString = kVTProfileLevel_H264_Baseline_AutoLevel,
         output: @escaping (Result<H264EncodedFrame, Error>) -> Void
     ) throws {
+        self.width = width
+        self.height = height
         self.fps = max(1, fps)
         callbackBox.handler = output
 
+        // 初始化 Full-Range (Y: 0..255, CbCr: 0..255) NV12 SIMD 转换表与池化缓冲，消除车机黑底发灰
+        var pixelRange = vImage_YpCbCrPixelRange(
+            Yp_bias: 0,
+            CbCr_bias: 128,
+            YpRangeMax: 255,
+            CbCrRangeMax: 255,
+            YpMax: 255,
+            YpMin: 0,
+            CbCrMax: 255,
+            CbCrMin: 0
+        )
+        var convInfo = vImage_ARGBToYpCbCr()
+        var sessionPixelFormat: OSType = kCVPixelFormatType_32BGRA
+        if let matrix = kvImage_ARGBToYpCbCrMatrix_ITU_R_601_4,
+           vImageConvert_ARGBToYpCbCr_GenerateConversion(
+               matrix,
+               &pixelRange,
+               &convInfo,
+               kvImageARGB8888,
+               kvImage420Yp8_CbCr8,
+               vImage_Flags(kvImageNoFlags)
+           ) == kvImageNoError {
+            self.vImageConversionInfo = convInfo
+            let poolAttrs: [CFString: Any] = [kCVPixelBufferPoolMinimumBufferCountKey: 3]
+            let bufAttrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+            ]
+            var pool: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(kCFAllocatorDefault, poolAttrs as CFDictionary, bufAttrs as CFDictionary, &pool) == kCVReturnSuccess {
+                self.nv12Pool = pool
+                sessionPixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            }
+        }
+
         let attributes: [CFString: Any] = [
-            kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferPixelFormatTypeKey: sessionPixelFormat,
             kCVPixelBufferWidthKey: width,
             kCVPixelBufferHeightKey: height,
             kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
@@ -171,11 +215,18 @@ final class NinebotH264Encoder {
 
     func encode(_ pixelBuffer: CVPixelBuffer, presentationTime: CMTime, forceKeyframe: Bool) throws {
         guard let session else { throw NinebotH264EncoderError.invalidated }
+        let encodeBuffer: CVPixelBuffer
+        if CVPixelBufferGetPixelFormatType(pixelBuffer) == kCVPixelFormatType_32BGRA,
+           let converted = convertBGRAToFullRangeNV12(pixelBuffer) {
+            encodeBuffer = converted
+        } else {
+            encodeBuffer = pixelBuffer
+        }
         var flags = VTEncodeInfoFlags()
         let props: CFDictionary? = forceKeyframe ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary) : nil
         let status = VTCompressionSessionEncodeFrame(
             session,
-            imageBuffer: pixelBuffer,
+            imageBuffer: encodeBuffer,
             presentationTimeStamp: presentationTime,
             duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
             frameProperties: props,
@@ -183,6 +234,60 @@ final class NinebotH264Encoder {
             infoFlagsOut: &flags
         )
         guard status == noErr else { throw NinebotH264EncoderError.encode(status) }
+    }
+
+    private func convertBGRAToFullRangeNV12(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+        guard var info = vImageConversionInfo else { return nil }
+        let srcW = CVPixelBufferGetWidth(src)
+        let srcH = CVPixelBufferGetHeight(src)
+        guard srcW == width, srcH == height, srcW % 2 == 0, srcH % 2 == 0 else { return nil }
+
+        var dstOpt: CVPixelBuffer?
+        if let pool = nv12Pool {
+            CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dstOpt)
+        }
+        guard let dst = dstOpt else { return nil }
+
+        CVPixelBufferLockBaseAddress(src, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(src, .readOnly) }
+        CVPixelBufferLockBaseAddress(dst, [])
+        defer { CVPixelBufferUnlockBaseAddress(dst, []) }
+
+        guard let srcBase = CVPixelBufferGetBaseAddress(src),
+              let yBase = CVPixelBufferGetBaseAddressOfPlane(dst, 0),
+              let cbcrBase = CVPixelBufferGetBaseAddressOfPlane(dst, 1) else {
+            return nil
+        }
+
+        var srcBuf = vImage_Buffer(
+            data: srcBase,
+            height: vImagePixelCount(srcH),
+            width: vImagePixelCount(srcW),
+            rowBytes: CVPixelBufferGetBytesPerRow(src)
+        )
+        var yBuf = vImage_Buffer(
+            data: yBase,
+            height: vImagePixelCount(srcH),
+            width: vImagePixelCount(srcW),
+            rowBytes: CVPixelBufferGetBytesPerRowOfPlane(dst, 0)
+        )
+        var cbcrBuf = vImage_Buffer(
+            data: cbcrBase,
+            height: vImagePixelCount(srcH / 2),
+            width: vImagePixelCount(srcW / 2),
+            rowBytes: CVPixelBufferGetBytesPerRowOfPlane(dst, 1)
+        )
+        // 32BGRA [B, G, R, A] -> ARGB permute [3, 2, 1, 0]
+        var permute: [UInt8] = [3, 2, 1, 0]
+        let err = vImageConvert_ARGB8888To420Yp8_CbCr8(
+            &srcBuf,
+            &yBuf,
+            &cbcrBuf,
+            &info,
+            &permute,
+            vImage_Flags(kvImageNoFlags)
+        )
+        return err == kvImageNoError ? dst : nil
     }
 
     func complete() {

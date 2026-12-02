@@ -48,6 +48,17 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     @Published private(set) var discoveredVehicles: [DiscoveredVehicle] = []
     @Published private(set) var isScanning: Bool = false
     @Published private(set) var liveVehicleSpeedKmh: Double?
+    @Published private(set) var liveTirePressure: TirePressureReading?
+
+    /// 是否开启原厂胎压/胎温低频轮询（BLE `0x04:0x8A`），关闭时不发查询帧且隐藏显示
+    var tirePressureEnabled: Bool = true {
+        didSet {
+            if !tirePressureEnabled {
+                liveTirePressure = nil
+                lastTirePressureUptime = 0
+            }
+        }
+    }
 
     var onLog: ((String) -> Void)?
 
@@ -84,8 +95,10 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private var keepaliveReplyCount: Int = 0
     private var dashboardExitedThisSession: Bool = false
 
-    // 新鲜车速时间戳（>3s 视为过期）
+    // 新鲜车速与胎压时间戳
     private var lastSpeedUptime: TimeInterval = 0
+    private var lastTirePressureUptime: TimeInterval = 0
+    private var pollTickCount: UInt64 = 0
 
     private nonisolated static let nusServiceCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusServiceUUID)
     private nonisolated static let nusWriteCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusWriteCharUUID)
@@ -104,6 +117,14 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         guard connectionState.isAuthenticated, let speed = liveVehicleSpeedKmh else { return nil }
         let age = ProcessInfo.processInfo.systemUptime - lastSpeedUptime
         return age <= 3.0 ? speed : nil
+    }
+
+    /// 75 秒内新鲜的原厂胎压/胎温读数（关闭开关、无传感器或超时自动返回 nil，零占位隐藏）
+    var freshTirePressure: TirePressureReading? {
+        guard tirePressureEnabled, connectionState.isAuthenticated,
+              let tp = liveTirePressure, tp.hasSamples else { return nil }
+        let age = ProcessInfo.processInfo.systemUptime - lastTirePressureUptime
+        return age <= 75.0 ? tp : nil
     }
 
     // MARK: - Credentials & Binding
@@ -391,6 +412,14 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                     liveVehicleSpeedKmh = kmh
                     lastSpeedUptime = ProcessInfo.processInfo.systemUptime
                 }
+                // 只读原厂胎压/胎温应答：BLE 0x04:0x8A（10 字节）
+                if resp.sourceBoard == NinebotVehicleBLEConstants.bleBoard
+                    && resp.command == 0x04
+                    && resp.register == NinebotVehicleBLEConstants.tirePressureRegister,
+                   let tp = TirePressureReading.decode(resp.payload), tp.hasSamples {
+                    liveTirePressure = tp
+                    lastTirePressureUptime = ProcessInfo.processInfo.systemUptime
+                }
             } catch {
                 // 忽略单帧解析异常，保持会话
             }
@@ -486,6 +515,18 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         guard handshakePhase == .ready, let session else { return }
         // 正在等待开屏 ACK 时让道给开屏指令
         if case .starting = projectionState { return }
+        pollTickCount &+= 1
+        // 开启胎压读取时，每 50 拍（10 秒）穿插一次原厂胎压/胎温只读查询（BLE 0x04:0x8A, 10B）
+        if tirePressureEnabled && (pollTickCount == 3 || pollTickCount % 50 == 0) {
+            if let (wire, _) = try? session.makeReadRegisterFrame(
+                board: NinebotVehicleBLEConstants.bleBoard,
+                register: NinebotVehicleBLEConstants.tirePressureRegister,
+                readLength: UInt8(TirePressureReading.payloadLength)
+            ) {
+                writeFrame(wire)
+                return
+            }
+        }
         if let (wire, _) = try? session.makeReadRegisterFrame(
             board: NinebotVehicleBLEConstants.disBoard,
             register: NinebotVehicleBLEConstants.speedRegister,
@@ -521,6 +562,8 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         handshakePhase = .none
         accumulator.reset()
         liveVehicleSpeedKmh = nil
+        liveTirePressure = nil
+        pollTickCount = 0
         stopPollTimer()
     }
 

@@ -7,8 +7,8 @@ struct SettingsView: View {
 
     private var appVersionText: String {
         let info = Bundle.main.infoDictionary
-        let ver = info?["CFBundleShortVersionString"] as? String ?? "0.6.0"
-        let build = info?["CFBundleVersion"] as? String ?? "11"
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "0.8.0"
+        let build = info?["CFBundleVersion"] as? String ?? "13"
         return "v\(ver) (Build \(build))"
     }
 
@@ -54,6 +54,24 @@ struct SettingsView: View {
                                 .padding(.vertical, 3)
                                 .background((alertCount > 0 ? Color.orange : Color.green).opacity(0.15), in: Capsule())
                                 .foregroundStyle(alertCount > 0 ? .orange : .green)
+                        }
+                    }
+
+                    NavigationLink {
+                        UserGuideView()
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "book.pages.fill")
+                                .foregroundStyle(.blue)
+                                .font(.title3)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("使用指南与常见问题")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("蓝牙凭证指路、高德 Key 避坑、5012 冲突与彦阳校准")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
                         }
                     }
                 }
@@ -191,19 +209,6 @@ struct SettingsView: View {
                     .padding(.vertical, 2)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("导航显示模式")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Picker("导航显示模式", selection: $coordinator.settings.navDisplayMode) {
-                            ForEach(NavDisplayMode.allCases) { mode in
-                                Text(mode.shortTitle).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                    }
-                    .padding(.vertical, 2)
-
-                    VStack(alignment: .leading, spacing: 6) {
                         Text("起步延迟补偿（Smith Predictor）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
@@ -267,22 +272,6 @@ struct SettingsView: View {
                     Stepper(value: $coordinator.settings.whPerKm, in: 15...60, step: 1) {
                         LabeledContent("平均能耗参考", value: "\(Int(coordinator.settings.whPerKm)) Wh/km")
                     }
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("彦阳电流方向（回收负功率校准）")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Picker("彦阳电流方向", selection: $coordinator.settings.bmsCurrentPolarity) {
-                            ForEach(YYBMSCurrentPolarity.allCases) { mode in
-                                Text(mode.title).tag(mode)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        Text("若滑行回收显示正数，请切为「自动识别」或「反向取反」使动能回收显示负值翠绿光刃。")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 2)
                 }
 
                 // 5. 行程与调试

@@ -145,6 +145,20 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             drawPureGTTheme(state: state, in: ctx)
         case .scuderiaYellow:
             drawScuderiaYellowTheme(state: state, in: ctx)
+        case .warpTunnel:
+            drawWarpTunnelTheme(state: state, in: ctx)
+        case .bladeSport:
+            drawBladeSportTheme(state: state, in: ctx)
+        }
+
+        // 3.4 纯表盘主题导航视口热插拔：未导航保持纯粹表盘，开启导航时左侧自动浮现无框暗角导航窗
+        if !state.themeStyle.hasMiniMap && state.navState.isNavigating {
+            drawHotPlugNavOverlay(state: state, in: ctx)
+        }
+
+        // 3.5 原厂胎压/胎温紧凑无框副条（仅在开启开关且收到实车有效传感器数据时绘制，无传感器零像素占位）
+        if let tp = state.tirePressure, tp.hasSamples {
+            drawCompactTirePressureStrip(tp, state: state, in: ctx)
         }
 
         // 4. 硬安全区守卫：九号避让模式下强制清理顶部原生栏与右上悬浮卡区域，确保全主题零像素越界
@@ -156,6 +170,53 @@ public final class FighterHUDRenderer: @unchecked Sendable {
     }
 
     // MARK: - Ambient Glow
+
+    private func drawCompactTirePressureStrip(_ tp: TirePressureReading, state: HUDRenderState, in ctx: CGContext) {
+        var parts: [String] = []
+        if tp.frontPressureBar != nil || tp.frontTemperatureC != nil {
+            let p = tp.frontPressureBar.map { String(format: "%.1fbar", $0) } ?? "--"
+            let t = tp.frontTemperatureC.map { String(format: "%.0f°", $0) } ?? ""
+            parts.append("前 \(p)\(t.isEmpty ? "" : " \(t)")")
+        }
+        if tp.rearPressureBar != nil || tp.rearTemperatureC != nil {
+            let p = tp.rearPressureBar.map { String(format: "%.1fbar", $0) } ?? "--"
+            let t = tp.rearTemperatureC.map { String(format: "%.0f°", $0) } ?? ""
+            parts.append("后 \(p)\(t.isEmpty ? "" : " \(t)")")
+        }
+        guard !parts.isEmpty else { return }
+
+        let text = parts.joined(separator: "  ·  ")
+        let isAlert = tp.hasPressureOrTempAlert
+        let isLight = state.themeStyle.prefersLightMap
+        let pillRect = CGRect(x: 294, y: 50, width: 260, height: 22)
+
+        ctx.saveGState()
+        let bgColor: CGColor
+        if isAlert {
+            bgColor = FighterHUDTheme.cgColor(0xDC2626, alpha: 0.85)
+        } else if isLight {
+            bgColor = FighterHUDTheme.cgColor(0x0F172A, alpha: 0.10)
+        } else {
+            bgColor = FighterHUDTheme.cgColor(0x0B1220, alpha: 0.72)
+        }
+        let path = CGPath(roundedRect: pillRect, cornerWidth: 11, cornerHeight: 11, transform: nil)
+        ctx.addPath(path)
+        ctx.setFillColor(bgColor)
+        ctx.fillPath()
+
+        let textColor: CGColor = isAlert
+            ? FighterHUDTheme.hudWhite
+            : (isLight ? FighterHUDTheme.cgColor(0x0F172A) : FighterHUDTheme.cgColor(0x7DD3FC))
+        drawText(
+            text,
+            at: CGPoint(x: pillRect.midX, y: pillRect.minY + 3.5),
+            font: FighterHUDTheme.font(.semiboldUI, size: 12),
+            color: textColor,
+            alignment: .center,
+            in: ctx
+        )
+        ctx.restoreGState()
+    }
 
     private func drawCenterAmbientGlow(state: HUDRenderState, in ctx: CGContext) {
         ctx.saveGState()

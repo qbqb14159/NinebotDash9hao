@@ -11,6 +11,8 @@ struct NinebotVehicleBLEView: View {
     @State private var isEditingKey: Bool = false
     @State private var feedbackMessage: String?
     @State private var feedbackIsError: Bool = false
+    @State private var showCredentialGuide: Bool = false
+    @State private var copiedLinkHint: Bool = false
 
     var body: some View {
         Form {
@@ -31,6 +33,15 @@ struct NinebotVehicleBLEView: View {
                             .foregroundStyle(.blue)
                     }
                 }
+                if let tp = ble.freshTirePressure {
+                    LabeledContent("原厂胎压 / 胎温") {
+                        let f = tp.frontPressureBar.map { String(format: "前 %.1fbar", $0) } ?? ""
+                        let r = tp.rearPressureBar.map { String(format: "后 %.1fbar", $0) } ?? ""
+                        Text([f, r].filter { !$0.isEmpty }.joined(separator: " · "))
+                            .font(.subheadline.monospacedDigit())
+                            .foregroundStyle(tp.hasPressureOrTempAlert ? .red : .green)
+                    }
+                }
                 if let creds = ble.credentials, creds.isConfigured {
                     LabeledContent("已绑定蓝牙名") {
                         Text(creds.effectiveBLEName)
@@ -49,10 +60,11 @@ struct NinebotVehicleBLEView: View {
                     }
                 }
                 Toggle("优先显示原车蓝牙霍尔车速", isOn: $coordinator.settings.preferNinebotBLESpeed)
+                Toggle("读取原厂胎压与胎温 (0x04:0x8A)", isOn: $coordinator.settings.ninebotTirePressureEnabled)
             } header: {
                 Text("自动联动")
             } footer: {
-                Text("开启后，点「开始投屏」会自动通过蓝牙白名单指令 0x23:0x71 唤醒 5 寸仪表切入投屏页，无需打开「九号出行」；原车霍尔车速 1:1 对齐车表，蓝牙断开时自动无缝回退 GPS+IMU。")
+                Text("开启后，点「开始投屏」会自动通过蓝牙白名单指令 0x23:0x71 唤醒 5 寸仪表切入投屏页，无需打开「九号出行」；原车霍尔车速 1:1 对齐车表，蓝牙断开时自动无缝回退 GPS+IMU；未安装原厂胎压传感器时界面自动零占位隐藏。")
             }
 
             // 3. 离线凭证配置（仅本机 Keychain 加密存储）
@@ -94,6 +106,12 @@ struct NinebotVehicleBLEView: View {
                     saveAndConnect()
                 }
                 .disabled(snInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (isEditingKey && keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+
+                Button {
+                    showCredentialGuide = true
+                } label: {
+                    Label("如何获取离线蓝牙凭证？（免费开源指路）", systemImage: "questionmark.circle")
+                }
 
                 if let msg = feedbackMessage {
                     Text(msg)
@@ -197,6 +215,45 @@ struct NinebotVehicleBLEView: View {
                 isEditingKey = !creds.isConfigured
             } else {
                 isEditingKey = true
+            }
+        }
+        .sheet(isPresented: $showCredentialGuide) {
+            NavigationStack {
+                Form {
+                    Section("免费开源工具指路") {
+                        Text("离线蓝牙凭证（32 位 Hex 密钥）完全免费，可参考社区开源项目自行提取本车凭证：")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text("https://github.com/liberty322/NinebotKey")
+                            .font(.subheadline.monospaced())
+                            .foregroundStyle(.blue)
+                            .textSelection(.enabled)
+
+                        Link(destination: URL(string: "https://github.com/liberty322/NinebotKey")!) {
+                            Label("在浏览器中打开 NinebotKey", systemImage: "safari")
+                        }
+
+                        Button {
+                            UIPasteboard.general.string = "https://github.com/liberty322/NinebotKey"
+                            copiedLinkHint = true
+                        } label: {
+                            Label(copiedLinkHint ? "已复制链接" : "复制项目地址", systemImage: copiedLinkHint ? "checkmark" : "doc.on.doc")
+                        }
+                    }
+
+                    Section("使用与安全须知") {
+                        Text("1. 请仅提取并导入你自己名下车辆的离线蓝牙凭证，切勿泄露给他人。\n2. 本 App 仅使用只读 V2 协议（0x5B → 0x5D）与闭合白名单开屏（0x23:0x71），绝不发送 0x5C 写密钥，不会顶掉官方「九号出行」无感解锁。\n3. 凭证提取与使用风险由使用者自行承担。")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .navigationTitle("离线蓝牙凭证说明")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("完成") { showCredentialGuide = false }
+                    }
+                }
             }
         }
     }
