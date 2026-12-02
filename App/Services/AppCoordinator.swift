@@ -79,6 +79,12 @@ final class AppCoordinator: ObservableObject {
                let coord = telemetryManager.currentSnapshot().lastCoordinateWGS84 {
                 maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
             }
+            if oldValue.themeStyle != settings.themeStyle
+                || oldValue.safeAreaMode != settings.safeAreaMode
+                || oldValue.navWindowMode != settings.navWindowMode
+                || oldValue.navDisplayMode != settings.navDisplayMode {
+                castEngine.requestImmediateFrame(forceKeyframe: oldValue.themeStyle != settings.themeStyle)
+            }
             scheduleImmediateFrameRender()
         }
     }
@@ -103,6 +109,7 @@ final class AppCoordinator: ObservableObject {
     @Published private(set) var isCheckingUpdate: Bool = false
     @Published private(set) var updateCheckStatusText: String = "尚未检查"
     @Published private(set) var weatherState = WeatherHUDState()
+    @Published var pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = nil
 
     // MARK: - Isolated High-Frequency Stores & Subsystems
     let previewHub = HUDPreviewSurfaceHub()
@@ -143,7 +150,12 @@ final class AppCoordinator: ObservableObject {
     private let previewRenderer = FighterHUDRenderer()
     private let mockSimulator = MockRideSimulator()
     private let displayAnimator = DisplayTelemetryAnimator()
+    private let hallCalibrator = HallGPSSpeedCalibrator()
     private var lastFrameTickUptime: TimeInterval = 0
+    private var cachedAmapKey: String = ""
+    private var tripMaxSpeedKmh: Double = 0
+    private var vehicleTripBaseOffsetKm: Double?
+    private var isAppInBackground: Bool = false
 
     private let previewRenderQueue = DispatchQueue(label: "com.ninebotfighterhud.preview.render", qos: .userInteractive)
     private var isPreviewRenderInFlight = false
@@ -203,6 +215,7 @@ final class AppCoordinator: ObservableObject {
         }
 
         let storedKey = KeychainStore.loadAmapKey()
+        self.cachedAmapKey = storedKey
         self.amapKeyInput = storedKey
         if !storedKey.isEmpty {
             self.amapKeyStatus = "已安全保存高德 Web 服务 Key（钥匙串加密）"
@@ -309,6 +322,26 @@ final class AppCoordinator: ObservableObject {
             let level: DiagnosticLevel = (msg.contains("失败") || msg.contains("超时") || msg.contains("拒绝") || msg.contains("无应答")) ? .warn : .info
             self?.recordDiagnostic(level: level, category: .cast, code: "NB_BLE", message: msg)
         }
+        vehicleBLEManager.onSpeedUpdate = { [weak self] _, _ in
+            guard let self, !self.settings.mockModeEnabled, self.settings.preferNinebotBLESpeed else { return }
+            if self.castTelemetry.isCasting {
+                self.onFrameTick(forceMetrics: false)
+            }
+        }
+        vehicleBLEManager.onDashboardRequestedStop = { [weak self] in
+            guard let self, self.castTelemetry.isCasting else { return }
+            self.castEngine.stop()
+            self.telemetryManager.setBackgroundLocationEnabled(false)
+            if self.isAppInBackground {
+                self.stopFrameScheduler()
+            }
+            self.recordDiagnostic(
+                level: .info,
+                category: .cast,
+                code: "CAST_STOP_BY_DASH",
+                message: "车机主动退屏（0x71/0xFF），已联动停止 UDP 推流与后台保活"
+            )
+        }
 
         telemetryManager.onGPSLocationUpdate = { [weak self] coord, speedKmh in
             guard let self, !self.settings.mockModeEnabled else { return }
@@ -323,6 +356,7 @@ final class AppCoordinator: ObservableObject {
                 self.appendLog("已抵达目的地（≤25m 保持 3 秒），自动结束导航")
                 self.scheduleImmediateFrameRender()
             }
+            self.evaluateHallGPSCalibration(uptime: uptime)
             self.maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: uptime)
             self.maybeRefreshWeather(wgs84: coord, uptime: uptime)
         }
@@ -359,7 +393,7 @@ final class AppCoordinator: ObservableObject {
     /// 30Hz 轻量状态调度器：每 33ms 步进临界阻尼动画器并推送给投屏引擎（消除 15Hz 采样错相滞后），
     /// 首页预览离屏渲染维持 15Hz 节流、数字卡片维持 4Hz 节流，零额外 CPU/GPU 负担且绝不阻塞滚动。
     private func startFrameScheduler() {
-        frameTimer?.cancel()
+        guard frameTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(4))
         timer.setEventHandler { [weak self] in
@@ -367,6 +401,11 @@ final class AppCoordinator: ObservableObject {
         }
         timer.resume()
         frameTimer = timer
+    }
+
+    private func stopFrameScheduler() {
+        frameTimer?.cancel()
+        frameTimer = nil
     }
 
     func scheduleImmediateFrameRender() {
@@ -450,8 +489,56 @@ final class AppCoordinator: ObservableObject {
         } else {
             let telemetry = telemetryManager.currentSnapshot()
             let bms = bmsManager.freshReading
-            let resolvedSpeedKmh = (settings.preferNinebotBLESpeed ? vehicleBLEManager.freshVehicleSpeedKmh : nil) ?? telemetry.displaySpeedKmh
-            let resolvedTripKm = vehicleBLEManager.freshVehicleTripDistanceKm ?? telemetry.tripDistanceKm
+            let rawHallKmh = settings.preferNinebotBLESpeed ? vehicleBLEManager.freshVehicleSpeedKmh : nil
+            let usingBLEHallSpeed = (rawHallKmh != nil)
+            let resolvedSpeedKmh: Double
+            if let rawHall = rawHallKmh {
+                resolvedSpeedKmh = HallGPSSpeedCalibrator.calibratedDisplaySpeed(
+                    rawHallSpeedKmh: rawHall,
+                    multiplier: settings.hallSpeedMultiplier,
+                    longitudinalG: telemetry.longitudinalG,
+                    bumpIntensity: telemetry.bumpIntensity,
+                    leadCompensationEnabled: settings.hallLeadCompensationEnabled,
+                    leadSeconds: settings.hallLeadSeconds
+                )
+            } else {
+                resolvedSpeedKmh = telemetry.displaySpeedKmh
+            }
+
+            let resolvedTripKm: Double
+            if let rawVehicleTrip = vehicleBLEManager.freshVehicleTripDistanceKm {
+                if let offset = vehicleTripBaseOffsetKm {
+                    if rawVehicleTrip + 0.05 < offset {
+                        vehicleTripBaseOffsetKm = nil
+                        resolvedTripKm = rawVehicleTrip
+                    } else {
+                        resolvedTripKm = max(0, rawVehicleTrip - offset)
+                    }
+                } else {
+                    resolvedTripKm = rawVehicleTrip
+                }
+            } else {
+                resolvedTripKm = telemetry.tripDistanceKm
+            }
+
+            // 本程极速对齐实际校准后表显速度（兼容蓝牙霍尔与 GPS 模式）
+            let rawCalibratedNoLead = rawHallKmh.map {
+                HallGPSSpeedCalibrator.calibratedDisplaySpeed(
+                    rawHallSpeedKmh: $0,
+                    multiplier: settings.hallSpeedMultiplier
+                )
+            } ?? telemetry.speedKmh
+            if rawCalibratedNoLead > tripMaxSpeedKmh {
+                tripMaxSpeedKmh = rawCalibratedNoLead
+            }
+            let resolvedMaxSpeedKmh = max(tripMaxSpeedKmh, telemetry.maxSpeedKmh)
+            let resolvedAvgSpeedKmh: Double
+            if telemetry.rideDurationSeconds >= 10, resolvedTripKm > 0 {
+                resolvedAvgSpeedKmh = (resolvedTripKm / (telemetry.rideDurationSeconds / 3600.0))
+            } else {
+                resolvedAvgSpeedKmh = telemetry.avgSpeedKmh
+            }
+
             activeBMS = bms
             let rangeKm = YYBMSPeakTracker.estimateRangeKm(
                 reading: bms,
@@ -472,8 +559,8 @@ final class AppCoordinator: ObservableObject {
                 maxPowerWatts: settings.maxPowerWatts,
                 maxRegenWatts: settings.maxRegenWatts,
                 tripDistanceKm: resolvedTripKm,
-                maxSpeedKmh: telemetry.maxSpeedKmh,
-                avgSpeedKmh: telemetry.avgSpeedKmh,
+                maxSpeedKmh: resolvedMaxSpeedKmh,
+                avgSpeedKmh: resolvedAvgSpeedKmh,
                 rideDurationSeconds: telemetry.rideDurationSeconds,
                 socPercent: bms?.soc,
                 voltageVolts: bms?.voltage,
@@ -498,18 +585,31 @@ final class AppCoordinator: ObservableObject {
                 nowUptime: uptime,
                 animationTime: elapsed
             )
+            // 原车霍尔速度改用 60 rad/s 极快跟随（消除 150ms 二次弹簧拖尾），GPS 模式维持默认 26 rad/s
+            let animated = displayAnimator.step(
+                targetSpeedKmh: state.speedKmh,
+                targetLongitudinalG: state.longitudinalG,
+                targetPowerWatts: state.powerWatts,
+                dt: tickDt,
+                speedSpringOmegaOverride: usingBLEHallSpeed ? 60.0 : nil
+            )
+            state.speedKmh = animated.speedKmh
+            state.longitudinalG = animated.longitudinalG
+            state.powerWatts = animated.powerWatts
         }
 
-        // 0. 显示层临界阻尼动画器（速度无过冲平滑 + 彦阳功率 35ms 快起 / 160ms 慢落）
-        let animated = displayAnimator.step(
-            targetSpeedKmh: state.speedKmh,
-            targetLongitudinalG: state.longitudinalG,
-            targetPowerWatts: state.powerWatts,
-            dt: tickDt
-        )
-        state.speedKmh = animated.speedKmh
-        state.longitudinalG = animated.longitudinalG
-        state.powerWatts = animated.powerWatts
+        // 0. 模拟模式也过显示层临界阻尼动画器
+        if settings.mockModeEnabled {
+            let animated = displayAnimator.step(
+                targetSpeedKmh: state.speedKmh,
+                targetLongitudinalG: state.longitudinalG,
+                targetPowerWatts: state.powerWatts,
+                dt: tickDt
+            )
+            state.speedKmh = animated.speedKmh
+            state.longitudinalG = animated.longitudinalG
+            state.powerWatts = animated.powerWatts
+        }
 
         // 1. 始终把最新纯值状态交给后台投屏引擎（零主线程渲染开销）
         castEngine.updateHUDState(state)
@@ -593,17 +693,89 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
+    // MARK: - Hall vs GPS Auto Calibration
+
+    private func evaluateHallGPSCalibration(uptime: TimeInterval) {
+        guard settings.preferNinebotBLESpeed,
+              settings.hallAutoCalibrateEnabled,
+              pendingCalibrationSuggestion == nil else { return }
+
+        guard let rawHallKmh = vehicleBLEManager.freshVehicleSpeedKmh,
+              let hallAge = vehicleBLEManager.freshVehicleSpeedAgeSeconds,
+              let rawGPS = telemetryManager.latestRawGPSFix() else {
+            hallCalibrator.resetWindow()
+            return
+        }
+
+        let snap = telemetryManager.currentSnapshot()
+        let sample = HallGPSSpeedCalibrator.PairedSample(
+            uptime: uptime,
+            rawHallSpeedKmh: rawHallKmh,
+            hallAgeSeconds: hallAge,
+            gpsSpeedKmh: rawGPS.speedKmh,
+            gpsLocked: snap.gpsLocked,
+            gpsHorizontalAccuracy: rawGPS.horizontalAccuracy,
+            gpsSpeedAccuracy: rawGPS.speedAccuracy,
+            gpsAgeSeconds: max(0, uptime - rawGPS.uptime) + rawGPS.fixAgeSeconds,
+            longitudinalG: snap.longitudinalG,
+            bumpIntensity: snap.bumpIntensity
+        )
+
+        if let suggestion = hallCalibrator.ingest(sample, currentMultiplier: settings.hallSpeedMultiplier) {
+            pendingCalibrationSuggestion = suggestion
+            recordDiagnostic(
+                level: .info,
+                category: .telemetry,
+                code: "HALL_CAL_SUGGEST",
+                message: "稳态巡航检测到霍尔/GPS 偏差：GPS \(String(format: "%.1f", suggestion.medianGPSKmh)) / 原始霍尔 \(String(format: "%.1f", suggestion.medianRawHallKmh)) km/h -> 建议倍率 \(suggestion.formattedSuggestedMultiplier)×"
+            )
+        }
+    }
+
+    func applyCalibrationSuggestion() {
+        guard let suggestion = pendingCalibrationSuggestion else { return }
+        let clamped = HallGPSSpeedCalibrator.clampMultiplier(suggestion.suggestedMultiplier)
+        settings.hallSpeedMultiplier = clamped
+        pendingCalibrationSuggestion = nil
+        hallCalibrator.markApplied(at: ProcessInfo.processInfo.systemUptime)
+        appendLog("已应用霍尔车速校准倍率：\(String(format: "%.3f", clamped))×")
+    }
+
+    func snoozeCalibrationSuggestion() {
+        pendingCalibrationSuggestion = nil
+        hallCalibrator.snooze(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func ignoreCalibrationSuggestion() {
+        if let suggestion = pendingCalibrationSuggestion {
+            hallCalibrator.markIgnored(multiplier: suggestion.suggestedMultiplier, at: ProcessInfo.processInfo.systemUptime)
+        }
+        pendingCalibrationSuggestion = nil
+    }
+
+    func setHallSpeedMultiplier(_ value: Double) {
+        settings.hallSpeedMultiplier = HallGPSSpeedCalibrator.clampMultiplier(value)
+        hallCalibrator.resetWindow()
+    }
+
     // MARK: - Casting & Controls
 
     func handleScenePhaseChange(_ phase: ScenePhase) {
-        guard !settings.mockModeEnabled else { return }
         switch phase {
         case .background:
+            isAppInBackground = true
             if !castTelemetry.isCasting {
-                telemetryManager.pauseForBackground()
+                if !settings.mockModeEnabled {
+                    telemetryManager.pauseForBackground()
+                }
+                stopFrameScheduler()
             }
         case .active:
-            telemetryManager.resumeFromBackgroundIfNeeded()
+            isAppInBackground = false
+            startFrameScheduler()
+            if !settings.mockModeEnabled {
+                telemetryManager.resumeFromBackgroundIfNeeded()
+            }
             scheduleImmediateFrameRender()
         default:
             break
@@ -617,7 +789,11 @@ final class AppCoordinator: ObservableObject {
             }
             castEngine.stop()
             telemetryManager.setBackgroundLocationEnabled(false)
+            if isAppInBackground {
+                stopFrameScheduler()
+            }
         } else {
+            startFrameScheduler()
             if let wifiIP = NetworkInterfaceDiscovery.wifiIPv4Address(),
                let inferred = NetworkInterfaceDiscovery.inferredGatewayIP(from: wifiIP),
                inferred == "192.168.169.1" || inferred == "192.168.1.1" || inferred == "192.168.49.1" {
@@ -637,7 +813,9 @@ final class AppCoordinator: ObservableObject {
         telemetryManager.resetTrip()
         mockSimulator.resetTrip()
         peakTracker.reset()
-        appendLog("单次行程数据与峰值功率已清零")
+        tripMaxSpeedKmh = 0
+        vehicleTripBaseOffsetKm = vehicleBLEManager.freshVehicleTripDistanceKm
+        appendLog("单次行程数据、极速与峰值功率已清零")
         scheduleImmediateFrameRender()
     }
 
@@ -654,6 +832,7 @@ final class AppCoordinator: ObservableObject {
         let trimmed = amapKeyInput.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             try KeychainStore.saveAmapKey(trimmed)
+            cachedAmapKey = trimmed
         } catch {
             amapKeyStatus = error.localizedDescription
             return
@@ -678,7 +857,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     func performPOISearch() {
-        let key = KeychainStore.loadAmapKey()
+        let key = cachedAmapKey
         let query = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !query.isEmpty else {
             searchResults = []
@@ -712,7 +891,7 @@ final class AppCoordinator: ObservableObject {
     }
 
     func startNavigation(to destinationGCJ02: GeoCoordinate, name: String) {
-        let key = KeychainStore.loadAmapKey()
+        let key = cachedAmapKey
         guard !key.isEmpty else {
             navStatusBanner = "请先配置并保存高德「Web服务」Key"
             return
@@ -759,7 +938,7 @@ final class AppCoordinator: ObservableObject {
 
     private func triggerAutoReroute(_ trigger: NavigationEngine.RerouteTrigger) {
         guard !isRerouting else { return }
-        let key = KeychainStore.loadAmapKey()
+        let key = cachedAmapKey
         guard !key.isEmpty else { return }
         isRerouting = true
         navStatusBanner = "检测到偏航，正在自动重算路线…"
@@ -811,7 +990,7 @@ final class AppCoordinator: ObservableObject {
 
     private func maybeRefreshWeather(wgs84: GeoCoordinate, uptime: TimeInterval, force: Bool = false) {
         guard settings.weatherAlertEnabled, !isFetchingWeather else { return }
-        let key = KeychainStore.loadAmapKey().trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = cachedAmapKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { return }
 
         let interval = lastWeatherFetchSucceeded
@@ -955,8 +1134,8 @@ final class AppCoordinator: ObservableObject {
     func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
         var snap = DiagnosticHealthSnapshot()
         let info = Bundle.main.infoDictionary
-        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "0.9.0"
-        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "14"
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "16"
         snap.deviceModel = UIDevice.current.model
         snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         snap.screenSizeTitle = settings.screenSize.title
@@ -990,8 +1169,8 @@ final class AppCoordinator: ObservableObject {
         snap.bmsLastValidAgeSeconds = bmsManager.lastValidAgeSeconds
         snap.bmsRecentHexFrames = bmsManager.recentRawHexFrames
 
-        // 高德导航
-        let storedKey = KeychainStore.loadAmapKey()
+        // 高德导航（直接读取内存缓存 Key，避免每 2 秒体检打主线程 Keychain IPC）
+        let storedKey = cachedAmapKey
         snap.amapKeyConfigured = !storedKey.isEmpty
         snap.amapKeyMasked = DiagnosticDoctor.maskKey(storedKey)
         snap.amapKeyStatus = amapKeyStatus
@@ -1000,6 +1179,15 @@ final class AppCoordinator: ObservableObject {
         snap.amapLastErrorCode = amapLastErrorCode
         snap.amapLastErrorMessage = amapLastErrorMessage
         snap.isNavigating = isNavigating
+
+        // 九号车辆蓝牙 V2
+        snap.vehicleBLEConfigured = vehicleBLEManager.credentials?.isConfigured == true
+        snap.vehicleBLEStatus = vehicleBLEManager.connectionState.summaryText
+        snap.vehicleBLEAuthenticated = vehicleBLEManager.connectionState.isAuthenticated
+        snap.vehicleBLEProjectionStatus = vehicleBLEManager.projectionState.statusText
+        snap.vehicleBLEHallSpeedKmh = vehicleBLEManager.freshVehicleSpeedKmh
+        snap.vehicleBLEHallMultiplier = settings.hallSpeedMultiplier
+        snap.vehicleBLEAuthTimeoutHalted = vehicleBLEManager.authTimeoutHalted
 
         // 定位与惯导
         let telDiag = telemetryManager.diagnosticInfo()

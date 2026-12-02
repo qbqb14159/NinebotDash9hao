@@ -77,6 +77,11 @@ final class NinebotCastEngine: @unchecked Sendable {
         }
     }
 
+    func requestImmediateFrame(forceKeyframe: Bool = false) {
+        guard let session = activeSession else { return }
+        session.requestImmediateFrame(forceKeyframe: forceKeyframe)
+    }
+
     func stop() {
         keepAlive.stop()
         guard let previous = activeSession else { return }
@@ -107,6 +112,8 @@ final class NinebotCastEngine: @unchecked Sendable {
 
         private let lock = NSLock()
         private var cancelled = false
+        private var pendingImmediateFrame = false
+        private var pendingForceKeyframe = false
         private var encodedResult: Result<H264EncodedFrame, Error>?
 
         private var timer: DispatchSourceTimer?
@@ -169,6 +176,28 @@ final class NinebotCastEngine: @unchecked Sendable {
             lock.unlock()
         }
 
+        func requestImmediateFrame(forceKeyframe: Bool) {
+            lock.lock()
+            pendingImmediateFrame = true
+            if forceKeyframe { pendingForceKeyframe = true }
+            let stillActive = !cancelled
+            lock.unlock()
+            guard stillActive else { return }
+            queue.async { [weak self] in
+                self?.tick()
+            }
+        }
+
+        private func consumeImmediateFlags() -> (immediate: Bool, forceKeyframe: Bool) {
+            lock.lock()
+            let immediate = pendingImmediateFrame
+            let keyframe = pendingForceKeyframe
+            pendingImmediateFrame = false
+            pendingForceKeyframe = false
+            lock.unlock()
+            return (immediate, keyframe)
+        }
+
         func start() {
             guard isActive else { return }
             telemetry.isCasting = true
@@ -184,7 +213,7 @@ final class NinebotCastEngine: @unchecked Sendable {
                 onLog("投屏已启动：\(settings.screenSize.title) · 本地 \(localIP) -> 仪表 \(settings.targetIP) · \(settings.effectiveFPS) FPS")
                 emitStatus("等待九号仪表回应…")
 
-                let tickMs = isSevenInch ? 10 : 16
+                let tickMs = 10
                 let src = DispatchSource.makeTimerSource(queue: queue)
                 src.schedule(deadline: .now(), repeating: .milliseconds(tickMs), leeway: .milliseconds(2))
                 src.setEventHandler { [weak self] in
@@ -262,24 +291,36 @@ final class NinebotCastEngine: @unchecked Sendable {
                     guard kcp.canAcceptFrame else { return }
                 }
 
-                // 4. 帧率节奏与等红灯低帧排空控制
+                // 4. 帧率节奏、静止唤醒与切主题瞬时出帧控制
                 let state = stateProvider()
-                guard cadence.shouldEmitFrame(now: now, state: state) else { return }
+                let flags = consumeImmediateFlags()
+                let decision = cadence.evaluateFrame(now: now, state: state, forceImmediate: flags.immediate)
+                guard decision.shouldEmit else { return }
                 telemetry.isIdleDraining = cadence.isIdleDraining
 
                 // 5. 渲染离屏画面并硬编发包
-                try renderAndSendH264(state: state, socket: videoSocket, now: now)
+                try renderAndSendH264(
+                    state: state,
+                    socket: videoSocket,
+                    now: now,
+                    forceKeyframe: flags.forceKeyframe || decision.shouldForceKeyframe
+                )
             } catch {
                 fail(error)
             }
         }
 
-        private func renderAndSendH264(state: HUDRenderState, socket: NinebotUDPSocket, now: TimeInterval) throws {
+        private func renderAndSendH264(
+            state: HUDRenderState,
+            socket: NinebotUDPSocket,
+            now: TimeInterval,
+            forceKeyframe: Bool = false
+        ) throws {
             let size = settings.screenSize
             guard let pixelBuffer = renderer.renderPixelBuffer(state: state, width: size.pixelWidth, height: size.pixelHeight) else {
                 return
             }
-            guard let encoded = encodeH264(pixelBuffer, at: now) else { return }
+            guard let encoded = encodeH264(pixelBuffer, at: now, forceKeyframeNow: forceKeyframe) else { return }
 
             // 拥塞 >= 2 级时对非关键帧隔帧排空，帮助车机嵌入式解码 FIFO 快速追回实时
             if !isSevenInch && congestion.shouldSkipFrameForDrain(isKeyframe: encoded.isKeyframe) {
@@ -304,8 +345,9 @@ final class NinebotCastEngine: @unchecked Sendable {
                     for (idx, packet) in packets.enumerated() {
                         guard isActive else { return }
                         try socket.send(packet)
-                        if packets.count > 12, idx + 1 < packets.count, (idx + 1).isMultiple(of: 8) {
-                            usleep(750)
+                        // 仅对大体积关键帧（>22 片）做轻微间隔，常规 P 帧零休眠直发降低端到端延迟
+                        if packets.count > 22, idx + 1 < packets.count, (idx + 1).isMultiple(of: 10) {
+                            usleep(400)
                         }
                     }
                 }
@@ -317,7 +359,12 @@ final class NinebotCastEngine: @unchecked Sendable {
             }
         }
 
-        private func encodeH264(_ pixelBuffer: CVPixelBuffer, at now: TimeInterval, allowRetry: Bool = true) -> H264EncodedFrame? {
+        private func encodeH264(
+            _ pixelBuffer: CVPixelBuffer,
+            at now: TimeInterval,
+            forceKeyframeNow: Bool = false,
+            allowRetry: Bool = true
+        ) -> H264EncodedFrame? {
             do {
                 if encoder == nil {
                     guard now - lastCodecFailureAt >= 0.5 else { return nil }
@@ -341,7 +388,7 @@ final class NinebotCastEngine: @unchecked Sendable {
                 try encoder.encode(
                     pixelBuffer,
                     presentationTime: CMTime(seconds: now, preferredTimescale: 1_000_000),
-                    forceKeyframe: (now - lastKeyframeAt) >= 0.5
+                    forceKeyframe: forceKeyframeNow || (now - lastKeyframeAt) >= 1.0
                 )
                 encoder.complete()
 
@@ -358,7 +405,7 @@ final class NinebotCastEngine: @unchecked Sendable {
                 encoder?.invalidate()
                 encoder = nil
                 lastKeyframeAt = -.infinity
-                return encodeH264(pixelBuffer, at: now, allowRetry: false)
+                return encodeH264(pixelBuffer, at: now, forceKeyframeNow: true, allowRetry: false)
             } catch {
                 encoder?.invalidate()
                 encoder = nil

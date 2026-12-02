@@ -56,7 +56,7 @@ public enum DashboardScreenSize: String, CaseIterable, Codable, Sendable, Identi
 
     public var recommendedFPS: Int {
         switch self {
-        case .fiveInch: return 15
+        case .fiveInch: return 20
         case .sevenInch: return 20
         }
     }
@@ -413,7 +413,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var themeStyle: HUDThemeStyle = .fighterNav
     public var screenSize: DashboardScreenSize = .fiveInch
     public var targetIP: String = "192.168.1.1"
-    public var targetFPS: Int = 15
+    public var targetFPS: Int = 20
     public var idleLowFPSDrainEnabled: Bool = true
     public var maxSpeedScale: MaxSpeedScale = .kmh80
     public var maxPowerWatts: Double = 3600
@@ -433,6 +433,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var ninebotBLEAutoWakeEnabled: Bool = true
     public var ninebotTFTProjectionMode: NinebotTFTProjectionMode = .simpleNavi
     public var preferNinebotBLESpeed: Bool = true
+    public var hallSpeedMultiplier: Double = 1.000
+    public var hallAutoCalibrateEnabled: Bool = true
+    public var hallLeadCompensationEnabled: Bool = true
+    public var hallLeadSeconds: Double = 0.16
     public var ninebotTirePressureEnabled: Bool = true
     public var navWindowMode: HUDNavWindowMode = .autoOnNav
     public var weatherAlertEnabled: Bool = true
@@ -446,7 +450,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         themeStyle = try c.decodeIfPresent(HUDThemeStyle.self, forKey: .themeStyle) ?? .fighterNav
         screenSize = try c.decodeIfPresent(DashboardScreenSize.self, forKey: .screenSize) ?? .fiveInch
         targetIP = try c.decodeIfPresent(String.self, forKey: .targetIP) ?? "192.168.1.1"
-        targetFPS = try c.decodeIfPresent(Int.self, forKey: .targetFPS) ?? 15
+        targetFPS = try c.decodeIfPresent(Int.self, forKey: .targetFPS) ?? 20
         idleLowFPSDrainEnabled = try c.decodeIfPresent(Bool.self, forKey: .idleLowFPSDrainEnabled) ?? true
         maxSpeedScale = try c.decodeIfPresent(MaxSpeedScale.self, forKey: .maxSpeedScale) ?? .kmh80
         maxPowerWatts = try c.decodeIfPresent(Double.self, forKey: .maxPowerWatts) ?? 3600
@@ -466,6 +470,12 @@ public struct AppSettings: Codable, Equatable, Sendable {
         ninebotBLEAutoWakeEnabled = try c.decodeIfPresent(Bool.self, forKey: .ninebotBLEAutoWakeEnabled) ?? true
         ninebotTFTProjectionMode = try c.decodeIfPresent(NinebotTFTProjectionMode.self, forKey: .ninebotTFTProjectionMode) ?? .simpleNavi
         preferNinebotBLESpeed = try c.decodeIfPresent(Bool.self, forKey: .preferNinebotBLESpeed) ?? true
+        let decodedMultiplier = try c.decodeIfPresent(Double.self, forKey: .hallSpeedMultiplier) ?? 1.000
+        hallSpeedMultiplier = HallGPSSpeedCalibrator.clampMultiplier(decodedMultiplier)
+        hallAutoCalibrateEnabled = try c.decodeIfPresent(Bool.self, forKey: .hallAutoCalibrateEnabled) ?? true
+        hallLeadCompensationEnabled = try c.decodeIfPresent(Bool.self, forKey: .hallLeadCompensationEnabled) ?? true
+        let decodedLead = try c.decodeIfPresent(Double.self, forKey: .hallLeadSeconds) ?? 0.16
+        hallLeadSeconds = min(HallGPSSpeedCalibrator.maxLeadSeconds, max(0.0, decodedLead))
         ninebotTirePressureEnabled = try c.decodeIfPresent(Bool.self, forKey: .ninebotTirePressureEnabled) ?? true
         navWindowMode = try c.decodeIfPresent(HUDNavWindowMode.self, forKey: .navWindowMode) ?? .autoOnNav
         weatherAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .weatherAlertEnabled) ?? true

@@ -52,6 +52,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     @Published private(set) var liveTirePressure: TirePressureReading?
     @Published private(set) var pairingNotice: String?
     @Published private(set) var isWaitingForPButton: Bool = false
+    @Published private(set) var authTimeoutHalted: Bool = false
 
     /// 是否开启原厂胎压/胎温低频轮询（BLE `0x04:0x8A`），关闭时不发查询帧且隐藏显示
     var tirePressureEnabled: Bool = true {
@@ -64,6 +65,10 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     }
 
     var onLog: ((String) -> Void)?
+    /// 收到原车霍尔车速应答时实时回调（原始未缩放 km/h，供投屏零等待刷新）
+    var onSpeedUpdate: ((Double, TimeInterval) -> Void)?
+    /// 收到仪表主动退屏 `0x71/0xFF` 时回调（用于联动立即停止 UDP 推流与后台保活）
+    var onDashboardRequestedStop: (() -> Void)?
 
     private var central: CBCentralManager!
     private var peripheralsByID: [UUID: CBPeripheral] = [:]
@@ -90,9 +95,20 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private var shouldStayConnected: Bool = false
     private var isManualScanOnly: Bool = false
     private var reconnectAttempt: Int = 0
+    private var consecutiveAuthTimeouts: Int = 0
+    private let maxConsecutiveAuthTimeouts: Int = 3
     private var reconnectWorkItem: DispatchWorkItem?
     private var handshakeTimeoutWorkItem: DispatchWorkItem?
     private var pollTimer: DispatchSourceTimer?
+    private var nextSpeedQueryWorkItem: DispatchWorkItem?
+
+    // 单在途闭环车速轮询状态（目标 15–18Hz / 55ms 节流，永不塞爆车机串口）
+    private var isSpeedQueryInFlight: Bool = false
+    private var lastSpeedQuerySentUptime: TimeInterval = 0
+    private var lastTripQuerySentUptime: TimeInterval = 0
+    private var lastTireQuerySentUptime: TimeInterval = 0
+    private let minSpeedPollIntervalSeconds: TimeInterval = 0.055
+    private let speedQueryWatchdogTimeoutSeconds: TimeInterval = 0.180
 
     // 0x23:0x71 开屏与保活状态
     private var pendingWakeMode: NinebotTFTProjectionMode?
@@ -107,7 +123,6 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private var lastSpeedUptime: TimeInterval = 0
     private var lastTripDistanceUptime: TimeInterval = 0
     private var lastTirePressureUptime: TimeInterval = 0
-    private var pollTickCount: UInt64 = 0
 
     private nonisolated static let nusServiceCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusServiceUUID)
     private nonisolated static let nusWriteCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusWriteCharUUID)
@@ -121,11 +136,18 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         self.central = CBCentralManager(delegate: self, queue: .main)
     }
 
-    /// 3 秒内新鲜的原车霍尔实时车速（蓝牙断开或超时自动返回 nil，无缝回退 GPS+IMU）
+    /// 3 秒内新鲜的原车霍尔实时车速（原始未校准 km/h，蓝牙断开或超时自动返回 nil，无缝回退 GPS+IMU）
     var freshVehicleSpeedKmh: Double? {
         guard connectionState.isAuthenticated, let speed = liveVehicleSpeedKmh else { return nil }
         let age = ProcessInfo.processInfo.systemUptime - lastSpeedUptime
         return age <= 3.0 ? speed : nil
+    }
+
+    /// 原车霍尔车速新鲜度（秒），供霍尔/GPS 自动校准器校验同步窗口
+    var freshVehicleSpeedAgeSeconds: TimeInterval? {
+        guard connectionState.isAuthenticated, liveVehicleSpeedKmh != nil, lastSpeedUptime > 0 else { return nil }
+        let age = max(0, ProcessInfo.processInfo.systemUptime - lastSpeedUptime)
+        return age <= 3.0 ? age : nil
     }
 
     /// 15 秒内新鲜的原车单次里程（DIS 0x01:0xB9，断开或超时自动回退 GPS 里程）
@@ -158,6 +180,8 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         )
         try KeychainStore.saveNinebotCredentials(next)
         credentials = next
+        consecutiveAuthTimeouts = 0
+        authTimeoutHalted = false
         connectionState = .idle
         onLog?("已加密保存九号离线蓝牙凭证：SN=\(validSN) · 密钥=\(next.maskedBLEKey)")
     }
@@ -225,6 +249,8 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         shouldStayConnected = true
         isManualScanOnly = false
         reconnectAttempt = 0
+        consecutiveAuthTimeouts = 0
+        authTimeoutHalted = false
         reconnectWorkItem?.cancel()
         attemptConnect(credentials: creds)
     }
@@ -421,11 +447,22 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                     || self.handshakePhase == .waitingSetPassword
                     || self.handshakePhase == .waitingAuth else { return }
             let wasPairing = (self.handshakePhase == .waitingSetPassword)
+            let wasWaitingAuth = (self.handshakePhase == .waitingAuth)
             self.isWaitingForPButton = false
             self.explicitPairingNewKeyData = nil
             if wasPairing {
                 self.pairingNotice = "等待按车把 P 键超时，请重试配对"
                 self.onLog?("0x5C 按 P 键配对等待超时")
+            } else if wasWaitingAuth {
+                self.consecutiveAuthTimeouts += 1
+                if self.consecutiveAuthTimeouts >= self.maxConsecutiveAuthTimeouts {
+                    self.shouldStayConnected = false
+                    self.authTimeoutHalted = true
+                    self.connectionState = .error("车端连续无应答，密钥可能已失效，已暂停自动重连")
+                    self.onLog?("⚠️ 0x5D 认证连续 \(self.consecutiveAuthTimeouts) 次无应答，疑似密钥不匹配或已被官方 App 重配，已暂停自动重连")
+                } else {
+                    self.onLog?("V2 0x5D 认证超时（\(self.consecutiveAuthTimeouts)/\(self.maxConsecutiveAuthTimeouts)），准备断开重连")
+                }
             } else {
                 self.onLog?("V2 蓝牙握手超时，准备断开重连")
             }
@@ -526,6 +563,8 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                 handshakeTimeoutWorkItem?.cancel()
                 handshakePhase = .ready
                 reconnectAttempt = 0
+                consecutiveAuthTimeouts = 0
+                authTimeoutHalted = false
                 isWaitingForPButton = false
                 connectionState = .authenticated(sn: info.sn)
                 if pairingNotice != nil {
@@ -555,13 +594,17 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                     handleTFTResponse(resp)
                     return
                 }
-                // 只读车速应答：DIS 0x01:0x26
+                // 只读车速应答：DIS 0x01:0x26（单在途闭环：收到回复后立即按 55ms 最小间隔排下一帧）
                 if resp.sourceBoard == NinebotVehicleBLEConstants.disBoard
                     && resp.command == 0x04
                     && resp.register == NinebotVehicleBLEConstants.speedRegister,
                    let kmh = NinebotRegisterResponse.decodeSpeedKmh(from: resp.payload) {
+                    let now = ProcessInfo.processInfo.systemUptime
                     liveVehicleSpeedKmh = kmh
-                    lastSpeedUptime = ProcessInfo.processInfo.systemUptime
+                    lastSpeedUptime = now
+                    isSpeedQueryInFlight = false
+                    onSpeedUpdate?(kmh, now)
+                    scheduleNextSpeedQuery(now: now)
                 }
                 // 只读单次里程应答：DIS 0x01:0xB9（u16 LE * 0.01 km）
                 if resp.sourceBoard == NinebotVehicleBLEConstants.disBoard
@@ -640,7 +683,8 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                 projectionState = .active(mode: mode, keepaliveReplies: keepaliveReplyCount)
             } catch {}
         case 0xFF:
-            // 车机端主动退出投屏 -> 立刻回空载荷 ACK，不再自动重发开屏
+            // 车机端主动退出投屏 -> 立刻回空载荷 ACK，不再自动重发开屏，并联动停止 UDP 推流
+            let alreadyExited = dashboardExitedThisSession
             projectionRetryWorkItem?.cancel()
             dashboardExitedThisSession = true
             pendingWakeMode = nil
@@ -649,17 +693,27 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                 writeFrame(wire)
             }
             onLog?("收到仪表端主动退屏通知 (0x71/0xFF)，已回复确认 ACK")
+            if !alreadyExited {
+                onDashboardRequestedStop?()
+            }
         default:
             break
         }
     }
 
+    /// 单在途闭环车速轮询 + 低频辅助查询（55ms 看门狗节拍，实跑 ~15–18Hz，且永不阻塞车速采样）
     private func startPollTimer() {
         stopPollTimer()
+        let now = ProcessInfo.processInfo.systemUptime
+        isSpeedQueryInFlight = false
+        lastSpeedQuerySentUptime = 0
+        lastTripQuerySentUptime = now - 4.0 // 建链 1 秒后首查里程
+        lastTireQuerySentUptime = now - 9.2 // 建链 0.8 秒后首查胎压
+
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 0.25, repeating: .milliseconds(200), leeway: .milliseconds(20))
+        timer.schedule(deadline: .now() + 0.12, repeating: .milliseconds(55), leeway: .milliseconds(5))
         timer.setEventHandler { [weak self] in
-            self?.pollVehicleSpeed()
+            self?.pollWatchdogTick()
         }
         timer.resume()
         pollTimer = timer
@@ -668,40 +722,75 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private func stopPollTimer() {
         pollTimer?.cancel()
         pollTimer = nil
+        nextSpeedQueryWorkItem?.cancel()
+        nextSpeedQueryWorkItem = nil
+        isSpeedQueryInFlight = false
     }
 
-    private func pollVehicleSpeed() {
+    private func scheduleNextSpeedQuery(now: TimeInterval) {
+        guard handshakePhase == .ready else { return }
+        nextSpeedQueryWorkItem?.cancel()
+        let elapsed = now - lastSpeedQuerySentUptime
+        let delay = max(0.0, minSpeedPollIntervalSeconds - elapsed)
+        if delay <= 0.004 {
+            sendSpeedQueryIfReady(now: now)
+            return
+        }
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.sendSpeedQueryIfReady(now: ProcessInfo.processInfo.systemUptime)
+        }
+        nextSpeedQueryWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+
+    private func pollWatchdogTick() {
         guard handshakePhase == .ready, let session else { return }
         // 正在等待开屏 ACK 时让道给开屏指令
         if case .starting = projectionState { return }
-        pollTickCount &+= 1
-        // 开启胎压读取时，每 50 拍（10 秒）穿插一次原厂胎压/胎温只读查询（BLE 0x04:0x8A, 10B）
-        if tirePressureEnabled && (pollTickCount == 3 || pollTickCount % 50 == 0) {
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // 1. 若上一帧车速查询超过 180ms 未收到应答，解除在途锁并自动兜底续发
+        if isSpeedQueryInFlight && (now - lastSpeedQuerySentUptime) >= speedQueryWatchdogTimeoutSeconds {
+            isSpeedQueryInFlight = false
+        }
+
+        // 2. 低频辅助查询（胎压 10s / 单次里程 5s）仅在发完车速后错峰附带，绝不跳过车速拍
+        sendSpeedQueryIfReady(now: now)
+
+        if tirePressureEnabled && (now - lastTireQuerySentUptime) >= 10.0 {
+            lastTireQuerySentUptime = now
             if let (wire, _) = try? session.makeReadRegisterFrame(
                 board: NinebotVehicleBLEConstants.bleBoard,
                 register: NinebotVehicleBLEConstants.tirePressureRegister,
                 readLength: UInt8(TirePressureReading.payloadLength)
             ) {
                 writeFrame(wire)
-                return
             }
-        }
-        // 每 25 拍（5 秒）穿插一次原车单次里程只读查询（DIS 0x01:0xB9, 2B）
-        if pollTickCount == 5 || pollTickCount % 25 == 0 {
+        } else if (now - lastTripQuerySentUptime) >= 5.0 {
+            lastTripQuerySentUptime = now
             if let (wire, _) = try? session.makeReadRegisterFrame(
                 board: NinebotVehicleBLEConstants.disBoard,
                 register: NinebotVehicleBLEConstants.tripDistanceRegister,
                 readLength: 2
             ) {
                 writeFrame(wire)
-                return
             }
         }
+    }
+
+    private func sendSpeedQueryIfReady(now: TimeInterval) {
+        guard handshakePhase == .ready, let session else { return }
+        if case .starting = projectionState { return }
+        guard !isSpeedQueryInFlight else { return }
+        guard (now - lastSpeedQuerySentUptime) >= minSpeedPollIntervalSeconds - 0.004 else { return }
         if let (wire, _) = try? session.makeReadRegisterFrame(
             board: NinebotVehicleBLEConstants.disBoard,
             register: NinebotVehicleBLEConstants.speedRegister,
             readLength: 2
         ) {
+            isSpeedQueryInFlight = true
+            lastSpeedQuerySentUptime = now
             writeFrame(wire)
         }
     }
@@ -737,7 +826,9 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         lastSpeedUptime = 0
         lastTripDistanceUptime = 0
         lastTirePressureUptime = 0
-        pollTickCount = 0
+        lastSpeedQuerySentUptime = 0
+        lastTripQuerySentUptime = 0
+        lastTireQuerySentUptime = 0
         stopPollTimer()
     }
 
@@ -745,6 +836,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         reconnectWorkItem?.cancel()
         handshakeTimeoutWorkItem?.cancel()
         projectionRetryWorkItem?.cancel()
+        nextSpeedQueryWorkItem?.cancel()
         pollTimer?.cancel()
     }
 

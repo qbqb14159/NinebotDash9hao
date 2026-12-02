@@ -57,6 +57,7 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
     private var retryDelay: TimeInterval = 1.5
     private var consecutiveDirectTimeouts: Int = 0
     private var disconnecting = Set<UUID>()
+    private var lastScanListRefreshUptime: TimeInterval = 0
 
     func setCurrentPolarity(_ polarity: YYBMSCurrentPolarity) {
         parser.currentPolarity = polarity
@@ -471,6 +472,8 @@ extension YYBMSBluetoothManager: CBCentralManagerDelegate, CBPeripheralDelegate 
             guard self.foundMap[item.identifier] != nil || self.foundMap.count < 80 else { return }
 
             self.peripheralsByID[item.identifier] = item
+            let isNewDevice = (self.foundMap[item.identifier] == nil)
+            let prevRSSI = self.foundMap[item.identifier]?.rssi
             self.foundMap[item.identifier] = DiscoveredYYBMSDevice(
                 id: item.identifier,
                 name: name,
@@ -478,7 +481,12 @@ extension YYBMSBluetoothManager: CBCentralManagerDelegate, CBPeripheralDelegate 
                 isLikelyYanyang: likely,
                 advertisedServices: advServices
             )
-            self.refreshSortedDevices()
+            let now = ProcessInfo.processInfo.systemUptime
+            let significantRSSIChange = prevRSSI.map { abs($0 - RSSI.intValue) >= 6 } ?? true
+            if isNewDevice || (significantRSSIChange && (now - self.lastScanListRefreshUptime) >= 0.4) {
+                self.lastScanListRefreshUptime = now
+                self.refreshSortedDevices()
+            }
 
             if self.autoReconnect, self.boundDeviceID == item.identifier, self.peripheral == nil {
                 self.connectBoundOrScan()

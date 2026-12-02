@@ -48,7 +48,8 @@ public final class DisplayTelemetryAnimator {
         targetSpeedKmh: Double,
         targetLongitudinalG: Double,
         targetPowerWatts: Int?,
-        dt rawDt: TimeInterval
+        dt rawDt: TimeInterval,
+        speedSpringOmegaOverride: Double? = nil
     ) -> Output {
         let dt = min(max(rawDt, 0.004), 0.15)
         let targetSpeed = max(0, targetSpeedKmh)
@@ -63,8 +64,9 @@ public final class DisplayTelemetryAnimator {
         }
 
         // 1. 速度临界阻尼弹簧解析步进（任意 dt 无条件稳定、零过冲）
+        //    原车蓝牙霍尔车速可传入更高自然频率（如 60.0）消除二次平滑拖尾，GPS 模式维持 26.0 防跳字
         let error = targetSpeed - displayedSpeedKmh
-        let w = speedSpringOmega
+        let w = speedSpringOmegaOverride ?? speedSpringOmega
         let expFactor = exp(-w * dt)
         let c1 = -error
         let c2 = speedVelocityKmhPerSec - w * error

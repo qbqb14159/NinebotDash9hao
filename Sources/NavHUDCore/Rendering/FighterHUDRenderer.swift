@@ -18,41 +18,89 @@ public final class FighterHUDRenderer: @unchecked Sendable {
 
     let colorSpace = CGColorSpaceCreateDeviceRGB()
 
+    // 按分辨率缓存 CVPixelBufferPool，避免投屏每帧重复创建/释放 IOSurface
+    private struct PoolKey: Hashable {
+        let width: Int
+        let height: Int
+    }
+    private let poolLock = NSLock()
+    private var pixelBufferPools: [PoolKey: CVPixelBufferPool] = [:]
+
     public init() {}
+
+    private func dequeuePooledPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
+        let key = PoolKey(width: width, height: height)
+        poolLock.lock()
+        var pool = pixelBufferPools[key]
+        if pool == nil {
+            let poolAttrs: [CFString: Any] = [
+                kCVPixelBufferPoolMinimumBufferCountKey: 3
+            ]
+            let bufferAttrs: [CFString: Any] = [
+                kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey: width,
+                kCVPixelBufferHeightKey: height,
+                kCVPixelBufferCGImageCompatibilityKey: true,
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+            ]
+            var created: CVPixelBufferPool?
+            if CVPixelBufferPoolCreate(
+                kCFAllocatorDefault,
+                poolAttrs as CFDictionary,
+                bufferAttrs as CFDictionary,
+                &created
+            ) == kCVReturnSuccess, let created {
+                pixelBufferPools[key] = created
+                pool = created
+            }
+        }
+        poolLock.unlock()
+
+        guard let activePool = pool else { return nil }
+        var buffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, activePool, &buffer) == kCVReturnSuccess else {
+            return nil
+        }
+        return buffer
+    }
 
     // MARK: - Public Render Targets
 
     /// 渲染为 `CVPixelBuffer`（BGRA32，供 VideoToolbox 硬件 H.264 编码直传九号 5 寸 / 7 寸仪表）
     public func renderPixelBuffer(state: HUDRenderState, width: Int, height: Int) -> CVPixelBuffer? {
-        var pixelBuffer: CVPixelBuffer?
-        let ioSurfaceAttrs: [CFString: Any] = [
-            kCVPixelBufferCGImageCompatibilityKey: true,
-            kCVPixelBufferCGBitmapContextCompatibilityKey: true,
-            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
-        ]
-        var status = CVPixelBufferCreate(
-            kCFAllocatorDefault,
-            width,
-            height,
-            kCVPixelFormatType_32BGRA,
-            ioSurfaceAttrs as CFDictionary,
-            &pixelBuffer
-        )
-        if status != kCVReturnSuccess || pixelBuffer == nil {
-            let fallbackAttrs: [CFString: Any] = [
+        var pixelBuffer = dequeuePooledPixelBuffer(width: width, height: height)
+        if pixelBuffer == nil {
+            let ioSurfaceAttrs: [CFString: Any] = [
                 kCVPixelBufferCGImageCompatibilityKey: true,
-                kCVPixelBufferCGBitmapContextCompatibilityKey: true
+                kCVPixelBufferCGBitmapContextCompatibilityKey: true,
+                kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
             ]
-            status = CVPixelBufferCreate(
+            var status = CVPixelBufferCreate(
                 kCFAllocatorDefault,
                 width,
                 height,
                 kCVPixelFormatType_32BGRA,
-                fallbackAttrs as CFDictionary,
+                ioSurfaceAttrs as CFDictionary,
                 &pixelBuffer
             )
+            if status != kCVReturnSuccess || pixelBuffer == nil {
+                let fallbackAttrs: [CFString: Any] = [
+                    kCVPixelBufferCGImageCompatibilityKey: true,
+                    kCVPixelBufferCGBitmapContextCompatibilityKey: true
+                ]
+                status = CVPixelBufferCreate(
+                    kCFAllocatorDefault,
+                    width,
+                    height,
+                    kCVPixelFormatType_32BGRA,
+                    fallbackAttrs as CFDictionary,
+                    &pixelBuffer
+                )
+            }
+            guard status == kCVReturnSuccess else { return nil }
         }
-        guard status == kCVReturnSuccess, let buffer = pixelBuffer else { return nil }
+        guard let buffer = pixelBuffer else { return nil }
 
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }

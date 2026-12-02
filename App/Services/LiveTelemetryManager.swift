@@ -22,6 +22,14 @@ final class LiveTelemetryManager: NSObject, @unchecked Sendable {
         var imuDeltaKmhOverTau: Double
     }
 
+    struct RawGPSSpeedFix: Sendable {
+        let speedKmh: Double
+        let uptime: TimeInterval
+        let horizontalAccuracy: Double?
+        let speedAccuracy: Double?
+        let fixAgeSeconds: TimeInterval
+    }
+
     var onGPSLocationUpdate: ((GeoCoordinate, Double) -> Void)?
     var onDiagnosticEvent: ((DiagnosticLevel, String, String, [String: String]) -> Void)?
 
@@ -30,6 +38,7 @@ final class LiveTelemetryManager: NSObject, @unchecked Sendable {
     private var latestSnapshot = TelemetrySnapshot()
     private var latestHorizontalAccuracy: Double?
     private var latestSpeedAccuracy: Double?
+    private var latestRawGPSFixStorage: RawGPSSpeedFix?
     private var lastValidLocation: CLLocation?
     private var isRunning = false
     private var imuRunning = false
@@ -69,6 +78,13 @@ final class LiveTelemetryManager: NSObject, @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return latestSnapshot
+    }
+
+    /// 返回最近一次原生 CoreLocation 多普勒 GPS 速度观测（未经 IMU 融合，专供霍尔/GPS 稳态标定）
+    func latestRawGPSFix() -> RawGPSSpeedFix? {
+        lock.lock()
+        defer { lock.unlock() }
+        return latestRawGPSFixStorage
     }
 
     func diagnosticInfo() -> DiagnosticInfo {
@@ -310,6 +326,15 @@ extension LiveTelemetryManager: CLLocationManagerDelegate {
         )
         latestHorizontalAccuracy = loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil
         latestSpeedAccuracy = effectiveSpeedAcc >= 0 ? effectiveSpeedAcc : nil
+        if loc.speed >= 0 {
+            latestRawGPSFixStorage = RawGPSSpeedFix(
+                speedKmh: loc.speed * 3.6,
+                uptime: uptime,
+                horizontalAccuracy: loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil,
+                speedAccuracy: loc.speedAccuracy >= 0 ? loc.speedAccuracy : nil,
+                fixAgeSeconds: fixAge
+            )
+        }
         let updated = fusion.ingestGPS(sample)
         latestSnapshot = updated
         lock.unlock()

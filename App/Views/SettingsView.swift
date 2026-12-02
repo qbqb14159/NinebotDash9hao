@@ -7,8 +7,8 @@ struct SettingsView: View {
 
     private var appVersionText: String {
         let info = Bundle.main.infoDictionary
-        let ver = info?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-        let build = info?["CFBundleVersion"] as? String ?? "15"
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "1.1.0"
+        let build = info?["CFBundleVersion"] as? String ?? "16"
         return "v\(ver) (Build \(build))"
     }
 
@@ -67,7 +67,7 @@ struct SettingsView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("使用指南与常见问题")
                                     .font(.subheadline.weight(.semibold))
-                                Text("蓝牙凭证指路、高德 Key 避坑、5012 冲突与彦阳校准")
+                                Text("车辆蓝牙联动、车速校准、高德 Key 避坑与 5012 冲突")
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(1)
@@ -157,7 +157,7 @@ struct SettingsView: View {
                         HStack {
                             Text("推流帧率")
                             Spacer()
-                            Text("\(coordinator.settings.effectiveFPS) FPS" + (coordinator.settings.effectiveFPS == 15 ? "（推荐）" : ""))
+                            Text("\(coordinator.settings.effectiveFPS) FPS" + (coordinator.settings.effectiveFPS == coordinator.settings.screenSize.recommendedFPS ? "（推荐）" : ""))
                                 .foregroundStyle(.secondary)
                                 .monospacedDigit()
                         }

@@ -2,22 +2,14 @@ import SwiftUI
 
 /// 原生 iOS 分组式「使用指南与常见问题」页面，集中收纳上车配置与排障要点
 struct UserGuideView: View {
-    @State private var copiedNinebotKey = false
-
     var body: some View {
         Form {
-            Section("1. 免「九号出行」直接开屏与原密码获取") {
+            Section("1. 车辆蓝牙联动与自动开屏") {
                 guideRow(
                     icon: "antenna.radiowaves.left.and.right",
                     tint: .blue,
-                    title: "方式一：提取原密码（推荐 · 完全不顶号）",
-                    detail: "车端只保存 1 份蓝牙密码。在 Root 安卓备机或 Mac 安卓模拟器（如 MuMu Pro / Android Studio 非 Play 镜像）登录官方「九号出行」同步车辆列表（切勿解绑重配），从本地 /data/data/ 下 ble_devices.json 或 device-db 读取 32 位原密码填进本 App，即可与官方无感解锁完美共存。注：新版九号出行云端接口已加密，iOS 普通抓包无法看到明文。"
-                )
-                guideRow(
-                    icon: "hand.point.up.left.fill",
-                    tint: .orange,
-                    title: "方式二：内置按 P 键配对（0x5C · 会顶号）",
-                    detail: "若不便提取原密码，可直接在「免九号出行开屏」页本地生成 16 字节随机新密钥并按车把 P 键写入。风险提示：0x5C 会覆盖车端原密码导致官方 App 暂时无法蓝牙直连，回官方 App 重配即可恢复。所有凭证提取与配对风险请自行评估承担。"
+                    title: "本地离线蓝牙凭证说明",
+                    detail: "本功能仅面向已合法持有本人车辆 BLE 凭证的个人自用测试。凭证仅加密保存在本机 iOS 钥匙串中，日常连接严格采用只读遥测与白名单开屏指令（0x23:0x71），绝不修改车辆参数。"
                 )
                 guideRow(
                     icon: "arrow.triangle.2.circlepath",
@@ -25,15 +17,12 @@ struct UserGuideView: View {
                     title: "如果 0x01 模式未切屏",
                     detail: "不同固件对开屏模式略有差异，可在车辆蓝牙设置页将开屏指令模式切换为「兼容导航容器 (0x02)」后重试，或点击页面底部的「立即发送唤醒投屏」实车测试。"
                 )
-                Link(destination: URL(string: "https://github.com/liberty322/NinebotKey")!) {
-                    Label("免费开源凭证提取指路：liberty322/NinebotKey", systemImage: "safari")
-                }
-                Button {
-                    UIPasteboard.general.string = "https://github.com/liberty322/NinebotKey"
-                    copiedNinebotKey = true
-                } label: {
-                    Label(copiedNinebotKey ? "已复制 NinebotKey 地址" : "复制 NinebotKey 项目链接", systemImage: copiedNinebotKey ? "checkmark" : "doc.on.doc")
-                }
+                guideRow(
+                    icon: "speedometer",
+                    tint: .indigo,
+                    title: "霍尔车速倍率校准与超前补偿",
+                    detail: "当车辆稳态巡航（≥15 km/h、GPS 精度 ≤10m 持续 6 秒以上）时，App 会自动检测原车霍尔车速与实测 GPS 车速的比值，并在偏差超过 2% 时弹窗推荐 3 位小数倍率；开启「加速超前补偿」可抵消蓝牙+投屏编码往返耗时，对齐原车仪表。"
+                )
             }
 
             Section("2. 投屏端口冲突与锁屏保活") {

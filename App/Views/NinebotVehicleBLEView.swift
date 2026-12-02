@@ -12,8 +12,8 @@ struct NinebotVehicleBLEView: View {
     @State private var feedbackMessage: String?
     @State private var feedbackIsError: Bool = false
     @State private var showCredentialGuide: Bool = false
-    @State private var copiedLinkHint: Bool = false
     @State private var showPButtonPairConfirm: Bool = false
+    @State private var multiplierText: String = ""
 
     var body: some View {
         Form {
@@ -48,8 +48,12 @@ struct NinebotVehicleBLEView: View {
                         .foregroundStyle(isProjectionActive ? .blue : .secondary)
                 }
                 if let speed = ble.freshVehicleSpeedKmh {
-                    LabeledContent("原车霍尔实时车速") {
-                        Text(String(format: "%.1f km/h", speed))
+                    let calibrated = HallGPSSpeedCalibrator.calibratedDisplaySpeed(
+                        rawHallSpeedKmh: speed,
+                        multiplier: coordinator.settings.hallSpeedMultiplier
+                    )
+                    LabeledContent("原车霍尔车速（原始 / 校准）") {
+                        Text("\(String(format: "%.1f", speed)) / \(String(format: "%.1f", calibrated)) km/h")
                             .font(.body.monospacedDigit().weight(.semibold))
                             .foregroundStyle(.blue)
                     }
@@ -85,7 +89,78 @@ struct NinebotVehicleBLEView: View {
             } header: {
                 Text("自动联动")
             } footer: {
-                Text("开启后，点「开始投屏」会自动通过蓝牙白名单指令 0x23:0x71 唤醒 5 寸仪表切入投屏页，无需打开「九号出行」；原车霍尔车速 1:1 对齐车表，蓝牙断开时自动无缝回退 GPS+IMU；未安装原厂胎压传感器时界面自动零占位隐藏。")
+                Text("开启后，点「开始投屏」会自动通过蓝牙白名单指令 0x23:0x71 唤醒 5 寸仪表切入投屏页；车速采用 15–18Hz 单在途闭环采样，蓝牙断开自动无缝回退 GPS+IMU；未安装原厂胎压传感器时界面自动零占位隐藏。")
+            }
+
+            // 2.5 霍尔车速倍率校准 & 加速超前补偿
+            Section {
+                Toggle("稳态巡航自动检测霍尔/GPS 偏差", isOn: $coordinator.settings.hallAutoCalibrateEnabled)
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("霍尔速度倍率")
+                        Spacer()
+                        Text("\(String(format: "%.3f", coordinator.settings.hallSpeedMultiplier))×")
+                            .font(.body.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.blue)
+                    }
+                    Slider(
+                        value: Binding(
+                            get: { coordinator.settings.hallSpeedMultiplier },
+                            set: {
+                                coordinator.setHallSpeedMultiplier($0)
+                                multiplierText = String(format: "%.3f", coordinator.settings.hallSpeedMultiplier)
+                            }
+                        ),
+                        in: HallGPSSpeedCalibrator.minMultiplier...HallGPSSpeedCalibrator.maxMultiplier,
+                        step: 0.005
+                    )
+                    HStack(spacing: 8) {
+                        TextField("0.750 ~ 1.250", text: $multiplierText)
+                            .keyboardType(.decimalPad)
+                            .font(.subheadline.monospacedDigit())
+                            .textFieldStyle(.roundedBorder)
+                            .frame(width: 112)
+                        Button("应用") {
+                            if let parsed = Double(multiplierText.replacingOccurrences(of: ",", with: ".")) {
+                                coordinator.setHallSpeedMultiplier(parsed)
+                                multiplierText = String(format: "%.3f", coordinator.settings.hallSpeedMultiplier)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        Spacer()
+                        Button("恢复 1.000×") {
+                            coordinator.setHallSpeedMultiplier(1.000)
+                            multiplierText = "1.000"
+                        }
+                        .font(.caption)
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(abs(coordinator.settings.hallSpeedMultiplier - 1.0) < 0.0005)
+                    }
+                }
+                .padding(.vertical, 2)
+
+                Toggle("加速超前延迟补偿（IMU 对齐原表）", isOn: $coordinator.settings.hallLeadCompensationEnabled)
+
+                if coordinator.settings.hallLeadCompensationEnabled {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("超前补偿时间")
+                            Spacer()
+                            Text("\(Int((coordinator.settings.hallLeadSeconds * 1000).rounded())) ms")
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $coordinator.settings.hallLeadSeconds, in: 0.04...0.30, step: 0.02)
+                    }
+                    .padding(.vertical, 2)
+                }
+            } header: {
+                Text("霍尔车速校准与低延迟")
+            } footer: {
+                Text("公式：显示速度 = 原始霍尔 × 倍率（推荐倍率 = GPS / 原始霍尔）。加速超前补偿利用 50Hz 惯导在明显加减速时抵消蓝牙与投屏编解码往返耗时，匀速巡航自动归零不过冲。")
             }
 
             // 3. 离线凭证配置（仅本机 Keychain 加密存储）
@@ -131,7 +206,7 @@ struct NinebotVehicleBLEView: View {
                 Button {
                     showCredentialGuide = true
                 } label: {
-                    Label("如何获取离线蓝牙凭证？（免费开源指路）", systemImage: "questionmark.circle")
+                    Label("离线蓝牙凭证与隐私安全说明", systemImage: "info.circle")
                 }
 
                 if let msg = feedbackMessage {
@@ -217,7 +292,7 @@ struct NinebotVehicleBLEView: View {
                 Text("车辆蓝牙扫描绑定")
             }
 
-            // 4.5 内置现场取证与按 P 键配对（无需再装独立 NinebotKey）
+            // 4.5 可选本机按 P 键配对
             Section {
                 Button {
                     keyInput = NinebotV2ReadOnlySession.generateRandom16ByteKeyHex()
@@ -235,9 +310,9 @@ struct NinebotVehicleBLEView: View {
                 }
                 .disabled(snInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (isEditingKey && keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
             } header: {
-                Text("内置取证与按 P 键配对（可选）")
+                Text("本机按 P 键配对（可选）")
             } footer: {
-                Text("若你手头没有离线密钥，可先扫描选中车辆，点「本地生成随机新密钥」再点「按 P 键配对」完成现场取证并自动保存。注意：0x5C 会覆盖车端原密码，官方「九号出行」需重新配对才恢复。")
+                Text("可先扫描选中本人车辆，生成本地随机密钥后按车把 P 键完成设备配对并加密保存。注意：0x5C 会覆盖车端原有蓝牙密码，可能影响其他客户端蓝牙直连，按需自行评估。")
             }
 
             // 5. 手动开屏 / 退屏调试
@@ -260,6 +335,7 @@ struct NinebotVehicleBLEView: View {
         .navigationTitle("免九号出行开屏")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
+            multiplierText = String(format: "%.3f", coordinator.settings.hallSpeedMultiplier)
             if let creds = ble.credentials {
                 snInput = creds.sn
                 isEditingKey = !creds.isConfigured
@@ -267,55 +343,28 @@ struct NinebotVehicleBLEView: View {
                 isEditingKey = true
             }
         }
+        .onChange(of: coordinator.settings.hallSpeedMultiplier) { next in
+            multiplierText = String(format: "%.3f", next)
+        }
         .alert("确认下发新密钥（0x5C）？", isPresented: $showPButtonPairConfirm) {
             Button("取消", role: .cancel) {}
             Button("确认配对", role: .destructive) {
                 triggerExplicitPButtonPairing()
             }
         } message: {
-            Text("该操作会通过 0x5C 将上方 32 位密钥写入车机（需短按车把 P 键确认），将覆盖车端原有蓝牙密码。配对后官方「九号出行」会暂时无法蓝牙直连，后续在官方 App 重新配对即可恢复。")
+            Text("该操作会通过 0x5C 将上方 32 位密钥写入车机（需短按车把 P 键确认），将覆盖车端原有蓝牙密码。请仅用于本人名下车辆测试。")
         }
         .sheet(isPresented: $showCredentialGuide) {
             NavigationStack {
                 Form {
-                    Section("方式一：提取官方原密码（推荐 · 不顶号）") {
-                        Text("车端只存 1 份蓝牙密码。把官方「九号出行」当前正在用的 32 位原密码提取出来填进本 App，两个 App 共用同一密码，完全不影响官方无感解锁、感应上电与远程控车。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Text("提取方法（二选一）：\n1. 在 Root 安卓备机或电脑安卓模拟器（如 Mac 端 MuMu 模拟器 Pro、Android Studio 非 Play 镜像）安装官方「九号出行」并登录本人账号，只刷新同步出车辆（切勿解绑或重配）。\n2. 开启 Root 后进入 /data/data/ 下九号出行包名目录，查找 files/rust_lib/kv/ble_devices.json 或 databases/device-db 中的 32 位 Hex 密钥填入本 App。\n（注：新版九号出行云端接口响应已加密，iOS 普通代理抓包无法看到明文。）")
+                    Section("功能边界与数据安全") {
+                        Text("1. 本页面仅提供本地蓝牙 V2 通讯凭证录入与加密保存能力，面向已合法持有本人车辆离线凭证的个人开发者测试使用。\n2. 凭证仅加密存储于本机 iOS 钥匙串（Keychain），绝不上传任何服务器，导出诊断日志时也会自动掩码脱敏。\n3. 日常连接仅发送只读遥测与白名单投屏指令（0x23:0x71），绝不自动修改车辆参数或发送控车指令。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
 
-                    Section("方式二：本 App 内置按 P 键生成新密钥（0x5C）") {
-                        Text("无需电脑或安卓机，直接在本页先扫描选中车辆 →「本地生成 16 字节随机新密钥」→「按 P 键配对 (0x5C)」并短按车把 P 键即可。")
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        Text("⚠️ 顶号提醒：0x5C 会覆盖车端原有密码，官方「九号出行」会暂时无法蓝牙直连；随时回官方 App 重新配对即可恢复（但重配后本 App 新密钥会失效）。")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    }
-
-                    Section("开源协议参考") {
-                        Text("https://github.com/liberty322/NinebotKey")
-                            .font(.subheadline.monospaced())
-                            .foregroundStyle(.blue)
-                            .textSelection(.enabled)
-
-                        Link(destination: URL(string: "https://github.com/liberty322/NinebotKey")!) {
-                            Label("在浏览器中打开 NinebotKey", systemImage: "safari")
-                        }
-
-                        Button {
-                            UIPasteboard.general.string = "https://github.com/liberty322/NinebotKey"
-                            copiedLinkHint = true
-                        } label: {
-                            Label(copiedLinkHint ? "已复制链接" : "复制项目地址", systemImage: copiedLinkHint ? "checkmark" : "doc.on.doc")
-                        }
-                    }
-
-                    Section("安全与风险提示（必读）") {
-                        Text("1. 请仅提取和使用本人名下车辆的离线蓝牙凭证，切勿将密钥或登录 Token 泄露给他人。\n2. 本 App 日常连接仅使用只读 V2 协议（0x5B → 0x5D）与闭合白名单开屏（0x23:0x71），绝不自动写参或控车；凭证仅加密保存在本机钥匙串，绝不上传网络。\n3. 凭证提取、0x5C 配对及第三方工具使用存在账号风控或绑定覆盖风险，相关风险由使用者自行承担。")
+                    Section("使用须知") {
+                        Text("• 车端仅保存单一蓝牙配对密码；若车端被其他客户端重新配对，本地旧凭证将失效，需同步更新。\n• 请勿将本工具用于任何非本人车辆或商业用途，一切使用风险由使用者自行承担。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

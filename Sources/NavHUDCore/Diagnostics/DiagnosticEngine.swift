@@ -186,6 +186,15 @@ public struct DiagnosticHealthSnapshot: Equatable, Sendable {
     public var amapLastErrorMessage: String? = nil
     public var isNavigating: Bool = false
 
+    // 九号车辆蓝牙 V2（只读遥测 & 0x23:0x71 开屏）
+    public var vehicleBLEConfigured: Bool = false
+    public var vehicleBLEStatus: String = "未配置离线凭证"
+    public var vehicleBLEAuthenticated: Bool = false
+    public var vehicleBLEProjectionStatus: String = "待机"
+    public var vehicleBLEHallSpeedKmh: Double? = nil
+    public var vehicleBLEHallMultiplier: Double = 1.000
+    public var vehicleBLEAuthTimeoutHalted: Bool = false
+
     // 定位与 50Hz 六轴惯导
     public var locationAuthStatus: String = "未知"
     public var gpsLocked: Bool = false
@@ -448,6 +457,17 @@ public enum DiagnosticDoctor {
             ))
         }
 
+        if snapshot.vehicleBLEConfigured && snapshot.vehicleBLEAuthTimeoutHalted {
+            findings.append(DiagnosticFinding(
+                id: "nb_ble_auth_timeout",
+                severity: .warning,
+                category: .cast,
+                title: "九号车辆蓝牙 V2 认证连续无应答",
+                detail: "车端对 0x5D 认证帧连续超时未回复，已暂停自动重连以避免空耗电。",
+                suggestedFix: "若近期在官方 App 重新配对过车辆，车端密码会更新；请前往「设置 -> 免九号出行开屏」核对凭证或重新连接。"
+            ))
+        }
+
         if findings.isEmpty {
             findings.append(DiagnosticFinding(
                 id: "all_healthy",
@@ -471,11 +491,13 @@ public enum DiagnosticDoctor {
 // MARK: - Thread-Safe Ring Buffer + Persistent JSONL Store + Report Exporter
 
 public final class DiagnosticStore: @unchecked Sendable {
+    private static let ioQueue = DispatchQueue(label: "com.ninebotfighterhud.diagnostic.io", qos: .utility)
     private let lock = NSLock()
     private var entries: [DiagnosticEntry] = []
     private let maxEntries: Int
     private let persistenceURL: URL?
     private let maxDiskBytes: Int
+    private let sessionStartDate: Date
 
     private static let lineTimeFormatter: DateFormatter = {
         let df = DateFormatter()
@@ -505,6 +527,7 @@ public final class DiagnosticStore: @unchecked Sendable {
         self.maxEntries = max(100, maxEntries)
         self.persistenceURL = persistenceURL
         self.maxDiskBytes = maxDiskBytes
+        self.sessionStartDate = Date()
         loadPersistedTail()
     }
 
@@ -537,7 +560,9 @@ public final class DiagnosticStore: @unchecked Sendable {
         lock.unlock()
 
         if let diskURL {
-            persistEntry(entry, to: diskURL, maxBytes: maxBytes)
+            Self.ioQueue.async {
+                Self.persistEntry(entry, to: diskURL, maxBytes: maxBytes)
+            }
         }
         onEntriesChanged?()
     }
@@ -546,6 +571,16 @@ public final class DiagnosticStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return entries
+    }
+
+    /// 仅返回本次 App 启动以来的日志（用于精简可读的诊断文本导出）
+    public func currentSessionEntries(limit: Int = 240) -> [DiagnosticEntry] {
+        let all = allEntries()
+        let session = all.filter { $0.timestamp >= sessionStartDate.addingTimeInterval(-1.0) }
+        if !session.isEmpty {
+            return Array(session.suffix(limit))
+        }
+        return Array(all.suffix(min(limit, 120)))
     }
 
     public func filteredEntries(
@@ -575,15 +610,23 @@ public final class DiagnosticStore: @unchecked Sendable {
         lock.unlock()
 
         if let diskURL {
-            try? FileManager.default.removeItem(at: diskURL)
+            Self.ioQueue.async {
+                try? FileManager.default.removeItem(at: diskURL)
+            }
         }
         onEntriesChanged?()
     }
 
     /// 生成面向“快速排错与直接粘贴反馈”的 Markdown 诊断摘要
-    public func buildMarkdownSummary(snapshot: DiagnosticHealthSnapshot, maxTimelineEntries: Int = 80) -> String {
+    public func buildMarkdownSummary(
+        snapshot: DiagnosticHealthSnapshot,
+        maxTimelineEntries: Int = 80,
+        currentSessionOnly: Bool = true
+    ) -> String {
         let findings = DiagnosticDoctor.evaluate(snapshot: snapshot)
-        let recent = allEntries().suffix(maxTimelineEntries)
+        let recent = currentSessionOnly
+            ? currentSessionEntries(limit: maxTimelineEntries)
+            : Array(allEntries().suffix(maxTimelineEntries))
         let nowStr = Self.fullDateFormatter.string(from: Date())
 
         var lines: [String] = []
@@ -605,7 +648,9 @@ public final class DiagnosticStore: @unchecked Sendable {
         lines.append("")
 
         lines.append("## 2. 实时链路计数器")
-        lines.append("- **九号投屏**：状态=\(snapshot.castStatusText) | 已握手=\(snapshot.instrumentConnected ? "是" : "否") | Wi-Fi=\(snapshot.localWiFiIP ?? "无") -> 目标=\(snapshot.targetIP) | RTT=\(snapshot.rttMilliseconds.map { "\($0)ms" } ?? "--") | 拥塞=L\(snapshot.congestionLevel) (\(snapshot.effectiveBitrateKbps)kbps) | 已发帧=\(snapshot.sentFrames) | 编码异常=\(snapshot.encoderErrorCount) | 端口冲突=\(snapshot.portOccupiedWarning ? "是" : "否") | 渲染=\(String(format: "%.1f", snapshot.avgPreviewRenderMs))ms")
+        lines.append("- **九号投屏**：状态=\(snapshot.castStatusText) | 已握手=\(snapshot.instrumentConnected ? "是" : "否") | Wi-Fi=\(snapshot.localWiFiIP ?? "无") -> 目标=\(snapshot.targetIP) | 目标帧率=\(snapshot.targetFPS)fps | RTT=\(snapshot.rttMilliseconds.map { "\($0)ms" } ?? "--") | 拥塞=L\(snapshot.congestionLevel) (\(snapshot.effectiveBitrateKbps)kbps) | 已发帧=\(snapshot.sentFrames) | 编码异常=\(snapshot.encoderErrorCount) | 端口冲突=\(snapshot.portOccupiedWarning ? "是" : "否") | 渲染=\(String(format: "%.1f", snapshot.avgPreviewRenderMs))ms")
+        let hallText = snapshot.vehicleBLEHallSpeedKmh.map { String(format: "%.1fkm/h", $0) } ?? "--"
+        lines.append("- **九号车辆蓝牙**：凭证=\(snapshot.vehicleBLEConfigured ? "已配置" : "未配置") | 会话=\(snapshot.vehicleBLEStatus) | 开屏=\(snapshot.vehicleBLEProjectionStatus) | 原始霍尔=\(hallText) | 速度倍率=\(String(format: "%.3f", snapshot.vehicleBLEHallMultiplier))×")
         lines.append("- **彦阳保护板**：状态=\(snapshot.bmsPhase) | 绑定=\(snapshot.bmsBoundName) | 通道=\(snapshot.bmsActiveChannel ?? "--") | 协议=\(snapshot.bmsProtocolName ?? "--") | 收包=\(snapshot.bmsPacketsReceived) | CRC错=\(snapshot.bmsCRCErrorCount) | 告警=\(snapshot.bmsAlarmSummary ?? "无")")
         lines.append("- **高德导航**：Key=\(snapshot.amapKeyMasked) | 成功=\(snapshot.amapRequestSuccessCount) | 失败=\(snapshot.amapRequestFailCount) | 最近错误=\(snapshot.amapLastErrorCode ?? "无") \(snapshot.amapLastErrorMessage ?? "")")
         lines.append("- **速度与惯导**：定位权限=\(snapshot.locationAuthStatus) | GPS锁星=\(snapshot.gpsLocked ? "是" : "否") | 精度=\(snapshot.gpsHorizontalAccuracy.map { String(format: "%.1fm", $0) } ?? "--") | 50Hz IMU=\(snapshot.imuActive ? "运行中" : "未运行") | 补偿τ=\(String(format: "%.2fs", snapshot.effectiveLagSec)) | 颠簸指数=\(String(format: "%.0f%%", snapshot.bumpIntensity * 100)) | 零偏=\(String(format: "%+.4fG", snapshot.imuForwardBiasG)) | ZUPT静止锁=\(snapshot.isStationaryLocked ? "是" : "否")")
@@ -621,7 +666,8 @@ public final class DiagnosticStore: @unchecked Sendable {
             lines.append("")
         }
 
-        lines.append("## 4. 关键事件时间线（最近 \(recent.count) 条，高德 Key 已自动脱敏）")
+        let scopeLabel = currentSessionOnly ? "本次会话最近 \(recent.count) 条" : "最近 \(recent.count) 条"
+        lines.append("## 4. 关键事件时间线（\(scopeLabel)，敏感信息已自动脱敏）")
         lines.append("```text")
         for entry in recent {
             lines.append(entry.formattedLine(timeFormatter: Self.lineTimeFormatter))
@@ -630,7 +676,7 @@ public final class DiagnosticStore: @unchecked Sendable {
         return lines.joined(separator: "\n")
     }
 
-    /// 导出完整排障文本报告文件到指定目录并返回文件 URL（供 ShareLink 分享）
+    /// 导出本次会话精简排障文本报告文件到指定目录并返回文件 URL（完整历史请用 JSON 包）
     public func exportFullReportFile(
         snapshot: DiagnosticHealthSnapshot,
         directory: URL
@@ -638,7 +684,7 @@ public final class DiagnosticStore: @unchecked Sendable {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let stamp = Self.fileNameFormatter.string(from: Date())
         let url = directory.appendingPathComponent("NinebotHUD-Diag-v\(snapshot.appVersion)-\(stamp).txt")
-        let fullText = buildMarkdownSummary(snapshot: snapshot, maxTimelineEntries: maxEntries)
+        let fullText = buildMarkdownSummary(snapshot: snapshot, maxTimelineEntries: 240, currentSessionOnly: true)
         try fullText.write(to: url, atomically: true, encoding: .utf8)
         return url
     }
@@ -699,8 +745,11 @@ public final class DiagnosticStore: @unchecked Sendable {
     // MARK: - Persistence Helpers
 
     private func loadPersistedTail() {
-        guard let url = persistenceURL,
-              let data = try? Data(contentsOf: url),
+        guard let url = persistenceURL else { return }
+        let data: Data? = Self.ioQueue.sync {
+            try? Data(contentsOf: url)
+        }
+        guard let data,
               let content = String(data: data, encoding: .utf8) else { return }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -717,7 +766,7 @@ public final class DiagnosticStore: @unchecked Sendable {
         entries = restored
     }
 
-    private func persistEntry(_ entry: DiagnosticEntry, to url: URL, maxBytes: Int) {
+    private static func persistEntry(_ entry: DiagnosticEntry, to url: URL, maxBytes: Int) {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         guard var lineData = try? encoder.encode(entry) else { return }
