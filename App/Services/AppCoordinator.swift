@@ -89,6 +89,7 @@ final class AppCoordinator: ObservableObject {
     let previewHub = HUDPreviewSurfaceHub()
     let metricsStore = LiveMetricsStore()
     let bmsManager = YYBMSBluetoothManager()
+    let vehicleBLEManager = NinebotVehicleBLEManager()
     let telemetryManager = LiveTelemetryManager()
     let diagnosticStore: DiagnosticStore
 
@@ -185,7 +186,7 @@ final class AppCoordinator: ObservableObject {
             code: "APP_LAUNCH",
             message: "九号骑行仪表g 启动完成",
             metadata: [
-                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.5.1",
+                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.6.0",
                 "theme": settings.themeStyle.rawValue,
                 "screen": settings.screenSize.rawValue,
                 "mock": settings.mockModeEnabled ? "1" : "0"
@@ -197,6 +198,9 @@ final class AppCoordinator: ObservableObject {
             telemetryManager.requestPermissionAndStart()
             if bmsManager.boundDeviceID != nil {
                 bmsManager.start()
+            }
+            if vehicleBLEManager.credentials?.isConfigured == true {
+                vehicleBLEManager.connectIfConfigured()
             }
         }
         refreshDiagnosticBadge()
@@ -217,6 +221,10 @@ final class AppCoordinator: ObservableObject {
         bmsManager.onLog = { [weak self] msg in
             let level: DiagnosticLevel = (msg.contains("失败") || msg.contains("超时") || msg.contains("未授权") || msg.contains("关闭")) ? .warn : .info
             self?.recordDiagnostic(level: level, category: .bms, code: "BMS_STATE", message: msg)
+        }
+        vehicleBLEManager.onLog = { [weak self] msg in
+            let level: DiagnosticLevel = (msg.contains("失败") || msg.contains("超时") || msg.contains("拒绝") || msg.contains("无应答")) ? .warn : .info
+            self?.recordDiagnostic(level: level, category: .cast, code: "NB_BLE", message: msg)
         }
 
         telemetryManager.onGPSLocationUpdate = { [weak self] coord, speedKmh in
@@ -336,6 +344,7 @@ final class AppCoordinator: ObservableObject {
         } else {
             let telemetry = telemetryManager.currentSnapshot()
             let bms = bmsManager.freshReading
+            let resolvedSpeedKmh = (settings.preferNinebotBLESpeed ? vehicleBLEManager.freshVehicleSpeedKmh : nil) ?? telemetry.displaySpeedKmh
             activeBMS = bms
             let rangeKm = YYBMSPeakTracker.estimateRangeKm(
                 reading: bms,
@@ -346,7 +355,7 @@ final class AppCoordinator: ObservableObject {
             state = HUDRenderState(
                 themeStyle: settings.themeStyle,
                 timestamp: now,
-                speedKmh: telemetry.displaySpeedKmh,
+                speedKmh: resolvedSpeedKmh,
                 maxSpeedScale: settings.maxSpeedScale,
                 longitudinalG: telemetry.longitudinalG,
                 accelerationUnit: settings.accelerationUnit,
@@ -492,6 +501,9 @@ final class AppCoordinator: ObservableObject {
 
     func toggleCasting() {
         if castTelemetry.isCasting {
+            if settings.ninebotBLEAutoWakeEnabled && vehicleBLEManager.credentials?.isConfigured == true {
+                vehicleBLEManager.requestProjectionStop()
+            }
             castEngine.stop()
             telemetryManager.setBackgroundLocationEnabled(false)
         } else {
@@ -504,6 +516,9 @@ final class AppCoordinator: ObservableObject {
                 telemetryManager.setBackgroundLocationEnabled(true)
             }
             castEngine.start(settings: settings)
+            if settings.ninebotBLEAutoWakeEnabled && vehicleBLEManager.credentials?.isConfigured == true {
+                vehicleBLEManager.requestProjectionStart(mode: settings.ninebotTFTProjectionMode)
+            }
         }
     }
 
@@ -774,8 +789,8 @@ final class AppCoordinator: ObservableObject {
     func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
         var snap = DiagnosticHealthSnapshot()
         let info = Bundle.main.infoDictionary
-        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "0.5.1"
-        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "10"
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "0.6.0"
+        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "11"
         snap.deviceModel = UIDevice.current.model
         snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         snap.screenSizeTitle = settings.screenSize.title

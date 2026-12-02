@@ -7,8 +7,8 @@ struct SettingsView: View {
 
     private var appVersionText: String {
         let info = Bundle.main.infoDictionary
-        let ver = info?["CFBundleShortVersionString"] as? String ?? "0.5.1"
-        let build = info?["CFBundleVersion"] as? String ?? "10"
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "0.6.0"
+        let build = info?["CFBundleVersion"] as? String ?? "11"
         return "v\(ver) (Build \(build))"
     }
 
@@ -60,6 +60,32 @@ struct SettingsView: View {
 
                 // 2. 九号仪表无线投屏
                 Section("九号仪表无线投屏") {
+                    NavigationLink {
+                        NinebotVehicleBLEView(ble: coordinator.vehicleBLEManager)
+                            .environmentObject(coordinator)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .foregroundStyle(coordinator.vehicleBLEManager.connectionState.isAuthenticated ? .green : .blue)
+                                .font(.title3)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("免九号出行开屏（车辆蓝牙）")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("离线凭证 V2 认证 · 0x23:0x71 自动唤醒与原车车速")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            Text(coordinator.vehicleBLEManager.credentials?.isConfigured == true ? (coordinator.vehicleBLEManager.connectionState.isAuthenticated ? "已认证" : "已配置") : "未配置")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background((coordinator.vehicleBLEManager.connectionState.isAuthenticated ? Color.green : Color.blue).opacity(0.14), in: Capsule())
+                                .foregroundStyle(coordinator.vehicleBLEManager.connectionState.isAuthenticated ? .green : .blue)
+                        }
+                    }
+
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text("仪表尺寸协议")

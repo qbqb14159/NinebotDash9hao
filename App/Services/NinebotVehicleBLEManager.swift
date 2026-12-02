@@ -1,0 +1,672 @@
+import CoreBluetooth
+import Foundation
+import NavHUDCore
+
+/// 九号车辆离线蓝牙 V2（`0x5B -> 0x5D`）只读遥测 + 闭合白名单 `0x23:0x71` 免九号出行开屏管理器：
+/// - 独立 `CBCentralManager`，与彦阳保护板蓝牙并行运行、互不干扰；
+/// - 绝不发送 `0x5C SET_PWD` 或任何改车/控车指令，不影响官方「九号出行」无感解锁与配对；
+/// - 认证通过后自动按 5Hz 只读 `DIS 0x01:0x26` 原车霍尔实时车速，并按需下发 `0x23:0x71` 开屏 / 探活应答 / 优雅退屏。
+@MainActor
+final class NinebotVehicleBLEManager: NSObject, ObservableObject {
+    struct DiscoveredVehicle: Identifiable, Equatable {
+        let id: UUID
+        var name: String
+        var rssi: Int
+        var hasNUSService: Bool
+    }
+
+    enum ConnectionState: Equatable {
+        case unconfigured
+        case idle
+        case scanning
+        case connecting(String)
+        case authenticating(String)
+        case authenticated(sn: String)
+        case error(String)
+
+        var summaryText: String {
+            switch self {
+            case .unconfigured: return "未配置离线凭证"
+            case .idle: return "未连接"
+            case .scanning: return "正在扫描九号车辆…"
+            case .connecting(let name): return "正在连接 \(name)…"
+            case .authenticating(let name): return "正在 V2 认证 \(name)…"
+            case .authenticated(let sn): return "已认证（\(sn)）"
+            case .error(let msg): return msg
+            }
+        }
+
+        var isAuthenticated: Bool {
+            if case .authenticated = self { return true }
+            return false
+        }
+    }
+
+    @Published private(set) var credentials: NinebotBLECredentials?
+    @Published private(set) var connectionState: ConnectionState = .unconfigured
+    @Published private(set) var projectionState: NinebotTFTProjectionState = .idle
+    @Published private(set) var discoveredVehicles: [DiscoveredVehicle] = []
+    @Published private(set) var isScanning: Bool = false
+    @Published private(set) var liveVehicleSpeedKmh: Double?
+
+    var onLog: ((String) -> Void)?
+
+    private var central: CBCentralManager!
+    private var peripheralsByID: [UUID: CBPeripheral] = [:]
+    private var activePeripheral: CBPeripheral?
+    private var writeChar: CBCharacteristic?
+    private var notifyChar: CBCharacteristic?
+
+    private var session: NinebotV2ReadOnlySession?
+    private let accumulator = NinebotFrameAccumulator()
+
+    private enum HandshakePhase {
+        case none
+        case waitingPreComm
+        case waitingAuth
+        case ready
+    }
+
+    private var handshakePhase: HandshakePhase = .none
+    private var shouldStayConnected: Bool = false
+    private var isManualScanOnly: Bool = false
+    private var reconnectAttempt: Int = 0
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var handshakeTimeoutWorkItem: DispatchWorkItem?
+    private var pollTimer: DispatchSourceTimer?
+
+    // 0x23:0x71 开屏与保活状态
+    private var pendingWakeMode: NinebotTFTProjectionMode?
+    private var activeProjectionMode: NinebotTFTProjectionMode?
+    private var projectionRetryWorkItem: DispatchWorkItem?
+    private var projectionAttempt: Int = 0
+    private let maxProjectionAttempts: Int = 3
+    private var keepaliveReplyCount: Int = 0
+    private var dashboardExitedThisSession: Bool = false
+
+    // 新鲜车速时间戳（>3s 视为过期）
+    private var lastSpeedUptime: TimeInterval = 0
+
+    private nonisolated static let nusServiceCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusServiceUUID)
+    private nonisolated static let nusWriteCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusWriteCharUUID)
+    private nonisolated static let nusNotifyCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusNotifyCharUUID)
+
+    override init() {
+        super.init()
+        let saved = KeychainStore.loadNinebotCredentials()
+        self.credentials = saved
+        self.connectionState = (saved?.isConfigured == true) ? .idle : .unconfigured
+        self.central = CBCentralManager(delegate: self, queue: .main)
+    }
+
+    /// 3 秒内新鲜的原车霍尔实时车速（蓝牙断开或超时自动返回 nil，无缝回退 GPS+IMU）
+    var freshVehicleSpeedKmh: Double? {
+        guard connectionState.isAuthenticated, let speed = liveVehicleSpeedKmh else { return nil }
+        let age = ProcessInfo.processInfo.systemUptime - lastSpeedUptime
+        return age <= 3.0 ? speed : nil
+    }
+
+    // MARK: - Credentials & Binding
+
+    func saveCredentials(sn: String, keyHex: String, preferredPeripheralID: String? = nil, preferredDeviceName: String? = nil) throws {
+        let validSN = try NinebotBLECredentialParser.validateSN(sn)
+        let validHex = try NinebotBLECredentialParser.normalizeHexKey(keyHex)
+        let mergedPeripheralID = preferredPeripheralID ?? credentials?.preferredPeripheralID
+        let mergedDeviceName = preferredDeviceName ?? credentials?.preferredDeviceName
+        let next = NinebotBLECredentials(
+            sn: validSN,
+            bleKeyHex: validHex,
+            preferredPeripheralID: mergedPeripheralID,
+            preferredDeviceName: mergedDeviceName
+        )
+        try KeychainStore.saveNinebotCredentials(next)
+        credentials = next
+        connectionState = .idle
+        onLog?("已加密保存九号离线蓝牙凭证：SN=\(validSN) · 密钥=\(next.maskedBLEKey)")
+    }
+
+    func bindDiscoveredVehicle(_ device: DiscoveredVehicle) {
+        if var existing = credentials {
+            existing.preferredPeripheralID = device.id.uuidString
+            existing.preferredDeviceName = device.name
+            if existing.sn.isEmpty {
+                existing.sn = device.name.uppercased()
+            }
+            try? KeychainStore.saveNinebotCredentials(existing)
+            credentials = existing
+            onLog?("已绑定九号车辆蓝牙：\(device.name)")
+        }
+    }
+
+    func clearCredentials() {
+        disconnect()
+        KeychainStore.clearNinebotCredentials()
+        credentials = nil
+        connectionState = .unconfigured
+        projectionState = .idle
+        liveVehicleSpeedKmh = nil
+        onLog?("已清除本地保存的九号离线蓝牙凭证")
+    }
+
+    // MARK: - Scanning & Connecting
+
+    func startScanForBinding() {
+        isManualScanOnly = true
+        discoveredVehicles.removeAll()
+        guard central.state == .poweredOn else {
+            onLog?("蓝牙尚未开启，无法扫描九号车辆")
+            return
+        }
+        isScanning = true
+        central.scanForPeripherals(withServices: [Self.nusServiceCBUUID], options: [
+            CBCentralManagerScanOptionAllowDuplicatesKey: false
+        ])
+        onLog?("开始扫描附近支持 NUS 服务的九号车辆…")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+            guard let self, self.isManualScanOnly, self.isScanning else { return }
+            self.stopScan()
+        }
+    }
+
+    func stopScan() {
+        isManualScanOnly = false
+        isScanning = false
+        if central.state == .poweredOn {
+            central.stopScan()
+        }
+    }
+
+    func connectIfConfigured() {
+        guard let creds = credentials, creds.isConfigured else {
+            connectionState = .unconfigured
+            return
+        }
+        shouldStayConnected = true
+        isManualScanOnly = false
+        reconnectAttempt = 0
+        reconnectWorkItem?.cancel()
+        attemptConnect(credentials: creds)
+    }
+
+    func disconnect() {
+        shouldStayConnected = false
+        pendingWakeMode = nil
+        reconnectWorkItem?.cancel()
+        handshakeTimeoutWorkItem?.cancel()
+        projectionRetryWorkItem?.cancel()
+        stopPollTimer()
+        stopScan()
+        if let p = activePeripheral {
+            central.cancelPeripheralConnection(p)
+        }
+        cleanupActiveLink()
+        connectionState = (credentials?.isConfigured == true) ? .idle : .unconfigured
+        projectionState = .idle
+    }
+
+    // MARK: - Whitelisted TFT Projection (`0x23:0x71`)
+
+    /// 请求免九号出行开屏：若已认证立刻发送 `0x23:0x71`，若未连接则自动建链并在认证通过瞬间自动补发
+    func requestProjectionStart(mode: NinebotTFTProjectionMode, allowAfterDashboardExit: Bool = true) {
+        guard let creds = credentials, creds.isConfigured else {
+            projectionState = .fallback(message: "未配置离线蓝牙凭证，将保持纯 UDP 推流")
+            return
+        }
+        if allowAfterDashboardExit {
+            dashboardExitedThisSession = false
+        }
+        guard !dashboardExitedThisSession else {
+            onLog?("本轮车机端已手动退屏，不再重复发送 0x23:0x71 开屏")
+            return
+        }
+        pendingWakeMode = mode
+        activeProjectionMode = mode
+        projectionAttempt = 0
+        keepaliveReplyCount = 0
+
+        if handshakePhase == .ready {
+            sendProjectionStartAttempt(mode: mode)
+        } else {
+            onLog?("请求免九号出行开屏（\(mode.shortName)）：正在连接并认证车辆蓝牙…")
+            shouldStayConnected = true
+            if activePeripheral == nil {
+                attemptConnect(credentials: creds)
+            }
+        }
+    }
+
+    /// 停止投屏时发送优雅退屏指令 `0x23:0x71 idx=0x00 data=[0x00]`
+    func requestProjectionStop() {
+        pendingWakeMode = nil
+        projectionRetryWorkItem?.cancel()
+        guard handshakePhase == .ready, let session else {
+            projectionState = .idle
+            return
+        }
+        do {
+            let (wire, _) = try session.makeTFTProjectionFrame(command: .stop)
+            writeFrame(wire)
+            projectionState = .stopping
+            onLog?("TX TFT 0x23:0x71 优雅退屏 (idx=0x00 data=00)")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                if self?.projectionState == .stopping {
+                    self?.projectionState = .idle
+                }
+            }
+        } catch {
+            onLog?("发送优雅退屏失败：\(error.localizedDescription)")
+            projectionState = .idle
+        }
+    }
+
+    // MARK: - Internal Connection & Handshake
+
+    private func attemptConnect(credentials creds: NinebotBLECredentials) {
+        guard central.state == .poweredOn else {
+            connectionState = .error("请先在系统设置开启蓝牙")
+            return
+        }
+        if activePeripheral != nil { return }
+
+        // 1. 优先用已绑定的 peripheral UUID 秒连
+        if let idStr = creds.preferredPeripheralID,
+           let uuid = UUID(uuidString: idStr),
+           let known = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+            connectPeripheral(known, displayName: creds.effectiveBLEName)
+            return
+        }
+
+        // 2. 否则扫描 NUS 服务并按 SN / 蓝牙名自动匹配
+        connectionState = .scanning
+        isScanning = true
+        central.scanForPeripherals(withServices: [Self.nusServiceCBUUID], options: [
+            CBCentralManagerScanOptionAllowDuplicatesKey: false
+        ])
+        onLog?("正在扫描九号车辆蓝牙（目标 SN/名称：\(creds.effectiveBLEName)）…")
+    }
+
+    private func connectPeripheral(_ peripheral: CBPeripheral, displayName: String) {
+        stopScan()
+        activePeripheral = peripheral
+        peripheral.delegate = self
+        peripheralsByID[peripheral.identifier] = peripheral
+        connectionState = .connecting(displayName)
+        central.connect(peripheral, options: nil)
+        onLog?("正在连接九号蓝牙：\(displayName)")
+    }
+
+    private func beginV2Handshake(peripheral: CBPeripheral) {
+        guard let creds = credentials, let keyData = creds.bleKeyData else {
+            connectionState = .unconfigured
+            return
+        }
+        let bleName = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            ? peripheral.name!
+            : creds.effectiveBLEName
+
+        do {
+            let newSession = try NinebotV2ReadOnlySession(bleName: bleName, sn: creds.sn, bleKey: keyData)
+            session = newSession
+            accumulator.reset()
+            handshakePhase = .waitingPreComm
+            connectionState = .authenticating(bleName)
+            let preCommWire = try newSession.makePreCommChallenge()
+            writeFrame(preCommWire)
+            onLog?("已发送 V2 0x5B 预通信握手帧（BLE名=\(bleName)）")
+            scheduleHandshakeTimeout()
+        } catch {
+            connectionState = .error("握手初始化失败：\(error.localizedDescription)")
+            onLog?("V2 握手初始化失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func scheduleHandshakeTimeout() {
+        handshakeTimeoutWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.handshakePhase == .waitingPreComm || self.handshakePhase == .waitingAuth else { return }
+            self.onLog?("V2 蓝牙握手超时，准备断开重连")
+            if let p = self.activePeripheral {
+                self.central.cancelPeripheralConnection(p)
+            }
+        }
+        handshakeTimeoutWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+    }
+
+    private func handleIncomingFrame(_ frame: Data) {
+        guard let session else { return }
+
+        switch handshakePhase {
+        case .waitingPreComm:
+            do {
+                let authWire = try session.handlePreCommResponse(frame)
+                handshakePhase = .waitingAuth
+                writeFrame(authWire)
+                onLog?("收到 0x5B 应答，已发送 0x5D 认证帧（\(session.lastAuthDiagnosticSummary ?? "")）")
+                scheduleHandshakeTimeout()
+            } catch {
+                handshakeTimeoutWorkItem?.cancel()
+                connectionState = .error(error.localizedDescription)
+                onLog?("0x5B 预通信失败：\(error.localizedDescription)")
+                if let p = activePeripheral {
+                    central.cancelPeripheralConnection(p)
+                }
+            }
+
+        case .waitingAuth:
+            do {
+                let info = try session.handleAuthResponse(frame)
+                handshakeTimeoutWorkItem?.cancel()
+                handshakePhase = .ready
+                reconnectAttempt = 0
+                connectionState = .authenticated(sn: info.sn)
+                onLog?("✅ 九号蓝牙 V2 认证通过！SN=\(info.sn)（\(info.diagnosticSummary)）")
+                startPollTimer()
+                if let mode = pendingWakeMode, !dashboardExitedThisSession {
+                    sendProjectionStartAttempt(mode: mode)
+                }
+            } catch {
+                handshakeTimeoutWorkItem?.cancel()
+                connectionState = .error(error.localizedDescription)
+                onLog?("0x5D 认证失败：\(error.localizedDescription)")
+                shouldStayConnected = false // 密钥错误时不无限循环重试，避免打扰车机
+                if let p = activePeripheral {
+                    central.cancelPeripheralConnection(p)
+                }
+            }
+
+        case .ready:
+            do {
+                let resp = try session.parseEncryptedResponse(frame)
+                // 优先拦截 TFT 0x23:0x71 帧（开屏 ACK / 探活询问 / 车机主动退屏）
+                if resp.sourceBoard == NinebotVehicleBLEConstants.tftBoard && resp.command == 0x71 {
+                    handleTFTResponse(resp)
+                    return
+                }
+                // 只读车速应答：DIS 0x01:0x26
+                if resp.sourceBoard == NinebotVehicleBLEConstants.disBoard
+                    && resp.command == 0x04
+                    && resp.register == NinebotVehicleBLEConstants.speedRegister,
+                   let kmh = NinebotRegisterResponse.decodeSpeedKmh(from: resp.payload) {
+                    liveVehicleSpeedKmh = kmh
+                    lastSpeedUptime = ProcessInfo.processInfo.systemUptime
+                }
+            } catch {
+                // 忽略单帧解析异常，保持会话
+            }
+
+        case .none:
+            break
+        }
+    }
+
+    private func sendProjectionStartAttempt(mode: NinebotTFTProjectionMode) {
+        guard handshakePhase == .ready, let session else { return }
+        projectionRetryWorkItem?.cancel()
+        projectionAttempt += 1
+        projectionState = .starting(mode: mode, attempt: projectionAttempt, maxAttempts: maxProjectionAttempts)
+        do {
+            let (wire, _) = try session.makeTFTProjectionFrame(command: .start(mode))
+            writeFrame(wire)
+            onLog?("TX TFT 0x23:0x71 \(NinebotTFTProjectionCommand.start(mode).logDescription)（第 \(projectionAttempt)/\(maxProjectionAttempts) 次）")
+            let retryItem = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                guard case .starting(let currentMode, _, _) = self.projectionState else { return }
+                if self.projectionAttempt < self.maxProjectionAttempts && !self.dashboardExitedThisSession {
+                    self.sendProjectionStartAttempt(mode: currentMode)
+                } else {
+                    self.projectionState = .fallback(message: "开屏无应答，已保持纯 UDP 推流（可试切兼容 0x02 模式）")
+                    self.onLog?("⚠️ TFT 0x23:0x71 开屏 \(self.maxProjectionAttempts) 次无应答，已回退纯 UDP")
+                }
+            }
+            projectionRetryWorkItem = retryItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: retryItem)
+        } catch {
+            projectionState = .fallback(message: "开屏指令发送失败：\(error.localizedDescription)")
+            onLog?("发送 TFT 开屏指令失败：\(error.localizedDescription)")
+        }
+    }
+
+    private func handleTFTResponse(_ resp: NinebotRegisterResponse) {
+        guard let session else { return }
+        switch resp.register {
+        case 0x00:
+            projectionRetryWorkItem?.cancel()
+            if case .stopping = projectionState {
+                projectionState = .idle
+                onLog?("✅ 收到 0x23:0x71 优雅退屏确认")
+            } else {
+                let mode = activeProjectionMode ?? .simpleNavi
+                pendingWakeMode = nil
+                projectionState = .active(mode: mode, keepaliveReplies: keepaliveReplyCount)
+                onLog?("✅ 收到 0x23:0x71 开屏成功应答！仪表已切入投屏画面")
+            }
+        case 0x30:
+            // 车机主动探活询问 -> 立刻回 [0x01] 保活，防止仪表退出投屏
+            guard !dashboardExitedThisSession else { return }
+            do {
+                let (wire, _) = try session.makeTFTProjectionFrame(command: .keepaliveReply)
+                writeFrame(wire)
+                keepaliveReplyCount += 1
+                let mode = activeProjectionMode ?? .simpleNavi
+                projectionState = .active(mode: mode, keepaliveReplies: keepaliveReplyCount)
+            } catch {}
+        case 0xFF:
+            // 车机端主动退出投屏 -> 立刻回空载荷 ACK，不再自动重发开屏
+            projectionRetryWorkItem?.cancel()
+            dashboardExitedThisSession = true
+            pendingWakeMode = nil
+            projectionState = .dashboardExited
+            if let (wire, _) = try? session.makeTFTProjectionFrame(command: .exitAck) {
+                writeFrame(wire)
+            }
+            onLog?("收到仪表端主动退屏通知 (0x71/0xFF)，已回复确认 ACK")
+        default:
+            break
+        }
+    }
+
+    private func startPollTimer() {
+        stopPollTimer()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 0.25, repeating: .milliseconds(200), leeway: .milliseconds(20))
+        timer.setEventHandler { [weak self] in
+            self?.pollVehicleSpeed()
+        }
+        timer.resume()
+        pollTimer = timer
+    }
+
+    private func stopPollTimer() {
+        pollTimer?.cancel()
+        pollTimer = nil
+    }
+
+    private func pollVehicleSpeed() {
+        guard handshakePhase == .ready, let session else { return }
+        // 正在等待开屏 ACK 时让道给开屏指令
+        if case .starting = projectionState { return }
+        if let (wire, _) = try? session.makeReadRegisterFrame(
+            board: NinebotVehicleBLEConstants.disBoard,
+            register: NinebotVehicleBLEConstants.speedRegister,
+            readLength: 2
+        ) {
+            writeFrame(wire)
+        }
+    }
+
+    private func writeFrame(_ data: Data) {
+        guard let peripheral = activePeripheral, let char = writeChar else { return }
+        let writeType: CBCharacteristicWriteType = char.properties.contains(.writeWithoutResponse)
+            ? .withoutResponse
+            : .withResponse
+        let maxLen = max(20, peripheral.maximumWriteValueLength(for: writeType))
+        if data.count <= maxLen {
+            peripheral.writeValue(data, for: char, type: writeType)
+        } else {
+            var offset = 0
+            while offset < data.count {
+                let end = min(offset + maxLen, data.count)
+                peripheral.writeValue(data.subdata(in: offset..<end), for: char, type: writeType)
+                offset = end
+            }
+        }
+    }
+
+    private func cleanupActiveLink() {
+        activePeripheral = nil
+        writeChar = nil
+        notifyChar = nil
+        session = nil
+        handshakePhase = .none
+        accumulator.reset()
+        liveVehicleSpeedKmh = nil
+        stopPollTimer()
+    }
+
+    private func scheduleReconnect() {
+        guard shouldStayConnected, let creds = credentials, creds.isConfigured else { return }
+        reconnectWorkItem?.cancel()
+        let delay = min(15.0, pow(2.0, Double(min(reconnectAttempt, 4))))
+        reconnectAttempt += 1
+        let item = DispatchWorkItem { [weak self] in
+            self?.attemptConnect(credentials: creds)
+        }
+        reconnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
+    }
+}
+
+// MARK: - CBCentralManagerDelegate & CBPeripheralDelegate
+
+extension NinebotVehicleBLEManager: CBCentralManagerDelegate {
+    nonisolated func centralManagerDidUpdateState(_ central: CBCentralManager) {
+        Task { @MainActor in
+            if central.state == .poweredOn, self.shouldStayConnected, let creds = self.credentials, creds.isConfigured {
+                self.attemptConnect(credentials: creds)
+            } else if central.state != .poweredOn {
+                self.cleanupActiveLink()
+            }
+        }
+    }
+
+    nonisolated func centralManager(
+        _ central: CBCentralManager,
+        didDiscover peripheral: CBPeripheral,
+        advertisementData: [String: Any],
+        rssi RSSI: NSNumber
+    ) {
+        let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
+        let services = advertisementData[CBAdvertisementDataServiceUUIDsKey] as? [CBUUID] ?? []
+        let hasNUS = services.contains(Self.nusServiceCBUUID)
+        Task { @MainActor in
+            let displayName = advName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "未命名设备(\(peripheral.identifier.uuidString.prefix(4)))"
+                : advName
+            self.peripheralsByID[peripheral.identifier] = peripheral
+            let item = DiscoveredVehicle(id: peripheral.identifier, name: displayName, rssi: RSSI.intValue, hasNUSService: hasNUS)
+            if let idx = self.discoveredVehicles.firstIndex(where: { $0.id == item.id }) {
+                self.discoveredVehicles[idx] = item
+            } else {
+                self.discoveredVehicles.append(item)
+                self.discoveredVehicles.sort { $0.rssi > $1.rssi }
+            }
+
+            if !self.isManualScanOnly,
+               self.shouldStayConnected,
+               self.activePeripheral == nil,
+               let creds = self.credentials,
+               creds.isConfigured {
+                let target = creds.effectiveBLEName.uppercased()
+                let candidate = displayName.uppercased()
+                let snTarget = creds.sn.uppercased()
+                if candidate == target || candidate.contains(snTarget) || snTarget.contains(candidate) {
+                    var updated = creds
+                    updated.preferredPeripheralID = peripheral.identifier.uuidString
+                    updated.preferredDeviceName = displayName
+                    try? KeychainStore.saveNinebotCredentials(updated)
+                    self.credentials = updated
+                    self.connectPeripheral(peripheral, displayName: displayName)
+                }
+            }
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
+        Task { @MainActor in
+            self.onLog?("九号蓝牙物理建链成功，正在发现 NUS 服务…")
+            peripheral.discoverServices([Self.nusServiceCBUUID])
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
+        Task { @MainActor in
+            self.onLog?("九号蓝牙连接失败：\(error?.localizedDescription ?? "未知错误")")
+            self.cleanupActiveLink()
+            self.connectionState = .idle
+            self.scheduleReconnect()
+        }
+    }
+
+    nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
+        Task { @MainActor in
+            self.onLog?("九号蓝牙已断开\(error.map { "（\($0.localizedDescription)）" } ?? "")")
+            self.cleanupActiveLink()
+            if case .error = self.connectionState {
+                // 保留明确认证错误提示
+            } else {
+                self.connectionState = (self.credentials?.isConfigured == true) ? .idle : .unconfigured
+            }
+            if self.projectionState != .dashboardExited {
+                self.projectionState = .idle
+            }
+            self.scheduleReconnect()
+        }
+    }
+}
+
+extension NinebotVehicleBLEManager: CBPeripheralDelegate {
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
+        Task { @MainActor in
+            guard error == nil, let service = peripheral.services?.first(where: { $0.uuid == Self.nusServiceCBUUID }) else {
+                self.onLog?("未发现九号 NUS 服务，已断开")
+                self.central.cancelPeripheralConnection(peripheral)
+                return
+            }
+            peripheral.discoverCharacteristics([Self.nusWriteCBUUID, Self.nusNotifyCBUUID], for: service)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
+        Task { @MainActor in
+            guard error == nil, let chars = service.characteristics else { return }
+            for c in chars {
+                if c.uuid == Self.nusWriteCBUUID { self.writeChar = c }
+                if c.uuid == Self.nusNotifyCBUUID { self.notifyChar = c }
+            }
+            if let notify = self.notifyChar, self.writeChar != nil {
+                peripheral.setNotifyValue(true, for: notify)
+            } else {
+                self.onLog?("九号 NUS 读写特征不完整，已断开")
+                self.central.cancelPeripheralConnection(peripheral)
+            }
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
+        Task { @MainActor in
+            guard error == nil, characteristic.uuid == Self.nusNotifyCBUUID, characteristic.isNotifying else { return }
+            self.beginV2Handshake(peripheral: peripheral)
+        }
+    }
+
+    nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
+        guard error == nil, let data = characteristic.value, !data.isEmpty else { return }
+        Task { @MainActor in
+            let frames = self.accumulator.feed(data)
+            for f in frames {
+                self.handleIncomingFrame(f)
+            }
+        }
+    }
+}

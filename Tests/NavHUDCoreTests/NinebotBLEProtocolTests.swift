@@ -1,0 +1,96 @@
+import Foundation
+import XCTest
+@testable import NavHUDCore
+
+final class NinebotBLEProtocolTests: XCTestCase {
+    func testV2FullHandshakeSpeedReadAndWhitelistedTFTProjection() throws {
+        let bleName = "3ZD1234567J0203"
+        let sn = "3ZD1234567J0203"
+        let keyHex = "00112233445566778899aabbccddeeff"
+        let keyData = try XCTUnwrap(Data(ninebotHexString: keyHex))
+        let authParam = Data((0..<16).map { UInt8($0 + 0x10) })
+
+        let session = try NinebotV2ReadOnlySession(bleName: bleName, sn: sn, bleKey: keyData)
+        let mockVehicle = NinebotV2SessionCipher()
+        mockVehicle.configurePreComm(bleName: bleName)
+
+        // 1. 0x5B PRE_COMM 挑战与应答
+        let preCommWire = try session.makePreCommChallenge()
+        let (prePlain, preCtr) = try mockVehicle.decryptFrame(preCommWire)
+        XCTAssertEqual(preCtr, 0)
+        XCTAssertEqual(prePlain[5], 0x5B)
+
+        let preRespWire = try mockVehicle.encryptMockVehiclePreCommResponse(
+            authParam: authParam,
+            vehicleSN: Data(sn.utf8)
+        )
+
+        // 2. 0x5D AUTH 认证与应答
+        let authWire = try session.handlePreCommResponse(preRespWire)
+        try mockVehicle.activateAuthSession(bleKey: keyData, authParam: authParam)
+        let (authPlain, authCtr) = try mockVehicle.decryptFrame(authWire)
+        XCTAssertEqual(authCtr, 2)
+        XCTAssertEqual(authPlain[5], 0x5D)
+
+        let authRespWire = try mockVehicle.encryptMockVehicleAuthResponse(counter: 3)
+        let info = try session.handleAuthResponse(authRespWire)
+        XCTAssertTrue(session.isAuthenticated)
+        XCTAssertEqual(info.sn, sn)
+
+        // 3. 闭合白名单 0x23:0x71 开屏与探活应答
+        let (wakeWire, wakeCtr) = try session.makeTFTProjectionFrame(command: .start(.simpleNavi))
+        let (wakePlain, _) = try mockVehicle.decryptFrame(wakeWire)
+        XCTAssertEqual(wakePlain[4], 0x23) // dst TFT
+        XCTAssertEqual(wakePlain[5], 0x71) // cmd projection
+        XCTAssertEqual(wakePlain[6], 0x00) // idx start/stop
+        XCTAssertEqual(wakePlain[7], 0x01) // simpleNavi
+
+        let tftKeepaliveWire = try mockVehicle.encryptMockVehicleTFTFrame(index: 0x30, payload: Data([0x01]), counter: wakeCtr + 1)
+        let parsedKeepalive = try session.parseEncryptedResponse(tftKeepaliveWire)
+        XCTAssertEqual(parsedKeepalive.sourceBoard, 0x23)
+        XCTAssertEqual(parsedKeepalive.command, 0x71)
+        XCTAssertEqual(parsedKeepalive.register, 0x30)
+
+        // 4. 只读原车霍尔车速寄存器 DIS 0x01:0x26（428 -> 42.8 km/h）
+        let (readWire, readCtr) = try session.makeReadRegisterFrame(board: 0x01, register: 0x26, readLength: 2)
+        let (readPlain, _) = try mockVehicle.decryptFrame(readWire)
+        XCTAssertEqual(readPlain[5], 0x01) // strictly read-only cmd=0x01
+        let speedPayload = Data([0xAC, 0x01]) // 428 LE -> 42.8 km/h
+        let speedRespWire = try mockVehicle.encryptMockVehicleReadResponse(sourceBoard: 0x01, register: 0x26, payload: speedPayload, counter: readCtr + 1)
+        let parsedSpeed = try session.parseEncryptedResponse(speedRespWire)
+        XCTAssertEqual(NinebotRegisterResponse.decodeSpeedKmh(from: parsedSpeed.payload) ?? -1, 42.8, accuracy: 0.01)
+    }
+
+    func testSecurityWhitelistRejectsNonTFTBoardsAndCredentialValidation() throws {
+        let cipher = NinebotV2SessionCipher()
+        XCTAssertThrowsError(try cipher.encryptTFTProjectionCommand(tftBoard: 0x01, command: .start(.simpleNavi))) { err in
+            XCTAssertEqual(err as? NinebotV2CryptoError, .forbiddenTargetBoard(0x01))
+        }
+        XCTAssertThrowsError(try cipher.encryptTFTProjectionCommand(tftBoard: 0x09, command: .start(.simpleNavi))) { err in
+            XCTAssertEqual(err as? NinebotV2CryptoError, .forbiddenTargetBoard(0x09))
+        }
+
+        let norm = try NinebotBLECredentialParser.normalizeHexKey("0x0011 2233:4455-6677 8899AABBCCDDEEFF")
+        XCTAssertEqual(norm, "00112233445566778899aabbccddeeff")
+        XCTAssertThrowsError(try NinebotBLECredentialParser.normalizeHexKey("1234"))
+    }
+
+    func testFrameAccumulatorReassemblesSplitAndCoalescedFrames() {
+        let acc = NinebotFrameAccumulator()
+        // 构造两帧合法长度的 5A A5 帧（LEN=0 -> 13 字节，LEN=2 -> 15 字节）
+        let frame1 = Data([0x5A, 0xA5, 0x00] + Array(repeating: UInt8(0x11), count: 10))
+        let frame2 = Data([0x5A, 0xA5, 0x02] + Array(repeating: UInt8(0x22), count: 12))
+        var stream = Data([0xFF, 0x00]) // 噪声前缀
+        stream.append(frame1)
+        stream.append(frame2)
+
+        // 分 3 段随机切分喂入
+        let out1 = acc.feed(stream.subdata(in: 0..<7))
+        let out2 = acc.feed(stream.subdata(in: 7..<20))
+        let out3 = acc.feed(stream.subdata(in: 20..<stream.count))
+        let all = out1 + out2 + out3
+        XCTAssertEqual(all.count, 2)
+        XCTAssertEqual(all[0], frame1)
+        XCTAssertEqual(all[1], frame2)
+    }
+}

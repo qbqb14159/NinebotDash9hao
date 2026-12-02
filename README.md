@@ -59,7 +59,7 @@
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-0.5.1-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   产物输出至 `dist/NinebotFighterHUD-0.6.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
 
 2. **使用 Xcode 编译运行**：
    打开 `NinebotFighterHUD.xcodeproj`，在 `Signing & Capabilities` 中选择你的 Apple ID / Team 后真机编译运行。
@@ -75,6 +75,7 @@
 
 完整变更记录亦见 [CHANGELOG.md](CHANGELOG.md)：
 
+- **v0.6.0（Build 11）**：新增「免九号出行自动开屏（路线 A）」——支持导入用户自有 32 位离线蓝牙凭证（仅本机 Keychain 加密保存），采用只读 V2 协议（`0x5B → 0x5D`，绝不发 `0x5C` 写密钥、不顶掉官方无感解锁）+ 闭合白名单 `0x23:0x71` 自动唤醒仪表投屏、探活保活与优雅退屏，并支持优先显示原车蓝牙霍尔实时车速（`DIS 0x01:0x26`），蓝牙断开自动无缝回退 GPS+IMU。
 - **v0.5.1（Build 10）**：修复行驶中途打开 App 首次 GPS 坐标系混用问题；显示层临界阻尼弹簧提速（`omega: 14.5 → 26.0`，零过冲）、50Hz 残差追赶提速（`0.14s → 0.08s`）、状态步进提频至 30Hz 消除加减速慢半拍；修复 3～5 km/h 平顺慢溜误触发 ZUPT 归零。
 - **v0.5.0（Build 9）**：在保持 8 套仪表盘皮肤零改动前提下，全 App 界面重绘为 Apple 原生 HIG 风格；新增 **跟随系统 / 浅色 / 深色** 外观切换；重绘 1024×1024 原生风格 App 图标。
 - **v0.4.2（Build 8）**：移除高德 Key 输入框 `SecureField` 改为脱敏展示 + `.oneTimeCode` 编辑，消除输入地址/Key 时弹出 iOS“是否保存密码”提示。

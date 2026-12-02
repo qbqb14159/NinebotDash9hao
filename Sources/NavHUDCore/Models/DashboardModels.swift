@@ -335,6 +335,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var gpsLagPreset: GPSLagPreset = .recommended
     public var bumpFilterLevel: BumpFilterLevel = .standard
     public var bmsCurrentPolarity: YYBMSCurrentPolarity = .auto
+    public var ninebotBLEAutoWakeEnabled: Bool = true
+    public var ninebotTFTProjectionMode: NinebotTFTProjectionMode = .simpleNavi
+    public var preferNinebotBLESpeed: Bool = true
 
     public init() {}
 
@@ -361,6 +364,9 @@ public struct AppSettings: Codable, Equatable, Sendable {
         gpsLagPreset = try c.decodeIfPresent(GPSLagPreset.self, forKey: .gpsLagPreset) ?? .recommended
         bumpFilterLevel = try c.decodeIfPresent(BumpFilterLevel.self, forKey: .bumpFilterLevel) ?? .standard
         bmsCurrentPolarity = try c.decodeIfPresent(YYBMSCurrentPolarity.self, forKey: .bmsCurrentPolarity) ?? .auto
+        ninebotBLEAutoWakeEnabled = try c.decodeIfPresent(Bool.self, forKey: .ninebotBLEAutoWakeEnabled) ?? true
+        ninebotTFTProjectionMode = try c.decodeIfPresent(NinebotTFTProjectionMode.self, forKey: .ninebotTFTProjectionMode) ?? .simpleNavi
+        preferNinebotBLESpeed = try c.decodeIfPresent(Bool.self, forKey: .preferNinebotBLESpeed) ?? true
     }
 
     public var effectiveFPS: Int {

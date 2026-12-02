@@ -3,8 +3,8 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="NinebotFighterHUD"
-VERSION="0.5.1"
-BUILD_NUMBER="10"
+VERSION="0.6.0"
+BUILD_NUMBER="11"
 BUNDLE_ID="com.ninebotfighterhud.app"
 MIN_IOS="16.0"
 
