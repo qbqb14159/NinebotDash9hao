@@ -293,7 +293,20 @@ public final class NinebotV2ReadOnlySession {
 
     private var pendingPreCommIndex: UInt8 = 0
     private var pendingVehicleSN: Data?
+    private var pendingAuthParam: Data?
     private var preCommCompleted: Bool = false
+
+    public enum SetPasswordStepResult: Equatable, Sendable {
+        case waitingButtonPress
+        case confirmed(authWire: Data)
+    }
+
+    /// 本地生成 16 字节密码学安全随机密钥（32 位小写 Hex，绝不经过网络）
+    public static func generateRandom16ByteKeyHex() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        _ = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        return Data(bytes).ninebotHexString
+    }
 
     public init(bleName: String, sn: String, bleKey: Data) throws {
         let cleanedName = bleName.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -355,10 +368,81 @@ public final class NinebotV2ReadOnlySession {
         let vehicleSN = Data(payload.dropFirst(16))
         pendingPreCommIndex = idx
         pendingVehicleSN = vehicleSN
+        pendingAuthParam = authParam
         preCommCompleted = true
 
         try cipher.activateAuthSession(bleKey: bleKeyData, authParam: authParam)
         return try cipher.encryptAuth(bleBoard: bleBoard, vehicleSN: vehicleSN).wire
+    }
+
+    /// 显式按 P 键配对入口（第一步）：解析 `0x5B` 应答，以 `bleName + authParam` 加密构造 `0x5C SET_PWD` 帧
+    public func handlePreCommResponseForExplicitPairing(
+        _ frame: Data,
+        newPassword16: Data,
+        bleBoard: UInt8 = NinebotVehicleBLEConstants.bleBoard
+    ) throws -> (wire: Data, sn: String) {
+        let (plain, _) = try cipher.decryptFrame(frame)
+        let bytes = [UInt8](plain)
+        guard bytes.count >= 7,
+              bytes[3] == bleBoard,
+              bytes[4] == 0x3E,
+              bytes[5] == 0x5B else {
+            throw NinebotV2CryptoError.invalidFrameHeader
+        }
+        let payloadLen = Int(bytes[2])
+        guard 7 + payloadLen == bytes.count else {
+            throw NinebotV2CryptoError.invalidFrameHeader
+        }
+        let idx = bytes[6]
+        let payload = Data(bytes[7..<(7 + payloadLen)])
+        guard payload.count > 16, payload.count <= 80 else {
+            throw NinebotV2CryptoError.invalidPreCommPayload(payload.count)
+        }
+        let authParam = Data(payload.prefix(16))
+        let vehicleSN = Data(payload.dropFirst(16))
+        pendingPreCommIndex = idx
+        pendingVehicleSN = vehicleSN
+        pendingAuthParam = authParam
+        preCommCompleted = true
+
+        // 0x5C 阶段使用 bleName 后 16 字节（不足补 0）+ authParam 派生会话密钥
+        var namePad16 = Array(NinebotV2SessionCipher.bleNameKeyMaterial(bleName))
+        if namePad16.count < 16 {
+            namePad16.append(contentsOf: repeatElement(0, count: 16 - namePad16.count))
+        }
+        try cipher.activateAuthSession(bleKey: Data(namePad16), authParam: authParam)
+        let (wire, _) = try cipher.encryptSetPassword(bleBoard: bleBoard, newPassword16: newPassword16)
+        let decodedSN = Self.printableASCII(vehicleSN) ?? fallbackSN
+        return (wire, decodedSN)
+    }
+
+    /// 显式按 P 键配对入口（第二步）：解析 `0x5C` 回包（idx=0 表示车机已就绪等按 P 键；idx=1 表示确认成功并切换新密钥构造 `0x5D`）
+    public func handleSetPasswordResponse(
+        _ frame: Data,
+        newPassword16: Data,
+        bleBoard: UInt8 = NinebotVehicleBLEConstants.bleBoard
+    ) throws -> SetPasswordStepResult {
+        guard preCommCompleted, let vehicleSN = pendingVehicleSN, let authParam = pendingAuthParam else {
+            throw NinebotV2CryptoError.invalidFrameHeader
+        }
+        let (plain, _) = try cipher.decryptFrame(frame)
+        let bytes = [UInt8](plain)
+        guard bytes.count >= 7,
+              bytes[3] == bleBoard,
+              bytes[4] == 0x3E,
+              bytes[5] == 0x5C else {
+            throw NinebotV2CryptoError.invalidFrameHeader
+        }
+        let setIdx = bytes[6]
+        if setIdx == 0 {
+            return .waitingButtonPress
+        }
+        guard setIdx == 1 else {
+            throw NinebotV2CryptoError.authRejected(index: setIdx)
+        }
+        try cipher.updateDerivedKeyPreservingCounters(bleKey: newPassword16, authParam: authParam)
+        let (authWire, _) = try cipher.encryptAuth(bleBoard: bleBoard, vehicleSN: vehicleSN)
+        return .confirmed(authWire: authWire)
     }
 
     public func handleAuthResponse(_ frame: Data, bleBoard: UInt8 = NinebotVehicleBLEConstants.bleBoard) throws -> NinebotV2HandshakeInfo {

@@ -112,4 +112,73 @@ final class NinebotBLEProtocolTests: XCTestCase {
         let low = try XCTUnwrap(TirePressureReading.decode(Data([0, 0, 125, 75, 65, 65, 0, 0, 0, 0])))
         XCTAssertTrue(low.hasPressureOrTempAlert)
     }
+
+    func testExplicitPButtonSetPasswordPairingFlowAndAuth() throws {
+        let bleName = "NB-TEST-01"
+        let sn = "3ZD9999999A0001"
+        let newKeyHex = NinebotV2ReadOnlySession.generateRandom16ByteKeyHex()
+        XCTAssertEqual(newKeyHex.count, 32)
+        let newKeyData = try XCTUnwrap(Data(ninebotHexString: newKeyHex))
+        let authParam = Data((0..<16).map { UInt8($0 + 0x20) })
+
+        let session = try NinebotV2ReadOnlySession(bleName: bleName, sn: sn, bleKey: newKeyData)
+        let mockVehicle = NinebotV2SessionCipher()
+        mockVehicle.configurePreComm(bleName: bleName)
+
+        // 1. 0x5B PRE_COMM
+        _ = try mockVehicle.decryptFrame(try session.makePreCommChallenge())
+        let preResp = try mockVehicle.encryptMockVehiclePreCommResponse(authParam: authParam, vehicleSN: Data(sn.utf8))
+
+        // 2. 0x5C SET_PWD（用 bleName 补齐 16 字节 + authParam 派生加密）
+        let (setWire, parsedSN) = try session.handlePreCommResponseForExplicitPairing(preResp, newPassword16: newKeyData)
+        XCTAssertEqual(parsedSN, sn)
+        var namePad16 = Array(NinebotV2SessionCipher.bleNameKeyMaterial(bleName))
+        if namePad16.count < 16 { namePad16.append(contentsOf: repeatElement(0, count: 16 - namePad16.count)) }
+        try mockVehicle.activateAuthSession(bleKey: Data(namePad16), authParam: authParam)
+        let (setPlain, setCtr) = try mockVehicle.decryptFrame(setWire)
+        XCTAssertEqual(setPlain[5], 0x5C)
+        XCTAssertEqual(Data(setPlain[7..<23]), newKeyData)
+
+        // 3. 车机回 0x5C idx=0（等待按 P 键）-> idx=1（确认配对）
+        let readyResp = try mockVehicle.encryptMockVehicleSetPasswordResponse(setIndex: 0, counter: setCtr + 1)
+        XCTAssertEqual(try session.handleSetPasswordResponse(readyResp, newPassword16: newKeyData), .waitingButtonPress)
+
+        let confirmResp = try mockVehicle.encryptMockVehicleSetPasswordResponse(setIndex: 1, counter: setCtr + 2)
+        guard case .confirmed(let authWire) = try session.handleSetPasswordResponse(confirmResp, newPassword16: newKeyData) else {
+            return XCTFail("Expected confirmed state after 0x5C idx=1")
+        }
+
+        // 4. 车机切换新密钥保留 counter，验证 0x5D AUTH 通过
+        try mockVehicle.updateDerivedKeyPreservingCounters(bleKey: newKeyData, authParam: authParam)
+        let (authPlain, authCtr) = try mockVehicle.decryptFrame(authWire)
+        XCTAssertEqual(authPlain[5], 0x5D)
+        let authResp = try mockVehicle.encryptMockVehicleAuthResponse(authIndex: 1, counter: authCtr + 1)
+        let info = try session.handleAuthResponse(authResp)
+        XCTAssertTrue(session.isAuthenticated)
+        XCTAssertEqual(info.sn, sn)
+    }
+
+    func testAppUpdateCheckerSemVerComparisonAndReleaseJSONParsing() throws {
+        XCTAssertTrue(AppUpdateChecker.isNewerVersion("v0.10.0", than: "0.9.0"))
+        XCTAssertTrue(AppUpdateChecker.isNewerVersion("1.0.0", than: "0.9.9"))
+        XCTAssertFalse(AppUpdateChecker.isNewerVersion("v0.9.0", than: "0.9.0"))
+        XCTAssertFalse(AppUpdateChecker.isNewerVersion("v0.8.9", than: "0.9.0"))
+
+        let json = """
+        {
+          "tag_name": "v0.10.0",
+          "name": "v0.10.0 (Build 15)",
+          "body": "新版本说明",
+          "html_url": "https://github.com/qbqb14159/NinebotFighterHUD/releases/tag/v0.10.0",
+          "draft": false,
+          "prerelease": false
+        }
+        """.data(using: .utf8)!
+        let found = try XCTUnwrap(AppUpdateChecker.parseLatestReleaseJSON(json, currentVersion: "0.9.0"))
+        XCTAssertEqual(found.latestVersion, "0.10.0")
+        XCTAssertEqual(found.htmlURL.absoluteString, "https://github.com/qbqb14159/NinebotFighterHUD/releases/tag/v0.10.0")
+
+        // 同版本应返回 nil
+        XCTAssertNil(try AppUpdateChecker.parseLatestReleaseJSON(json, currentVersion: "0.10.0"))
+    }
 }

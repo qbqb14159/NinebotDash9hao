@@ -6,16 +6,22 @@ struct UserGuideView: View {
 
     var body: some View {
         Form {
-            Section("1. 免「九号出行」直接开屏投屏") {
+            Section("1. 免「九号出行」直接开屏与原密码获取") {
                 guideRow(
                     icon: "antenna.radiowaves.left.and.right",
                     tint: .blue,
-                    title: "导入离线蓝牙凭证（不顶号）",
-                    detail: "在「设置 → 免九号出行开屏」扫描选中车辆并粘贴 32 位 Hex 离线凭证。认证通过后，手机连上仪表 Wi-Fi（建议开启自动加入）直接点「开始投屏」，App 会自动下发 0x23:0x71 唤醒屏幕，全程无需打开官方九号出行。"
+                    title: "方式一：提取原密码（推荐 · 完全不顶号）",
+                    detail: "车端只保存 1 份蓝牙密码。在 Root 安卓备机或 Mac 安卓模拟器（如 MuMu Pro / Android Studio 非 Play 镜像）登录官方「九号出行」同步车辆列表（切勿解绑重配），从本地 /data/data/ 下 ble_devices.json 或 device-db 读取 32 位原密码填进本 App，即可与官方无感解锁完美共存。注：新版九号出行云端接口已加密，iOS 普通抓包无法看到明文。"
+                )
+                guideRow(
+                    icon: "hand.point.up.left.fill",
+                    tint: .orange,
+                    title: "方式二：内置按 P 键配对（0x5C · 会顶号）",
+                    detail: "若不便提取原密码，可直接在「免九号出行开屏」页本地生成 16 字节随机新密钥并按车把 P 键写入。风险提示：0x5C 会覆盖车端原密码导致官方 App 暂时无法蓝牙直连，回官方 App 重配即可恢复。所有凭证提取与配对风险请自行评估承担。"
                 )
                 guideRow(
                     icon: "arrow.triangle.2.circlepath",
-                    tint: .orange,
+                    tint: .teal,
                     title: "如果 0x01 模式未切屏",
                     detail: "不同固件对开屏模式略有差异，可在车辆蓝牙设置页将开屏指令模式切换为「兼容导航容器 (0x02)」后重试，或点击页面底部的「立即发送唤醒投屏」实车测试。"
                 )

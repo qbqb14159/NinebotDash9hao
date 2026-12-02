@@ -59,7 +59,7 @@
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-0.8.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   产物输出至 `dist/NinebotFighterHUD-0.9.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
 
 2. **使用 Xcode 编译运行**：
    打开 `NinebotFighterHUD.xcodeproj`，在 `Signing & Capabilities` 中选择你的 Apple ID / Team 后真机编译运行。
@@ -75,6 +75,7 @@
 
 完整变更记录亦见 [CHANGELOG.md](CHANGELOG.md)：
 
+- **v0.9.0（Build 14）**：内置蓝牙凭证现场取证与显式按 P 键配对（支持本地生成 16 字节真随机密钥、`0x5B → 0x5C → 0x5D` 配对并自动加密保存，二次弹窗防误触，日常连接依然 100% 只读）；新增 GitHub Releases 静默版本更新检测与首页提醒条（离线静默跳过，设置页支持手动检查）。
 - **v0.8.0（Build 13）**：新增 **曲速穿梭（WarpTunnel 3D 透视隧道）** 与 **锋线竞速（Blade Sport 重机斜坡折线功率条）** 两套皮肤（总数达 10 套）；全系升级无框纯黑暗角融合与纯表盘皮肤导航视口热插拔；全面精简清理 App 内 3 处重复设置项（导航样式归「导航」页、避让模式归「设置」页、彦阳电流极性归「电池」页）。
 - **v0.7.0（Build 12）**：新增九号原厂胎压/胎温只读监测（`BLE 0x04:0x8A`，设置可开关，无传感器自动零占位隐藏，异常高低压/高温变色告警）；iOS H.264 编码升级 `vImage` Full-Range NV12 SIMD 转换消除车机黑底发灰；新增「使用指南与常见问题」及离线蓝牙凭证免费开源指路（`NinebotKey`）。
 - **v0.6.0（Build 11）**：新增「免九号出行自动开屏（路线 A）」——支持导入用户自有 32 位离线蓝牙凭证（仅本机 Keychain 加密保存），采用只读 V2 协议（`0x5B → 0x5D`，绝不发 `0x5C` 写密钥、不顶掉官方无感解锁）+ 闭合白名单 `0x23:0x71` 自动唤醒仪表投屏、探活保活与优雅退屏，并支持优先显示原车蓝牙霍尔实时车速（`DIS 0x01:0x26`），蓝牙断开自动无缝回退 GPS+IMU。

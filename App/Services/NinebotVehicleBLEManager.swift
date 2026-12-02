@@ -49,6 +49,8 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     @Published private(set) var isScanning: Bool = false
     @Published private(set) var liveVehicleSpeedKmh: Double?
     @Published private(set) var liveTirePressure: TirePressureReading?
+    @Published private(set) var pairingNotice: String?
+    @Published private(set) var isWaitingForPButton: Bool = false
 
     /// 是否开启原厂胎压/胎温低频轮询（BLE `0x04:0x8A`），关闭时不发查询帧且隐藏显示
     var tirePressureEnabled: Bool = true {
@@ -74,11 +76,16 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private enum HandshakePhase {
         case none
         case waitingPreComm
+        case waitingSetPassword
         case waitingAuth
         case ready
     }
 
     private var handshakePhase: HandshakePhase = .none
+    // 显式按 P 键配对暂存（仅在用户二次确认触发后非空，常规连接/重连永远为 nil）
+    private var explicitPairingNewKeyData: Data?
+    private var explicitPairingNewKeyHex: String?
+    private var explicitPairingSN: String?
     private var shouldStayConnected: Bool = false
     private var isManualScanOnly: Bool = false
     private var reconnectAttempt: Int = 0
@@ -198,6 +205,10 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     }
 
     func connectIfConfigured() {
+        explicitPairingNewKeyData = nil
+        explicitPairingNewKeyHex = nil
+        explicitPairingSN = nil
+        isWaitingForPButton = false
         guard let creds = credentials, creds.isConfigured else {
             connectionState = .unconfigured
             return
@@ -207,6 +218,42 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         reconnectAttempt = 0
         reconnectWorkItem?.cancel()
         attemptConnect(credentials: creds)
+    }
+
+    /// 显式按 P 键配对（`0x5B -> 0x5C SET_PWD -> 0x5D AUTH`）：仅由用户二次弹窗确认后调用
+    func startExplicitPButtonPairing(sn: String, newKeyHex: String) throws {
+        let validSN = try NinebotBLECredentialParser.validateSN(sn)
+        let validHex = try NinebotBLECredentialParser.normalizeHexKey(newKeyHex)
+        guard let keyData = Data(ninebotHexString: validHex), keyData.count == 16 else {
+            throw NinebotBLECredentialError.invalidHexKey
+        }
+        // 先保留已有扫描绑定的 peripheralID 与广播名，暂不覆盖 Keychain（等车端确认后再落盘）
+        let tempCreds = NinebotBLECredentials(
+            sn: validSN,
+            bleKeyHex: validHex,
+            preferredPeripheralID: credentials?.preferredPeripheralID,
+            preferredDeviceName: credentials?.preferredDeviceName ?? validSN
+        )
+        explicitPairingNewKeyData = keyData
+        explicitPairingNewKeyHex = validHex
+        explicitPairingSN = validSN
+        isWaitingForPButton = false
+        pairingNotice = "正在连接车辆并发起 0x5C 配对，请稍候…"
+        shouldStayConnected = true
+        isManualScanOnly = false
+        reconnectAttempt = 0
+        reconnectWorkItem?.cancel()
+        onLog?("用户已确认发起显式 0x5C 按 P 键配对：SN=\(validSN)")
+
+        if let p = activePeripheral, p.state == .connected, writeChar != nil, notifyChar != nil {
+            beginV2Handshake(peripheral: p)
+        } else {
+            if let p = activePeripheral {
+                central.cancelPeripheralConnection(p)
+                cleanupActiveLink()
+            }
+            attemptConnect(credentials: tempCreds)
+        }
     }
 
     func disconnect() {
@@ -317,41 +364,65 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     }
 
     private func beginV2Handshake(peripheral: CBPeripheral) {
-        guard let creds = credentials, let keyData = creds.bleKeyData else {
+        let isExplicitPairing = (explicitPairingNewKeyData != nil)
+        let effectiveSN: String
+        let effectiveKeyData: Data
+        let fallbackName: String
+        if isExplicitPairing, let pairKey = explicitPairingNewKeyData, let pairSN = explicitPairingSN {
+            effectiveSN = pairSN
+            effectiveKeyData = pairKey
+            fallbackName = credentials?.effectiveBLEName ?? pairSN
+        } else if let creds = credentials, let keyData = creds.bleKeyData {
+            effectiveSN = creds.sn
+            effectiveKeyData = keyData
+            fallbackName = creds.effectiveBLEName
+        } else {
             connectionState = .unconfigured
             return
         }
+
         let bleName = peripheral.name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
             ? peripheral.name!
-            : creds.effectiveBLEName
+            : fallbackName
 
         do {
-            let newSession = try NinebotV2ReadOnlySession(bleName: bleName, sn: creds.sn, bleKey: keyData)
+            let newSession = try NinebotV2ReadOnlySession(bleName: bleName, sn: effectiveSN, bleKey: effectiveKeyData)
             session = newSession
             accumulator.reset()
             handshakePhase = .waitingPreComm
             connectionState = .authenticating(bleName)
             let preCommWire = try newSession.makePreCommChallenge()
             writeFrame(preCommWire)
-            onLog?("已发送 V2 0x5B 预通信握手帧（BLE名=\(bleName)）")
-            scheduleHandshakeTimeout()
+            onLog?("已发送 V2 0x5B 预通信握手帧（BLE名=\(bleName)\(isExplicitPairing ? " · 显式配对模式" : "")）")
+            scheduleHandshakeTimeout(seconds: 4.5)
         } catch {
             connectionState = .error("握手初始化失败：\(error.localizedDescription)")
             onLog?("V2 握手初始化失败：\(error.localizedDescription)")
         }
     }
 
-    private func scheduleHandshakeTimeout() {
+    private func scheduleHandshakeTimeout(seconds: TimeInterval = 3.5) {
         handshakeTimeoutWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self, self.handshakePhase == .waitingPreComm || self.handshakePhase == .waitingAuth else { return }
-            self.onLog?("V2 蓝牙握手超时，准备断开重连")
+            guard let self,
+                  self.handshakePhase == .waitingPreComm
+                    || self.handshakePhase == .waitingSetPassword
+                    || self.handshakePhase == .waitingAuth else { return }
+            let wasPairing = (self.handshakePhase == .waitingSetPassword)
+            self.isWaitingForPButton = false
+            self.explicitPairingNewKeyData = nil
+            if wasPairing {
+                self.pairingNotice = "等待按车把 P 键超时，请重试配对"
+                self.onLog?("0x5C 按 P 键配对等待超时")
+            } else {
+                self.onLog?("V2 蓝牙握手超时，准备断开重连")
+            }
             if let p = self.activePeripheral {
                 self.central.cancelPeripheralConnection(p)
             }
         }
         handshakeTimeoutWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
     }
 
     private func handleIncomingFrame(_ frame: Data) {
@@ -359,12 +430,33 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
 
         switch handshakePhase {
         case .waitingPreComm:
+            if let newKeyData = explicitPairingNewKeyData {
+                do {
+                    let (setWire, discoveredSN) = try session.handlePreCommResponseForExplicitPairing(frame, newPassword16: newKeyData)
+                    explicitPairingSN = discoveredSN
+                    handshakePhase = .waitingSetPassword
+                    writeFrame(setWire)
+                    pairingNotice = "已下发新密钥（0x5C），等待车机进入配对状态…"
+                    onLog?("收到 0x5B 应答（SN=\(discoveredSN)），已发送 0x5C SET_PWD，等待车机就绪…")
+                    scheduleHandshakeTimeout(seconds: 60.0)
+                } catch {
+                    handshakeTimeoutWorkItem?.cancel()
+                    explicitPairingNewKeyData = nil
+                    isWaitingForPButton = false
+                    pairingNotice = "0x5B 预通信失败：\(error.localizedDescription)"
+                    connectionState = .error(error.localizedDescription)
+                    onLog?("配对 0x5B 预通信失败：\(error.localizedDescription)")
+                    if let p = activePeripheral { central.cancelPeripheralConnection(p) }
+                }
+                return
+            }
+
             do {
                 let authWire = try session.handlePreCommResponse(frame)
                 handshakePhase = .waitingAuth
                 writeFrame(authWire)
                 onLog?("收到 0x5B 应答，已发送 0x5D 认证帧（\(session.lastAuthDiagnosticSummary ?? "")）")
-                scheduleHandshakeTimeout()
+                scheduleHandshakeTimeout(seconds: 4.0)
             } catch {
                 handshakeTimeoutWorkItem?.cancel()
                 connectionState = .error(error.localizedDescription)
@@ -374,13 +466,59 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                 }
             }
 
+        case .waitingSetPassword:
+            guard let newKeyData = explicitPairingNewKeyData,
+                  let newKeyHex = explicitPairingNewKeyHex else {
+                handshakePhase = .none
+                return
+            }
+            do {
+                let step = try session.handleSetPasswordResponse(frame, newPassword16: newKeyData)
+                switch step {
+                case .waitingButtonPress:
+                    isWaitingForPButton = true
+                    pairingNotice = "车机已就绪！请现在短按车把上的 P 键确认配对"
+                    onLog?("收到 0x5C idx=0，车机已进入配对状态，请短按车上 P 键！")
+                case .confirmed(let authWire):
+                    isWaitingForPButton = false
+                    let finalSN = explicitPairingSN ?? credentials?.sn ?? "NINEBOT"
+                    let saved = NinebotBLECredentials(
+                        sn: finalSN,
+                        bleKeyHex: newKeyHex,
+                        preferredPeripheralID: activePeripheral?.identifier.uuidString ?? credentials?.preferredPeripheralID,
+                        preferredDeviceName: activePeripheral?.name ?? credentials?.preferredDeviceName ?? finalSN
+                    )
+                    try? KeychainStore.saveNinebotCredentials(saved)
+                    credentials = saved
+                    explicitPairingNewKeyData = nil
+                    explicitPairingNewKeyHex = nil
+                    handshakePhase = .waitingAuth
+                    writeFrame(authWire)
+                    pairingNotice = "车端已确认配对，正在完成 0x5D 认证…"
+                    onLog?("✅ 车端确认 0x5C 配对成功！新凭证已加密保存，正在发送 0x5D 认证…")
+                    scheduleHandshakeTimeout(seconds: 5.0)
+                }
+            } catch {
+                handshakeTimeoutWorkItem?.cancel()
+                explicitPairingNewKeyData = nil
+                isWaitingForPButton = false
+                pairingNotice = "0x5C 配对失败：\(error.localizedDescription)"
+                connectionState = .error(error.localizedDescription)
+                onLog?("0x5C 配对失败：\(error.localizedDescription)")
+                if let p = activePeripheral { central.cancelPeripheralConnection(p) }
+            }
+
         case .waitingAuth:
             do {
                 let info = try session.handleAuthResponse(frame)
                 handshakeTimeoutWorkItem?.cancel()
                 handshakePhase = .ready
                 reconnectAttempt = 0
+                isWaitingForPButton = false
                 connectionState = .authenticated(sn: info.sn)
+                if pairingNotice != nil {
+                    pairingNotice = "✅ 认证成功（SN=\(info.sn)），已可免九号出行直接开屏"
+                }
                 onLog?("✅ 九号蓝牙 V2 认证通过！SN=\(info.sn)（\(info.diagnosticSummary)）")
                 startPollTimer()
                 if let mode = pendingWakeMode, !dashboardExitedThisSession {
@@ -389,6 +527,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
             } catch {
                 handshakeTimeoutWorkItem?.cancel()
                 connectionState = .error(error.localizedDescription)
+                pairingNotice = "❌ 认证被拒：\(error.localizedDescription)"
                 onLog?("0x5D 认证失败：\(error.localizedDescription)")
                 shouldStayConnected = false // 密钥错误时不无限循环重试，避免打扰车机
                 if let p = activePeripheral {

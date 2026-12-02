@@ -13,10 +13,31 @@ struct NinebotVehicleBLEView: View {
     @State private var feedbackIsError: Bool = false
     @State private var showCredentialGuide: Bool = false
     @State private var copiedLinkHint: Bool = false
+    @State private var showPButtonPairConfirm: Bool = false
 
     var body: some View {
         Form {
             // 1. 实时状态
+            if ble.isWaitingForPButton {
+                Section {
+                    HStack(spacing: 12) {
+                        Image(systemName: "hand.tap.fill")
+                            .font(.title2)
+                            .foregroundStyle(.white)
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("车机已进入配对状态！")
+                                .font(.headline)
+                                .foregroundStyle(.white)
+                            Text("请现在短按车把上的 P 键确认配对，成功后将自动加密保存新凭证。")
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.92))
+                        }
+                    }
+                    .padding(.vertical, 6)
+                }
+                .listRowBackground(Color.blue)
+            }
+
             Section("车辆蓝牙与开屏状态") {
                 LabeledContent("蓝牙会话") {
                     Text(ble.connectionState.summaryText)
@@ -119,6 +140,12 @@ struct NinebotVehicleBLEView: View {
                         .foregroundStyle(feedbackIsError ? .red : .green)
                 }
 
+                if let pairNotice = ble.pairingNotice {
+                    Text(pairNotice)
+                        .font(.caption)
+                        .foregroundStyle(pairNotice.contains("❌") || pairNotice.contains("失败") || pairNotice.contains("超时") ? .red : .blue)
+                }
+
                 if ble.credentials?.isConfigured == true {
                     HStack(spacing: 12) {
                         Button(ble.connectionState.isAuthenticated ? "断开蓝牙" : "连接车辆蓝牙") {
@@ -190,6 +217,29 @@ struct NinebotVehicleBLEView: View {
                 Text("车辆蓝牙扫描绑定")
             }
 
+            // 4.5 内置现场取证与按 P 键配对（无需再装独立 NinebotKey）
+            Section {
+                Button {
+                    keyInput = NinebotV2ReadOnlySession.generateRandom16ByteKeyHex()
+                    isEditingKey = true
+                    feedbackMessage = "已本地生成 32 位随机新密钥，点下方按钮可按车把 P 键写入"
+                    feedbackIsError = false
+                } label: {
+                    Label("本地生成 16 字节随机新密钥", systemImage: "key.fill")
+                }
+
+                Button(role: .destructive) {
+                    showPButtonPairConfirm = true
+                } label: {
+                    Label("下发新密钥并按 P 键配对 (0x5C)", systemImage: "hand.point.up.left.fill")
+                }
+                .disabled(snInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (isEditingKey && keyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+            } header: {
+                Text("内置取证与按 P 键配对（可选）")
+            } footer: {
+                Text("若你手头没有离线密钥，可先扫描选中车辆，点「本地生成随机新密钥」再点「按 P 键配对」完成现场取证并自动保存。注意：0x5C 会覆盖车端原密码，官方「九号出行」需重新配对才恢复。")
+            }
+
             // 5. 手动开屏 / 退屏调试
             if ble.credentials?.isConfigured == true {
                 Section("实车开屏测试") {
@@ -217,13 +267,36 @@ struct NinebotVehicleBLEView: View {
                 isEditingKey = true
             }
         }
+        .alert("确认下发新密钥（0x5C）？", isPresented: $showPButtonPairConfirm) {
+            Button("取消", role: .cancel) {}
+            Button("确认配对", role: .destructive) {
+                triggerExplicitPButtonPairing()
+            }
+        } message: {
+            Text("该操作会通过 0x5C 将上方 32 位密钥写入车机（需短按车把 P 键确认），将覆盖车端原有蓝牙密码。配对后官方「九号出行」会暂时无法蓝牙直连，后续在官方 App 重新配对即可恢复。")
+        }
         .sheet(isPresented: $showCredentialGuide) {
             NavigationStack {
                 Form {
-                    Section("免费开源工具指路") {
-                        Text("离线蓝牙凭证（32 位 Hex 密钥）完全免费，可参考社区开源项目自行提取本车凭证：")
+                    Section("方式一：提取官方原密码（推荐 · 不顶号）") {
+                        Text("车端只存 1 份蓝牙密码。把官方「九号出行」当前正在用的 32 位原密码提取出来填进本 App，两个 App 共用同一密码，完全不影响官方无感解锁、感应上电与远程控车。")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
+                        Text("提取方法（二选一）：\n1. 在 Root 安卓备机或电脑安卓模拟器（如 Mac 端 MuMu 模拟器 Pro、Android Studio 非 Play 镜像）安装官方「九号出行」并登录本人账号，只刷新同步出车辆（切勿解绑或重配）。\n2. 开启 Root 后进入 /data/data/ 下九号出行包名目录，查找 files/rust_lib/kv/ble_devices.json 或 databases/device-db 中的 32 位 Hex 密钥填入本 App。\n（注：新版九号出行云端接口响应已加密，iOS 普通代理抓包无法看到明文。）")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Section("方式二：本 App 内置按 P 键生成新密钥（0x5C）") {
+                        Text("无需电脑或安卓机，直接在本页先扫描选中车辆 →「本地生成 16 字节随机新密钥」→「按 P 键配对 (0x5C)」并短按车把 P 键即可。")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        Text("⚠️ 顶号提醒：0x5C 会覆盖车端原有密码，官方「九号出行」会暂时无法蓝牙直连；随时回官方 App 重新配对即可恢复（但重配后本 App 新密钥会失效）。")
+                            .font(.footnote)
+                            .foregroundStyle(.orange)
+                    }
+
+                    Section("开源协议参考") {
                         Text("https://github.com/liberty322/NinebotKey")
                             .font(.subheadline.monospaced())
                             .foregroundStyle(.blue)
@@ -241,8 +314,8 @@ struct NinebotVehicleBLEView: View {
                         }
                     }
 
-                    Section("使用与安全须知") {
-                        Text("1. 请仅提取并导入你自己名下车辆的离线蓝牙凭证，切勿泄露给他人。\n2. 本 App 仅使用只读 V2 协议（0x5B → 0x5D）与闭合白名单开屏（0x23:0x71），绝不发送 0x5C 写密钥，不会顶掉官方「九号出行」无感解锁。\n3. 凭证提取与使用风险由使用者自行承担。")
+                    Section("安全与风险提示（必读）") {
+                        Text("1. 请仅提取和使用本人名下车辆的离线蓝牙凭证，切勿将密钥或登录 Token 泄露给他人。\n2. 本 App 日常连接仅使用只读 V2 协议（0x5B → 0x5D）与闭合白名单开屏（0x23:0x71），绝不自动写参或控车；凭证仅加密保存在本机钥匙串，绝不上传网络。\n3. 凭证提取、0x5C 配对及第三方工具使用存在账号风控或绑定覆盖风险，相关风险由使用者自行承担。")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -274,9 +347,26 @@ struct NinebotVehicleBLEView: View {
             try ble.saveCredentials(sn: snInput, keyHex: effectiveKey)
             isEditingKey = false
             keyInput = ""
-            feedbackMessage = "凭证已加密保存，正在连接车辆蓝牙…"
+            feedbackMessage = "凭证已加密保存，正在连接并验证车辆蓝牙…"
             feedbackIsError = false
             ble.connectIfConfigured()
+        } catch {
+            feedbackMessage = error.localizedDescription
+            feedbackIsError = true
+        }
+    }
+
+    private func triggerExplicitPButtonPairing() {
+        let effectiveKey: String
+        if isEditingKey || ble.credentials?.bleKeyHex.isEmpty != false {
+            effectiveKey = keyInput
+        } else {
+            effectiveKey = ble.credentials?.bleKeyHex ?? ""
+        }
+        do {
+            try ble.startExplicitPButtonPairing(sn: snInput, newKeyHex: effectiveKey)
+            feedbackMessage = nil
+            feedbackIsError = false
         } catch {
             feedbackMessage = error.localizedDescription
             feedbackIsError = true

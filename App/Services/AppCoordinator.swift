@@ -88,6 +88,10 @@ final class AppCoordinator: ObservableObject {
     @Published private(set) var castTelemetry = NinebotCastEngine.CastTelemetry()
     @Published private(set) var diagnosticAlertCount: Int = 0
     @Published private(set) var diagnosticEntryCount: Int = 0
+    @Published private(set) var availableUpdate: AppReleaseUpdateInfo? = nil
+    @Published var dismissedUpdateVersion: String? = nil
+    @Published private(set) var isCheckingUpdate: Bool = false
+    @Published private(set) var updateCheckStatusText: String = "尚未检查"
 
     // MARK: - Isolated High-Frequency Stores & Subsystems
     let previewHub = HUDPreviewSurfaceHub()
@@ -191,7 +195,7 @@ final class AppCoordinator: ObservableObject {
             code: "APP_LAUNCH",
             message: "九号骑行仪表g 启动完成",
             metadata: [
-                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.8.0",
+                "version": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0",
                 "theme": settings.themeStyle.rawValue,
                 "screen": settings.screenSize.rawValue,
                 "mock": settings.mockModeEnabled ? "1" : "0"
@@ -210,6 +214,54 @@ final class AppCoordinator: ObservableObject {
         }
         refreshDiagnosticBadge()
         scheduleImmediateFrameRender()
+
+        // 启动后延迟 2.5 秒静默检查 GitHub Releases 新版本（无网/连车机热点时静默跳过，绝不打扰）
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            await self?.checkForUpdates(manual: false)
+        }
+    }
+
+    var shouldShowUpdateBanner: Bool {
+        guard let update = availableUpdate else { return false }
+        return dismissedUpdateVersion != update.latestVersion
+    }
+
+    func dismissCurrentUpdateBanner() {
+        if let ver = availableUpdate?.latestVersion {
+            dismissedUpdateVersion = ver
+        }
+    }
+
+    func checkForUpdates(manual: Bool) async {
+        guard !isCheckingUpdate else { return }
+        isCheckingUpdate = true
+        if manual {
+            updateCheckStatusText = "正在检查 GitHub 最新版本…"
+        }
+        defer { isCheckingUpdate = false }
+
+        let currentVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.9.0"
+        do {
+            if let info = try await AppUpdateChecker.fetchUpdateIfAvailable(currentVersion: currentVer) {
+                availableUpdate = info
+                if manual { dismissedUpdateVersion = nil }
+                updateCheckStatusText = "发现新版本 v\(info.latestVersion)"
+                recordDiagnostic(
+                    level: .info,
+                    category: .system,
+                    code: "APP_UPDATE_FOUND",
+                    message: "检测到 GitHub 新版本：v\(info.latestVersion)（当前 v\(currentVer)）"
+                )
+            } else {
+                availableUpdate = nil
+                updateCheckStatusText = "当前已是最新版（v\(currentVer)）"
+            }
+        } catch {
+            if manual {
+                updateCheckStatusText = "检查失败（请确认当前可访问互联网）"
+            }
+        }
     }
 
     deinit {
@@ -795,8 +847,8 @@ final class AppCoordinator: ObservableObject {
     func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
         var snap = DiagnosticHealthSnapshot()
         let info = Bundle.main.infoDictionary
-        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "0.8.0"
-        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "13"
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "0.9.0"
+        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "14"
         snap.deviceModel = UIDevice.current.model
         snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         snap.screenSizeTitle = settings.screenSize.title

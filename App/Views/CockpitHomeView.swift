@@ -10,6 +10,10 @@ struct CockpitHomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    if coordinator.shouldShowUpdateBanner, let update = coordinator.availableUpdate {
+                        updateAvailableBanner(update)
+                    }
+
                     if coordinator.castTelemetry.portOccupiedWarning {
                         portWarningBanner
                     }
@@ -74,6 +78,36 @@ struct CockpitHomeView: View {
     }
 
     // MARK: - Subviews
+
+    private func updateAvailableBanner(_ update: AppReleaseUpdateInfo) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.title2)
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("发现新版本 v\(update.latestVersion)")
+                    .font(.subheadline.weight(.semibold))
+                Text("点击前往 GitHub Releases 下载最新自签包")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Link("下载", destination: update.htmlURL)
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            Button {
+                coordinator.dismissCurrentUpdateBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .nativeGroupedCard()
+    }
 
     private var portWarningBanner: some View {
         HStack(spacing: 12) {

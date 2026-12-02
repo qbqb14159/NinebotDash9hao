@@ -190,6 +190,29 @@ public final class NinebotV2SessionCipher {
         setDerivedKey(first: bleKey, second: authParam)
     }
 
+    /// 在 `0x5C SET_PWD` 确认后切换为新密钥继续发送 `0x5D AUTH`，保持单调递增会话序号不重置
+    public func updateDerivedKeyPreservingCounters(bleKey: Data, authParam: Data) throws {
+        guard bleKey.count == 16 || bleKey.count == 32 else {
+            throw NinebotV2CryptoError.invalidKeyLength(bleKey.count)
+        }
+        guard authParam.count == 16 else {
+            throw NinebotV2CryptoError.invalidAuthParamLength(authParam.count)
+        }
+        authPrefix8 = Array(authParam.prefix(8))
+        setDerivedKey(first: bleKey, second: authParam)
+    }
+
+    /// 显式按 P 键配对帧（`0x5C SET_PWD`）：仅允许在用户二次确认“覆盖车端原密码”后调用，绝不用于常规连接或自动重连
+    public func encryptSetPassword(bleBoard: UInt8 = 0x04, newPassword16: Data) throws -> (wire: Data, counter: UInt32) {
+        guard newPassword16.count == 16 else {
+            throw NinebotV2CryptoError.invalidKeyLength(newPassword16.count)
+        }
+        var plain = Data(capacity: 23)
+        plain.append(contentsOf: [0x5A, 0xA5, 16, 0x3E, bleBoard, 0x5C, 0x00])
+        plain.append(newPassword16)
+        return try encryptFrameInternal(plain)
+    }
+
     private func setDerivedKey(first: Data?, second: Data?) {
         let derived = Self.deriveKey(first: first, second: second)
         aesKeyBytes = derived
@@ -391,6 +414,15 @@ public final class NinebotV2SessionCipher {
         counter: UInt32
     ) throws -> Data {
         let plain = Data([0x5A, 0xA5, 0x00, sourceBoard, 0x3E, 0x5D, authIndex])
+        return try encryptFrameInternal(plain, forcedCounter: counter).wire
+    }
+
+    public func encryptMockVehicleSetPasswordResponse(
+        sourceBoard: UInt8 = 0x04,
+        setIndex: UInt8,
+        counter: UInt32
+    ) throws -> Data {
+        let plain = Data([0x5A, 0xA5, 0x00, sourceBoard, 0x3E, 0x5C, setIndex])
         return try encryptFrameInternal(plain, forcedCounter: counter).wire
     }
 

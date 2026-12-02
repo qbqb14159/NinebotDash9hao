@@ -7,8 +7,8 @@ struct SettingsView: View {
 
     private var appVersionText: String {
         let info = Bundle.main.infoDictionary
-        let ver = info?["CFBundleShortVersionString"] as? String ?? "0.8.0"
-        let build = info?["CFBundleVersion"] as? String ?? "13"
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "0.9.0"
+        let build = info?["CFBundleVersion"] as? String ?? "14"
         return "v\(ver) (Build \(build))"
     }
 
@@ -274,16 +274,38 @@ struct SettingsView: View {
                     }
                 }
 
-                // 5. 行程与调试
+                // 5. 版本更新与关于（行程清零与模拟骑行已归属首页「仪表」，此处不再重复）
                 Section {
-                    Toggle("模拟骑行 & 彦阳模拟功率模式", isOn: $coordinator.settings.mockModeEnabled)
-                    Button("清零单次行程与峰值功率", role: .destructive) {
-                        coordinator.resetTrip()
+                    Button {
+                        Task { await coordinator.checkForUpdates(manual: true) }
+                    } label: {
+                        HStack {
+                            Label("检查新版本", systemImage: "arrow.triangle.2.circlepath")
+                            Spacer()
+                            if coordinator.isCheckingUpdate {
+                                ProgressView()
+                            } else {
+                                Text(coordinator.updateCheckStatusText)
+                                    .font(.caption)
+                                    .foregroundStyle(coordinator.availableUpdate != nil ? .blue : .secondary)
+                            }
+                        }
+                    }
+                    .disabled(coordinator.isCheckingUpdate)
+
+                    if let update = coordinator.availableUpdate {
+                        Link(destination: update.htmlURL) {
+                            Label("前往下载 v\(update.latestVersion)（GitHub Releases）", systemImage: "arrow.down.circle.fill")
+                        }
+                    } else {
+                        Link(destination: AppUpdateChecker.releasesPageURL) {
+                            Label("打开 GitHub Releases 发布页", systemImage: "safari")
+                        }
                     }
                 } header: {
-                    Text("行程与无车调试")
+                    Text("版本更新与关于")
                 } footer: {
-                    Text("九号骑行仪表g · \(appVersionText)")
+                    Text("九号骑行仪表g · \(appVersionText) · 仅作个人自用学习研究")
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.top, 8)
                 }
