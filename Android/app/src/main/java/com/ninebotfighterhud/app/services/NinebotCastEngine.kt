@@ -77,12 +77,29 @@ object NetworkInterfaceDiscovery {
         return a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
     }
 
+    @Suppress("DEPRECATION")
     fun findActiveWifiNetwork(context: Context): Network? {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return null
         return cm.allNetworks.firstOrNull { net ->
             val caps = cm.getNetworkCapabilities(net)
             caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
         }
+    }
+
+    /** 优先通过 ConnectivityManager.LinkProperties 解析真实 Wi-Fi Network 的 IPv4，回退网卡枚举 */
+    fun wifiIPv4Address(context: Context): String? {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        val wifiNet = findActiveWifiNetwork(context)
+        if (cm != null && wifiNet != null) {
+            val lp = cm.getLinkProperties(wifiNet)
+            val ip = lp?.linkAddresses
+                ?.map { it.address }
+                ?.filterIsInstance<Inet4Address>()
+                ?.mapNotNull { it.hostAddress }
+                ?.firstOrNull { !it.startsWith("169.254.") && !it.startsWith("0.") }
+            if (ip != null) return ip
+        }
+        return wifiIPv4Address()
     }
 }
 
@@ -111,6 +128,7 @@ class NinebotCastEngine(private val context: Context) {
 
     var onTelemetryUpdate: ((CastTelemetry) -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
+    var onPerfDiagnostic: ((String, String, Map<String, String>) -> Unit)? = null
     var onRenderAnomaly: ((String, String) -> Unit)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -140,11 +158,13 @@ class NinebotCastEngine(private val context: Context) {
     private fun snapshotHUDState(): HUDRenderState = synchronized(stateLock) { latestState }
 
     fun start(settings: AppSettings) {
-        stopInternal(emitStoppedState = false)
-        val localIP = NetworkInterfaceDiscovery.wifiIPv4Address() ?: "0.0.0.0"
+        stopInternal(emitStoppedState = false, keepServiceAlive = settings.lockScreenKeepAlive)
         val wifiNet = NetworkInterfaceDiscovery.findActiveWifiNetwork(context)
+        val localIP = NetworkInterfaceDiscovery.wifiIPv4Address(context) ?: "0.0.0.0"
         if (settings.lockScreenKeepAlive) {
             CastForegroundService.start(context, "正在推流至 ${settings.targetIP} (${settings.effectiveFPS} FPS)")
+        } else {
+            CastForegroundService.stop(context)
         }
         val gen = synchronized(sessionLock) {
             sessionGeneration += 1L
@@ -152,8 +172,8 @@ class NinebotCastEngine(private val context: Context) {
         }
         val session = Session(
             settings = settings,
-            localIP = localIP,
-            wifiNetwork = wifiNet,
+            initialLocalIP = localIP,
+            initialWifiNetwork = wifiNet,
             renderer = renderer,
             stateProvider = ::snapshotHUDState,
             onUpdate = { tel ->
@@ -171,6 +191,19 @@ class NinebotCastEngine(private val context: Context) {
                         onLog?.invoke(msg)
                     }
                 }
+            },
+            onPerfDiagnostic = { code, msg, meta ->
+                mainHandler.post {
+                    onPerfDiagnostic?.invoke(code, msg, meta)
+                }
+            },
+            onFailure = {
+                synchronized(sessionLock) {
+                    if (sessionGeneration == gen) {
+                        activeSession = null
+                    }
+                }
+                CastForegroundService.stop(context)
             }
         )
         synchronized(sessionLock) {
@@ -196,7 +229,7 @@ class NinebotCastEngine(private val context: Context) {
                 if (isCurrent) onTelemetryUpdate?.invoke(initialTelemetry)
             }
         }
-        executor.execute { session.start() }
+        runCatching { executor.execute { session.start() } }
     }
 
     fun requestImmediateFrame(forceKeyframe: Boolean = false) {
@@ -205,11 +238,13 @@ class NinebotCastEngine(private val context: Context) {
     }
 
     fun stop() {
-        stopInternal(emitStoppedState = true)
+        stopInternal(emitStoppedState = true, keepServiceAlive = false)
     }
 
-    private fun stopInternal(emitStoppedState: Boolean) {
-        CastForegroundService.stop(context)
+    private fun stopInternal(emitStoppedState: Boolean, keepServiceAlive: Boolean) {
+        if (!keepServiceAlive) {
+            CastForegroundService.stop(context)
+        }
         val previous: Session?
         val stopGen: Long
         synchronized(sessionLock) {
@@ -218,12 +253,19 @@ class NinebotCastEngine(private val context: Context) {
             sessionGeneration += 1L
             stopGen = sessionGeneration
         }
-        previous?.cancel()
+        val lastSummary = previous?.latestTelemetrySnapshot()
         if (previous != null) {
-            executor.execute { previous.close() }
+            previous.emitFinalPerfSummary(if (emitStoppedState) "stop" else "restart")
+            previous.cancel()
+            runCatching { executor.execute { previous.close() } }
         }
         if (emitStoppedState) {
-            val stopped = CastTelemetry(isCasting = false, statusText = "投屏已停止")
+            val stopped = (lastSummary ?: CastTelemetry()).copy(
+                isCasting = false,
+                instrumentConnected = false,
+                isIdleDraining = false,
+                statusText = "投屏已停止"
+            )
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 onTelemetryUpdate?.invoke(stopped)
             } else {
@@ -236,7 +278,7 @@ class NinebotCastEngine(private val context: Context) {
     }
 
     fun shutdown() {
-        stop()
+        stopInternal(emitStoppedState = false, keepServiceAlive = false)
         executor.shutdownNow()
     }
 
@@ -244,18 +286,23 @@ class NinebotCastEngine(private val context: Context) {
 
     private inner class Session(
         private val settings: AppSettings,
-        private val localIP: String,
-        private val wifiNetwork: Network?,
+        initialLocalIP: String,
+        initialWifiNetwork: Network?,
         private val renderer: FighterHUDRenderer,
         private val stateProvider: () -> HUDRenderState,
         private val onUpdate: (CastTelemetry) -> Unit,
-        private val onLog: (String) -> Unit
+        private val onLog: (String) -> Unit,
+        private val onPerfDiagnostic: (String, String, Map<String, String>) -> Unit,
+        private val onFailure: () -> Unit
     ) {
         private val lock = Any()
         private var cancelled = false
         private var pendingImmediateFrame = false
         private var pendingForceKeyframe = false
+        private var localIP: String = initialLocalIP
+        private var wifiNetwork: Network? = initialWifiNetwork
 
+        @Volatile
         private var future: ScheduledFuture<*>? = null
         private var videoSocket: DatagramSocket? = null
         private var controlSocket: DatagramSocket? = null
@@ -284,16 +331,56 @@ class NinebotCastEngine(private val context: Context) {
         private var lastKeyframeAt = Double.NEGATIVE_INFINITY
         private var lastCodecFailureAt = Double.NEGATIVE_INFINITY
         private var lastStatusEmittedAt = Double.NEGATIVE_INFINITY
+        private var lastPerfLogAt = startUptime
+        private var lastWifiRebindCheckAt = startUptime
+        private var wasInstrumentConnected = false
+        private var lastDiscreteKey = Triple(false, false, 0)
+        private var lastThemeId = settings.themeStyle.id
         private var sentFrames = 0
         private val sentFrameTimestamps = ArrayDeque<Double>()
         private var emaPipelineMs = 0.0
         private var acknowledgedKCP = false
-        private var telemetry = CastTelemetry(effectiveBitrateKbps = baseBitrate / 1000)
+        @Volatile
+        private var telemetry = CastTelemetry(
+            localWiFiIP = initialLocalIP.takeIf { it != "0.0.0.0" },
+            effectiveBitrateKbps = baseBitrate / 1000
+        )
 
         private val isSevenInch: Boolean = settings.screenSize == DashboardScreenSize.SEVEN_INCH
 
         private val isActive: Boolean
             get() = synchronized(lock) { !cancelled }
+
+        fun latestTelemetrySnapshot(): CastTelemetry = telemetry
+
+        fun emitFinalPerfSummary(reason: String) {
+            val snap = telemetry
+            if (snap.sentFrames <= 0) return
+            val durSec = max(0.0, uptimeSec() - startUptime)
+            val rttStr = snap.rttMilliseconds?.let { "${it}ms" } ?: "--"
+            val msg = String.format(
+                java.util.Locale.US,
+                "投屏性能汇总(%s)：实测 %.1f/%d FPS · 耗时 %.1fms · 码率 %dkbps(L%d) · RTT %s · 总帧 %d · 时长 %.0fs",
+                reason, snap.actualFPS, settings.effectiveFPS, snap.framePipelineMs,
+                snap.effectiveBitrateKbps, snap.congestionLevel, rttStr, snap.sentFrames, durSec
+            )
+            onPerfDiagnostic(
+                "CAST_PERF_SUMMARY",
+                msg,
+                mapOf(
+                    "reason" to reason,
+                    "targetFPS" to settings.effectiveFPS.toString(),
+                    "actualFPS" to String.format(java.util.Locale.US, "%.1f", snap.actualFPS),
+                    "pipelineMs" to String.format(java.util.Locale.US, "%.1f", snap.framePipelineMs),
+                    "bitrateKbps" to snap.effectiveBitrateKbps.toString(),
+                    "congestionLevel" to snap.congestionLevel.toString(),
+                    "rttMs" to (snap.rttMilliseconds?.toString() ?: ""),
+                    "sentFrames" to snap.sentFrames.toString(),
+                    "encoderErrors" to snap.encoderErrorCount.toString(),
+                    "theme" to lastThemeId
+                )
+            )
+        }
 
         fun cancel() {
             synchronized(lock) { cancelled = true }
@@ -306,7 +393,7 @@ class NinebotCastEngine(private val context: Context) {
                 if (forceKeyframe) pendingForceKeyframe = true
                 !cancelled
             }
-            if (active) executor.execute { tick() }
+            if (active) runCatching { executor.execute { tick() } }
         }
 
         private fun consumeImmediateFlags(): Pair<Boolean, Boolean> = synchronized(lock) {
@@ -327,8 +414,8 @@ class NinebotCastEngine(private val context: Context) {
                 val target = InetAddress.getByName(settings.targetIP)
                 remoteAddr = target
                 val vSock = openUdpSocket(NinebotH264Packetizer.VIDEO_PORT, soTimeoutMs = 200)
-                val cSock = openUdpSocket(NinebotH264Packetizer.CONTROL_PORT, soTimeoutMs = 200)
                 videoSocket = vSock
+                val cSock = openUdpSocket(NinebotH264Packetizer.CONTROL_PORT, soTimeoutMs = 200)
                 controlSocket = cSock
 
                 // 独立收包线程监听 5013 心跳（与 7 寸 5012 KCP ACK）：
@@ -346,13 +433,9 @@ class NinebotCastEngine(private val context: Context) {
                     emitStatus("等待九号仪表回应…")
                 }
 
-                // 按目标帧率自适应调度周期：45/60 FPS 用 4ms，25-40 FPS 用 5ms，其余 8ms，消除 10ms 量化抖动
+                // 按目标帧率自适应调度周期：25-30 FPS 用 5ms，其余用 8ms，消除 10ms 量化抖动
                 val fps = settings.effectiveFPS
-                val tickMs = when {
-                    fps >= 40 -> 4L
-                    fps >= 25 -> 5L
-                    else -> 8L
-                }
+                val tickMs = if (fps >= 25) 5L else 8L
                 future = executor.scheduleAtFixedRate({ tick() }, 0L, tickMs, TimeUnit.MILLISECONDS)
             } catch (e: BindException) {
                 telemetry = telemetry.copy(portOccupiedWarning = true)
@@ -363,17 +446,45 @@ class NinebotCastEngine(private val context: Context) {
         }
 
         private fun openUdpSocket(localPort: Int, soTimeoutMs: Int): DatagramSocket {
-            val sock = DatagramSocket(null).apply {
-                reuseAddress = true
-                sendBufferSize = 256 * 1024
-                receiveBufferSize = 64 * 1024
-                soTimeout = soTimeoutMs
-                bind(InetSocketAddress(localPort))
+            val sock = DatagramSocket(null)
+            try {
+                sock.reuseAddress = true
+                sock.sendBufferSize = 256 * 1024
+                sock.receiveBufferSize = 64 * 1024
+                sock.soTimeout = soTimeoutMs
+                wifiNetwork?.let { net ->
+                    runCatching { net.bindSocket(sock) }
+                }
+                sock.bind(InetSocketAddress(localPort))
+                return sock
+            } catch (e: Exception) {
+                runCatching { sock.close() }
+                throw e
             }
-            wifiNetwork?.let { net ->
-                runCatching { net.bindSocket(sock) }
+        }
+
+        private fun rebindSocketsForWifiChange(newNet: Network?, newIP: String) {
+            runCatching { controlSocket?.close() }
+            runCatching { videoSocket?.close() }
+            controlReaderThread?.interrupt()
+            videoReaderThread?.interrupt()
+            controlInbox.clear()
+            videoInbox.clear()
+            kcp = null
+            acknowledgedKCP = false
+            wifiNetwork = newNet
+            localIP = newIP
+            telemetry = telemetry.copy(localWiFiIP = newIP.takeIf { it != "0.0.0.0" })
+            val vSock = openUdpSocket(NinebotH264Packetizer.VIDEO_PORT, soTimeoutMs = 200)
+            videoSocket = vSock
+            val cSock = openUdpSocket(NinebotH264Packetizer.CONTROL_PORT, soTimeoutMs = 200)
+            controlSocket = cSock
+            controlReaderThread = startReceiverThread("NinebotHUD-CtrlRx", cSock, controlInbox)
+            if (isSevenInch) {
+                videoReaderThread = startReceiverThread("NinebotHUD-KcpRx", vSock, videoInbox)
             }
-            return sock
+            lastKeyframeAt = Double.NEGATIVE_INFINITY
+            onLog("检测到 Wi-Fi 网卡就绪/变更，已自动重绑至 $newIP -> ${settings.targetIP}")
         }
 
         private fun startReceiverThread(
@@ -396,6 +507,11 @@ class NinebotCastEngine(private val context: Context) {
                     // 定期唤醒检查 isActive / socket.isClosed
                 } catch (_: Exception) {
                     if (!isActive || socket.isClosed) break
+                    try {
+                        Thread.sleep(50)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
                 }
             }
         }, name).apply {
@@ -411,11 +527,23 @@ class NinebotCastEngine(private val context: Context) {
 
         private fun tick() {
             if (!isActive) return
-            val vSock = videoSocket ?: return
-            val cSock = controlSocket ?: return
             val now = uptimeSec()
 
             try {
+                // 0. 未连上仪表时，每 2.5 秒自动探测 Wi-Fi Network/IP 变化并热重绑（彻底解决先点投屏再连热点失联）
+                if (!telemetry.instrumentConnected && (now - lastWifiRebindCheckAt) >= 2.5) {
+                    lastWifiRebindCheckAt = now
+                    val latestNet = NetworkInterfaceDiscovery.findActiveWifiNetwork(context)
+                    val latestIP = NetworkInterfaceDiscovery.wifiIPv4Address(context) ?: "0.0.0.0"
+                    val netChanged = (latestNet != null && latestNet != wifiNetwork) ||
+                        (latestIP != "0.0.0.0" && latestIP != localIP)
+                    if (netChanged) {
+                        rebindSocketsForWifiChange(latestNet, latestIP)
+                    }
+                }
+
+                val vSock = videoSocket ?: return
+                val cSock = controlSocket ?: return
                 // 1. 每秒发送一次 5013 心跳
                 if (now >= nextHeartbeatAt) {
                     nextHeartbeatAt = now + 1.0
@@ -466,10 +594,28 @@ class NinebotCastEngine(private val context: Context) {
 
                 if (!isActive) return
 
-                // 更新连接状态提示
+                // 停滞帧率衰减：超过 1.5s 无新帧发出时归零，避免横幅冻结在历史高帧率
+                val lastSent = sentFrameTimestamps.lastOrNull()
+                if (lastSent != null && (now - lastSent) > 1.5) {
+                    sentFrameTimestamps.clear()
+                    telemetry = telemetry.copy(actualFPS = 0.0)
+                }
+
+                // 更新连接状态提示（断线重连后自动复位拥塞控制器，避免卡死在 L3）
                 val replied = lastReplyAt
-                if (replied != null && (now - replied) < 4.0) {
-                    telemetry = telemetry.copy(instrumentConnected = true)
+                val nowConnected = replied != null && (now - replied) < 4.0
+                if (nowConnected && !wasInstrumentConnected && congestion.level > 0) {
+                    congestion.reset()
+                    encoder?.updateBitrate(congestion.effectiveBitrate)
+                    telemetry = telemetry.copy(
+                        congestionLevel = 0,
+                        effectiveBitrateKbps = congestion.effectiveBitrate / 1000
+                    )
+                }
+                wasInstrumentConnected = nowConnected
+                telemetry = telemetry.copy(instrumentConnected = nowConnected)
+
+                if (nowConnected) {
                     when {
                         isSevenInch && !acknowledgedKCP -> emitStatus("仪表已回应，等待 KCP 画面确认…", now)
                         cadence.isIdleDraining -> emitStatus("仪表已连接 · 等红灯低帧排空中", now)
@@ -477,13 +623,40 @@ class NinebotCastEngine(private val context: Context) {
                         else -> emitStatus("仪表已回应 · 正在推流（${settings.effectiveFPS} FPS）", now)
                     }
                 } else if (now - startUptime > 4.0) {
-                    telemetry = telemetry.copy(instrumentConnected = false)
                     val waitHint = if (wifiNetwork == null && localIP == "0.0.0.0") {
                         "未连接车机 Wi-Fi，请先连接九号热点后重试"
                     } else {
                         "等待仪表回应（请确认已连九号热点且无占链应用）"
                     }
                     emitStatus(waitHint, now)
+                } else {
+                    emitStatus("等待九号仪表回应…", now)
+                }
+
+                // 每 30 秒落盘一次运行期性能诊断采样
+                if (sentFrames > 0 && (now - lastPerfLogAt) >= 30.0) {
+                    lastPerfLogAt = now
+                    val rttStr = telemetry.rttMilliseconds?.let { "${it}ms" } ?: "--"
+                    val msg = String.format(
+                        java.util.Locale.US,
+                        "投屏性能采样：实测 %.1f/%d FPS · 耗时 %.1fms · 码率 %dkbps(L%d) · RTT %s · 累计 %d 帧",
+                        telemetry.actualFPS, settings.effectiveFPS, telemetry.framePipelineMs,
+                        telemetry.effectiveBitrateKbps, telemetry.congestionLevel, rttStr, sentFrames
+                    )
+                    onPerfDiagnostic(
+                        "CAST_PERF",
+                        msg,
+                        mapOf(
+                            "targetFPS" to settings.effectiveFPS.toString(),
+                            "actualFPS" to String.format(java.util.Locale.US, "%.1f", telemetry.actualFPS),
+                            "pipelineMs" to String.format(java.util.Locale.US, "%.1f", telemetry.framePipelineMs),
+                            "bitrateKbps" to telemetry.effectiveBitrateKbps.toString(),
+                            "congestionLevel" to telemetry.congestionLevel.toString(),
+                            "rttMs" to (telemetry.rttMilliseconds?.toString() ?: ""),
+                            "sentFrames" to sentFrames.toString(),
+                            "theme" to lastThemeId
+                        )
+                    )
                 }
 
                 // 未连任何 Wi-Fi 且未收到车机回应时，不空跑 GPU 渲染与 H.264 编码，省电且保证停止瞬间响应
@@ -501,22 +674,35 @@ class NinebotCastEngine(private val context: Context) {
 
                 // 4. 帧率节奏、静止唤醒与切主题瞬时出帧控制
                 val state = stateProvider()
+                lastThemeId = state.themeStyle.id
                 val (immediate, reqKey) = consumeImmediateFlags()
                 val decision = cadence.evaluateFrame(now, state, forceImmediate = immediate)
                 if (!decision.shouldEmit) return
                 telemetry = telemetry.copy(isIdleDraining = cadence.isIdleDraining)
 
                 // 5. 离屏 Surface 直绘并硬编发包
-                renderAndSendH264(state, vSock, now, forceKeyframe = reqKey || decision.shouldForceKeyframe)
+                renderAndSendH264(
+                    state,
+                    vSock,
+                    now,
+                    forceKeyframe = reqKey || decision.shouldForceKeyframe,
+                    isImmediate = immediate
+                )
             } catch (e: Exception) {
                 fail(e)
             }
         }
 
-        private fun renderAndSendH264(state: HUDRenderState, vSock: DatagramSocket, now: Double, forceKeyframe: Boolean) {
+        private fun renderAndSendH264(
+            state: HUDRenderState,
+            vSock: DatagramSocket,
+            now: Double,
+            forceKeyframe: Boolean,
+            isImmediate: Boolean = false
+        ) {
             val needKeyframe = forceKeyframe || encoder == null || (now - lastKeyframeAt) >= 1.0
-            // 拥塞 >= 2 级时必须在渲染与编码「之前」跳过 P 帧，绝不可丢弃已编码的 P 帧（否则破坏 H.264 参考链引发撕裂）
-            if (!isSevenInch && congestion.shouldSkipFrameForDrain(isKeyframe = needKeyframe)) {
+            // 拥塞 >= 2 级时必须在渲染与编码「之前」跳过 P 帧（等红灯低帧排空或瞬时切主题帧除外）
+            if (!isSevenInch && !cadence.isIdleDraining && !isImmediate && congestion.shouldSkipFrameForDrain(isKeyframe = needKeyframe)) {
                 return
             }
 
@@ -537,6 +723,7 @@ class NinebotCastEngine(private val context: Context) {
                             lastKeyframeAt = Double.NEGATIVE_INFINITY
                             return
                         }
+                        activeKcp.flushImmediate(now)
                     } else {
                         for (idx in packets.indices) {
                             if (!isActive) return
@@ -627,20 +814,30 @@ class NinebotCastEngine(private val context: Context) {
 
         private fun emitStatus(text: String, now: Double = uptimeSec()) {
             if (!isActive) return
-            if (text != telemetry.statusText || (now - lastStatusEmittedAt) >= 0.5) {
+            val discreteKey = Triple(telemetry.instrumentConnected, telemetry.isIdleDraining, telemetry.congestionLevel)
+            val stateChanged = discreteKey != lastDiscreteKey || lastStatusEmittedAt == Double.NEGATIVE_INFINITY
+            if (stateChanged || (now - lastStatusEmittedAt) >= 0.5) {
                 lastStatusEmittedAt = now
+                lastDiscreteKey = discreteKey
                 telemetry = telemetry.copy(statusText = text)
                 onUpdate(telemetry)
             }
         }
 
         private fun fail(e: Throwable) {
+            cancel()
+            emitFinalPerfSummary("error")
             val msg = "推流异常：${e.localizedMessage ?: e.javaClass.simpleName}"
-            telemetry = telemetry.copy(isCasting = false, instrumentConnected = false, statusText = msg)
+            telemetry = telemetry.copy(
+                isCasting = false,
+                instrumentConnected = false,
+                isIdleDraining = false,
+                statusText = msg
+            )
             onLog(msg)
             onUpdate(telemetry)
-            cancel()
             close()
+            onFailure()
         }
 
         fun close() {

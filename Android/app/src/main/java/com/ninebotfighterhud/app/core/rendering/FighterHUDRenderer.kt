@@ -17,6 +17,8 @@ import com.ninebotfighterhud.app.core.models.HUDThemeStyle
 import com.ninebotfighterhud.app.core.models.ManeuverType
 import com.ninebotfighterhud.app.core.models.NavDisplayMode
 import com.ninebotfighterhud.app.core.models.TelemetrySourceBadge
+import com.ninebotfighterhud.app.core.models.finiteOr
+import com.ninebotfighterhud.app.core.models.safeRoundToInt
 import com.ninebotfighterhud.app.core.navigation.CoordinateTransform
 import com.ninebotfighterhud.app.core.weather.WeatherHUDState
 import java.text.SimpleDateFormat
@@ -64,6 +66,7 @@ class FighterHUDRenderer {
         val fontMetrics = Paint.FontMetrics()
         val timeFormatter = SimpleDateFormat("HH:mm", Locale.US)
         val date = Date()
+        val waveformDashEffect = android.graphics.DashPathEffect(floatArrayOf(3f, 3f), 0f)
         var currentThemeTag: String = ""
     }
 
@@ -371,8 +374,11 @@ class FighterHUDRenderer {
 
         // 顶部无框航电边角微发光短横线
         s.fillPaint.shader = null
-        s.fillPaint.color = FighterHUDTheme.argb(0x00E5FF, 0.72f)
-        s.fillPaint.setShadowLayer(5f, 0f, 0f, FighterHUDTheme.argb(0x00E5FF, 0.65f))
+        s.fillPaint.clearShadowLayer()
+        s.fillPaint.color = FighterHUDTheme.argb(0x00E5FF, 0.24f)
+        canvas.drawRect(rect.left + 2f, rect.top - 1.5f, rect.left + 38f, rect.top + 3.7f, s.fillPaint)
+        canvas.drawRect(rect.right - 38f, rect.top - 1.5f, rect.right - 2f, rect.top + 3.7f, s.fillPaint)
+        s.fillPaint.color = FighterHUDTheme.argb(0x00E5FF, 0.80f)
         canvas.drawRect(rect.left + 4f, rect.top, rect.left + 36f, rect.top + 2.2f, s.fillPaint)
         canvas.drawRect(rect.right - 36f, rect.top, rect.right - 4f, rect.top + 2.2f, s.fillPaint)
         s.fillPaint.clearShadowLayer()
@@ -657,9 +663,9 @@ class FighterHUDRenderer {
                 s.strokePaint.strokeJoin = Paint.Join.ROUND
 
                 // 外层霓虹泛光
-                s.strokePaint.color = FighterHUDTheme.argb(0x00E5FF, 0.35f)
-                s.strokePaint.strokeWidth = 11f
-                s.strokePaint.setShadowLayer(10f, 0f, 0f, FighterHUDTheme.argb(0x00E5FF, 0.85f))
+                s.strokePaint.clearShadowLayer()
+                s.strokePaint.color = FighterHUDTheme.argb(0x00E5FF, 0.24f)
+                s.strokePaint.strokeWidth = 14f
                 canvas.drawPath(s.path, s.strokePaint)
 
                 // 主青色电光带
@@ -767,11 +773,16 @@ class FighterHUDRenderer {
         s.path.lineTo(centerX - 10f, centerY + 10f)
         s.path.close()
 
+        s.strokePaint.shader = null
+        s.strokePaint.clearShadowLayer()
+        s.strokePaint.color = FighterHUDTheme.argb(0x00E5FF, 0.32f)
+        s.strokePaint.strokeWidth = 5.5f
+        canvas.drawPath(s.path, s.strokePaint)
+
         s.fillPaint.shader = null
-        s.fillPaint.color = FighterHUDTheme.HUD_WHITE
-        s.fillPaint.setShadowLayer(8f, 0f, 0f, FighterHUDTheme.HUD_CYAN)
-        canvas.drawPath(s.path, s.fillPaint)
         s.fillPaint.clearShadowLayer()
+        s.fillPaint.color = FighterHUDTheme.HUD_WHITE
+        canvas.drawPath(s.path, s.fillPaint)
 
         s.strokePaint.shader = null
         s.strokePaint.clearShadowLayer()
@@ -791,8 +802,11 @@ class FighterHUDRenderer {
         // 顶部对称航电微发光短横线
         val accent = if (state.bmsHasAlarm) FighterHUDTheme.HUD_CRIMSON else FighterHUDTheme.HUD_CYAN
         s.fillPaint.shader = null
-        s.fillPaint.color = FighterHUDTheme.withAlpha(accent, 0.72f)
-        s.fillPaint.setShadowLayer(5f, 0f, 0f, accent)
+        s.fillPaint.clearShadowLayer()
+        s.fillPaint.color = FighterHUDTheme.withAlpha(accent, 0.25f)
+        canvas.drawRect(rect.left + 2f, rect.top - 1.5f, rect.left + 38f, rect.top + 3.7f, s.fillPaint)
+        canvas.drawRect(rect.right - 38f, rect.top - 1.5f, rect.right - 2f, rect.top + 3.7f, s.fillPaint)
+        s.fillPaint.color = FighterHUDTheme.withAlpha(accent, 0.82f)
         canvas.drawRect(rect.left + 4f, rect.top, rect.left + 36f, rect.top + 2.2f, s.fillPaint)
         canvas.drawRect(rect.right - 36f, rect.top, rect.right - 4f, rect.top + 2.2f, s.fillPaint)
         s.fillPaint.clearShadowLayer()
@@ -914,7 +928,7 @@ class FighterHUDRenderer {
         drawVerticalPitchLadder(590f, isLeft = false, fraction = speedFraction, isRedline = state.isRedline, canvas = canvas)
 
         // 3. 超大斜体实时速度数字
-        val speedText = max(0, state.speedKmh.roundToInt()).toString()
+        val speedText = max(0, state.speedKmh.safeRoundToInt()).toString()
         val digitColor = if (state.isRedline) FighterHUDTheme.HUD_REDLINE_WHITE else FighterHUDTheme.HUD_WHITE
         val glowColor = if (state.isRedline) {
             FighterHUDTheme.argb(0xFF204E, 0.78f)
@@ -999,11 +1013,13 @@ class FighterHUDRenderer {
         if (fillHeight > 1f) {
             val fillTopY = bottomY - fillHeight
             val activeColor = if (isRedline) FighterHUDTheme.HUD_CRIMSON else FighterHUDTheme.HUD_CYAN
+            s.strokePaint.clearShadowLayer()
+            s.strokePaint.color = FighterHUDTheme.withAlpha(activeColor, 0.28f)
+            s.strokePaint.strokeWidth = 7.5f
+            canvas.drawLine(x, bottomY, x, fillTopY, s.strokePaint)
             s.strokePaint.color = activeColor
             s.strokePaint.strokeWidth = 3.6f
-            s.strokePaint.setShadowLayer(8f, 0f, 0f, activeColor)
             canvas.drawLine(x, bottomY, x, fillTopY, s.strokePaint)
-            s.strokePaint.clearShadowLayer()
         }
 
         // 白色内指俯仰三角形游标
@@ -1086,10 +1102,9 @@ class FighterHUDRenderer {
             } else {
                 if (normalized < -0.45f) FighterHUDTheme.HUD_CRIMSON else FighterHUDTheme.HUD_ORANGE
             }
-            s.fillPaint.color = fillColor
-            s.fillPaint.setShadowLayer(6f, 0f, 0f, fillColor)
-            canvas.drawRoundRect(s.rectF, barHeight * 0.5f, barHeight * 0.5f, s.fillPaint)
             s.fillPaint.clearShadowLayer()
+            s.fillPaint.color = fillColor
+            canvas.drawRoundRect(s.rectF, barHeight * 0.5f, barHeight * 0.5f, s.fillPaint)
         }
 
         // 中央零位刻度线
@@ -1165,8 +1180,8 @@ class FighterHUDRenderer {
         val peakFraction = (max(0.0, state.peakPowerWatts.toDouble()) / max(500.0, state.maxPowerWatts)).toFloat().coerceIn(0f, 1f)
 
         // 1. 全宽未激活掠翼暗槽（含翼尖暗红区标记）
-        val segments = 64
-        val overlap = 0.0035f
+        val segments = 32
+        val overlap = 0.004f
         s.fillPaint.shader = null
         s.fillPaint.clearShadowLayer()
         val sides = floatArrayOf(-1f, 1f)
@@ -1254,7 +1269,7 @@ class FighterHUDRenderer {
             s.strokePaint.color = FighterHUDTheme.HUD_WHITE
             s.strokePaint.strokeWidth = 2.6f
             s.strokePaint.strokeCap = Paint.Cap.ROUND
-            s.strokePaint.setShadowLayer(4f, 0f, 0f, FighterHUDTheme.HUD_WHITE)
+            s.strokePaint.clearShadowLayer()
             for (side in sides) {
                 val tx = sweptWingX(markerU, side)
                 val ty = sweptWingY(markerU, -3f)
@@ -1354,8 +1369,11 @@ class FighterHUDRenderer {
             else -> FighterHUDTheme.HUD_LABEL_GRAY
         }
         s.fillPaint.shader = null
+        s.fillPaint.clearShadowLayer()
+        s.fillPaint.color = FighterHUDTheme.withAlpha(dotColor, 0.32f)
+        s.ovalF.set(leftCol1X - 2f, footerY + 2f, leftCol1X + 9.5f, footerY + 13.5f)
+        canvas.drawOval(s.ovalF, s.fillPaint)
         s.fillPaint.color = dotColor
-        s.fillPaint.setShadowLayer(5f, 0f, 0f, dotColor)
         s.ovalF.set(leftCol1X, footerY + 4f, leftCol1X + 7.5f, footerY + 11.5f)
         canvas.drawOval(s.ovalF, s.fillPaint)
         s.fillPaint.clearShadowLayer()
@@ -1390,8 +1408,8 @@ class FighterHUDRenderer {
         if (soc != null) {
             val fillW = barW * soc.coerceIn(0, 100) / 100f
             if (fillW > 1f) {
+                s.fillPaint.clearShadowLayer()
                 s.fillPaint.color = socColor
-                s.fillPaint.setShadowLayer(5f, 0f, 0f, socColor)
                 s.rectF.set(barLeft, barTop, barLeft + fillW, barTop + barH)
                 canvas.drawRoundRect(s.rectF, 2f, 2f, s.fillPaint)
                 s.fillPaint.clearShadowLayer()
@@ -1440,11 +1458,11 @@ class FighterHUDRenderer {
         s.strokePaint.strokeWidth = lineWidth
         s.strokePaint.strokeCap = Paint.Cap.ROUND
         s.strokePaint.strokeJoin = Paint.Join.ROUND
-        s.strokePaint.setShadowLayer(8f, 0f, 0f, color)
+        s.strokePaint.clearShadowLayer()
 
         s.fillPaint.shader = null
         s.fillPaint.color = color
-        s.fillPaint.setShadowLayer(8f, 0f, 0f, color)
+        s.fillPaint.clearShadowLayer()
 
         fun drawArrowHead(tipX: Float, tipY: Float, angleRad: Double, size: Float) {
             val p1x = tipX + cos(angleRad + 2.42).toFloat() * size
@@ -1571,8 +1589,9 @@ class FighterHUDRenderer {
     }
 
     internal fun normalizedHeadingInt(headingDegrees: Double): Int {
+        if (!headingDegrees.isFinite()) return 0
         val norm = ((headingDegrees % 360.0) + 360.0) % 360.0
-        return norm.roundToInt() % 360
+        return norm.safeRoundToInt() % 360
     }
 
     internal fun measureTextWidth(text: String, style: FighterHUDTheme.FontStyle, size: Float): Float {
@@ -1638,10 +1657,12 @@ class FighterHUDRenderer {
             paint.color = color
             canvas.drawText(displayText, x, baselineY, paint)
         } else if (shadowRadius > 0f && shadowColor != 0) {
-            paint.color = color
-            paint.setShadowLayer(shadowRadius, shadowDx, shadowDy, shadowColor)
-            canvas.drawText(displayText, x, baselineY, paint)
+            // 轻量偏置半透明光影替代 CPU/离屏高斯模糊，零 GC/零模糊卡顿
             paint.clearShadowLayer()
+            paint.color = FighterHUDTheme.withAlpha(shadowColor, 0.28f)
+            canvas.drawText(displayText, x + 2f, baselineY + 2f, paint)
+            paint.color = color
+            canvas.drawText(displayText, x, baselineY, paint)
         } else {
             paint.clearShadowLayer()
             paint.color = color

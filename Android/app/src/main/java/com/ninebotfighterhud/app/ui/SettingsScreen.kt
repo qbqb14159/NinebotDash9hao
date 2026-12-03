@@ -42,8 +42,15 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -78,6 +85,14 @@ fun SettingsScreen(
     val vBle by coordinator.vehicleBLEManager.state.collectAsState()
     val s = ui.settings
     val context = LocalContext.current
+    var cachedWifiIP by remember { mutableStateOf<String?>(null) }
+    var sliderFps by remember(s.effectiveFPS) { mutableFloatStateOf(s.effectiveFPS.toFloat()) }
+
+    LaunchedEffect(ui.castTelemetry.localWiFiIP) {
+        cachedWifiIP = ui.castTelemetry.localWiFiIP ?: withContext(Dispatchers.IO) {
+            NetworkInterfaceDiscovery.wifiIPv4Address(context)
+        }
+    }
 
     Scaffold(
         topBar = { TopAppBar(title = { Text("设置", fontWeight = FontWeight.Bold) }) }
@@ -168,7 +183,7 @@ fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth()
                     )
 
-                    val wifiIP = NetworkInterfaceDiscovery.wifiIPv4Address()
+                    val wifiIP = cachedWifiIP
                     if (wifiIP != null) {
                         val gw = NetworkInterfaceDiscovery.inferredGatewayIP(wifiIP)
                         Row(
@@ -185,19 +200,23 @@ fun SettingsScreen(
                         }
                     }
 
+                    val displayedFps = ((sliderFps / 5f).roundToInt() * 5).coerceIn(5, s.screenSize.maxFPS)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                         Text("推流帧率", style = MaterialTheme.typography.bodyMedium)
                         Text(
-                            "${s.effectiveFPS} FPS${if (s.effectiveFPS == s.screenSize.recommendedFPS) "（推荐）" else ""}",
+                            "$displayedFps FPS${if (displayedFps == s.screenSize.recommendedFPS) "（推荐）" else ""}",
                             fontFamily = FontFamily.Monospace,
                             color = MaterialTheme.colorScheme.primary
                         )
                     }
                     Slider(
-                        value = s.effectiveFPS.toFloat(),
+                        value = sliderFps.coerceIn(5f, s.screenSize.maxFPS.toFloat()),
                         onValueChange = { v ->
-                            val snapped = ((v / 5f).roundToInt() * 5).coerceIn(5, s.screenSize.maxFPS)
-                            if (snapped != s.targetFPS) {
+                            sliderFps = ((v / 5f).roundToInt() * 5).coerceIn(5, s.screenSize.maxFPS).toFloat()
+                        },
+                        onValueChangeFinished = {
+                            val snapped = ((sliderFps / 5f).roundToInt() * 5).coerceIn(5, s.screenSize.maxFPS)
+                            if (snapped != s.effectiveFPS) {
                                 coordinator.updateSettings { it.copy(targetFPS = snapped) }
                             }
                         },

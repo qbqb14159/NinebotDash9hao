@@ -141,7 +141,7 @@ public struct DiagnosticFinding: Identifiable, Equatable, Sendable {
 /// 实时全景运行快照：用于在诊断页和导出报告顶部呈现“一秒定位根因”的关键状态
 public struct DiagnosticHealthSnapshot: Equatable, Sendable {
     // 应用与设备环境
-    public var appVersion: String = "1.2.0"
+    public var appVersion: String = "1.2.1"
     public var buildNumber: String = "19"
     public var osVersion: String = ""
     public var deviceModel: String = ""
@@ -242,25 +242,26 @@ public enum DiagnosticDoctor {
     }
 
     /// 全量隐私脱敏：自动掩码 32/64 位密钥、蓝牙 MAC 地址、车辆 SN 及私网局域网 IP，确保导出日志零隐私泄露
+    private static let hexSecretRegex = try! NSRegularExpression(pattern: #"\b[0-9a-fA-F]{32,64}\b"#)
+    private static let macAddressRegex = try! NSRegularExpression(pattern: #"\b([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}):[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})\b"#)
+    private static let vehicleSNRegex = try! NSRegularExpression(pattern: #"(SN=|BLE名=|九号蓝牙：|车辆蓝牙：|SN/名称：)([A-Za-z0-9_-]{8,24})"#)
+
     public static func maskSensitiveText(_ raw: String) -> String {
         guard !raw.isEmpty else { return raw }
         var result = raw
 
         // 1. 32 位 / 64 位十六进制密钥（高德 Key / 离线蓝牙密钥）
-        result = replaceRegex(in: result, pattern: #"\b[0-9a-fA-F]{32,64}\b"#) { token in
+        result = replaceRegex(in: result, regex: hexSecretRegex) { token in
             "\(token.prefix(4))****\(token.suffix(4))"
         }
         // 2. 蓝牙 MAC 地址（如 D5:A1:FB:30:E1:9E -> D5:A1:**:**:E1:9E）
-        result = replaceRegex(in: result, pattern: #"\b([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}):[0-9A-Fa-f]{2}:[0-9A-Fa-f]{2}:([0-9A-Fa-f]{2}:[0-9A-Fa-f]{2})\b"#) { token in
+        result = replaceRegex(in: result, regex: macAddressRegex) { token in
             let parts = token.split(separator: ":")
             guard parts.count == 6 else { return "**:**:**:**" }
             return "\(parts[0]):\(parts[1]):**:**:\(parts[4]):\(parts[5])"
         }
         // 3. 车辆 SN / BLE 广播名（支持 SN=、BLE名=、九号蓝牙：、车辆蓝牙：、SN/名称：等全部日志格式，杜绝明文 SN 泄露）
-        result = replaceRegex(
-            in: result,
-            pattern: #"(SN=|BLE名=|九号蓝牙：|车辆蓝牙：|SN/名称：)([A-Za-z0-9_-]{8,24})"#
-        ) { token in
+        result = replaceRegex(in: result, regex: vehicleSNRegex) { token in
             let prefixes = ["SN=", "BLE名=", "九号蓝牙：", "车辆蓝牙：", "SN/名称："]
             for p in prefixes where token.hasPrefix(p) {
                 let val = String(token.dropFirst(p.count))
@@ -271,8 +272,7 @@ public enum DiagnosticDoctor {
         return result
     }
 
-    private static func replaceRegex(in text: String, pattern: String, transform: (String) -> String) -> String {
-        guard let regex = try? NSRegularExpression(pattern: pattern) else { return text }
+    private static func replaceRegex(in text: String, regex: NSRegularExpression, transform: (String) -> String) -> String {
         let ns = text as NSString
         let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else { return text }
@@ -576,17 +576,35 @@ public final class DiagnosticStore: @unchecked Sendable {
     }()
 
     public var onEntriesChanged: (() -> Void)?
+    private var _revision: UInt64 = 0
+
+    public var entryCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries.count
+    }
+
+    public var revision: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return _revision
+    }
 
     public init(
         maxEntries: Int = 1500,
         persistenceURL: URL? = nil,
-        maxDiskBytes: Int = 2 * 1024 * 1024
+        maxDiskBytes: Int = 2 * 1024 * 1024,
+        loadAsync: Bool = false
     ) {
         self.maxEntries = max(100, maxEntries)
         self.persistenceURL = persistenceURL
         self.maxDiskBytes = maxDiskBytes
         self.sessionStartDate = Date()
-        loadPersistedTail()
+        if loadAsync {
+            loadPersistedTailAsync()
+        } else {
+            loadPersistedTail()
+        }
     }
 
     public func record(
@@ -613,6 +631,7 @@ public final class DiagnosticStore: @unchecked Sendable {
         if entries.count > maxEntries {
             entries.removeFirst(entries.count - maxEntries)
         }
+        _revision &+= 1
         let diskURL = persistenceURL
         let maxBytes = maxDiskBytes
         lock.unlock()
@@ -766,9 +785,14 @@ public final class DiagnosticStore: @unchecked Sendable {
             let isCasting: Bool
             let castStatusText: String
             let instrumentConnected: Bool
+            let localWiFiIP: String?
+            let targetIP: String
             let targetFPS: Int
             let actualFPS: Double
             let framePipelineMs: Double
+            let sentFrames: Int
+            let encoderErrorCount: Int
+            let portOccupiedWarning: Bool
             let rttMilliseconds: Int?
             let congestionLevel: Int
             let effectiveBitrateKbps: Int
@@ -838,30 +862,35 @@ public final class DiagnosticStore: @unchecked Sendable {
             isCasting: snapshot.isCasting,
             castStatusText: snapshot.castStatusText,
             instrumentConnected: snapshot.instrumentConnected,
+            localWiFiIP: snapshot.localWiFiIP,
+            targetIP: snapshot.targetIP,
             targetFPS: snapshot.targetFPS,
-            actualFPS: (snapshot.actualFPS * 10).rounded() / 10,
-            framePipelineMs: (snapshot.framePipelineMs * 10).rounded() / 10,
+            actualFPS: (snapshot.actualFPS.finiteOr(0) * 10).rounded() / 10,
+            framePipelineMs: (snapshot.framePipelineMs.finiteOr(0) * 10).rounded() / 10,
+            sentFrames: snapshot.sentFrames,
+            encoderErrorCount: snapshot.encoderErrorCount,
+            portOccupiedWarning: snapshot.portOccupiedWarning,
             rttMilliseconds: snapshot.rttMilliseconds,
             congestionLevel: snapshot.congestionLevel,
             effectiveBitrateKbps: snapshot.effectiveBitrateKbps,
-            avgPreviewRenderMs: (snapshot.avgPreviewRenderMs * 10).rounded() / 10,
+            avgPreviewRenderMs: (snapshot.avgPreviewRenderMs.finiteOr(0) * 10).rounded() / 10,
             renderAnomalyCount: snapshot.renderAnomalyCount,
             lastRenderAnomaly: snapshot.lastRenderAnomaly.map { DiagnosticDoctor.maskSensitiveText($0) },
-            liveSpeedKmh: (snapshot.liveSpeedKmh * 10).rounded() / 10,
+            liveSpeedKmh: (snapshot.liveSpeedKmh.finiteOr(0) * 10).rounded() / 10,
             liveSpeedSource: snapshot.liveSpeedSource,
             bmsPhase: snapshot.bmsPhase,
             bmsBoundName: snapshot.bmsBoundName,
             bmsProtocolName: snapshot.bmsProtocolName,
-            bmsVoltageVolts: snapshot.bmsVoltageVolts,
-            bmsCurrentAmps: snapshot.bmsCurrentAmps,
+            bmsVoltageVolts: snapshot.bmsVoltageVolts?.isFinite == true ? snapshot.bmsVoltageVolts : nil,
+            bmsCurrentAmps: snapshot.bmsCurrentAmps?.isFinite == true ? snapshot.bmsCurrentAmps : nil,
             bmsPowerWatts: snapshot.bmsPowerWatts,
             bmsSocPercent: snapshot.bmsSocPercent,
             bmsDirectionMode: snapshot.bmsDirectionMode,
             bmsPacketsReceived: snapshot.bmsPacketsReceived,
             bmsCRCErrorCount: snapshot.bmsCRCErrorCount,
             vehicleBLEStatus: DiagnosticDoctor.maskSensitiveText(snapshot.vehicleBLEStatus),
-            vehicleBLEHallSpeedKmh: snapshot.vehicleBLEHallSpeedKmh,
-            vehicleBLEHallMultiplier: snapshot.vehicleBLEHallMultiplier
+            vehicleBLEHallSpeedKmh: snapshot.vehicleBLEHallSpeedKmh?.isFinite == true ? snapshot.vehicleBLEHallSpeedKmh : nil,
+            vehicleBLEHallMultiplier: snapshot.vehicleBLEHallMultiplier.finiteOr(1.0)
         )
         let payload = ExportPayload(
             exportedAt: Date(),
@@ -908,8 +937,34 @@ public final class DiagnosticStore: @unchecked Sendable {
         let data: Data? = Self.ioQueue.sync {
             try? Data(contentsOf: url)
         }
+        let restored = Self.decodePersistedEntries(from: data, maxEntries: maxEntries)
+        guard !restored.isEmpty else { return }
+        lock.lock()
+        entries = restored
+        _revision &+= 1
+        lock.unlock()
+    }
+
+    private func loadPersistedTailAsync() {
+        guard let url = persistenceURL else { return }
+        let limit = maxEntries
+        Self.ioQueue.async { [weak self] in
+            let data = try? Data(contentsOf: url)
+            let restored = Self.decodePersistedEntries(from: data, maxEntries: limit)
+            guard let self, !restored.isEmpty else { return }
+            self.lock.lock()
+            let merged = restored + self.entries
+            self.entries = merged.count > limit ? Array(merged.suffix(limit)) : merged
+            self._revision &+= 1
+            let callback = self.onEntriesChanged
+            self.lock.unlock()
+            callback?()
+        }
+    }
+
+    private static func decodePersistedEntries(from data: Data?, maxEntries: Int) -> [DiagnosticEntry] {
         guard let data,
-              let content = String(data: data, encoding: .utf8) else { return }
+              let content = String(data: data, encoding: .utf8) else { return [] }
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let lines = content.split(separator: "\n", omittingEmptySubsequences: true)
@@ -919,10 +974,10 @@ public final class DiagnosticStore: @unchecked Sendable {
         for line in slice {
             if let lineData = line.data(using: .utf8),
                let entry = try? decoder.decode(DiagnosticEntry.self, from: lineData) {
-                restored.append(Self.sanitizedEntry(entry))
+                restored.append(sanitizedEntry(entry))
             }
         }
-        entries = restored
+        return restored
     }
 
     private static func persistEntry(_ entry: DiagnosticEntry, to url: URL, maxBytes: Int) {

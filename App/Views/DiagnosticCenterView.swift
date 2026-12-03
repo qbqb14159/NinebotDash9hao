@@ -262,6 +262,8 @@ struct DiagnosticCenterView: View {
         .onAppear {
             reloadAll(refreshExports: true)
         }
+        .onChange(of: coordinator.diagnosticEntryCount) { _ in reloadAll(refreshExports: true) }
+        .onChange(of: coordinator.castTelemetry.isCasting) { _ in reloadAll(refreshExports: true) }
         .onChange(of: selectedCategory) { _ in reloadEntriesOnly() }
         .onChange(of: onlyWarnAndError) { _ in reloadEntriesOnly() }
         .onChange(of: searchText) { _ in reloadEntriesOnly() }

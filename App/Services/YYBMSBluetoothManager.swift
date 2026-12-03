@@ -667,7 +667,8 @@ extension YYBMSBluetoothManager: CBCentralManagerDelegate, CBPeripheralDelegate 
                 }
             }
             self.remainingServices -= 1
-            if self.remainingServices == 0 {
+            if self.remainingServices <= 0 {
+                self.remainingServices = 0
                 self.nextChannel()
             }
         }
@@ -687,8 +688,8 @@ extension YYBMSBluetoothManager: CBCentralManagerDelegate, CBPeripheralDelegate 
 
     nonisolated func peripheral(_ item: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         let payload = characteristic.value
-        Task { @MainActor [weak self] in
-            guard let self, self.isEnabled, item === self.peripheral, characteristic === self.reader, error == nil, let payload else { return }
+        MainActor.assumeIsolated {
+            guard self.isEnabled, item === self.peripheral, characteristic === self.reader, error == nil, let payload else { return }
             let now = ProcessInfo.processInfo.systemUptime
             self.packetsReceivedCount += 1
             let hexPreview = payload.prefix(48).map { String(format: "%02X", $0) }.joined(separator: " ")

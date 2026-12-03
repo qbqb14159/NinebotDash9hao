@@ -9,7 +9,6 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
-import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
@@ -17,6 +16,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import androidx.core.location.LocationListenerCompat
 import com.ninebotfighterhud.app.core.diagnostics.DiagnosticLevel
 import com.ninebotfighterhud.app.core.models.BumpFilterLevel
 import com.ninebotfighterhud.app.core.models.GPSLagPreset
@@ -33,7 +33,7 @@ import kotlin.math.sqrt
  * （`TYPE_GAME_ROTATION_VECTOR` + `TYPE_LINEAR_ACCELERATION` + `TYPE_GYROSCOPE`），
  * 彻底免疫电动车电机/电池强磁干扰，零主线程开销。
  */
-class LiveTelemetryManager(context: Context) : LocationListener, SensorEventListener {
+class LiveTelemetryManager(context: Context) : LocationListenerCompat, SensorEventListener {
     data class RawGPSSpeedFix(
         val speedKmh: Double,
         val uptime: Double,
@@ -73,6 +73,8 @@ class LiveTelemetryManager(context: Context) : LocationListener, SensorEventList
     private var latestRawGPSFixStorage: RawGPSSpeedFix? = null
     private var lastValidLocation: Location? = null
     private var isRunning = false
+    private var locationRegistered = false
+    private var imuRegistered = false
     private var imuRunning = false
     private var isPausedForBackground = false
     private var backgroundKeepAliveEnabled = false
@@ -148,26 +150,35 @@ class LiveTelemetryManager(context: Context) : LocationListener, SensorEventList
 
     @SuppressLint("MissingPermission")
     fun start() {
+        val needLocation: Boolean
+        val needImu: Boolean
         synchronized(lock) {
-            if (isRunning) return
             isRunning = true
+            needLocation = !locationRegistered
+            needImu = !imuRegistered
         }
 
         val lm = locationManager
-        if (hasFineLocationPermission() && lm != null) {
+        if (needLocation && hasFineLocationPermission() && lm != null) {
+            var registeredAny = false
             runCatching {
                 if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                     lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0f, this, sensorThread.looper)
+                    registeredAny = true
                 }
                 if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
                     lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 4000L, 10f, this, sensorThread.looper)
+                    registeredAny = true
                 }
             }.onFailure { e ->
                 onDiagnosticEvent?.invoke(DiagnosticLevel.WARN, "GPS_START_ERR", "定位启动异常：${e.localizedMessage}", emptyMap())
             }
+            if (registeredAny) {
+                synchronized(lock) { locationRegistered = true }
+            }
         }
 
-        if (sensorManager != null) {
+        if (needImu && sensorManager != null) {
             val gameRot = sensorManager.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
             val linAccel = sensorManager.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
             val gyro = sensorManager.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
@@ -183,7 +194,10 @@ class LiveTelemetryManager(context: Context) : LocationListener, SensorEventList
             if (gyro != null) {
                 sensorManager.registerListener(this, gyro, samplingUs, sensorHandler)
             }
-            synchronized(lock) { imuRunning = active }
+            synchronized(lock) {
+                imuRegistered = true
+                imuRunning = active
+            }
         }
     }
 
@@ -196,6 +210,8 @@ class LiveTelemetryManager(context: Context) : LocationListener, SensorEventList
     private fun stopSensorsKeepingTrip() {
         synchronized(lock) {
             isRunning = false
+            locationRegistered = false
+            imuRegistered = false
             imuRunning = false
             lastValidLocation = null
         }

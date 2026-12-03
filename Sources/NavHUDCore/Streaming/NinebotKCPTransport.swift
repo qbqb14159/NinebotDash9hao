@@ -65,7 +65,13 @@ public final class NinebotKCPTransport: @unchecked Sendable {
 
         let before = ikcp_waitsnd(connection)
         for _ in 0..<64 {
-            guard let datagram = try socket.receive() else { break }
+            let datagram: Data?
+            do {
+                datagram = try socket.receive()
+            } catch let error as NinebotSocketError where error.isTransient {
+                break
+            }
+            guard let datagram else { break }
             guard datagram.count <= Self.mtu else { continue }
             _ = datagram.withUnsafeBytes { bytes in
                 ikcp_input(connection, bytes.bindMemory(to: CChar.self).baseAddress, bytes.count)

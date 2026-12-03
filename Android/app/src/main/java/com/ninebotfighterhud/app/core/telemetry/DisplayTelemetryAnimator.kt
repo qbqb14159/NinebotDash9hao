@@ -40,20 +40,27 @@ class DisplayTelemetryAnimator {
         dtRaw: Double,
         speedSpringOmegaOverride: Double? = null
     ): Output {
-        val dt = dtRaw.coerceIn(0.004, 0.15)
-        val targetSpeed = max(0.0, targetSpeedKmh)
+        val safeRawDt = if (dtRaw.isFinite()) dtRaw else (1.0 / 30.0)
+        val dt = safeRawDt.coerceIn(0.004, 0.15)
+        val targetSpeed = if (targetSpeedKmh.isFinite()) max(0.0, targetSpeedKmh) else max(0.0, displayedSpeedKmh)
+        val safeTargetG = if (targetLongitudinalG.isFinite()) targetLongitudinalG.coerceIn(-4.0, 4.0) else displayedG
 
         if (!initialized) {
             initialized = true
             displayedSpeedKmh = targetSpeed
             speedVelocityKmhPerSec = 0.0
-            displayedG = targetLongitudinalG
+            displayedG = safeTargetG
             displayedPowerWatts = targetPowerWatts?.toDouble()
             return Output(displayedSpeedKmh, displayedG, targetPowerWatts)
         }
 
+        if (!displayedSpeedKmh.isFinite()) displayedSpeedKmh = targetSpeed
+        if (!speedVelocityKmhPerSec.isFinite()) speedVelocityKmhPerSec = 0.0
+        if (!displayedG.isFinite()) displayedG = safeTargetG
+
         val error = targetSpeed - displayedSpeedKmh
-        val w = speedSpringOmegaOverride ?: speedSpringOmega
+        val rawW = speedSpringOmegaOverride ?: speedSpringOmega
+        val w = if (rawW.isFinite() && rawW > 0.1) rawW else speedSpringOmega
         val expFactor = exp(-w * dt)
         val c1 = -error
         val c2 = speedVelocityKmhPerSec - w * error
@@ -72,8 +79,8 @@ class DisplayTelemetryAnimator {
             proposedVel = -maxSpeedSlewDownKmhPerSec
         }
 
-        displayedSpeedKmh = max(0.0, proposedSpeed)
-        speedVelocityKmhPerSec = proposedVel
+        displayedSpeedKmh = if (proposedSpeed.isFinite()) max(0.0, proposedSpeed) else targetSpeed
+        speedVelocityKmhPerSec = if (proposedVel.isFinite()) proposedVel else 0.0
 
         if (targetSpeed < 0.6 && displayedSpeedKmh < 0.9) {
             displayedSpeedKmh = 0.0
@@ -81,17 +88,19 @@ class DisplayTelemetryAnimator {
         }
 
         val gAlpha = 1.0 - exp(-dt / 0.07)
-        displayedG += (targetLongitudinalG - displayedG) * gAlpha
+        val nextG = displayedG + (safeTargetG - displayedG) * gAlpha
+        displayedG = if (nextG.isFinite()) nextG else safeTargetG
 
         val smoothedPowerInt: Int? = if (targetPowerWatts != null) {
             val targetPower = targetPowerWatts.toDouble()
             val current = displayedPowerWatts
-            if (current != null) {
+            if (current != null && current.isFinite()) {
                 val tau = if (abs(targetPower) > abs(current)) powerAttackTau else powerReleaseTau
                 val pAlpha = 1.0 - exp(-dt / tau)
                 val next = current + (targetPower - current) * pAlpha
-                displayedPowerWatts = next
-                next.roundToInt()
+                displayedPowerWatts = if (next.isFinite()) next else targetPower
+                val resolved = displayedPowerWatts ?: targetPower
+                if (resolved.isFinite()) resolved.roundToInt() else targetPowerWatts
             } else {
                 displayedPowerWatts = targetPower
                 targetPowerWatts

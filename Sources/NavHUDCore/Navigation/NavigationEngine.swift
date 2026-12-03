@@ -126,8 +126,8 @@ public final class NavigationEngine {
             arrivedSinceUptime = nil
         }
 
-        // 在当前及后续 2 个 step 内寻找最近路段
-        let searchUpper = min(route.steps.count - 1, currentStepIndex + 2)
+        // 在当前及后续 5 个 step 内寻找最近路段（兼容城市连续短路口与短暂定位漂移）
+        let searchUpper = min(route.steps.count - 1, currentStepIndex + 5)
         var bestStep = currentStepIndex
         var bestSegIndex = 0
         var bestT = 0.0
@@ -213,9 +213,9 @@ public final class NavigationEngine {
             roadName = route.destinationName
         }
 
-        // 偏航检测
+        // 偏航检测（若当前窗口所有 step 均缺少有效折线，不误判偏航死循环）
         var reroute: RerouteTrigger?
-        if bestDistance > offRouteThresholdMeters {
+        if bestDistance < Double.greatestFiniteMagnitude && bestDistance > offRouteThresholdMeters {
             hudState.isOffRoute = true
             if offRouteSince == nil {
                 offRouteSince = uptime

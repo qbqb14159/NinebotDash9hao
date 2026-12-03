@@ -63,7 +63,7 @@
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.2.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   产物输出至 `dist/NinebotFighterHUD-1.2.1-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
    - **SideStore / AltStore / Feather 订阅源（手机免电脑一键覆盖更新）**：
      ```
      https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/source.json
@@ -73,7 +73,7 @@
    ```bash
    bash Scripts/build_android_apk.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.2.0-android.apk`。
+   产物输出至 `dist/NinebotFighterHUD-1.2.1-android.apk`。
 
 3. **使用 Xcode 编译运行 iOS**：
    打开 `NinebotFighterHUD.xcodeproj`，在 `Signing & Capabilities` 中选择你的 Apple ID / Team 后真机编译运行。
@@ -90,6 +90,7 @@
 
 完整变更记录亦见 [CHANGELOG.md](CHANGELOG.md)：
 
+- **v1.2.1（Build 20 · iOS & Android 最大稳定性重构版）**：收敛车机无线推流至 `15 / 20（推荐）/ 25 / 30 FPS` 稳态甜区并收紧码率（旧版 45/60 FPS 自动迁移）、25/30 FPS 自动切 60Hz 状态调度消拍频抖动、全 21 套皮肤清零 CPU/离屏高斯模糊并轻量化曲速/星际粒子、投屏期手机小窗预览自动降频 5Hz 且锁屏停绘；全量修复双端 20+ 项 P0/P1 稳定性隐患（编码器死循环/Surface 泄漏/回调箱竞态、UDP 瞬态断流/Socket 泄漏/动态 Wi-Fi 热重绑、Android 首装 GPS 不启动与 API 26–28 崩溃、BLE 分片与 GATT 冲突、全链路 `NaN/Inf` 崩溃免疫、`bladeSport` 安全区裁切、导航取消防复活）；新增 30 秒 `CAST_PERF` 周期性能落盘与停播汇总保留。
 - **v1.2.0（Build 19 · iOS & Android 双端同步）**：彻底修复 Android 未连车机 Wi-Fi 时停止投屏无响应及投屏低帧/画面撕裂（独立收包线程测真实 RTT、4 级渐进 Baseline+0 B-frames 编码回退、全帧排空不丢参考帧、拥塞隔帧前置到编码前、低延迟 Wi-Fi 锁、会话代际锁防回写）；解锁 5 寸 45/60 FPS 与 7 寸 45 FPS 档位及分档码率、Android 升至 `AVCLevel31/32`、推流调度高精度自适应与调帧率即时生效；新增 **星际光速（STARLIGHT）** 与 **复古双盘（TWIN DIAL · 含 1.4s 满格扫表自检）** 2 套皮肤（总计 21 套）及全皮肤通用 **实时功率波形浮窗**；诊断中心与 JSON 导出包新增实测推流帧率（`actualFPS`）与单帧编码耗时（`framePipelineMs`）。
 - **v1.1.2（Build 18 · iOS & Android 双端同步）**：修复 9 套扩展表盘彦阳正功率显示 `0`、负功率显示 `nan` 及动能回收绿色高亮；新增双端运行期 `NaN/Inf` 渲染文本拦截哨兵、精简会话 JSON 诊断快照导出与发版前自动化质量门禁。
 - **v1.1.1（Build 17 · iOS & Android 双端同步）**：首发原生 **Android APK**（Jetpack Compose Material 3 规范、功能与全 19 套仪表盘 UI 100% 同步）；彻底修复彦阳保护板离车挂起连接 15 秒误报「服务发现超时」并导致 `disconnecting` 永久死锁无法自动回连的问题，补齐回前台自动唤醒；修复彦阳解绑/重绑状态与 UI 显示错乱、新增扫描开关切换与解绑二次确认；修复 iOS「免九号出行开屏」页偶发自动切换黑夜模式（同步 UIKit `UIWindow` 外观 + 解耦 18Hz 蓝牙车速与页面表单重绘）；补齐诊断日志全格式车辆 SN 脱敏、`0x71/0xFF` 重复退屏日志去重与 YYBMS 异常体检。

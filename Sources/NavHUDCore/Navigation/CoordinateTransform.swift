@@ -103,14 +103,18 @@ public enum CoordinateTransform {
 
     /// Web Mercator 瓦片坐标（用于暗黑街景底图瓦片加载与精准对齐）
     public static func tileCoordinates(for coord: GeoCoordinate, zoom: Int) -> (x: Double, y: Double) {
-        let n = pow(2.0, Double(zoom))
-        let x = (coord.longitude + 180.0) / 360.0 * n
-        let latRad = coord.latitude * .pi / 180.0
+        let safeZoom = min(max(0, zoom), 22)
+        let n = pow(2.0, Double(safeZoom))
+        let safeLng = coord.longitude.isFinite ? min(max(coord.longitude, -180.0), 180.0) : 0.0
+        let safeLat = coord.latitude.isFinite ? min(max(coord.latitude, -85.0511), 85.0511) : 0.0
+        let x = (safeLng + 180.0) / 360.0 * n
+        let latRad = safeLat * .pi / 180.0
         let y = (1.0 - log(tan(latRad) + 1.0 / cos(latRad)) / .pi) / 2.0 * n
         return (x, y)
     }
 
     public static func metersPerPixel(latitude: Double, zoom: Int) -> Double {
-        156_543.03392 * cos(latitude * .pi / 180.0) / pow(2.0, Double(zoom))
+        let safeLat = latitude.isFinite ? min(max(latitude, -85.0511), 85.0511) : 0.0
+        return 156_543.03392 * cos(safeLat * .pi / 180.0) / pow(2.0, Double(min(max(0, zoom), 22)))
     }
 }

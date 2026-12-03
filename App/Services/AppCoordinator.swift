@@ -45,13 +45,20 @@ final class AppCoordinator: ObservableObject {
     // MARK: - Low-Frequency Published State (Never mutates at 15Hz!)
     @Published var settings: AppSettings {
         didSet {
+            if isNormalizingSettings { return }
+            if oldValue.screenSize != settings.screenSize {
+                isNormalizingSettings = true
+                settings.targetIP = settings.screenSize.defaultTargetIP
+                settings.targetFPS = settings.screenSize.recommendedFPS
+                isNormalizingSettings = false
+            } else if settings.targetFPS != settings.effectiveFPS {
+                isNormalizingSettings = true
+                settings.targetFPS = settings.effectiveFPS
+                isNormalizingSettings = false
+            }
             saveSettings()
             if oldValue.appColorScheme != settings.appColorScheme {
                 applyWindowAppearance(settings.appColorScheme)
-            }
-            if oldValue.screenSize != settings.screenSize {
-                settings.targetIP = settings.screenSize.defaultTargetIP
-                settings.targetFPS = settings.screenSize.recommendedFPS
             }
             if oldValue.mockModeEnabled != settings.mockModeEnabled {
                 handleMockModeToggle()
@@ -103,8 +110,13 @@ final class AppCoordinator: ObservableObject {
                 }
                 castEngine.requestImmediateFrame(forceKeyframe: oldValue.themeStyle != settings.themeStyle)
             }
-            if oldValue.targetFPS != settings.targetFPS && castTelemetry.isCasting {
-                appendLog("投屏帧率已切换至 \(settings.effectiveFPS) FPS，正在无缝重启推流…")
+            let castTransportChanged = oldValue.effectiveFPS != settings.effectiveFPS
+                || oldValue.screenSize != settings.screenSize
+                || oldValue.targetIP != settings.targetIP
+                || oldValue.idleLowFPSDrainEnabled != settings.idleLowFPSDrainEnabled
+                || oldValue.lockScreenKeepAlive != settings.lockScreenKeepAlive
+            if castTransportChanged && castTelemetry.isCasting {
+                appendLog("投屏参数已更新（\(settings.screenSize.shortTitle) · \(settings.effectiveFPS) FPS · \(settings.targetIP)），正在无缝重启推流…")
                 restartFrameSchedulerForCurrentCadence()
                 castEngine.start(settings: settings)
             }
@@ -218,23 +230,36 @@ final class AppCoordinator: ObservableObject {
     private var lastPowerSampleAt: TimeInterval = 0
     private var gaugeSweepStartUptime: TimeInterval = 0
     private var currentSchedulerIntervalMs: Int = 33
+    private var isNormalizingSettings = false
+    private var navSessionID: UInt64 = 0
+    private var activeSearchTask: Task<Void, Never>?
 
     init() {
         let diagURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
             .appendingPathComponent("Diagnostics", isDirectory: true)
             .appendingPathComponent("session-latest.jsonl")
-        self.diagnosticStore = DiagnosticStore(maxEntries: 1500, persistenceURL: diagURL)
+        self.diagnosticStore = DiagnosticStore(maxEntries: 1500, persistenceURL: diagURL, loadAsync: true)
 
         if let data = defaults.data(forKey: settingsKey),
            var decoded = try? JSONDecoder().decode(AppSettings.self, from: data) {
+            var needsResave = false
             if !defaults.bool(forKey: migratedBatteryKey) {
                 if decoded.batteryNominalVoltage == 72.0 && decoded.batteryCapacityAh == 30.0 {
                     decoded.batteryNominalVoltage = 54.0
                     decoded.batteryCapacityAh = 90.0
+                    needsResave = true
                 }
                 defaults.set(true, forKey: migratedBatteryKey)
             }
+            let clampedFPS = decoded.effectiveFPS
+            if decoded.targetFPS != clampedFPS {
+                decoded.targetFPS = clampedFPS
+                needsResave = true
+            }
             self.settings = decoded
+            if needsResave, let migratedData = try? JSONEncoder().encode(decoded) {
+                defaults.set(migratedData, forKey: settingsKey)
+            }
         } else {
             defaults.set(true, forKey: migratedBatteryKey)
             self.settings = AppSettings()
@@ -444,9 +469,20 @@ final class AppCoordinator: ObservableObject {
 
         castEngine.onTelemetryUpdate = { [weak self] telemetry in
             guard let self, self.castTelemetry != telemetry else { return }
+            let wasCasting = self.castTelemetry.isCasting
             let wasPortWarn = self.castTelemetry.portOccupiedWarning
             let wasConnected = self.castTelemetry.instrumentConnected
             self.castTelemetry = telemetry
+            if telemetry.isCasting != wasCasting {
+                if !telemetry.isCasting {
+                    // 异步推流异常终止时同步释放后台定位保活与后台定时器，杜绝隐形耗电
+                    self.telemetryManager.setBackgroundLocationEnabled(false)
+                    if self.isAppInBackground {
+                        self.stopFrameScheduler()
+                    }
+                }
+                self.restartFrameSchedulerForCurrentCadence()
+            }
             if telemetry.portOccupiedWarning && !wasPortWarn {
                 self.recordDiagnostic(level: .error, category: .cast, code: "CAST_PORT_BUSY", message: "检测到 5012/5013 端口被占用（疑似后台挂着官方九号出行）")
             }
@@ -464,11 +500,23 @@ final class AppCoordinator: ObservableObject {
             let level: DiagnosticLevel = (msg.contains("异常") || msg.contains("失败") || msg.contains("重建") || msg.contains("占用")) ? .warn : .info
             self?.recordDiagnostic(level: level, category: .cast, code: "CAST_EVENT", message: msg)
         }
+        castEngine.onPerfDiagnostic = { [weak self] code, msg, meta in
+            self?.recordDiagnostic(level: .info, category: .cast, code: code, message: msg, metadata: meta)
+        }
+        diagnosticStore.onEntriesChanged = { [weak self] in
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                let count = self.diagnosticStore.entryCount
+                if self.diagnosticEntryCount != count {
+                    self.diagnosticEntryCount = count
+                }
+            }
+        }
     }
 
-    /// 自适应状态调度器：常规 30Hz (33ms)；高帧率投屏（>30 FPS）自动切至 60Hz (16ms) 确保高帧动画相位与速度丝滑推进
+    /// 自适应状态调度器：常规 30Hz (33ms)；25/30 FPS 投屏自动切至 60Hz (16ms) 消除 33ms 拍频抖动
     private var desiredSchedulerIntervalMs: Int {
-        (castTelemetry.isCasting && settings.effectiveFPS > 30) ? 16 : 33
+        (castTelemetry.isCasting && settings.effectiveFPS >= 25) ? 16 : 33
     }
 
     private func startFrameScheduler() {
@@ -507,7 +555,9 @@ final class AppCoordinator: ObservableObject {
     private func onFrameTick(forceMetrics: Bool) {
         let now = Date()
         let uptime = ProcessInfo.processInfo.systemUptime
-        let tickDt = lastFrameTickUptime > 0 ? min(0.15, max(0.016, uptime - lastFrameTickUptime)) : (1.0 / 15.0)
+        let rawDt = lastFrameTickUptime > 0 ? (uptime - lastFrameTickUptime) : (1.0 / 30.0)
+        // 允许 18Hz 蓝牙回调触发及时刷新，同时避免把 2ms 真实间隔抬高成 16ms 导致弹簧虚拟时间膨胀
+        let tickDt = min(0.15, max(0.002, rawDt))
         lastFrameTickUptime = uptime
         let elapsed = uptime - animStartUptime
         var state: HUDRenderState
@@ -749,16 +799,21 @@ final class AppCoordinator: ObservableObject {
             ))
         }
 
-        // 2.5 每 2 秒静默刷新健康异常角标（只有告警数变化才触发 @Published，零额外重绘）
+        // 2.5 后台锁屏投屏时跳过所有前台 UI 体检与离屏预览渲染，节省 40% CPU/电量并规避后台 GPU 风险
+        guard !isAppInBackground else { return }
+
+        // 每 2 秒静默刷新健康异常角标（只有告警数变化才触发 @Published，零额外重绘）
         if uptime - lastHealthAuditAt >= 2.0 {
             lastHealthAuditAt = uptime
             refreshDiagnosticBadge()
         }
 
-        // 3. 仅当首页预览、全屏预览或主题库可见时，按 15Hz 节流在后台串行队列异步离屏渲染并直出 CALayer
+        // 3. 仅当首页预览、全屏预览或主题库可见时，在后台串行队列异步离屏渲染并直出 CALayer；
+        //    投屏期间自动把手机小窗预览降频至 ~5Hz（0.20s），消除与车机 848×480 编码管线的 CPU 抢占
         let shouldRenderPreview = isFullScreenPresented || isThemeGalleryPresented || (activeTabIndex == 0 && previewHub.hasVisibleSurface)
         guard shouldRenderPreview || forceMetrics else { return }
-        guard forceMetrics || (uptime - lastPreviewRenderedAt) >= 0.064 else { return }
+        let previewMinInterval: TimeInterval = (castTelemetry.isCasting && !isFullScreenPresented) ? 0.20 : 0.064
+        guard forceMetrics || (uptime - lastPreviewRenderedAt) >= previewMinInterval else { return }
 
         guard !isPreviewRenderInFlight else { return } // 背压保护：上一帧尚未画完直接丢弃，绝不堆积
         lastPreviewRenderedAt = uptime
@@ -798,11 +853,13 @@ final class AppCoordinator: ObservableObject {
 
     private func handleMockModeToggle() {
         if settings.mockModeEnabled {
+            telemetryManager.pauseForBackground()
             appendLog("已开启模拟骑行与彦阳模拟功率模式（无车调试）")
         } else {
             latestMockReading = nil
             telemetryManager.requestPermissionAndStart()
             if bmsManager.boundDeviceID != nil { bmsManager.start() }
+            if vehicleBLEManager.credentials?.isConfigured == true { vehicleBLEManager.connectIfConfigured() }
             appendLog("已切回实车 GPS + IMU + 彦阳保护板实时遥测")
         }
     }
@@ -1001,13 +1058,16 @@ final class AppCoordinator: ObservableObject {
         }
         isSearchingPOI = true
         let nearGCJ02 = telemetryManager.currentSnapshot().lastCoordinateWGS84.map(CoordinateTransform.wgs84ToGCJ02)
-        Task {
+        activeSearchTask?.cancel()
+        activeSearchTask = Task {
             do {
                 let tips = try await amapService.searchInputTips(keywords: query, nearGCJ02: nearGCJ02, apiKey: key)
+                guard !Task.isCancelled else { return }
                 self.searchResults = tips
                 self.navStatusBanner = tips.isEmpty ? "未找到匹配地点" : nil
                 self.recordAmapSuccess(code: "AMAP_POI_OK", message: "目的地联想命中 \(tips.count) 条结果")
             } catch {
+                guard !Task.isCancelled else { return }
                 self.navStatusBanner = error.localizedDescription
                 self.recordAmapFailure(error, action: "目的地搜索")
             }
@@ -1032,13 +1092,15 @@ final class AppCoordinator: ObservableObject {
             navStatusBanner = "请先配置并保存高德「Web服务」Key"
             return
         }
-        guard let live = telemetryManager.currentSnapshot().lastCoordinateWGS84 else {
+        guard let live = telemetryManager.currentSnapshot().lastCoordinateWGS84 ?? (settings.mockModeEnabled ? GeoCoordinate(latitude: 39.9985, longitude: 116.4720) : nil) else {
             navStatusBanner = "正在等待手机 GPS 定位锁定，请移至室外或开启模拟模式"
             return
         }
         let originGCJ02 = CoordinateTransform.wgs84ToGCJ02(live)
         navStatusBanner = "正在规划\(settings.cyclingRouteMode.title)路线…"
         let mode = settings.cyclingRouteMode
+        navSessionID &+= 1
+        let sessionToken = navSessionID
 
         Task {
             do {
@@ -1049,6 +1111,7 @@ final class AppCoordinator: ObservableObject {
                     mode: mode,
                     apiKey: key
                 )
+                guard self.navSessionID == sessionToken else { return }
                 self.navEngine.startNavigation(route: route)
                 self.isNavigating = true
                 self.activeRouteDestinationName = route.destinationName
@@ -1057,6 +1120,7 @@ final class AppCoordinator: ObservableObject {
                 self.maybeRefreshDarkMapSnapshot(wgs84: live, uptime: ProcessInfo.processInfo.systemUptime, force: true)
                 self.scheduleImmediateFrameRender()
             } catch {
+                guard self.navSessionID == sessionToken else { return }
                 self.navStatusBanner = error.localizedDescription
                 self.recordAmapFailure(error, action: "路线规划")
             }
@@ -1064,6 +1128,8 @@ final class AppCoordinator: ObservableObject {
     }
 
     func stopNavigation() {
+        navSessionID &+= 1
+        isRerouting = false
         navEngine.stopNavigation()
         isNavigating = false
         activeRouteDestinationName = nil
@@ -1077,6 +1143,7 @@ final class AppCoordinator: ObservableObject {
         let key = cachedAmapKey
         guard !key.isEmpty else { return }
         isRerouting = true
+        let sessionToken = navSessionID
         navStatusBanner = "检测到偏航，正在自动重算路线…"
         appendLog("触发偏航自动重算")
 
@@ -1090,10 +1157,12 @@ final class AppCoordinator: ObservableObject {
                     mode: trigger.mode,
                     apiKey: key
                 )
+                guard self.navSessionID == sessionToken, self.isNavigating else { return }
                 self.navEngine.startNavigation(route: route)
                 self.navStatusBanner = "偏航重算完成：继续前往 \(trigger.destinationName)"
                 self.recordAmapSuccess(code: "AMAP_REROUTE_OK", message: "偏航自动重算完成")
             } catch {
+                guard self.navSessionID == sessionToken, self.isNavigating else { return }
                 self.navStatusBanner = "偏航重算暂不可用，保持雷达引导"
                 self.recordAmapFailure(error, action: "偏航重算")
             }
@@ -1104,7 +1173,7 @@ final class AppCoordinator: ObservableObject {
         guard settings.navDisplayMode == .darkStreetMap,
               settings.navWindowMode != .off,
               isNavigating,
-              !isFetchingMap else { return }
+              (!isFetchingMap || force) else { return }
         let gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
         let movedEnough = lastMapFetchLocation.map { CoordinateTransform.distanceMeters(from: $0, to: gcj) >= 35.0 } ?? true
         guard force || (movedEnough && uptime - lastMapFetchAt >= 2.5) else { return }
@@ -1113,13 +1182,22 @@ final class AppCoordinator: ObservableObject {
         lastMapFetchAt = uptime
         lastMapFetchLocation = gcj
         let useLightMap = settings.themeStyle.prefersLightMap
+        let sessionToken = navSessionID
 
         Task {
             defer { self.isFetchingMap = false }
             if let snap = await amapService.fetchDarkStreetSnapshot(centerGCJ02: gcj, zoom: 17, lightMode: useLightMap) {
+                guard self.navSessionID == sessionToken, self.isNavigating else { return }
                 self.navEngine.updateMapSnapshot(snap.image, centerGCJ02: gcj, metersPerPixel: snap.metersPerPixel, isWeakNetwork: false)
-            } else {
-                self.navEngine.updateMapSnapshot(nil, centerGCJ02: gcj, metersPerPixel: 1.2, isWeakNetwork: true)
+            } else if self.navSessionID == sessionToken, self.isNavigating {
+                // 瞬时瓦片失败保留上一张有效底图，仅标记弱网状态
+                let existing = self.navEngine.hudState
+                self.navEngine.updateMapSnapshot(
+                    existing.mapSnapshotImage,
+                    centerGCJ02: existing.mapCenterGCJ02 ?? gcj,
+                    metersPerPixel: existing.mapMetersPerPixel,
+                    isWeakNetwork: true
+                )
             }
         }
     }
@@ -1216,7 +1294,7 @@ final class AppCoordinator: ObservableObject {
             message: message,
             metadata: metadata
         )
-        let count = diagnosticStore.allEntries().count
+        let count = diagnosticStore.entryCount
         if diagnosticEntryCount != count {
             diagnosticEntryCount = count
         }
@@ -1270,7 +1348,7 @@ final class AppCoordinator: ObservableObject {
     func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
         var snap = DiagnosticHealthSnapshot()
         let info = Bundle.main.infoDictionary
-        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.2.1"
         snap.buildNumber = info?["CFBundleVersion"] as? String ?? "19"
         snap.deviceModel = UIDevice.current.model
         snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
@@ -1368,13 +1446,29 @@ final class AppCoordinator: ObservableObject {
         diagnosticStore.buildMarkdownSummary(snapshot: currentHealthSnapshot())
     }
 
+    private func pruneOldDiagnosticExports(in dir: URL, keepNewest: Int = 6) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]) else { return }
+        guard urls.count > keepNewest else { return }
+        let sorted = urls.sorted {
+            let d0 = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let d1 = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return d0 > d1
+        }
+        for stale in sorted.dropFirst(keepNewest) {
+            try? fm.removeItem(at: stale)
+        }
+    }
+
     func exportDiagnosticReportURL() -> URL? {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("NinebotDiagExports", isDirectory: true)
+        pruneOldDiagnosticExports(in: dir)
         return try? diagnosticStore.exportFullReportFile(snapshot: currentHealthSnapshot(), directory: dir)
     }
 
     func exportDiagnosticJSONURL() -> URL? {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("NinebotDiagExports", isDirectory: true)
+        pruneOldDiagnosticExports(in: dir)
         return try? diagnosticStore.exportJSONBundleFile(snapshot: currentHealthSnapshot(), directory: dir)
     }
 

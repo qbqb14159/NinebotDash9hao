@@ -12,22 +12,41 @@ struct H264EncodedFrame {
 }
 
 private final class H264CallbackBox {
-    var handler: ((Result<H264EncodedFrame, Error>) -> Void)?
+    private let lock = NSLock()
+    private var _handler: ((Result<H264EncodedFrame, Error>) -> Void)?
+
+    var handler: ((Result<H264EncodedFrame, Error>) -> Void)? {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return _handler
+        }
+        set {
+            lock.lock()
+            _handler = newValue
+            lock.unlock()
+        }
+    }
+
+    func invoke(_ result: Result<H264EncodedFrame, Error>) {
+        let cb = handler
+        cb?(result)
+    }
 }
 
 private let h264OutputCallback: VTCompressionOutputCallback = { reference, _, status, infoFlags, sampleBuffer in
     guard let reference else { return }
     let box = Unmanaged<H264CallbackBox>.fromOpaque(reference).takeUnretainedValue()
     guard status == noErr else {
-        box.handler?(.failure(NinebotH264EncoderError.compression(status)))
+        box.invoke(.failure(NinebotH264EncoderError.compression(status)))
         return
     }
     if infoFlags.contains(.frameDropped) || sampleBuffer == nil {
-        box.handler?(.failure(NinebotH264EncoderError.frameDropped))
+        box.invoke(.failure(NinebotH264EncoderError.frameDropped))
         return
     }
     guard let sampleBuffer, CMSampleBufferDataIsReady(sampleBuffer) else {
-        box.handler?(.failure(NinebotH264EncoderError.missingSampleBuffer))
+        box.invoke(.failure(NinebotH264EncoderError.missingSampleBuffer))
         return
     }
 
@@ -83,13 +102,13 @@ private let h264OutputCallback: VTCompressionOutputCallback = { reference, _, st
             throw NinebotH264EncoderError.missingParameterSets
         }
 
-        box.handler?(.success(H264EncodedFrame(
+        box.invoke(.success(H264EncodedFrame(
             data: annexB,
             isKeyframe: isKeyframe,
             presentationTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         )))
     } catch {
-        box.handler?(.failure(error))
+        box.invoke(.failure(error))
     }
 }
 
@@ -296,10 +315,16 @@ final class NinebotH264Encoder {
     }
 
     func invalidate() {
-        guard let session else { return }
-        VTCompressionSessionInvalidate(session)
-        self.session = nil
         callbackBox.handler = nil
+        if let session {
+            VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid)
+            VTCompressionSessionInvalidate(session)
+            self.session = nil
+        }
+        if let pool = nv12Pool {
+            CVPixelBufferPoolFlush(pool, [])
+            nv12Pool = nil
+        }
     }
 
     private func setProperty(_ key: CFString, value: CFTypeRef) throws {

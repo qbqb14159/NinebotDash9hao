@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
 import com.ninebotfighterhud.app.R
 import com.ninebotfighterhud.app.ui.MainActivity
 
@@ -26,26 +27,33 @@ class CastForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (intent.action == ACTION_STOP) {
             onStopRequested?.invoke()
+            ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
         }
         ensureChannel()
-        val notification = buildNotification(intent?.getStringExtra(EXTRA_STATUS) ?: "九号仪表无线投屏运行中")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        val notification = buildNotification(intent.getStringExtra(EXTRA_STATUS) ?: "九号仪表无线投屏运行中")
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val type = ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE or
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            runCatching { startForeground(NOTIFICATION_ID, notification, type) }
-                .onFailure {
-                    runCatching { startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) }
-                        .onFailure { startForeground(NOTIFICATION_ID, notification) }
-                }
+            runCatching { startForeground(NOTIFICATION_ID, notification, type) }.isSuccess ||
+                runCatching { startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE) }.isSuccess ||
+                runCatching { startForeground(NOTIFICATION_ID, notification) }.isSuccess
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            runCatching { startForeground(NOTIFICATION_ID, notification) }.isSuccess
+        }
+        if (!started) {
+            stopSelf()
+            return START_NOT_STICKY
         }
         acquireWakeLock()
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {

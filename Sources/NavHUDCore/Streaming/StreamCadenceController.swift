@@ -19,10 +19,24 @@ public struct StreamCadenceController: Sendable {
     public var idleFPS: Int
     public var idleDrainEnabled: Bool
 
+    private struct NavSignature: Equatable, Sendable {
+        let isNavigating: Bool
+        let maneuver: ManeuverType
+        let turnDistanceBucket: Int
+        let displayMode: NavDisplayMode
+        let showNavWindow: Bool
+    }
+
+    private struct ThemeSignature: Equatable, Sendable {
+        let themeStyle: HUDThemeStyle
+        let safeAreaMode: HUDSafeAreaMode
+        let showPowerWaveformCard: Bool
+    }
+
     private var stationarySince: TimeInterval?
     private var lastFrameSentAt: TimeInterval = -.infinity
-    private var lastNavSignature: String = ""
-    private var lastThemeSignature: String = ""
+    private var lastNavSignature: NavSignature?
+    private var lastThemeSignature: ThemeSignature?
 
     public private(set) var isIdleDraining: Bool = false
 
@@ -35,8 +49,8 @@ public struct StreamCadenceController: Sendable {
     public mutating func reset() {
         stationarySince = nil
         lastFrameSentAt = -.infinity
-        lastNavSignature = ""
-        lastThemeSignature = ""
+        lastNavSignature = nil
+        lastThemeSignature = nil
         isIdleDraining = false
     }
 
@@ -49,12 +63,24 @@ public struct StreamCadenceController: Sendable {
         state: HUDRenderState,
         forceImmediate: Bool = false
     ) -> FrameDecision {
-        let navSig = "\(state.navState.isNavigating)-\(state.navState.maneuver.rawValue)-\(state.navState.formattedTurnDistance)-\(state.navDisplayMode.rawValue)-\(state.shouldShowNavWindow)"
-        let navChanged = !lastNavSignature.isEmpty && navSig != lastNavSignature
+        let dist = state.navState.distanceToTurnMeters.finiteOr(0)
+        let bucket = dist < 10 ? 0 : (dist < 1000 ? (dist / 5.0).safeRoundedInt() : (dist / 100.0).safeRoundedInt() + 1000)
+        let navSig = NavSignature(
+            isNavigating: state.navState.isNavigating,
+            maneuver: state.navState.maneuver,
+            turnDistanceBucket: bucket,
+            displayMode: state.navDisplayMode,
+            showNavWindow: state.shouldShowNavWindow
+        )
+        let navChanged = (lastNavSignature != nil && lastNavSignature != navSig)
         lastNavSignature = navSig
 
-        let themeSig = "\(state.themeStyle.rawValue)-\(state.safeAreaMode.rawValue)"
-        let themeChanged = !lastThemeSignature.isEmpty && themeSig != lastThemeSignature
+        let themeSig = ThemeSignature(
+            themeStyle: state.themeStyle,
+            safeAreaMode: state.safeAreaMode,
+            showPowerWaveformCard: state.showPowerWaveformCard
+        )
+        let themeChanged = (lastThemeSignature != nil && lastThemeSignature != themeSig)
         lastThemeSignature = themeSig
 
         let wasIdleDraining = isIdleDraining

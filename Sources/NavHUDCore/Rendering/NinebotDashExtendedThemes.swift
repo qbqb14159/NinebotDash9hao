@@ -78,12 +78,17 @@ extension FighterHUDRenderer {
         // 进度电光弧
         if speedFrac > 0.005 {
             let endAngle = startAngle + sweepAngle * speedFrac
+            let arcColor = state.isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.cgColor(0x38BDF8)
+            ctx.setLineCap(.round)
             ctx.beginPath()
             ctx.addArc(center: center, radius: radius - 30, startAngle: startAngle, endAngle: endAngle, clockwise: false)
-            ctx.setStrokeColor(state.isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.cgColor(0x38BDF8))
+            ctx.setStrokeColor(arcColor.copy(alpha: 0.25) ?? arcColor)
+            ctx.setLineWidth(10.0)
+            ctx.strokePath()
+            ctx.beginPath()
+            ctx.addArc(center: center, radius: radius - 30, startAngle: startAngle, endAngle: endAngle, clockwise: false)
+            ctx.setStrokeColor(arcColor)
             ctx.setLineWidth(5.5)
-            ctx.setLineCap(.round)
-            ctx.setShadow(offset: .zero, blur: 10, color: state.isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.cgColor(0x38BDF8, alpha: 0.7))
             ctx.strokePath()
         }
         ctx.restoreGState()
@@ -93,10 +98,14 @@ extension FighterHUDRenderer {
         ctx.saveGState()
         let nTip = CGPoint(x: center.x + cos(needleAngle) * (radius - 10), y: center.y + sin(needleAngle) * (radius - 10))
         let nBase = CGPoint(x: center.x + cos(needleAngle) * (radius - 52), y: center.y + sin(needleAngle) * (radius - 52))
+        ctx.setLineCap(.round)
+        ctx.setStrokeColor(FighterHUDTheme.cgColor(0x38BDF8, alpha: 0.30))
+        ctx.setLineWidth(7.0)
+        ctx.move(to: nBase)
+        ctx.addLine(to: nTip)
+        ctx.strokePath()
         ctx.setStrokeColor(state.isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.hudWhite)
         ctx.setLineWidth(3.2)
-        ctx.setLineCap(.round)
-        ctx.setShadow(offset: .zero, blur: 8, color: FighterHUDTheme.cgColor(0x38BDF8, alpha: 0.8))
         ctx.move(to: nBase)
         ctx.addLine(to: nTip)
         ctx.strokePath()
@@ -104,7 +113,7 @@ extension FighterHUDRenderer {
 
         // 中央巨幅车速
         drawText("APEX DIAL", at: CGPoint(x: center.x, y: center.y - 84), font: FighterHUDTheme.font(.boldDisplay, size: 12), color: FighterHUDTheme.cgColor(0x94A3B8), alignment: .center, in: ctx)
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: center.x, y: center.y - 62), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 112), color: state.isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: center.x, y: center.y - 62), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 112), color: state.isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
         drawText("KM/H", at: CGPoint(x: center.x, y: center.y + 58), font: FighterHUDTheme.font(.boldDisplay, size: 15), color: FighterHUDTheme.cgColor(0x38BDF8), alignment: .center, in: ctx)
 
         // 底部功率弧读数
@@ -146,8 +155,8 @@ extension FighterHUDRenderer {
 
         // 顶部霓虹倾斜功率条（24 格）
         let barCount = 24
-        let powerFrac = max(0, min(1, abs(CGFloat(state.powerWatts ?? 0)) / max(1000, CGFloat(state.maxPowerWatts))))
-        let litCount = Int((powerFrac * CGFloat(barCount)).rounded())
+        let powerFrac = max(0, min(1, abs(CGFloat(state.powerWatts ?? 0)) / max(1000, CGFloat(state.maxPowerWatts.finiteOr(3600)))))
+        let litCount = Double(powerFrac * CGFloat(barCount)).safeRoundedInt()
         let startX: CGFloat = 238
         let barW: CGFloat = 11
         let gap: CGFloat = 4.5
@@ -171,12 +180,9 @@ extension FighterHUDRenderer {
         }
 
         // 中央霓虹双影速度
-        let speedStr = "\(max(0, Int(state.speedKmh.rounded())))"
-        ctx.saveGState()
+        let speedStr = "\(max(0, state.speedKmh.safeRoundedInt()))"
         drawText(speedStr, at: CGPoint(x: 428, y: 120), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 138), color: FighterHUDTheme.cgColor(0xFF2E93, alpha: 0.45), alignment: .center, in: ctx)
-        ctx.setShadow(offset: .zero, blur: 18, color: state.isRedline ? neonPink : neonCyan)
         drawText(speedStr, at: CGPoint(x: 424, y: 116), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 138), color: FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
-        ctx.restoreGState()
 
         drawText("KM/H  ·  CYBER SPORT", at: CGPoint(x: 424, y: 266), font: FighterHUDTheme.font(.boldItalicUI, size: 15), color: neonCyan, alignment: .center, in: ctx)
 
@@ -226,13 +232,16 @@ extension FighterHUDRenderer {
         }
         hexPath.closeSubpath()
         ctx.addPath(hexPath)
-        ctx.setStrokeColor(FighterHUDTheme.cgColor(0xA855F7, alpha: 0.65))
+        ctx.setStrokeColor(FighterHUDTheme.cgColor(0xA855F7, alpha: 0.22))
+        ctx.setLineWidth(6.5)
+        ctx.strokePath()
+        ctx.addPath(hexPath)
+        ctx.setStrokeColor(FighterHUDTheme.cgColor(0xA855F7, alpha: 0.72))
         ctx.setLineWidth(2.4)
-        ctx.setShadow(offset: .zero, blur: 12, color: violet)
         ctx.strokePath()
 
         // 双对称等离子能量弧
-        let powerFrac = max(0.02, min(1.0, abs(CGFloat(state.powerWatts ?? 0)) / max(1000, CGFloat(state.maxPowerWatts))))
+        let powerFrac = max(0.02, min(1.0, abs(CGFloat(state.powerWatts ?? 0)) / max(1000, CGFloat(state.maxPowerWatts.finiteOr(3600)))))
         let arcR: CGFloat = 148
         ctx.beginPath()
         ctx.addArc(center: center, radius: arcR, startAngle: .pi * 0.72, endAngle: .pi * (0.72 + 0.56 * powerFrac), clockwise: false)
@@ -250,7 +259,7 @@ extension FighterHUDRenderer {
         ctx.restoreGState()
 
         drawText("HYPERDRIVE", at: CGPoint(x: center.x, y: center.y - 76), font: FighterHUDTheme.font(.boldDisplay, size: 12), color: violet, alignment: .center, in: ctx)
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: center.x, y: center.y - 54), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 108), color: state.isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: center.x, y: center.y - 54), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 108), color: state.isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
         drawText("KM/H", at: CGPoint(x: center.x, y: center.y + 62), font: FighterHUDTheme.font(.boldDisplay, size: 14), color: cyan, alignment: .center, in: ctx)
 
         drawExtendedFooterStrip(state: state, accent: violet, in: ctx)
@@ -306,13 +315,14 @@ extension FighterHUDRenderer {
 
         // 轨道卫星亮点
         let satPt = CGPoint(x: center.x + cos(endA) * orbitR, y: center.y + sin(endA) * orbitR)
+        ctx.setFillColor(silver.copy(alpha: 0.30) ?? silver)
+        ctx.fillEllipse(in: CGRect(x: satPt.x - 7.5, y: satPt.y - 7.5, width: 15, height: 15))
         ctx.setFillColor(FighterHUDTheme.hudWhite)
-        ctx.setShadow(offset: .zero, blur: 8, color: silver)
         ctx.fillEllipse(in: CGRect(x: satPt.x - 4.5, y: satPt.y - 4.5, width: 9, height: 9))
         ctx.restoreGState()
 
         drawText("LUNAR", at: CGPoint(x: center.x, y: center.y - 72), font: FighterHUDTheme.font(.mediumUI, size: 12), color: FighterHUDTheme.cgColor(0x94A3B8), alignment: .center, in: ctx)
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: center.x, y: center.y - 52), font: FighterHUDTheme.font(.boldDisplay, size: 102), color: FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: center.x, y: center.y - 52), font: FighterHUDTheme.font(.boldDisplay, size: 102), color: FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
         drawText("KM/H", at: CGPoint(x: center.x, y: center.y + 56), font: FighterHUDTheme.font(.mediumUI, size: 13), color: silver, alignment: .center, in: ctx)
 
         drawExtendedFooterStrip(state: state, accent: silver, in: ctx)
@@ -332,8 +342,8 @@ extension FighterHUDRenderer {
         // 顶部点阵能量矩阵（30 列 × 4 行）
         let cols = 30
         let rows = 4
-        let speedFrac = max(0, min(1, CGFloat(state.speedKmh) / max(60, CGFloat(state.maxSpeedScale.rawValue))))
-        let litCols = Int((speedFrac * CGFloat(cols)).rounded())
+        let speedFrac = max(0, min(1, CGFloat(state.speedKmh.finiteOr(0)) / max(60, CGFloat(state.maxSpeedScale.rawValue))))
+        let litCols = Double(speedFrac * CGFloat(cols)).safeRoundedInt()
         let matrixX: CGFloat = 238
         let matrixY: CGFloat = 62
         let spacing: CGFloat = 12.2
@@ -350,12 +360,12 @@ extension FighterHUDRenderer {
         }
 
         // 中央点阵感速度大字
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: 424, y: 122), font: FighterHUDTheme.font(.boldDisplay, size: 136), color: state.isRedline ? FighterHUDTheme.hudCrimson : dotAmber, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: 424, y: 122), font: FighterHUDTheme.font(.boldDisplay, size: 136), color: state.isRedline ? FighterHUDTheme.hudCrimson : dotAmber, alignment: .center, in: ctx)
         drawText("KM/H  ·  LIGHT DOTS", at: CGPoint(x: 424, y: 268), font: FighterHUDTheme.font(.boldDisplay, size: 14), color: dotEmerald, alignment: .center, in: ctx)
 
         // 底部点阵功率均衡器（20 列）
-        let powerFrac = max(0, min(1, abs(CGFloat(state.powerWatts ?? 0)) / max(1000, CGFloat(state.maxPowerWatts))))
-        let pLit = Int((powerFrac * 20).rounded())
+        let powerFrac = max(0, min(1, abs(CGFloat(state.powerWatts ?? 0)) / max(1000, CGFloat(state.maxPowerWatts.finiteOr(3600)))))
+        let pLit = Double(powerFrac * 20).safeRoundedInt()
         let eqX: CGFloat = 264
         let eqY: CGFloat = 310
         for i in 0..<20 {
@@ -392,18 +402,18 @@ extension FighterHUDRenderer {
         ctx.restoreGState()
 
         // 掌机顶条
-        drawText("POCKET-HUD  LV.\(max(1, Int(state.speedKmh / 10)))", at: CGPoint(x: screenRect.minX + 16, y: screenRect.minY + 12), font: FighterHUDTheme.font(.boldDisplay, size: 12), color: gbGreen, alignment: .left, in: ctx)
+        drawText("POCKET-HUD  LV.\(max(1, (state.speedKmh.finiteOr(0) / 10.0).safeRoundedInt(.down)))", at: CGPoint(x: screenRect.minX + 16, y: screenRect.minY + 12), font: FighterHUDTheme.font(.boldDisplay, size: 12), color: gbGreen, alignment: .left, in: ctx)
         let socStr = state.socPercent.map { "BAT \($0)%" } ?? "BAT --"
         drawText(socStr, at: CGPoint(x: screenRect.maxX - 16, y: screenRect.minY + 12), font: FighterHUDTheme.font(.boldDisplay, size: 12), color: gbGreen, alignment: .right, in: ctx)
 
         // 复古像素风格速度
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: screenRect.midX, y: screenRect.minY + 42), font: FighterHUDTheme.font(.boldDisplay, size: 124), color: gbGreen, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: screenRect.midX, y: screenRect.minY + 42), font: FighterHUDTheme.font(.boldDisplay, size: 124), color: gbGreen, alignment: .center, in: ctx)
         drawText("KM/H", at: CGPoint(x: screenRect.midX, y: screenRect.minY + 178), font: FighterHUDTheme.font(.boldDisplay, size: 15), color: FighterHUDTheme.cgColor(0x86EFAC), alignment: .center, in: ctx)
 
         // 掌机底部 HP/PWR 格条
         let segs = 14
-        let powerFrac = max(0, min(1, abs(CGFloat(state.powerWatts ?? 0)) / max(1000, CGFloat(state.maxPowerWatts))))
-        let lit = Int((powerFrac * CGFloat(segs)).rounded())
+        let powerFrac = max(0, min(1, abs(CGFloat(state.powerWatts ?? 0)) / max(1000, CGFloat(state.maxPowerWatts.finiteOr(3600)))))
+        let lit = Double(powerFrac * CGFloat(segs)).safeRoundedInt()
         drawText("PWR", at: CGPoint(x: screenRect.minX + 18, y: screenRect.maxY - 40), font: FighterHUDTheme.font(.boldDisplay, size: 13), color: gbGreen, alignment: .left, in: ctx)
         for i in 0..<segs {
             let bx = screenRect.minX + 64 + CGFloat(i) * 20
@@ -445,19 +455,18 @@ extension FighterHUDRenderer {
 
         // 街机彩虹段速条（18 格）
         let rainbowHex: [UInt32] = [0x22C55E, 0x22C55E, 0x22C55E, 0x22C55E, 0x38BDF8, 0x38BDF8, 0x38BDF8, 0x38BDF8, 0xFACC15, 0xFACC15, 0xFACC15, 0xFACC15, 0xFB923C, 0xFB923C, 0xFB923C, 0xFF3366, 0xFF3366, 0xFF3366]
-        let speedFrac = max(0, min(1, CGFloat(state.speedKmh) / max(60, CGFloat(state.maxSpeedScale.rawValue))))
-        let lit = Int((speedFrac * CGFloat(rainbowHex.count)).rounded())
+        let speedFrac = max(0, min(1, CGFloat(state.speedKmh.finiteOr(0)) / max(60, CGFloat(state.maxSpeedScale.rawValue))))
+        let lit = Double(speedFrac * CGFloat(rainbowHex.count)).safeRoundedInt()
         for (i, hex) in rainbowHex.enumerated() {
             let bx = 244 + CGFloat(i) * 20.2
             ctx.setFillColor(i < lit ? FighterHUDTheme.cgColor(hex) : FighterHUDTheme.cgColor(0x1E293B))
             ctx.fill(CGRect(x: bx, y: 100, width: 15, height: 18))
         }
 
-        // 中心大字速度
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 4, height: 4), blur: 0, color: arcadeRed)
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: 424, y: 132), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 134), color: gold, alignment: .center, in: ctx)
-        ctx.restoreGState()
+        // 中心大字速度（零模糊硬投影）
+        let coinSpeed = "\(max(0, state.speedKmh.safeRoundedInt()))"
+        drawText(coinSpeed, at: CGPoint(x: 428, y: 136), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 134), color: arcadeRed, alignment: .center, in: ctx)
+        drawText(coinSpeed, at: CGPoint(x: 424, y: 132), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 134), color: gold, alignment: .center, in: ctx)
 
         drawText("KM/H  ·  COIN-OP TURBO", at: CGPoint(x: 424, y: 278), font: FighterHUDTheme.font(.boldDisplay, size: 15), color: arcadeBlue, alignment: .center, in: ctx)
 
@@ -503,7 +512,7 @@ extension FighterHUDRenderer {
         ctx.restoreGState()
 
         drawText("WINDLINE AERO", at: CGPoint(x: 424, y: 92), font: FighterHUDTheme.font(.semiboldUI, size: 12), color: teal, alignment: .center, in: ctx)
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: 424, y: 124), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 132), color: state.isRedline ? FighterHUDTheme.hudCrimson : ice, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: 424, y: 124), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 132), color: state.isRedline ? FighterHUDTheme.hudCrimson : ice, alignment: .center, in: ctx)
         drawText("KM/H", at: CGPoint(x: 424, y: 266), font: FighterHUDTheme.font(.boldDisplay, size: 15), color: teal, alignment: .center, in: ctx)
 
         // 水平极简功率风刃条
@@ -550,11 +559,11 @@ extension FighterHUDRenderer {
         ctx.strokePath()
 
         // 航向方位角标
-        drawText("HDG \(state.compassCardinal) \(Int(state.headingDegrees.rounded()))°", at: CGPoint(x: center.x, y: 54), font: FighterHUDTheme.font(.boldDisplay, size: 12), color: iceBlue, alignment: .center, in: ctx)
+        drawText("HDG \(state.compassCardinal) \(state.normalizedHeadingInt)°", at: CGPoint(x: center.x, y: 54), font: FighterHUDTheme.font(.boldDisplay, size: 12), color: iceBlue, alignment: .center, in: ctx)
         ctx.restoreGState()
 
         drawText("ORBITAL POST", at: CGPoint(x: center.x, y: center.y - 76), font: FighterHUDTheme.font(.boldDisplay, size: 11.5), color: amber, alignment: .center, in: ctx)
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: center.x, y: center.y - 54), font: FighterHUDTheme.font(.boldDisplay, size: 108), color: FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: center.x, y: center.y - 54), font: FighterHUDTheme.font(.boldDisplay, size: 108), color: FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
         drawText("KM/H", at: CGPoint(x: center.x, y: center.y + 60), font: FighterHUDTheme.font(.boldDisplay, size: 14), color: iceBlue, alignment: .center, in: ctx)
 
         drawExtendedFooterStrip(state: state, accent: amber, in: ctx)
@@ -576,7 +585,7 @@ extension FighterHUDRenderer {
         let voltStr = state.voltageVolts.map { String(format: "%.1fV", $0) } ?? "--V"
         let tripStr = String(format: "%.1f km", state.tripDistanceKm)
         let maxStr = String(format: "%.0f km/h", state.maxSpeedKmh)
-        let timeStr = Self.timeFormatter.string(from: state.timestamp)
+        let timeStr = Self.formatHHMM(state.timestamp)
 
         let items: [(String, String, CGFloat, Bool)] = [
             (powerTitle, powerStr, 92, true),

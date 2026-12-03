@@ -38,11 +38,8 @@ class NinebotH264Encoder(
     val activeConfigSummary: String
 
     init {
-        // H.264 Level 3.0 在 848×480 下规范上限约 25.4 FPS，改用 Level 3.1/3.2 解除 30–60 FPS 硬顶
-        val targetLevel = when {
-            fps > 45 || (isSevenInch && fps > 35) -> MediaCodecInfo.CodecProfileLevel.AVCLevel32
-            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
-        }
+        // H.264 Level 3.0 在 848×480 下规范上限约 25.4 FPS，改用 Level 3.1 覆盖 15–30 FPS 全档位
+        val targetLevel = MediaCodecInfo.CodecProfileLevel.AVCLevel31
 
         fun baseFormat(): MediaFormat = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
@@ -84,6 +81,7 @@ class NinebotH264Encoder(
             },
             "T3(Baseline+NoBFrames)" to baseFormat().apply {
                 setInteger(MediaFormat.KEY_PROFILE, MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline)
+                setInteger(MediaFormat.KEY_LEVEL, targetLevel)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                 }
@@ -95,28 +93,36 @@ class NinebotH264Encoder(
             }
         )
 
-        val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        var chosenCodec: MediaCodec? = null
+        var chosenSurface: Surface? = null
         var chosenTier: String? = null
         var lastError: Exception? = null
         for ((tierName, fmt) in tiers) {
+            var candidateCodec: MediaCodec? = null
+            var candidateSurface: Surface? = null
             try {
-                encoder.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                candidateCodec = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                candidateCodec.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                candidateSurface = candidateCodec.createInputSurface()
+                candidateCodec.start()
+                chosenCodec = candidateCodec
+                chosenSurface = candidateSurface
                 chosenTier = tierName
                 break
             } catch (e: Exception) {
                 lastError = e
-                runCatching { encoder.reset() }
+                runCatching { candidateSurface?.release() }
+                runCatching { candidateCodec?.stop() }
+                runCatching { candidateCodec?.release() }
             }
         }
-        if (chosenTier == null) {
-            runCatching { encoder.release() }
+        if (chosenCodec == null || chosenSurface == null || chosenTier == null) {
             throw lastError ?: IllegalStateException("MediaCodec H.264 编码器配置失败")
         }
 
-        inputSurface = encoder.createInputSurface()
-        encoder.start()
-        codec = encoder
-        val codecName = runCatching { encoder.name }.getOrDefault("unknown")
+        inputSurface = chosenSurface
+        codec = chosenCodec
+        val codecName = runCatching { chosenCodec.name }.getOrDefault("unknown")
         activeConfigSummary = "$codecName · $chosenTier · ${width}×${height}@${fps}fps · ${initialBitrate / 1000}kbps"
     }
 
@@ -158,12 +164,12 @@ class NinebotH264Encoder(
         val csd0 = format.getByteBuffer("csd-0") ?: return null
         val csd1 = format.getByteBuffer("csd-1")
         val merged = ByteArrayOutputStream()
-        val dup0 = csd0.duplicate()
+        val dup0 = csd0.duplicate().apply { rewind() }
         val b0 = ByteArray(dup0.remaining())
         dup0.get(b0)
         merged.write(b0)
         if (csd1 != null) {
-            val dup1 = csd1.duplicate()
+            val dup1 = csd1.duplicate().apply { rewind() }
             val b1 = ByteArray(dup1.remaining())
             dup1.get(b1)
             merged.write(b1)
@@ -171,48 +177,73 @@ class NinebotH264Encoder(
         return merged.toByteArray().takeIf { it.isNotEmpty() }
     }
 
+    private fun mergeCodecConfig(existing: ByteArray?, incoming: ByteArray): ByteArray {
+        val hasSps = H264AnnexB.containsNAL(7, incoming)
+        val hasPps = H264AnnexB.containsNAL(8, incoming)
+        if (hasSps && hasPps) return incoming
+        if (existing == null) return incoming
+        // 兼容部分 SoC 将 SPS(7) 与 PPS(8) 分两个 CODEC_CONFIG 缓冲下发的情况，合并保留完整头
+        val existingHasSps = H264AnnexB.containsNAL(7, existing)
+        val existingHasPps = H264AnnexB.containsNAL(8, existing)
+        return when {
+            hasPps && !hasSps && existingHasSps && !existingHasPps -> existing + incoming
+            hasSps && !hasPps && existingHasPps && !existingHasSps -> incoming + existing
+            else -> incoming
+        }
+    }
+
+    @Suppress("DEPRECATION")
     private fun drainOutput(): List<H264EncodedFrame> {
         val frames = ArrayList<H264EncodedFrame>(2)
         var attempts = 0
         while (attempts < 12) {
             val timeoutUs = if (frames.isEmpty()) 15_000L else 0L
             val index = codec.dequeueOutputBuffer(bufferInfo, timeoutUs)
-            if (index == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                break
-            } else if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                runCatching { extractCsdFromFormat(codec.outputFormat) }.getOrNull()?.let { csdBytes = it }
-                attempts++
-                continue
-            } else if (index >= 0) {
-                try {
-                    val outBuf = codec.getOutputBuffer(index)
-                    if (outBuf != null && bufferInfo.size > 0) {
-                        outBuf.position(bufferInfo.offset)
-                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                        val bytes = ByteArray(bufferInfo.size)
-                        outBuf.get(bytes)
-
-                        val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
-                        if (isConfig) {
-                            csdBytes = bytes
-                        } else {
-                            val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 ||
-                                H264AnnexB.containsNAL(5, bytes)
-                            val payload = if (isKey && csdBytes != null && !H264AnnexB.containsNAL(7, bytes)) {
-                                val merged = ByteArrayOutputStream(csdBytes!!.size + bytes.size)
-                                merged.write(csdBytes!!)
-                                merged.write(bytes)
-                                merged.toByteArray()
-                            } else {
-                                bytes
-                            }
-                            frames.add(H264EncodedFrame(payload, isKey))
-                        }
+            when {
+                index == MediaCodec.INFO_TRY_AGAIN_LATER -> break
+                index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    runCatching { extractCsdFromFormat(codec.outputFormat) }.getOrNull()?.let {
+                        csdBytes = mergeCodecConfig(csdBytes, it)
                     }
-                } finally {
-                    codec.releaseOutputBuffer(index, false)
+                    attempts++
                 }
-                attempts++
+                index == MediaCodec.INFO_OUTPUT_BUFFERS_CHANGED -> {
+                    attempts++
+                }
+                index >= 0 -> {
+                    try {
+                        val outBuf = codec.getOutputBuffer(index)
+                        if (outBuf != null && bufferInfo.size > 0) {
+                            outBuf.position(bufferInfo.offset)
+                            outBuf.limit(bufferInfo.offset + bufferInfo.size)
+                            val bytes = ByteArray(bufferInfo.size)
+                            outBuf.get(bytes)
+
+                            val isConfig = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                            if (isConfig) {
+                                csdBytes = mergeCodecConfig(csdBytes, bytes)
+                            } else {
+                                val isKey = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0 ||
+                                    H264AnnexB.containsNAL(5, bytes)
+                                val hasCompleteCsd = H264AnnexB.containsNAL(7, bytes) && H264AnnexB.containsNAL(8, bytes)
+                                val csd = csdBytes
+                                val payload = if (isKey && csd != null && !hasCompleteCsd) {
+                                    val merged = ByteArrayOutputStream(csd.size + bytes.size)
+                                    merged.write(csd)
+                                    merged.write(bytes)
+                                    merged.toByteArray()
+                                } else {
+                                    bytes
+                                }
+                                frames.add(H264EncodedFrame(payload, isKey))
+                            }
+                        }
+                    } finally {
+                        codec.releaseOutputBuffer(index, false)
+                    }
+                    attempts++
+                }
+                else -> break
             }
         }
         return frames

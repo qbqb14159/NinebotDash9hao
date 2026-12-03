@@ -36,8 +36,15 @@ final class NinebotCastEngine: @unchecked Sendable {
 
     var onTelemetryUpdate: ((CastTelemetry) -> Void)?
     var onLog: ((String) -> Void)?
+    /// 周期性/停播性能诊断上报：(code, message, metadata)
+    var onPerfDiagnostic: ((String, String, [String: String]) -> Void)?
     var onRenderAnomaly: ((String, String) -> Void)? {
-        didSet { renderer.onRenderAnomaly = onRenderAnomaly }
+        didSet {
+            queue.async { [weak self] in
+                guard let self else { return }
+                self.renderer.onRenderAnomaly = self.onRenderAnomaly
+            }
+        }
     }
 
     func updateHUDState(_ state: HUDRenderState) {
@@ -59,12 +66,14 @@ final class NinebotCastEngine: @unchecked Sendable {
     }
 
     func start(settings: AppSettings) {
-        stopInternal(emitStoppedState: false)
+        stopInternal(emitStoppedState: false, keepAudioAlive: settings.lockScreenKeepAlive)
 
         let localIP = NetworkInterfaceDiscovery.wifiIPv4Address() ?? "0.0.0.0"
         if settings.lockScreenKeepAlive {
             keepAlive.onLog = onLog
             keepAlive.start()
+        } else {
+            keepAlive.stop()
         }
 
         sessionLock.lock()
@@ -89,6 +98,21 @@ final class NinebotCastEngine: @unchecked Sendable {
                     guard let self, self.isCurrentGeneration(gen) else { return }
                     self.onLog?(msg)
                 }
+            },
+            onPerfDiagnostic: { [weak self] code, msg, meta in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.onPerfDiagnostic?(code, msg, meta)
+                }
+            },
+            onFailure: { [weak self] in
+                guard let self else { return }
+                self.sessionLock.lock()
+                if self.sessionGeneration == gen {
+                    self.activeSession = nil
+                }
+                self.sessionLock.unlock()
+                self.keepAlive.stop()
             }
         )
         sessionLock.lock()
@@ -108,11 +132,13 @@ final class NinebotCastEngine: @unchecked Sendable {
     }
 
     func stop() {
-        stopInternal(emitStoppedState: true)
+        stopInternal(emitStoppedState: true, keepAudioAlive: false)
     }
 
-    private func stopInternal(emitStoppedState: Bool) {
-        keepAlive.stop()
+    private func stopInternal(emitStoppedState: Bool, keepAudioAlive: Bool) {
+        if !keepAudioAlive {
+            keepAlive.stop()
+        }
         sessionLock.lock()
         let previous = activeSession
         activeSession = nil
@@ -120,14 +146,20 @@ final class NinebotCastEngine: @unchecked Sendable {
         let stopGen = sessionGeneration
         sessionLock.unlock()
 
-        previous?.cancel()
+        let lastSummary = previous?.latestTelemetrySnapshot()
         if let previous {
+            previous.emitFinalPerfSummary(reason: emitStoppedState ? "stop" : "restart")
+            previous.cancel()
             queue.async {
                 previous.close()
             }
         }
         if emitStoppedState {
-            let stopped = CastTelemetry(isCasting: false, statusText: "投屏已停止")
+            var stopped = lastSummary ?? CastTelemetry()
+            stopped.isCasting = false
+            stopped.instrumentConnected = false
+            stopped.isIdleDraining = false
+            stopped.statusText = "投屏已停止"
             if Thread.isMainThread {
                 onTelemetryUpdate?(stopped)
             } else {
@@ -140,7 +172,7 @@ final class NinebotCastEngine: @unchecked Sendable {
     }
 
     deinit {
-        stop()
+        stopInternal(emitStoppedState: false, keepAudioAlive: false)
     }
 
     // MARK: - Cast Session Worker
@@ -149,16 +181,19 @@ final class NinebotCastEngine: @unchecked Sendable {
         let queue: DispatchQueue
         let renderer: FighterHUDRenderer
         let settings: AppSettings
-        let localIP: String
+        var localIP: String
         let stateProvider: () -> HUDRenderState
         let onUpdate: (CastTelemetry) -> Void
         let onLog: (String) -> Void
+        let onPerfDiagnostic: (String, String, [String: String]) -> Void
+        let onFailure: () -> Void
 
         private let lock = NSLock()
         private var cancelled = false
         private var pendingImmediateFrame = false
         private var pendingForceKeyframe = false
         private var encodedResult: Result<H264EncodedFrame, Error>?
+        private var telemetrySnapshotStorage = CastTelemetry()
 
         private var timer: DispatchSourceTimer?
         private var videoSocket: NinebotUDPSocket?
@@ -178,6 +213,11 @@ final class NinebotCastEngine: @unchecked Sendable {
         private var lastKeyframeAt: TimeInterval = -.infinity
         private var lastCodecFailureAt: TimeInterval = -.infinity
         private var lastStatusEmittedAt: TimeInterval = -.infinity
+        private var lastPerfLogAt: TimeInterval = 0
+        private var lastWiFiRebindCheckAt: TimeInterval = 0
+        private var wasInstrumentConnected = false
+        private var lastDiscreteStatusKey: (Bool, Bool, Int, Bool) = (false, false, 0, false)
+        private var lastThemeID: String = ""
         private var sentFrames: Int = 0
         private var sentFrameTimestamps: [TimeInterval] = []
         private var emaPipelineMs: Double = 0
@@ -193,7 +233,9 @@ final class NinebotCastEngine: @unchecked Sendable {
             localIP: String,
             stateProvider: @escaping () -> HUDRenderState,
             onUpdate: @escaping (CastTelemetry) -> Void,
-            onLog: @escaping (String) -> Void
+            onLog: @escaping (String) -> Void,
+            onPerfDiagnostic: @escaping (String, String, [String: String]) -> Void,
+            onFailure: @escaping () -> Void
         ) {
             self.queue = queue
             self.renderer = renderer
@@ -202,14 +244,57 @@ final class NinebotCastEngine: @unchecked Sendable {
             self.stateProvider = stateProvider
             self.onUpdate = onUpdate
             self.onLog = onLog
+            self.onPerfDiagnostic = onPerfDiagnostic
+            self.onFailure = onFailure
             let baseBitrate = settings.screenSize.bitrate(forFPS: settings.effectiveFPS)
             self.congestion = NinebotCongestionGovernor(baseBitrate: baseBitrate)
             self.telemetry.effectiveBitrateKbps = baseBitrate / 1000
+            self.telemetry.localWiFiIP = localIP == "0.0.0.0" ? nil : localIP
+            self.telemetrySnapshotStorage = self.telemetry
+            self.lastPerfLogAt = self.startUptime
+            self.lastWiFiRebindCheckAt = self.startUptime
+            self.lastThemeID = settings.themeStyle.rawValue
             self.cadence = StreamCadenceController(
                 activeFPS: settings.effectiveFPS,
                 idleFPS: 2,
                 idleDrainEnabled: settings.idleLowFPSDrainEnabled
             )
+        }
+
+        func latestTelemetrySnapshot() -> CastTelemetry {
+            lock.lock()
+            defer { lock.unlock() }
+            return telemetrySnapshotStorage
+        }
+
+        private func syncSnapshot() {
+            lock.lock()
+            telemetrySnapshotStorage = telemetry
+            lock.unlock()
+        }
+
+        func emitFinalPerfSummary(reason: String) {
+            let snap = latestTelemetrySnapshot()
+            guard snap.sentFrames > 0 else { return }
+            let durationSec = max(0.0, ProcessInfo.processInfo.systemUptime - startUptime)
+            let rttStr = snap.rttMilliseconds.map { "\($0)ms" } ?? "--"
+            let msg = String(
+                format: "投屏性能汇总(%@)：实测 %.1f/%d FPS · 耗时 %.1fms · 码率 %dkbps(L%d) · RTT %@ · 总帧 %d · 时长 %.0fs",
+                reason, snap.actualFPS, settings.effectiveFPS, snap.framePipelineMs,
+                snap.effectiveBitrateKbps, snap.congestionLevel, rttStr, snap.sentFrames, durationSec
+            )
+            onPerfDiagnostic("CAST_PERF_SUMMARY", msg, [
+                "reason": reason,
+                "targetFPS": "\(settings.effectiveFPS)",
+                "actualFPS": String(format: "%.1f", snap.actualFPS),
+                "pipelineMs": String(format: "%.1f", snap.framePipelineMs),
+                "bitrateKbps": "\(snap.effectiveBitrateKbps)",
+                "congestionLevel": "\(snap.congestionLevel)",
+                "rttMs": snap.rttMilliseconds.map(String.init) ?? "",
+                "sentFrames": "\(snap.sentFrames)",
+                "encoderErrors": "\(snap.encoderErrorCount)",
+                "theme": lastThemeID
+            ])
         }
 
         private var isActive: Bool {
@@ -261,9 +346,9 @@ final class NinebotCastEngine: @unchecked Sendable {
                 onLog("投屏已启动：\(settings.screenSize.title) · 本地 \(localIP) -> 仪表 \(settings.targetIP) · \(settings.effectiveFPS) FPS · \(telemetry.effectiveBitrateKbps) kbps")
                 emitStatus("等待九号仪表回应…")
 
-                // 按目标帧率自适应调度周期：45/60 FPS 用 4ms，25-40 FPS 用 5ms，其余 8ms，消除 10ms 量化抖动
+                // 按目标帧率自适应调度周期：25-30 FPS 用 5ms，其余用 8ms，消除 10ms 量化抖动
                 let fps = settings.effectiveFPS
-                let tickMs = fps >= 40 ? 4 : (fps >= 25 ? 5 : 8)
+                let tickMs = fps >= 25 ? 5 : 8
                 let src = DispatchSource.makeTimerSource(queue: queue)
                 src.schedule(deadline: .now(), repeating: .milliseconds(tickMs), leeway: .milliseconds(1))
                 src.setEventHandler { [weak self] in
@@ -280,10 +365,33 @@ final class NinebotCastEngine: @unchecked Sendable {
         }
 
         private func tick() {
-            guard isActive, let videoSocket, let controlSocket else { return }
+            guard isActive, var videoSocket = self.videoSocket, var controlSocket = self.controlSocket else { return }
             let now = ProcessInfo.processInfo.systemUptime
 
             do {
+                // 0. 尚未连通仪表时，每 2.5 秒检测 Wi-Fi (en0) IP 是否出现/变更，自动热重建 socket（避免先点投屏再连热点失联）
+                if !telemetry.instrumentConnected, (now - lastWiFiRebindCheckAt) >= 2.5 {
+                    lastWiFiRebindCheckAt = now
+                    if let currentWiFi = NetworkInterfaceDiscovery.wifiIPv4Address(), currentWiFi != localIP {
+                        let vPort = NinebotH264Packetizer.videoPort
+                        let cPort = NinebotH264Packetizer.controlPort
+                        controlSocket.close()
+                        videoSocket.close()
+                        self.kcp = nil
+                        self.acknowledgedKCP = false
+                        self.localIP = currentWiFi
+                        self.telemetry.localWiFiIP = currentWiFi
+                        let newV = try NinebotUDPSocket(localIP: currentWiFi, localPort: vPort, remoteIP: settings.targetIP, remotePort: vPort)
+                        let newC = try NinebotUDPSocket(localIP: currentWiFi, localPort: cPort, remoteIP: settings.targetIP, remotePort: cPort)
+                        self.videoSocket = newV
+                        self.controlSocket = newC
+                        videoSocket = newV
+                        controlSocket = newC
+                        self.lastKeyframeAt = -.infinity
+                        onLog("检测到 Wi-Fi 网卡变更，已自动重绑至 \(currentWiFi) -> \(settings.targetIP)")
+                    }
+                }
+
                 // 1. 每秒发送一次 5013 心跳
                 if now >= nextHeartbeatAt {
                     nextHeartbeatAt = now + 1.0
@@ -298,9 +406,15 @@ final class NinebotCastEngine: @unchecked Sendable {
                     catch let err as NinebotSocketError where err.isTransient {}
                 }
 
-                // 2. 排空 5013 心跳应答队列，消除积压并计算 RTT
+                // 2. 排空 5013 心跳应答队列，消除积压并计算 RTT（吞掉瞬态网络抖动错误防止锁屏断流）
                 for _ in 0..<16 {
-                    guard let replyData = try controlSocket.receive() else { break }
+                    let replyData: Data?
+                    do {
+                        replyData = try controlSocket.receive()
+                    } catch let err as NinebotSocketError where err.isTransient {
+                        break
+                    }
+                    guard let replyData else { break }
                     if isSevenInch, let reply = NinebotH264Packetizer.sevenInchHeartbeatReply(replyData),
                        heartbeatCounter &- reply.counter < 8 {
                         lastReplyAt = now
@@ -316,9 +430,24 @@ final class NinebotCastEngine: @unchecked Sendable {
                     }
                 }
 
-                // 更新连接状态提示
-                if let lastReplyAt, now - lastReplyAt < 4.0 {
-                    telemetry.instrumentConnected = true
+                // 衰减停滞帧率：长时间无新帧发送时清理陈旧时间戳
+                if let lastSent = sentFrameTimestamps.last, (now - lastSent) > 1.5 {
+                    sentFrameTimestamps.removeAll(keepingCapacity: true)
+                    telemetry.actualFPS = 0
+                }
+
+                // 更新连接状态提示（断线重连后自动复位拥塞控制器避免卡在 L3）
+                let nowConnected = (lastReplyAt != nil && (now - (lastReplyAt ?? 0)) < 4.0)
+                if nowConnected && !wasInstrumentConnected && congestion.level > 0 {
+                    congestion.reset()
+                    encoder?.updateBitrate(congestion.effectiveBitrate)
+                    telemetry.congestionLevel = 0
+                    telemetry.effectiveBitrateKbps = congestion.effectiveBitrate / 1000
+                }
+                wasInstrumentConnected = nowConnected
+                telemetry.instrumentConnected = nowConnected
+
+                if nowConnected {
                     if isSevenInch && !acknowledgedKCP {
                         emitStatus("仪表已回应，等待 KCP 画面确认…")
                     } else if cadence.isIdleDraining {
@@ -329,8 +458,30 @@ final class NinebotCastEngine: @unchecked Sendable {
                         emitStatus("仪表已回应 · 正在推流（\(settings.effectiveFPS) FPS）")
                     }
                 } else if now - startUptime > 4.0 {
-                    telemetry.instrumentConnected = false
                     emitStatus("等待仪表回应（请确认已连九号热点且官方 App 已划掉）")
+                } else {
+                    emitStatus("等待九号仪表回应…")
+                }
+
+                // 每 30 秒落盘一次运行期性能诊断（让离线导出的日志也能还原帧率与管线耗时）
+                if sentFrames > 0, (now - lastPerfLogAt) >= 30.0 {
+                    lastPerfLogAt = now
+                    let rttStr = telemetry.rttMilliseconds.map { "\($0)ms" } ?? "--"
+                    let msg = String(
+                        format: "投屏性能采样：实测 %.1f/%d FPS · 耗时 %.1fms · 码率 %dkbps(L%d) · RTT %@ · 累计 %d 帧",
+                        telemetry.actualFPS, settings.effectiveFPS, telemetry.framePipelineMs,
+                        telemetry.effectiveBitrateKbps, telemetry.congestionLevel, rttStr, sentFrames
+                    )
+                    onPerfDiagnostic("CAST_PERF", msg, [
+                        "targetFPS": "\(settings.effectiveFPS)",
+                        "actualFPS": String(format: "%.1f", telemetry.actualFPS),
+                        "pipelineMs": String(format: "%.1f", telemetry.framePipelineMs),
+                        "bitrateKbps": "\(telemetry.effectiveBitrateKbps)",
+                        "congestionLevel": "\(telemetry.congestionLevel)",
+                        "rttMs": telemetry.rttMilliseconds.map(String.init) ?? "",
+                        "sentFrames": "\(sentFrames)",
+                        "theme": lastThemeID
+                    ])
                 }
 
                 // 3. 7 寸 KCP 协议轮询
@@ -345,6 +496,7 @@ final class NinebotCastEngine: @unchecked Sendable {
 
                 // 4. 帧率节奏、静止唤醒与切主题瞬时出帧控制
                 let state = stateProvider()
+                lastThemeID = state.themeStyle.rawValue
                 let flags = consumeImmediateFlags()
                 let decision = cadence.evaluateFrame(now: now, state: state, forceImmediate: flags.immediate)
                 guard decision.shouldEmit else { return }
@@ -355,7 +507,8 @@ final class NinebotCastEngine: @unchecked Sendable {
                     state: state,
                     socket: videoSocket,
                     now: now,
-                    forceKeyframe: flags.forceKeyframe || decision.shouldForceKeyframe
+                    forceKeyframe: flags.forceKeyframe || decision.shouldForceKeyframe,
+                    isImmediate: flags.immediate
                 )
             } catch {
                 fail(error)
@@ -366,11 +519,12 @@ final class NinebotCastEngine: @unchecked Sendable {
             state: HUDRenderState,
             socket: NinebotUDPSocket,
             now: TimeInterval,
-            forceKeyframe: Bool = false
+            forceKeyframe: Bool = false,
+            isImmediate: Bool = false
         ) throws {
             let needKeyframe = forceKeyframe || encoder == nil || (now - lastKeyframeAt) >= 1.0
-            // 拥塞 >= 2 级时必须在渲染与硬编「之前」隔帧节流，绝不丢弃已编码输出的 P 帧（否则破坏参考链导致画面撕裂）
-            if !isSevenInch && congestion.shouldSkipFrameForDrain(isKeyframe: needKeyframe) {
+            // 拥塞 >= 2 级时必须在渲染与硬编「之前」隔帧节流（等红灯低帧排空或瞬时切主题帧除外）
+            if !isSevenInch && !cadence.isIdleDraining && !isImmediate && congestion.shouldSkipFrameForDrain(isKeyframe: needKeyframe) {
                 return
             }
 
@@ -422,6 +576,7 @@ final class NinebotCastEngine: @unchecked Sendable {
                 telemetry.sentFrames = sentFrames
                 telemetry.actualFPS = (measuredFPS * 10.0).rounded() / 10.0
                 telemetry.framePipelineMs = (emaPipelineMs * 10.0).rounded() / 10.0
+                syncSnapshot()
                 if encoded.isKeyframe { lastKeyframeAt = now }
             } catch let err as NinebotSocketError where err.isTransient {
                 lastKeyframeAt = -.infinity
@@ -503,21 +658,35 @@ final class NinebotCastEngine: @unchecked Sendable {
         private func emitStatus(_ text: String) {
             guard isActive else { return }
             let now = ProcessInfo.processInfo.systemUptime
-            if text != telemetry.statusText || (now - lastStatusEmittedAt) >= 0.5 {
+            let discreteKey = (
+                telemetry.instrumentConnected,
+                telemetry.isIdleDraining,
+                telemetry.congestionLevel,
+                telemetry.portOccupiedWarning
+            )
+            let stateChanged = discreteKey != lastDiscreteStatusKey || lastStatusEmittedAt == -.infinity
+            if stateChanged || (now - lastStatusEmittedAt) >= 0.5 {
                 lastStatusEmittedAt = now
+                lastDiscreteStatusKey = discreteKey
                 telemetry.statusText = text
+                syncSnapshot()
                 onUpdate(telemetry)
             }
         }
 
         private func fail(_ error: Error) {
+            cancel()
+            emitFinalPerfSummary(reason: "error")
             let msg = "推流异常：\(error.localizedDescription)"
             onLog(msg)
             telemetry.isCasting = false
             telemetry.instrumentConnected = false
+            telemetry.isIdleDraining = false
             telemetry.statusText = msg
+            syncSnapshot()
             onUpdate(telemetry)
             close()
+            onFailure()
         }
 
         func close() {

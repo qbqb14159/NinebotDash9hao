@@ -10,11 +10,14 @@ import ImageIO
 /// - 在 NinebotDash 战机导航基础上专项新增独立「纵向加减速动态指示条 + G 值 / m/s² 读数」，与掠翼功率光刃各司其职
 /// - 同时支持输出 `CVPixelBuffer`（直连 VideoToolbox H.264 硬件编码）和 `CGImage` / PNG（SwiftUI 实时预览与截图）
 public final class FighterHUDRenderer: @unchecked Sendable {
-    static let timeFormatter: DateFormatter = {
-        let df = DateFormatter()
-        df.dateFormat = "HH:mm"
-        return df
-    }()
+    /// 线程安全、零锁极速 `HH:mm` 本地时钟格式化（规避 `DateFormatter` 多线程并发崩溃）
+    static func formatHHMM(_ date: Date) -> String {
+        let secs = date.timeIntervalSince1970
+        var t = time_t(secs.isFinite ? secs : 0)
+        var local = tm()
+        localtime_r(&t, &local)
+        return String(format: "%02d:%02d", Int(local.tm_hour), Int(local.tm_min))
+    }
 
     let colorSpace = CGColorSpaceCreateDeviceRGB()
 
@@ -387,8 +390,10 @@ public final class FighterHUDRenderer: @unchecked Sendable {
 
         // 顶部无框航电边角微发光短横线
         ctx.saveGState()
-        ctx.setFillColor(FighterHUDTheme.cgColor(0x00E5FF, alpha: 0.72))
-        ctx.setShadow(offset: .zero, blur: 5, color: FighterHUDTheme.cgColor(0x00E5FF, alpha: 0.65))
+        ctx.setFillColor(FighterHUDTheme.cgColor(0x00E5FF, alpha: 0.24))
+        ctx.fill(CGRect(x: rect.minX + 2, y: rect.minY - 1.5, width: 36, height: 5.2))
+        ctx.fill(CGRect(x: rect.maxX - 38, y: rect.minY - 1.5, width: 36, height: 5.2))
+        ctx.setFillColor(FighterHUDTheme.cgColor(0x00E5FF, alpha: 0.80))
         ctx.fill(CGRect(x: rect.minX + 4, y: rect.minY, width: 32, height: 2.2))
         ctx.fill(CGRect(x: rect.maxX - 36, y: rect.minY, width: 32, height: 2.2))
         ctx.restoreGState()
@@ -516,7 +521,7 @@ public final class FighterHUDRenderer: @unchecked Sendable {
                 alignment: .left,
                 in: ctx
             )
-            let headingInt = Int(((state.headingDegrees.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360).rounded())
+            let headingInt = state.normalizedHeadingInt
             drawText(
                 "航向 \(state.compassCardinal) \(headingInt)°",
                 at: CGPoint(x: cardRect.minX + 44, y: cardRect.minY + 37),
@@ -645,11 +650,10 @@ public final class FighterHUDRenderer: @unchecked Sendable {
                 ctx.setLineCap(.round)
                 ctx.setLineJoin(.round)
 
-                // 外层霓虹泛光
+                // 外层霓虹泛光（轻量多层描边替代 CPU 高斯模糊，零卡顿）
                 ctx.addPath(routePath)
-                ctx.setStrokeColor(FighterHUDTheme.cgColor(0x00E5FF, alpha: 0.35))
-                ctx.setLineWidth(11)
-                ctx.setShadow(offset: .zero, blur: 10, color: FighterHUDTheme.cgColor(0x00E5FF, alpha: 0.85))
+                ctx.setStrokeColor(FighterHUDTheme.cgColor(0x00E5FF, alpha: 0.24))
+                ctx.setLineWidth(14)
                 ctx.strokePath()
 
                 // 主青色电光带
@@ -742,7 +746,11 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         path.addLine(to: CGPoint(x: center.x - 10, y: center.y + 10))
         path.closeSubpath()
 
-        ctx.setShadow(offset: .zero, blur: 8, color: FighterHUDTheme.hudCyan)
+        ctx.addPath(path)
+        ctx.setStrokeColor(FighterHUDTheme.cgColor(0x00E5FF, alpha: 0.32))
+        ctx.setLineWidth(5.5)
+        ctx.strokePath()
+
         ctx.addPath(path)
         ctx.setFillColor(FighterHUDTheme.hudWhite)
         ctx.fillPath()
@@ -762,8 +770,10 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         // 顶部对称航电微发光短横线
         ctx.saveGState()
         let accent = state.bmsHasAlarm ? FighterHUDTheme.hudCrimson : FighterHUDTheme.hudCyan
-        ctx.setFillColor(accent.copy(alpha: 0.72) ?? accent)
-        ctx.setShadow(offset: .zero, blur: 5, color: accent)
+        ctx.setFillColor(accent.copy(alpha: 0.25) ?? accent)
+        ctx.fill(CGRect(x: rect.minX + 2, y: rect.minY - 1.5, width: 36, height: 5.2))
+        ctx.fill(CGRect(x: rect.maxX - 38, y: rect.minY - 1.5, width: 36, height: 5.2))
+        ctx.setFillColor(accent.copy(alpha: 0.82) ?? accent)
         ctx.fill(CGRect(x: rect.minX + 4, y: rect.minY, width: 32, height: 2.2))
         ctx.fill(CGRect(x: rect.maxX - 36, y: rect.minY, width: 32, height: 2.2))
         ctx.restoreGState()
@@ -826,7 +836,7 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         let centerX: CGFloat = 424
 
         // 1. 顶部居中时间（避让 y: 0..<44 原生栏）
-        let timeStr = Self.timeFormatter.string(from: state.timestamp)
+        let timeStr = Self.formatHHMM(state.timestamp)
         drawText(
             timeStr,
             at: CGPoint(x: centerX, y: 49),
@@ -849,20 +859,15 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         }
 
         // 2. 两侧战机垂直俯仰速度标尺（x = 258 与 x = 590）
-        let speedFraction = CGFloat(min(1.0, max(0.0, state.speedKmh / Double(state.maxSpeedScale.rawValue))))
+        let speedFraction = CGFloat(min(1.0, max(0.0, state.speedKmh.finiteOr(0) / Double(state.maxSpeedScale.rawValue))))
         drawVerticalPitchLadder(x: 258, isLeft: true, fraction: speedFraction, isRedline: state.isRedline, in: ctx)
         drawVerticalPitchLadder(x: 590, isLeft: false, fraction: speedFraction, isRedline: state.isRedline, in: ctx)
 
         // 3. 超大斜体实时速度数字
-        let speedInt = Int(state.speedKmh.rounded())
+        let speedInt = state.speedKmh.safeRoundedInt()
         let speedText = "\(max(0, speedInt))"
         let digitColor = state.isRedline ? FighterHUDTheme.hudRedlineWhite : FighterHUDTheme.hudWhite
-        let glowColor = state.isRedline
-            ? FighterHUDTheme.cgColor(0xFF204E, alpha: 0.78)
-            : FighterHUDTheme.cgColor(0x00D8FF, alpha: 0.36)
 
-        ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: state.isRedline ? 20 : 12, color: glowColor)
         drawText(
             speedText,
             at: CGPoint(x: centerX, y: 76),
@@ -871,7 +876,6 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             alignment: .center,
             in: ctx
         )
-        ctx.restoreGState()
 
         // 4. KM/H 单位
         drawText(
@@ -931,19 +935,21 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             ctx.strokePath()
         }
 
-        // 动态填充光柱
+        // 动态填充光柱（轻量双层光晕描边，零 CPU 高斯模糊）
         let fillHeight = height * fraction
         if fillHeight > 1 {
             let fillTopY = bottomY - fillHeight
             let activeColor = isRedline ? FighterHUDTheme.hudCrimson : FighterHUDTheme.hudCyan
-            ctx.saveGState()
-            ctx.setShadow(offset: .zero, blur: 8, color: activeColor)
+            ctx.setStrokeColor(activeColor.copy(alpha: 0.28) ?? activeColor)
+            ctx.setLineWidth(7.5)
+            ctx.move(to: CGPoint(x: x, y: bottomY))
+            ctx.addLine(to: CGPoint(x: x, y: fillTopY))
+            ctx.strokePath()
             ctx.setStrokeColor(activeColor)
             ctx.setLineWidth(3.6)
             ctx.move(to: CGPoint(x: x, y: bottomY))
             ctx.addLine(to: CGPoint(x: x, y: fillTopY))
             ctx.strokePath()
-            ctx.restoreGState()
         }
 
         // 白色内指俯仰三角形游标
@@ -1021,13 +1027,10 @@ public final class FighterHUDRenderer: @unchecked Sendable {
                 fillColor = normalized < -0.45 ? FighterHUDTheme.hudCrimson : FighterHUDTheme.hudOrange
             }
 
-            ctx.saveGState()
-            ctx.setShadow(offset: .zero, blur: 6, color: fillColor)
             let fillPath = CGPath(roundedRect: fillRect, cornerWidth: barHeight / 2, cornerHeight: barHeight / 2, transform: nil)
             ctx.addPath(fillPath)
             ctx.setFillColor(fillColor)
             ctx.fillPath()
-            ctx.restoreGState()
         }
 
         // 中央零位刻度线
@@ -1096,9 +1099,9 @@ public final class FighterHUDRenderer: @unchecked Sendable {
 
         ctx.saveGState()
 
-        // 1. 全宽未激活掠翼暗槽（含翼尖暗红区标记，微重叠消除抗锯齿接缝）
-        let segments = 64
-        let overlap: CGFloat = 0.0035
+        // 1. 全宽未激活掠翼暗槽（含翼尖暗红区标记，32 段高精度零接缝）
+        let segments = 32
+        let overlap: CGFloat = 0.004
         for side in [CGFloat(-1), CGFloat(1)] {
             for i in 0..<segments {
                 let u0 = CGFloat(i) / CGFloat(segments)
@@ -1183,15 +1186,12 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             for side in [CGFloat(-1), CGFloat(1)] {
                 let topPt = sweptWingPoint(u: markerU, side: side, yOffset: -3)
                 let botPt = sweptWingPoint(u: markerU, side: side, yOffset: sweptWingThickness(u: markerU) + 4)
-                ctx.saveGState()
-                ctx.setShadow(offset: .zero, blur: 4, color: FighterHUDTheme.hudWhite)
                 ctx.setStrokeColor(FighterHUDTheme.hudWhite)
                 ctx.setLineWidth(2.6)
                 ctx.setLineCap(.round)
                 ctx.move(to: topPt)
                 ctx.addLine(to: botPt)
                 ctx.strokePath()
-                ctx.restoreGState()
             }
         }
 
@@ -1219,10 +1219,7 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         let unitWidth = measureTextWidth(" W", font: unitFont)
         let startX = centerX - (numberWidth + unitWidth) / 2.0
 
-        ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 10, color: powerColor.copy(alpha: 0.35) ?? powerColor)
         drawText(powerText, at: CGPoint(x: startX, y: 334), font: powerFont, color: powerColor, alignment: .left, in: ctx)
-        ctx.restoreGState()
         drawText(" W", at: CGPoint(x: startX + numberWidth + 2, y: 360), font: unitFont, color: FighterHUDTheme.hudSoftWhite, alignment: .left, in: ctx)
 
         let subtitleText: String
@@ -1297,11 +1294,10 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         } else {
             dotColor = FighterHUDTheme.hudLabelGray
         }
-        ctx.saveGState()
+        ctx.setFillColor(dotColor.copy(alpha: 0.32) ?? dotColor)
+        ctx.fillEllipse(in: CGRect(x: leftCol1X - 2, y: footerY + 2, width: 11.5, height: 11.5))
         ctx.setFillColor(dotColor)
-        ctx.setShadow(offset: .zero, blur: 5, color: dotColor)
         ctx.fillEllipse(in: CGRect(x: leftCol1X, y: footerY + 4, width: 7.5, height: 7.5))
-        ctx.restoreGState()
 
         let avgStr = String(format: "%.1f", state.avgSpeedKmh)
         let leftFooter = "\(state.sourceBadge.rawValue) · 均速 \(avgStr)"
@@ -1334,12 +1330,9 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             let fillW = barW * CGFloat(max(0, min(100, soc))) / 100.0
             if fillW > 1 {
                 let fillRect = CGRect(x: barRect.minX, y: barRect.minY, width: fillW, height: barH)
-                ctx.saveGState()
-                ctx.setShadow(offset: .zero, blur: 5, color: socColor)
                 ctx.addPath(CGPath(roundedRect: fillRect, cornerWidth: 2, cornerHeight: 2, transform: nil))
                 ctx.setFillColor(socColor)
                 ctx.fillPath()
-                ctx.restoreGState()
             }
         }
 
@@ -1351,7 +1344,7 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         drawText(rangeStr, at: CGPoint(x: rightCol2RightX - kmW - 1, y: valueY), font: valueFont, color: FighterHUDTheme.hudWhite, alignment: .right, in: ctx)
 
         // 实时电压 + 航向
-        let headingInt = Int(((state.headingDegrees.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360).rounded())
+        let headingInt = state.normalizedHeadingInt
         let headingStr = "\(state.compassCardinal) \(headingInt)°"
         let rightFooter: String
         if let voltage = state.voltageVolts {
@@ -1371,7 +1364,6 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         ctx.setLineWidth(lineWidth)
         ctx.setLineCap(.round)
         ctx.setLineJoin(.round)
-        ctx.setShadow(offset: .zero, blur: 8, color: color)
 
         let minX = rect.minX
         let maxX = rect.maxX
@@ -1517,15 +1509,15 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             let tag = (Thread.current.threadDictionary["nhud.activeThemeTag"] as? String) ?? "unknown"
             onRenderAnomaly?(tag, text)
         }
-        var displayText = sanitized.text
+        let displayText = sanitized.text
         textCaptureHandler?(displayText)
         var line = makeLine(displayText, font: font, color: color)
         var width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
 
         if let maxWidth, width > maxWidth, displayText.count > 2 {
-            while width > maxWidth && displayText.count > 2 {
-                displayText.removeLast()
-                line = makeLine(displayText + "…", font: font, color: color)
+            let ellipsisLine = makeLine("…", font: font, color: color)
+            if let truncated = CTLineCreateTruncatedLine(line, Double(maxWidth), .end, ellipsisLine) {
+                line = truncated
                 width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
             }
         }

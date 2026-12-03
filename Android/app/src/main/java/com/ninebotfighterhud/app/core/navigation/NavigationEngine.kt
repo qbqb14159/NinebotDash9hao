@@ -124,7 +124,7 @@ class NavigationEngine(
             arrivedSinceUptime = null
         }
 
-        val searchUpper = min(route.steps.lastIndex, currentStepIndex + 2)
+        val searchUpper = min(route.steps.lastIndex, currentStepIndex + 5)
         var bestStep = currentStepIndex
         var bestSegIndex = 0
         var bestT = 0.0
@@ -192,7 +192,7 @@ class NavigationEngine(
 
         var reroute: RerouteTrigger? = null
         val isOffRoute: Boolean
-        if (bestDistance > offRouteThresholdMeters) {
+        if (bestDistance < Double.MAX_VALUE && bestDistance > offRouteThresholdMeters) {
             isOffRoute = true
             val since = offRouteSince
             if (since == null) {

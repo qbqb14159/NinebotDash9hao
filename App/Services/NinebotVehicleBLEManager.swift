@@ -101,6 +101,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private var handshakeTimeoutWorkItem: DispatchWorkItem?
     private var pollTimer: DispatchSourceTimer?
     private var nextSpeedQueryWorkItem: DispatchWorkItem?
+    private var pendingWriteChunks: [Data] = []
 
     // 单在途闭环车速轮询状态（目标 15–18Hz / 55ms 节流，永不塞爆车机串口）
     private var isSpeedQueryInFlight: Bool = false
@@ -836,14 +837,44 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
             : .withResponse
         let maxLen = max(20, peripheral.maximumWriteValueLength(for: writeType))
         if data.count <= maxLen {
-            peripheral.writeValue(data, for: char, type: writeType)
+            if writeType == .withoutResponse {
+                enqueueWriteChunk(data)
+            } else {
+                peripheral.writeValue(data, for: char, type: writeType)
+            }
         } else {
             var offset = 0
             while offset < data.count {
                 let end = min(offset + maxLen, data.count)
-                peripheral.writeValue(data.subdata(in: offset..<end), for: char, type: writeType)
+                let chunk = data.subdata(in: offset..<end)
+                if writeType == .withoutResponse {
+                    enqueueWriteChunk(chunk)
+                } else {
+                    peripheral.writeValue(chunk, for: char, type: writeType)
+                }
                 offset = end
             }
+        }
+        if writeType == .withoutResponse {
+            pumpWriteQueue()
+        }
+    }
+
+    private func enqueueWriteChunk(_ chunk: Data) {
+        if pendingWriteChunks.count >= 24 {
+            pendingWriteChunks.removeFirst(pendingWriteChunks.count - 23)
+        }
+        pendingWriteChunks.append(chunk)
+    }
+
+    private func pumpWriteQueue() {
+        guard let peripheral = activePeripheral, let char = writeChar else {
+            pendingWriteChunks.removeAll()
+            return
+        }
+        while !pendingWriteChunks.isEmpty && peripheral.canSendWriteWithoutResponse {
+            let chunk = pendingWriteChunks.removeFirst()
+            peripheral.writeValue(chunk, for: char, type: .withoutResponse)
         }
     }
 
@@ -851,6 +882,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         activePeripheral = nil
         writeChar = nil
         notifyChar = nil
+        pendingWriteChunks.removeAll()
         session = nil
         handshakePhase = .none
         accumulator.reset()
@@ -945,14 +977,16 @@ extension NinebotVehicleBLEManager: CBCentralManagerDelegate {
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect peripheral: CBPeripheral) {
-        Task { @MainActor in
+        MainActor.assumeIsolated {
+            guard peripheral === self.activePeripheral else { return }
             self.onLog?("九号蓝牙物理建链成功，正在发现 NUS 服务…")
             peripheral.discoverServices([Self.nusServiceCBUUID])
         }
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didFailToConnect peripheral: CBPeripheral, error: Error?) {
-        Task { @MainActor in
+        MainActor.assumeIsolated {
+            guard peripheral === self.activePeripheral else { return }
             self.onLog?("九号蓝牙连接失败：\(error?.localizedDescription ?? "未知错误")")
             self.cleanupActiveLink()
             self.connectionState = .idle
@@ -961,7 +995,8 @@ extension NinebotVehicleBLEManager: CBCentralManagerDelegate {
     }
 
     nonisolated func centralManager(_ central: CBCentralManager, didDisconnectPeripheral peripheral: CBPeripheral, error: Error?) {
-        Task { @MainActor in
+        MainActor.assumeIsolated {
+            guard peripheral === self.activePeripheral else { return }
             self.onLog?("九号蓝牙已断开\(error.map { "（\($0.localizedDescription)）" } ?? "")")
             self.cleanupActiveLink()
             if case .error = self.connectionState {
@@ -979,7 +1014,8 @@ extension NinebotVehicleBLEManager: CBCentralManagerDelegate {
 
 extension NinebotVehicleBLEManager: CBPeripheralDelegate {
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverServices error: Error?) {
-        Task { @MainActor in
+        MainActor.assumeIsolated {
+            guard peripheral === self.activePeripheral else { return }
             guard error == nil, let service = peripheral.services?.first(where: { $0.uuid == Self.nusServiceCBUUID }) else {
                 self.onLog?("未发现九号 NUS 服务，已断开")
                 self.central.cancelPeripheralConnection(peripheral)
@@ -990,7 +1026,8 @@ extension NinebotVehicleBLEManager: CBPeripheralDelegate {
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didDiscoverCharacteristicsFor service: CBService, error: Error?) {
-        Task { @MainActor in
+        MainActor.assumeIsolated {
+            guard peripheral === self.activePeripheral else { return }
             guard error == nil, let chars = service.characteristics else { return }
             for c in chars {
                 if c.uuid == Self.nusWriteCBUUID { self.writeChar = c }
@@ -1006,7 +1043,8 @@ extension NinebotVehicleBLEManager: CBPeripheralDelegate {
     }
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateNotificationStateFor characteristic: CBCharacteristic, error: Error?) {
-        Task { @MainActor in
+        MainActor.assumeIsolated {
+            guard peripheral === self.activePeripheral else { return }
             guard error == nil, characteristic.uuid == Self.nusNotifyCBUUID, characteristic.isNotifying else { return }
             self.beginV2Handshake(peripheral: peripheral)
         }
@@ -1014,11 +1052,20 @@ extension NinebotVehicleBLEManager: CBPeripheralDelegate {
 
     nonisolated func peripheral(_ peripheral: CBPeripheral, didUpdateValueFor characteristic: CBCharacteristic, error: Error?) {
         guard error == nil, let data = characteristic.value, !data.isEmpty else { return }
-        Task { @MainActor in
+        // CBCentralManager 绑定在 .main 队列，同步进入 MainActor 确保多包 BLE 分片严格 FIFO 顺序
+        MainActor.assumeIsolated {
+            guard peripheral === self.activePeripheral else { return }
             let frames = self.accumulator.feed(data)
             for f in frames {
                 self.handleIncomingFrame(f)
             }
+        }
+    }
+
+    nonisolated func peripheralIsReady(toSendWriteWithoutResponse peripheral: CBPeripheral) {
+        MainActor.assumeIsolated {
+            guard peripheral === self.activePeripheral else { return }
+            self.pumpWriteQueue()
         }
     }
 }

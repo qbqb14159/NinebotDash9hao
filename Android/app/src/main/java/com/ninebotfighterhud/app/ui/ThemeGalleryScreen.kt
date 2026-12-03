@@ -136,8 +136,10 @@ fun ThemeGalleryScreen(
                         }
                     }
 
+                    val officialCount = HUDThemeStyle.entries.count { !it.isCreativeSeries }
+                    val creativeCount = HUDThemeStyle.entries.count { it.isCreativeSeries }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("全部 (${HUDThemeStyle.entries.size})", "官方旗舰 (13)", "创意系列 (6)").forEachIndexed { idx, label ->
+                        listOf("全部 (${HUDThemeStyle.entries.size})", "官方旗舰 ($officialCount)", "创意系列 ($creativeCount)").forEachIndexed { idx, label ->
                             FilterChip(
                                 selected = filterIndex == idx,
                                 onClick = { filterIndex = idx },

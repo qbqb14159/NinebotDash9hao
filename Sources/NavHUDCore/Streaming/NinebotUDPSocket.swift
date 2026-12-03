@@ -97,16 +97,20 @@ public final class NinebotUDPSocket: @unchecked Sendable {
     deinit { close() }
 
     public func send(_ data: Data, retryOnBackpressure: Bool = true) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        guard descriptor >= 0 else { throw NinebotSocketError.closed }
         var attempt = 0
         while true {
+            lock.lock()
+            guard descriptor >= 0 else {
+                lock.unlock()
+                throw NinebotSocketError.closed
+            }
             let (sent, code) = data.withUnsafeBytes { bytes -> (Int, Int32) in
                 guard let baseAddress = bytes.baseAddress else { return (0, 0) }
                 let sent = Darwin.send(descriptor, baseAddress, bytes.count, 0)
                 return (sent, sent < 0 ? errno : 0)
             }
+            lock.unlock()
+
             if sent >= 0 {
                 guard sent == data.count else { throw NinebotSocketError.shortWrite(expected: data.count, actual: sent) }
                 return

@@ -161,6 +161,11 @@ class NinebotVehicleBLEManager(
     private var projectionRetryRunnable: Runnable? = null
     private var nextSpeedQueryRunnable: Runnable? = null
     private var scanStopRunnable: Runnable? = null
+    private var mtuDiscoveryFallbackRunnable: Runnable? = null
+    private var connectWatchdogRunnable: Runnable? = null
+    private var writeWatchdogRunnable: Runnable? = null
+    private var serviceDiscoveryStarted = false
+    private var writeRetryCount = 0
     private var pollWatchdogRunning = false
     private val pollWatchdogRunnable = object : Runnable {
         override fun run() {
@@ -456,14 +461,59 @@ class NinebotVehicleBLEManager(
         val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
         runCatching { bt.bluetoothLeScanner?.startScan(listOf(filter), settings, scanCallback) }
         onLog?.invoke("正在扫描九号车辆蓝牙（目标 SN/名称：${creds.effectiveBLEName}）…")
+        scanStopRunnable?.let { mainHandler.removeCallbacks(it) }
+        val stopR = Runnable {
+            stopScan()
+            if (shouldStayConnected && gatt == null) {
+                _state.value = _state.value.copy(connectionState = ConnectionState.Idle)
+                scheduleReconnect()
+            }
+        }
+        scanStopRunnable = stopR
+        mainHandler.postDelayed(stopR, 15_000L)
     }
 
     @SuppressLint("MissingPermission")
     private fun connectDevice(device: BluetoothDevice, displayName: String) {
         stopScan()
+        serviceDiscoveryStarted = false
         _state.value = _state.value.copy(connectionState = ConnectionState.Connecting(displayName))
         onLog?.invoke("正在连接九号蓝牙：$displayName")
-        gatt = device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        val newGatt = device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+        gatt = newGatt
+        armConnectWatchdog(newGatt)
+    }
+
+    private fun armConnectWatchdog(targetGatt: BluetoothGatt) {
+        connectWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        val r = Runnable {
+            if (gatt === targetGatt && handshakePhase == HandshakePhase.NONE) {
+                onLog?.invoke("九号蓝牙建链/服务发现超时，准备断开重连")
+                cleanupActiveLink()
+                if (shouldStayConnected) {
+                    _state.value = _state.value.copy(connectionState = ConnectionState.Idle)
+                    scheduleReconnect()
+                }
+            }
+        }
+        connectWatchdogRunnable = r
+        mainHandler.postDelayed(r, 12_000L)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startServiceDiscoveryIfNeeded(targetGatt: BluetoothGatt) {
+        if (targetGatt !== gatt || serviceDiscoveryStarted) return
+        serviceDiscoveryStarted = true
+        mtuDiscoveryFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        mtuDiscoveryFallbackRunnable = null
+        if (!targetGatt.discoverServices()) {
+            onLog?.invoke("九号蓝牙发起服务发现失败，准备重试")
+            cleanupActiveLink()
+            if (shouldStayConnected) {
+                _state.value = _state.value.copy(connectionState = ConnectionState.Idle)
+                scheduleReconnect()
+            }
+        }
     }
 
     @SuppressLint("MissingPermission")
@@ -892,6 +942,7 @@ class NinebotVehicleBLEManager(
         var offset = 0
         while (offset < frame.size) {
             val end = min(offset + chunkLen, frame.size)
+            while (writeQueue.size >= 24) writeQueue.removeFirst()
             writeQueue.addLast(frame.copyOfRange(offset, end))
             offset = end
         }
@@ -903,7 +954,7 @@ class NinebotVehicleBLEManager(
         val activeGatt = gatt ?: return
         val ch = writeChar ?: return
         if (isWriting || writeQueue.isEmpty()) return
-        val chunk = writeQueue.removeFirst()
+        val chunk = writeQueue.first()
         val writeType = if ((ch.properties and BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE) != 0) {
             BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
         } else {
@@ -920,14 +971,44 @@ class NinebotVehicleBLEManager(
             @Suppress("DEPRECATION")
             activeGatt.writeCharacteristic(ch)
         }
-        if (!ok) {
+        if (ok) {
+            writeQueue.removeFirst()
+            writeRetryCount = 0
+            writeWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+            val wd = Runnable {
+                if (isWriting && gatt === activeGatt) {
+                    isWriting = false
+                    pumpWriteQueue()
+                }
+            }
+            writeWatchdogRunnable = wd
+            mainHandler.postDelayed(wd, 400L)
+        } else {
             isWriting = false
+            writeRetryCount += 1
+            if (writeRetryCount <= 3) {
+                mainHandler.postDelayed({ pumpWriteQueue() }, 25L)
+            } else {
+                writeRetryCount = 0
+                writeQueue.removeFirstOrNull()
+                if (writeQueue.isNotEmpty()) {
+                    mainHandler.postDelayed({ pumpWriteQueue() }, 25L)
+                }
+            }
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun cleanupActiveLink() {
         stopPollTimer()
+        mtuDiscoveryFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        mtuDiscoveryFallbackRunnable = null
+        connectWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        connectWatchdogRunnable = null
+        writeWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        writeWatchdogRunnable = null
+        serviceDiscoveryStarted = false
+        writeRetryCount = 0
         writeQueue.clear()
         isWriting = false
         runCatching {
@@ -998,8 +1079,15 @@ class NinebotVehicleBLEManager(
                 if (g !== gatt) return@post
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
                     runCatching { g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) }
-                    runCatching { g.requestMtu(247) }
-                    g.discoverServices()
+                    serviceDiscoveryStarted = false
+                    val mtuRequested = runCatching { g.requestMtu(247) }.getOrDefault(false)
+                    if (mtuRequested) {
+                        val fallback = Runnable { startServiceDiscoveryIfNeeded(g) }
+                        mtuDiscoveryFallbackRunnable = fallback
+                        mainHandler.postDelayed(fallback, 600L)
+                    } else {
+                        startServiceDiscoveryIfNeeded(g)
+                    }
                 } else {
                     handshakeTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
                     cleanupActiveLink()
@@ -1012,35 +1100,71 @@ class NinebotVehicleBLEManager(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
-            if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
-                currentMtuPayload = max(20, mtu - 3)
+            mainHandler.post {
+                if (g !== gatt) return@post
+                if (status == BluetoothGatt.GATT_SUCCESS && mtu >= 23) {
+                    currentMtuPayload = max(20, mtu - 3)
+                }
+                startServiceDiscoveryIfNeeded(g)
             }
         }
 
         @SuppressLint("MissingPermission")
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             mainHandler.post {
-                if (g !== gatt || status != BluetoothGatt.GATT_SUCCESS) return@post
+                if (g !== gatt) return@post
+                if (status != BluetoothGatt.GATT_SUCCESS) {
+                    onLog?.invoke("九号蓝牙服务发现失败（status=$status），准备重连")
+                    cleanupActiveLink()
+                    if (shouldStayConnected) {
+                        _state.value = _state.value.copy(connectionState = ConnectionState.Idle)
+                        scheduleReconnect()
+                    }
+                    return@post
+                }
                 val nus = g.getService(NUS_SERVICE_UUID) ?: run {
                     onLog?.invoke("未发现九号 NUS 服务通道")
                     cleanupActiveLink()
+                    if (shouldStayConnected) {
+                        _state.value = _state.value.copy(connectionState = ConnectionState.Idle)
+                        scheduleReconnect()
+                    }
                     return@post
                 }
                 writeChar = nus.getCharacteristic(NUS_WRITE_CHAR_UUID)
                 notifyChar = nus.getCharacteristic(NUS_NOTIFY_CHAR_UUID)
-                val nChar = notifyChar ?: return@post
+                val nChar = notifyChar
+                if (nChar == null || writeChar == null) {
+                    onLog?.invoke("九号 NUS 读写特征不完整，准备重连")
+                    cleanupActiveLink()
+                    if (shouldStayConnected) {
+                        _state.value = _state.value.copy(connectionState = ConnectionState.Idle)
+                        scheduleReconnect()
+                    }
+                    return@post
+                }
                 g.setCharacteristicNotification(nChar, true)
                 val cccd = nChar.getDescriptor(CCCD_UUID)
                 if (cccd != null) {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                    val cccdOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) == BluetoothGatt.GATT_SUCCESS
                     } else {
                         @Suppress("DEPRECATION")
                         cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
                         @Suppress("DEPRECATION")
                         g.writeDescriptor(cccd)
                     }
+                    if (!cccdOk) {
+                        onLog?.invoke("九号 NUS 通知订阅写入失败，准备重连")
+                        cleanupActiveLink()
+                        if (shouldStayConnected) {
+                            _state.value = _state.value.copy(connectionState = ConnectionState.Idle)
+                            scheduleReconnect()
+                        }
+                    }
                 } else {
+                    connectWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                    connectWatchdogRunnable = null
                     beginV2Handshake(g)
                 }
             }
@@ -1049,8 +1173,17 @@ class NinebotVehicleBLEManager(
         override fun onDescriptorWrite(g: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             mainHandler.post {
                 if (g !== gatt) return@post
+                connectWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                connectWatchdogRunnable = null
                 if (status == BluetoothGatt.GATT_SUCCESS) {
                     beginV2Handshake(g)
+                } else {
+                    onLog?.invoke("九号 NUS 通知订阅回调失败（status=$status），准备重连")
+                    cleanupActiveLink()
+                    if (shouldStayConnected) {
+                        _state.value = _state.value.copy(connectionState = ConnectionState.Idle)
+                        scheduleReconnect()
+                    }
                 }
             }
         }
@@ -1058,6 +1191,8 @@ class NinebotVehicleBLEManager(
         override fun onCharacteristicWrite(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic, status: Int) {
             mainHandler.post {
                 if (g !== gatt) return@post
+                writeWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+                writeWatchdogRunnable = null
                 isWriting = false
                 pumpWriteQueue()
             }
@@ -1070,7 +1205,7 @@ class NinebotVehicleBLEManager(
         @Deprecated("Legacy API < 33")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             @Suppress("DEPRECATION")
-            val value = characteristic.value ?: return
+            val value = characteristic.value?.copyOf() ?: return
             onNotifyBytes(g, value)
         }
 

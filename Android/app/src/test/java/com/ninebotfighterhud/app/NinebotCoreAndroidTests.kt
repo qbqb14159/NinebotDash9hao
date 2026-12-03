@@ -341,16 +341,26 @@ class NinebotCoreAndroidTests {
     }
 
     @Test
-    fun v120HighFPSPresetsBitrateScalingAndSweepKeepAwakeGuard() {
+    fun v121StableFPSCapLegacyMigrationAndNaNImmunityGuard() {
         assertEquals(21, HUDThemeStyle.entries.size)
-        assertEquals(60, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.maxFPS)
-        assertEquals(45, com.ninebotfighterhud.app.core.models.DashboardScreenSize.SEVEN_INCH.maxFPS)
-        assertEquals(listOf(20, 25, 30, 45, 60), com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.fpsPresets)
-        assertEquals(listOf(20, 25, 30, 45), com.ninebotfighterhud.app.core.models.DashboardScreenSize.SEVEN_INCH.fpsPresets)
+        assertEquals(30, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.maxFPS)
+        assertEquals(30, com.ninebotfighterhud.app.core.models.DashboardScreenSize.SEVEN_INCH.maxFPS)
+        assertEquals(listOf(15, 20, 25, 30), com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.fpsPresets)
+        assertEquals(listOf(15, 20, 25, 30), com.ninebotfighterhud.app.core.models.DashboardScreenSize.SEVEN_INCH.fpsPresets)
+        assertEquals(1_200_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(15))
         assertEquals(1_500_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(20))
-        assertEquals(2_000_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(30))
-        assertEquals(2_600_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(45))
-        assertEquals(3_200_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(60))
+        assertEquals(1_700_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(25))
+        assertEquals(1_800_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(30))
+        assertEquals(2_400_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.SEVEN_INCH.bitrateForFPS(30))
+
+        // 旧版 v1.2.0 保存了 60 FPS 时，normalized() 必须收敛到 30 FPS 并清理非有限参数
+        val migrated = com.ninebotfighterhud.app.core.models.AppSettings(
+            targetFPS = 60,
+            maxPowerWatts = Double.NaN
+        ).normalized()
+        assertEquals(30, migrated.targetFPS)
+        assertEquals(30, migrated.effectiveFPS)
+        assertEquals(3600.0, migrated.maxPowerWatts, 0.01)
 
         val sweepCadence = StreamCadenceController(activeFPS = 30, idleFPS = 2, idleDrainEnabled = true)
         val sweepState = HUDRenderState(
@@ -362,5 +372,62 @@ class NinebotCoreAndroidTests {
         val decision = sweepCadence.evaluateFrame(2.5, sweepState)
         assertFalse(sweepCadence.isIdleDraining)
         assertTrue(decision.shouldEmit)
+
+        // DisplayTelemetryAnimator / HUDRenderState / NavHUDState / CoordinateTransform 对 NaN/Inf 免疫
+        val animator = DisplayTelemetryAnimator()
+        animator.step(38.0, 0.2, 1600, 0.033)
+        val out = animator.step(Double.NaN, Double.POSITIVE_INFINITY, 1400, Double.NaN)
+        assertTrue(out.speedKmh.isFinite())
+        assertTrue(out.longitudinalG.isFinite())
+
+        val badNav = com.ninebotfighterhud.app.core.models.NavHUDState(
+            isNavigating = true,
+            distanceToTurnMeters = Double.NaN,
+            remainingDistanceMeters = Double.POSITIVE_INFINITY,
+            remainingDurationSeconds = Double.NaN
+        )
+        assertEquals("前方", badNav.formattedTurnDistance)
+        assertEquals("余 0m", badNav.formattedRemainingDistance)
+        assertEquals("约1分", badNav.formattedETA)
+
+        val badState = HUDRenderState(speedKmh = Double.NaN, headingDegrees = Double.NaN)
+        assertFalse(badState.isRedline)
+        assertEquals(0, badState.normalizedHeadingInt)
+        assertEquals("N", badState.compassCardinal)
+        assertEquals(359, HUDRenderState(headingDegrees = -1.0).normalizedHeadingInt)
+        assertEquals(0, HUDRenderState(headingDegrees = 360.0).normalizedHeadingInt)
+
+        val polar = CoordinateTransform.tileCoordinates(GeoCoordinate(90.0, Double.NaN), 17)
+        assertTrue(polar.first.isFinite() && polar.second.isFinite())
+
+        // DiagnosticStore JSON 导出遇 NaN 不崩溃，并包含新字段与单调 revision
+        val tmpDir = createTempDir(prefix = "nhud_v121_nan_")
+        try {
+            val store = DiagnosticStore(maxEntries = 10)
+            val rev0 = store.revision
+            store.record(DiagnosticLevel.INFO, DiagnosticCategory.CAST, "CAST_PERF", "ok")
+            assertTrue(store.revision > rev0)
+            val nanSnap = DiagnosticHealthSnapshot(
+                appVersion = "1.2.1",
+                buildNumber = "20",
+                isCasting = true,
+                sentFrames = 100,
+                instrumentConnected = false,
+                actualFPS = Double.NaN,
+                framePipelineMs = Double.POSITIVE_INFINITY,
+                avgPreviewRenderMs = 35.0,
+                liveSpeedKmh = Double.NaN,
+                bmsVoltageVolts = Double.NaN
+            )
+            val findings = DiagnosticDoctor.evaluate(nanSnap)
+            assertTrue(findings.any { it.id == "cast_no_heartbeat" })
+            assertTrue(findings.any { it.id == "render_slow" })
+            val jsonFile = store.exportJSONBundleFile(nanSnap, tmpDir)
+            val jsonText = jsonFile.readText()
+            assertTrue(jsonText.contains("\"sentFrames\": 100"))
+            assertFalse(jsonText.contains("NaN"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
     }
 }

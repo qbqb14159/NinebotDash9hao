@@ -460,10 +460,14 @@ class NinebotV2SessionCipher {
             return total.inv() and 0xFFFF
         }
 
+        private val aesCipherLocal = object : ThreadLocal<Cipher>() {
+            override fun initialValue(): Cipher = Cipher.getInstance("AES/ECB/NoPadding")
+        }
+
         private fun encryptAesBlock(block: ByteArray, key: ByteArray): ByteArray {
             if (key.size != 16) throw NinebotV2CryptoException.InvalidKeyLength(key.size)
             if (block.size != 16) throw NinebotV2CryptoException.InvalidBlockLength(block.size)
-            val cipher = Cipher.getInstance("AES/ECB/NoPadding")
+            val cipher = aesCipherLocal.get() ?: Cipher.getInstance("AES/ECB/NoPadding")
             cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"))
             return cipher.doFinal(block)
         }

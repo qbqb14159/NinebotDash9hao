@@ -60,7 +60,7 @@ data class DiagnosticFinding(
 )
 
 data class DiagnosticHealthSnapshot(
-    var appVersion: String = "1.2.0",
+    var appVersion: String = "1.2.1",
     var buildNumber: String = "19",
     var osVersion: String = "",
     var deviceModel: String = "",
@@ -199,10 +199,42 @@ object DiagnosticDoctor {
             } else {
                 findings.add(
                     DiagnosticFinding(
-                        "cast_no_wifi", DiagnosticSeverity.WARNING, DiagnosticCategory.CAST,
+                        "cast_no_wifi", DiagnosticSeverity.CRITICAL, DiagnosticCategory.CAST,
                         "未检测到有效仪表 Wi-Fi 地址",
                         "投屏已启动但未获取到手机 Wi-Fi 局域网 IP。",
                         "请连接九号仪表发射的 Wi-Fi 热点并保持移动数据开启。"
+                    )
+                )
+            }
+
+            if (snapshot.sentFrames >= 25 && !snapshot.instrumentConnected) {
+                findings.add(
+                    DiagnosticFinding(
+                        "cast_no_heartbeat", DiagnosticSeverity.WARNING, DiagnosticCategory.CAST,
+                        "已发出 ${snapshot.sentFrames} 帧但仪表 5013 心跳无应答",
+                        "UDP 视频包已发出，但九号车机未返回心跳确认。",
+                        "请确认车机已切入投屏页、热点未休眠且后台无其他占链应用。"
+                    )
+                )
+            }
+            val rtt = snapshot.rttMilliseconds
+            if (rtt != null && rtt >= 180) {
+                findings.add(
+                    DiagnosticFinding(
+                        "cast_high_rtt", DiagnosticSeverity.WARNING, DiagnosticCategory.CAST,
+                        "仪表无线链路延迟偏高（RTT ${rtt}ms）",
+                        "当前车机热点拥塞等级 L${snapshot.congestionLevel}，码率 ${snapshot.effectiveBitrateKbps} kbps。",
+                        "建议将推流帧率调至 20 FPS 稳态档，并避免手机紧贴强电磁干扰源。"
+                    )
+                )
+            }
+            if (snapshot.encoderErrorCount > 0) {
+                findings.add(
+                    DiagnosticFinding(
+                        "cast_encoder_err", DiagnosticSeverity.WARNING, DiagnosticCategory.CAST,
+                        "H.264 硬编发生过 ${snapshot.encoderErrorCount} 次自愈重建",
+                        "运行期间 MediaCodec 曾触发错误并已自动重建恢复。",
+                        "若画面持续异常请导出诊断包核对 ActiveConfig 编码层级。"
                     )
                 )
             }
@@ -230,13 +262,36 @@ object DiagnosticDoctor {
                     "请立即检查电池单体压差、温度与保护板状态。"
                 )
             )
-        } else if (snapshot.bmsCRCErrorCount >= 5) {
+        }
+        if (snapshot.bmsCRCErrorCount >= 5) {
             findings.add(
                 DiagnosticFinding(
                     "bms_crc_high", DiagnosticSeverity.WARNING, DiagnosticCategory.BMS,
                     "彦阳蓝牙链路存在 CRC 校验错误（${snapshot.bmsCRCErrorCount} 次）",
                     "BLE 串口分片偶发干扰或同时有其他 App 轮询保护板。",
                     "关闭后台其他 BMS App 以保持独占只读连接。"
+                )
+            )
+        }
+        val bmsAge = snapshot.bmsLastValidAgeSeconds
+        if (!snapshot.mockModeEnabled && snapshot.bmsBoundName != "未绑定" && bmsAge != null && bmsAge > 5.0) {
+            findings.add(
+                DiagnosticFinding(
+                    "bms_stale", DiagnosticSeverity.WARNING, DiagnosticCategory.BMS,
+                    "彦阳保护板数据已 ${String.format(Locale.US, "%.0f", bmsAge)} 秒未更新",
+                    "保护板可能超出蓝牙范围或暂时休眠。",
+                    "靠近车辆后会自动静默重连。"
+                )
+            )
+        }
+
+        if (!snapshot.amapKeyConfigured) {
+            findings.add(
+                DiagnosticFinding(
+                    "nav_no_key", DiagnosticSeverity.INFO, DiagnosticCategory.NAV,
+                    "尚未配置高德 Web 服务 Key",
+                    "自由巡航与基础测速不受影响，但目的地搜索、路线规划与下雨提醒需配置高德 Key。",
+                    "在「导航」页填入高德「Web服务」类型 Key 并点击保存验证。"
                 )
             )
         }
@@ -258,6 +313,37 @@ object DiagnosticDoctor {
                     "定位权限未授权",
                     "当前定位权限为「${snapshot.locationAuthStatus}」，无法获取车速、导航与霍尔校准。",
                     "请在系统应用权限中开启「精确位置」并建议设为「始终允许」。"
+                )
+            )
+        } else if (!snapshot.mockModeEnabled && !snapshot.gpsLocked) {
+            findings.add(
+                DiagnosticFinding(
+                    "gps_searching", DiagnosticSeverity.INFO, DiagnosticCategory.TELEMETRY,
+                    "GPS 卫星信号尚未锁定",
+                    "室内或高楼遮挡环境下暂未收到有效定位。",
+                    "移至室外开阔处数秒即可自动锁定。"
+                )
+            )
+        }
+
+        if (!snapshot.mockModeEnabled && !snapshot.imuActive) {
+            findings.add(
+                DiagnosticFinding(
+                    "imu_inactive", DiagnosticSeverity.WARNING, DiagnosticCategory.TELEMETRY,
+                    "六轴惯导传感器未就绪",
+                    "无法融合手机线性加速度，车速起步补偿将仅依赖 GPS/霍尔。",
+                    "部分精简机型缺少线性加速度传感器，可优先开启九号车辆蓝牙直读原车霍尔车速。"
+                )
+            )
+        }
+
+        if (snapshot.avgPreviewRenderMs > 30.0) {
+            findings.add(
+                DiagnosticFinding(
+                    "render_slow", DiagnosticSeverity.WARNING, DiagnosticCategory.SYSTEM,
+                    "HUD 离屏预览耗时偏高（${String.format(Locale.US, "%.1f", snapshot.avgPreviewRenderMs)} ms）",
+                    "手机当前负载偏高或处于省电降频状态。",
+                    "建议关闭后台高耗电应用，并将推流帧率保持在 20 FPS。"
                 )
             )
         }
@@ -321,15 +407,27 @@ object DiagnosticDoctor {
 class DiagnosticStore(
     private val maxEntries: Int = 1500,
     private val persistenceFile: File? = null,
-    private val maxDiskBytes: Int = 2 * 1024 * 1024
+    private val maxDiskBytes: Int = 2 * 1024 * 1024,
+    loadAsync: Boolean = false
 ) {
     private val lock = Any()
     private val entries = ArrayList<DiagnosticEntry>(256)
     private val sessionStartMillis = System.currentTimeMillis()
+    private var _revision: Long = 0L
     var onEntriesChanged: (() -> Unit)? = null
 
+    val entryCount: Int
+        get() = synchronized(lock) { entries.size }
+
+    val revision: Long
+        get() = synchronized(lock) { _revision }
+
     init {
-        loadPersistedTail()
+        if (loadAsync) {
+            loadPersistedTailAsync()
+        } else {
+            loadPersistedTail()
+        }
     }
 
     fun record(
@@ -353,6 +451,7 @@ class DiagnosticStore(
             if (entries.size > maxEntries) {
                 entries.subList(0, entries.size - maxEntries).clear()
             }
+            _revision += 1L
         }
         val file = persistenceFile
         if (file != null) {
@@ -475,30 +574,35 @@ class DiagnosticStore(
             put("isCasting", snapshot.isCasting)
             put("castStatusText", snapshot.castStatusText)
             put("instrumentConnected", snapshot.instrumentConnected)
+            put("localWiFiIP", snapshot.localWiFiIP ?: JSONObject.NULL)
+            put("targetIP", snapshot.targetIP)
             put("targetFPS", snapshot.targetFPS)
-            put("actualFPS", kotlin.math.round(snapshot.actualFPS * 10.0) / 10.0)
-            put("framePipelineMs", kotlin.math.round(snapshot.framePipelineMs * 10.0) / 10.0)
+            put("actualFPS", safeJsonRounded1(snapshot.actualFPS))
+            put("framePipelineMs", safeJsonRounded1(snapshot.framePipelineMs))
+            put("sentFrames", snapshot.sentFrames)
+            put("encoderErrorCount", snapshot.encoderErrorCount)
+            put("portOccupiedWarning", snapshot.portOccupiedWarning)
             put("rttMilliseconds", snapshot.rttMilliseconds ?: JSONObject.NULL)
             put("congestionLevel", snapshot.congestionLevel)
             put("effectiveBitrateKbps", snapshot.effectiveBitrateKbps)
-            put("avgPreviewRenderMs", kotlin.math.round(snapshot.avgPreviewRenderMs * 10.0) / 10.0)
+            put("avgPreviewRenderMs", safeJsonRounded1(snapshot.avgPreviewRenderMs))
             put("renderAnomalyCount", snapshot.renderAnomalyCount)
             put("lastRenderAnomaly", snapshot.lastRenderAnomaly?.let { DiagnosticDoctor.maskSensitiveText(it) } ?: JSONObject.NULL)
-            put("liveSpeedKmh", kotlin.math.round(snapshot.liveSpeedKmh * 10.0) / 10.0)
+            put("liveSpeedKmh", safeJsonRounded1(snapshot.liveSpeedKmh))
             put("liveSpeedSource", snapshot.liveSpeedSource)
             put("bmsPhase", snapshot.bmsPhase)
             put("bmsBoundName", snapshot.bmsBoundName)
             put("bmsProtocolName", snapshot.bmsProtocolName ?: JSONObject.NULL)
-            put("bmsVoltageVolts", snapshot.bmsVoltageVolts ?: JSONObject.NULL)
-            put("bmsCurrentAmps", snapshot.bmsCurrentAmps ?: JSONObject.NULL)
+            put("bmsVoltageVolts", safeJsonDouble(snapshot.bmsVoltageVolts))
+            put("bmsCurrentAmps", safeJsonDouble(snapshot.bmsCurrentAmps))
             put("bmsPowerWatts", snapshot.bmsPowerWatts ?: JSONObject.NULL)
             put("bmsSocPercent", snapshot.bmsSocPercent ?: JSONObject.NULL)
             put("bmsDirectionMode", snapshot.bmsDirectionMode)
             put("bmsPacketsReceived", snapshot.bmsPacketsReceived)
             put("bmsCRCErrorCount", snapshot.bmsCRCErrorCount)
             put("vehicleBLEStatus", DiagnosticDoctor.maskSensitiveText(snapshot.vehicleBLEStatus))
-            put("vehicleBLEHallSpeedKmh", snapshot.vehicleBLEHallSpeedKmh ?: JSONObject.NULL)
-            put("vehicleBLEHallMultiplier", snapshot.vehicleBLEHallMultiplier)
+            put("vehicleBLEHallSpeedKmh", safeJsonDouble(snapshot.vehicleBLEHallSpeedKmh))
+            put("vehicleBLEHallMultiplier", safeJsonDouble(snapshot.vehicleBLEHallMultiplier))
         }
         val root = JSONObject().apply {
             put("exportedAtMillis", System.currentTimeMillis())
@@ -539,13 +643,49 @@ class DiagnosticStore(
         }.getOrNull() ?: return
         val lines = content.lineSequence().filter { it.isNotBlank() }.toList().takeLast(maxEntries)
         val restored = lines.mapNotNull { jsonToEntry(it)?.let { e -> sanitizedEntry(e) } }
-        synchronized(lock) { entries.addAll(restored) }
+        if (restored.isNotEmpty()) {
+            synchronized(lock) {
+                entries.addAll(restored)
+                _revision += 1L
+            }
+        }
+    }
+
+    private fun loadPersistedTailAsync() {
+        val file = persistenceFile ?: return
+        IO_EXECUTOR.execute {
+            val content = runCatching {
+                if (file.exists()) file.readText(Charsets.UTF_8) else null
+            }.getOrNull() ?: return@execute
+            val lines = content.lineSequence().filter { it.isNotBlank() }.toList().takeLast(maxEntries)
+            val restored = lines.mapNotNull { jsonToEntry(it)?.let { e -> sanitizedEntry(e) } }
+            if (restored.isEmpty()) return@execute
+            synchronized(lock) {
+                val merged = ArrayList<DiagnosticEntry>(restored.size + entries.size)
+                merged.addAll(restored)
+                merged.addAll(entries)
+                entries.clear()
+                if (merged.size > maxEntries) {
+                    entries.addAll(merged.subList(merged.size - maxEntries, merged.size))
+                } else {
+                    entries.addAll(merged)
+                }
+                _revision += 1L
+            }
+            onEntriesChanged?.invoke()
+        }
     }
 
     companion object {
         private val IO_EXECUTOR = Executors.newSingleThreadExecutor { r ->
             Thread(r, "NinebotHUD-DiagIO").apply { isDaemon = true }
         }
+
+        private fun safeJsonDouble(v: Double?): Any =
+            if (v != null && v.isFinite()) v else JSONObject.NULL
+
+        private fun safeJsonRounded1(v: Double): Any =
+            if (v.isFinite()) kotlin.math.round(v * 10.0) / 10.0 else 0.0
 
         private fun sanitizedEntry(e: DiagnosticEntry): DiagnosticEntry = DiagnosticEntry(
             id = e.id,

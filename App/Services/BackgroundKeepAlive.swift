@@ -15,6 +15,13 @@ final class BackgroundKeepAlive {
 
     @discardableResult
     func start() -> Bool {
+        if !Thread.isMainThread {
+            return DispatchQueue.main.sync { startOnMain() }
+        }
+        return startOnMain()
+    }
+
+    private func startOnMain() -> Bool {
         guard !isRunning else { return true }
         guard startSilentPlayback(reason: nil) else { return false }
         isRunning = true
@@ -48,6 +55,16 @@ final class BackgroundKeepAlive {
     }
 
     func stop() {
+        if Thread.isMainThread {
+            stopOnMain()
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.stopOnMain()
+            }
+        }
+    }
+
+    private func stopOnMain() {
         guard isRunning else { return }
         isRunning = false
         watchdog?.invalidate()

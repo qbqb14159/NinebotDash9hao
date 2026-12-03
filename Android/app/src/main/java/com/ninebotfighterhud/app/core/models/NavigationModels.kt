@@ -110,25 +110,32 @@ data class NavHUDState(
     val mapMetersPerPixel: Double = 1.2
 ) {
     val formattedTurnDistance: String
-        get() = when {
-            distanceToTurnMeters < 10.0 -> "前方"
-            distanceToTurnMeters < 1000.0 -> {
-                val rounded = ((distanceToTurnMeters / 5.0).roundToInt()) * 5
-                "${max(5, rounded)}米"
+        get() {
+            val d = if (distanceToTurnMeters.isFinite()) distanceToTurnMeters else 0.0
+            return when {
+                d < 10.0 -> "前方"
+                d < 1000.0 -> {
+                    val rounded = ((d / 5.0).roundToInt()) * 5
+                    "${max(5, rounded)}米"
+                }
+                else -> String.format(Locale.US, "%.1f公里", d / 1000.0)
             }
-            else -> String.format(Locale.US, "%.1f公里", distanceToTurnMeters / 1000.0)
         }
 
     val formattedRemainingDistance: String
-        get() = if (remainingDistanceMeters < 1000.0) {
-            "余 ${remainingDistanceMeters.roundToInt()}m"
-        } else {
-            String.format(Locale.US, "余 %.1fkm", remainingDistanceMeters / 1000.0)
+        get() {
+            val d = if (remainingDistanceMeters.isFinite()) max(0.0, remainingDistanceMeters) else 0.0
+            return if (d < 1000.0) {
+                "余 ${d.roundToInt()}m"
+            } else {
+                String.format(Locale.US, "余 %.1fkm", d / 1000.0)
+            }
         }
 
     val formattedETA: String
         get() {
-            val minutes = max(1, (remainingDurationSeconds / 60.0).roundToInt())
+            val sec = if (remainingDurationSeconds.isFinite()) max(0.0, remainingDurationSeconds) else 0.0
+            val minutes = max(1, (sec / 60.0).roundToInt())
             return if (minutes < 60) {
                 "约${minutes}分"
             } else {

@@ -29,7 +29,7 @@ enum class DashboardScreenSize(
         pixelWidth = 848,
         pixelHeight = 480,
         recommendedFPS = 20,
-        maxFPS = 60,
+        maxFPS = 30,
         bitrate = 1_500_000
     ),
     SEVEN_INCH(
@@ -41,7 +41,7 @@ enum class DashboardScreenSize(
         pixelWidth = 1024,
         pixelHeight = 600,
         recommendedFPS = 20,
-        maxFPS = 45,
+        maxFPS = 30,
         bitrate = 2_000_000
     );
 
@@ -49,21 +49,22 @@ enum class DashboardScreenSize(
 
     val fpsPresets: List<Int>
         get() = when (this) {
-            FIVE_INCH -> listOf(20, 25, 30, 45, 60)
-            SEVEN_INCH -> listOf(20, 25, 30, 45)
+            FIVE_INCH -> listOf(15, 20, 25, 30)
+            SEVEN_INCH -> listOf(15, 20, 25, 30)
         }
 
     fun bitrateForFPS(fps: Int): Int = when (this) {
         FIVE_INCH -> when {
+            fps <= 15 -> 1_200_000
             fps <= 20 -> 1_500_000
-            fps <= 30 -> 2_000_000
-            fps <= 45 -> 2_600_000
-            else -> 3_200_000
+            fps <= 25 -> 1_700_000
+            else -> 1_800_000
         }
         SEVEN_INCH -> when {
+            fps <= 15 -> 1_600_000
             fps <= 20 -> 2_000_000
-            fps <= 30 -> 2_600_000
-            else -> 3_200_000
+            fps <= 25 -> 2_200_000
+            else -> 2_400_000
         }
     }
 
@@ -263,8 +264,14 @@ data class AppSettings(
         get() = targetFPS.coerceIn(5, screenSize.maxFPS)
 
     fun normalized(): AppSettings = copy(
+        targetFPS = targetFPS.coerceIn(5, screenSize.maxFPS),
+        maxPowerWatts = if (maxPowerWatts.isFinite()) maxPowerWatts.coerceIn(500.0, 50_000.0) else 3600.0,
+        maxRegenWatts = if (maxRegenWatts.isFinite()) maxRegenWatts.coerceIn(200.0, 20_000.0) else 1200.0,
+        batteryNominalVoltage = if (batteryNominalVoltage.isFinite()) batteryNominalVoltage.coerceIn(12.0, 200.0) else 54.0,
+        batteryCapacityAh = if (batteryCapacityAh.isFinite()) batteryCapacityAh.coerceIn(5.0, 500.0) else 90.0,
+        whPerKm = if (whPerKm.isFinite()) whPerKm.coerceIn(5.0, 300.0) else 28.0,
         hallSpeedMultiplier = HallGPSSpeedCalibrator.clampMultiplier(hallSpeedMultiplier),
-        hallLeadSeconds = hallLeadSeconds.coerceIn(0.0, HallGPSSpeedCalibrator.MAX_LEAD_SECONDS)
+        hallLeadSeconds = if (hallLeadSeconds.isFinite()) hallLeadSeconds.coerceIn(0.0, HallGPSSpeedCalibrator.MAX_LEAD_SECONDS) else 0.16
     )
 }
 
@@ -325,13 +332,39 @@ data class HUDRenderState(
         }
 
     val isRedline: Boolean
-        get() = speedKmh >= maxSpeedScale.redlineThreshold
+        get() = speedKmh.isFinite() && speedKmh >= maxSpeedScale.redlineThreshold
+
+    val normalizedHeadingInt: Int
+        get() {
+            if (!headingDegrees.isFinite()) return 0
+            val r = kotlin.math.round(headingDegrees).toInt()
+            return ((r % 360) + 360) % 360
+        }
 
     val compassCardinal: String
         get() {
+            if (!headingDegrees.isFinite()) return "N"
             val dirs = arrayOf("N", "NE", "E", "SE", "S", "SW", "W", "NW")
             val normalized = ((headingDegrees % 360.0) + 360.0) % 360.0
-            val idx = floor((normalized + 22.5) / 45.0).toInt() % 8
+            val idx = (floor((normalized + 22.5) / 45.0).toInt() % 8).coerceIn(0, 7)
             return dirs[idx]
         }
 }
+
+fun Double.safeRoundToInt(fallback: Int = 0): Int {
+    if (!isFinite()) return fallback
+    val r = kotlin.math.round(this)
+    if (!r.isFinite() || r < Int.MIN_VALUE / 2 || r > Int.MAX_VALUE / 2) return fallback
+    return r.toInt()
+}
+
+fun Float.safeRoundToInt(fallback: Int = 0): Int {
+    if (!isFinite()) return fallback
+    val r = kotlin.math.round(this)
+    if (!r.isFinite() || r < Int.MIN_VALUE / 2 || r > Int.MAX_VALUE / 2) return fallback
+    return r.toInt()
+}
+
+fun Double.finiteOr(fallback: Double = 0.0): Double = if (isFinite()) this else fallback
+
+fun Float.finiteOr(fallback: Float = 0f): Float = if (isFinite()) this else fallback

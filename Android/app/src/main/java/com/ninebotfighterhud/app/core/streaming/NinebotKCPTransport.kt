@@ -45,6 +45,7 @@ class NinebotKCPTransport(
     private var tsFlush: Long = 0L
     private var updated: Boolean = false
     private var waitingSinceUptime: Double? = null
+    private var needReplyWindowSize: Boolean = false
 
     val canAcceptFrame: Boolean
         get() = synchronized(lock) { waitSnd() < THROTTLE_SEGMENTS }
@@ -92,9 +93,20 @@ class NinebotKCPTransport(
             }
         }
 
-        val ms = (atUptime * 1000.0).toLong() and 0xFFFF_FFFFL
+        // 内部保持单调 64 位毫秒时间戳，避免 49.7 天 32 位回绕导致重传卡死；仅线缆头序列化截断为低 32 位
+        val ms = (atUptime * 1000.0).toLong()
         update(ms)
         acknowledged
+    }
+
+    /** 新帧入队后立即触发一次 KCP flush，消除额外 10ms 发送延迟 */
+    fun flushImmediate(atUptime: Double) = synchronized(lock) {
+        currentMs = (atUptime * 1000.0).toLong()
+        if (!updated) {
+            updated = true
+            tsFlush = currentMs + INTERVAL_MS
+        }
+        flush()
     }
 
     private fun input(data: ByteArray) {
@@ -120,7 +132,7 @@ class NinebotKCPTransport(
 
             when (cmd) {
                 IKCP_CMD_ACK -> {
-                    val rtt = currentMs - ts
+                    val rtt = (currentMs.toInt() - ts.toInt()).toLong()
                     if (rtt >= 0 && rtt < 10_000) updateAck(rtt)
                     parseAck(sn)
                     shrinkBuf()
@@ -134,7 +146,7 @@ class NinebotKCPTransport(
                     if (sn >= rcvNxt) rcvNxt = sn + 1
                 }
                 IKCP_CMD_WASK -> {
-                    // 仪表请求窗口探测时由下拍 flush 回复
+                    needReplyWindowSize = true
                 }
             }
         }
@@ -196,6 +208,11 @@ class NinebotKCPTransport(
             emitHeader(IKCP_CMD_ACK, 0, WND_SIZE, ts, sn, rcvNxt, null)
         }
         ackList.clear()
+
+        if (needReplyWindowSize) {
+            emitHeader(IKCP_CMD_WINS, 0, WND_SIZE, currentMs, 0L, rcvNxt, null)
+            needReplyWindowSize = false
+        }
 
         val cwnd = min(WND_SIZE, max(1, rmtWnd))
         while (sndNxt < sndUna + cwnd && sndQueue.isNotEmpty()) {
@@ -289,6 +306,7 @@ class NinebotKCPTransport(
         private const val IKCP_CMD_PUSH = 81
         private const val IKCP_CMD_ACK = 82
         private const val IKCP_CMD_WASK = 83
+        private const val IKCP_CMD_WINS = 84
 
         private fun readLE16(b: ByteArray, o: Int): Int =
             (b[o].toInt() and 0xFF) or ((b[o + 1].toInt() and 0xFF) shl 8)

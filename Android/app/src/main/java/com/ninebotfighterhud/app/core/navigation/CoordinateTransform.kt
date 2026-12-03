@@ -106,13 +106,18 @@ object CoordinateTransform {
     }
 
     fun tileCoordinates(coord: GeoCoordinate, zoom: Int): Pair<Double, Double> {
-        val n = 2.0.pow(zoom)
-        val x = (coord.longitude + 180.0) / 360.0 * n
-        val latRad = coord.latitude * PI / 180.0
+        val safeZoom = zoom.coerceIn(0, 22)
+        val n = 2.0.pow(safeZoom)
+        val safeLng = if (coord.longitude.isFinite()) coord.longitude.coerceIn(-180.0, 180.0) else 0.0
+        val safeLat = if (coord.latitude.isFinite()) coord.latitude.coerceIn(-85.0511, 85.0511) else 0.0
+        val x = (safeLng + 180.0) / 360.0 * n
+        val latRad = safeLat * PI / 180.0
         val y = (1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n
         return x to y
     }
 
-    fun metersPerPixel(latitude: Double, zoom: Int): Double =
-        156_543.03392 * cos(latitude * PI / 180.0) / 2.0.pow(zoom)
+    fun metersPerPixel(latitude: Double, zoom: Int): Double {
+        val safeLat = if (latitude.isFinite()) latitude.coerceIn(-85.0511, 85.0511) else 0.0
+        return 156_543.03392 * cos(safeLat * PI / 180.0) / 2.0.pow(zoom.coerceIn(0, 22))
+    }
 }

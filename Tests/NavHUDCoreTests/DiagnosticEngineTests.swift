@@ -135,13 +135,17 @@ final class DiagnosticEngineTests: XCTestCase {
         store.record(level: .info, category: .bms, code: "BMS_TELEMETRY", message: "彦阳遥测采样：78.5V · +20.0A · +1570W")
 
         var snap = DiagnosticHealthSnapshot()
-        snap.appVersion = "1.2.0"
-        snap.buildNumber = "19"
+        snap.appVersion = "1.2.1"
+        snap.buildNumber = "20"
         snap.currentThemeId = "cyberSport"
         snap.themeTitle = "运动霓虹 (CYBER SPORT)"
-        snap.targetFPS = 45
-        snap.actualFPS = 44.6
-        snap.framePipelineMs = 8.4
+        snap.localWiFiIP = "192.168.1.3"
+        snap.targetIP = "192.168.1.1"
+        snap.targetFPS = 25
+        snap.actualFPS = 24.8
+        snap.framePipelineMs = 6.2
+        snap.sentFrames = 420
+        snap.encoderErrorCount = 1
         snap.bmsVoltageVolts = 78.5
         snap.bmsCurrentAmps = 20.0
         snap.bmsPowerWatts = 1570
@@ -158,10 +162,15 @@ final class DiagnosticEngineTests: XCTestCase {
         XCTAssertEqual(jsonObj["totalStoredEntries"] as? Int, 2)
         let snapDict = try XCTUnwrap(jsonObj["snapshot"] as? [String: Any])
         XCTAssertEqual(snapDict["currentThemeId"] as? String, "cyberSport")
+        XCTAssertEqual(snapDict["sentFrames"] as? Int, 420)
+        XCTAssertEqual(snapDict["encoderErrorCount"] as? Int, 1)
+        XCTAssertEqual(snapDict["localWiFiIP"] as? String, "192.168.1.3")
+        XCTAssertGreaterThan(store.revision, 0)
+        XCTAssertEqual(store.entryCount, 2)
         XCTAssertEqual(snapDict["bmsPowerWatts"] as? Int, 1570)
         XCTAssertEqual(snapDict["renderAnomalyCount"] as? Int, 1)
-        XCTAssertEqual(snapDict["actualFPS"] as? Double ?? -1, 44.6, accuracy: 0.05)
-        XCTAssertEqual(snapDict["framePipelineMs"] as? Double ?? -1, 8.4, accuracy: 0.05)
+        XCTAssertEqual(snapDict["actualFPS"] as? Double ?? -1, 24.8, accuracy: 0.05)
+        XCTAssertEqual(snapDict["framePipelineMs"] as? Double ?? -1, 6.2, accuracy: 0.05)
 
         // 3. 验证渲染异常与功率异常体检规则
         let findings1 = DiagnosticDoctor.evaluate(snapshot: snap)

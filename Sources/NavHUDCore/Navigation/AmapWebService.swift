@@ -225,9 +225,10 @@ public final class AmapWebService: @unchecked Sendable {
         lightMode: Bool = false
     ) async -> (image: CGImage, metersPerPixel: Double)? {
         let tilePos = CoordinateTransform.tileCoordinates(for: centerGCJ02, zoom: zoom)
+        guard tilePos.x.isFinite, tilePos.y.isFinite else { return nil }
         // 网格量化（每 128px 为一格）+ 24 张 LRU 合成图缓存 + 8 秒失败冷却，消除转弯闪烁并省配额
-        let qx = Int((tilePos.x * 2.0).rounded())
-        let qy = Int((tilePos.y * 2.0).rounded())
+        let qx = (tilePos.x * 2.0).safeRoundedInt()
+        let qy = (tilePos.y * 2.0).safeRoundedInt()
         let snapKey = "\(lightMode ? "L" : "D")_\(zoom)_\(qx)_\(qy)"
         let now = ProcessInfo.processInfo.systemUptime
 
@@ -424,9 +425,9 @@ public final class AmapWebService: @unchecked Sendable {
     }
 
     private static func parseDouble(_ value: Any?) -> Double? {
-        if let num = value as? Double { return num }
+        if let num = value as? Double { return num.isFinite ? num : nil }
         if let num = value as? Int { return Double(num) }
-        if let str = value as? String { return Double(str) }
+        if let str = value as? String, let parsed = Double(str), parsed.isFinite { return parsed }
         return nil
     }
 

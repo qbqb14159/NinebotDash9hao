@@ -14,13 +14,27 @@ class StreamCadenceController(
         val shouldForceKeyframe: Boolean
     )
 
+    private data class NavSignature(
+        val isNavigating: Boolean,
+        val maneuverOrdinal: Int,
+        val turnDistanceBucket: Int,
+        val displayModeOrdinal: Int,
+        val showNavWindow: Boolean
+    )
+
+    private data class ThemeSignature(
+        val themeOrdinal: Int,
+        val safeAreaOrdinal: Int,
+        val showPowerWaveformCard: Boolean
+    )
+
     var activeFPS: Int = max(5, activeFPS)
     var idleFPS: Int = max(1, idleFPS)
 
     private var stationarySince: Double? = null
     private var lastFrameSentAt: Double = Double.NEGATIVE_INFINITY
-    private var lastNavSignature: String = ""
-    private var lastThemeSignature: String = ""
+    private var lastNavSignature: NavSignature? = null
+    private var lastThemeSignature: ThemeSignature? = null
 
     var isIdleDraining: Boolean = false
         private set
@@ -28,8 +42,8 @@ class StreamCadenceController(
     fun reset() {
         stationarySince = null
         lastFrameSentAt = Double.NEGATIVE_INFINITY
-        lastNavSignature = ""
-        lastThemeSignature = ""
+        lastNavSignature = null
+        lastThemeSignature = null
         isIdleDraining = false
     }
 
@@ -41,12 +55,28 @@ class StreamCadenceController(
         state: HUDRenderState,
         forceImmediate: Boolean = false
     ): FrameDecision {
-        val navSig = "${state.navState.isNavigating}-${state.navState.maneuver.rawValue}-${state.navState.formattedTurnDistance}-${state.navDisplayMode.rawValue}-${state.shouldShowNavWindow}"
-        val navChanged = lastNavSignature.isNotEmpty() && navSig != lastNavSignature
+        val dist = if (state.navState.distanceToTurnMeters.isFinite()) state.navState.distanceToTurnMeters else 0.0
+        val bucket = when {
+            dist < 10.0 -> 0
+            dist < 1000.0 -> (dist / 5.0).toInt()
+            else -> (dist / 100.0).toInt() + 1000
+        }
+        val navSig = NavSignature(
+            isNavigating = state.navState.isNavigating,
+            maneuverOrdinal = state.navState.maneuver.ordinal,
+            turnDistanceBucket = bucket,
+            displayModeOrdinal = state.navDisplayMode.ordinal,
+            showNavWindow = state.shouldShowNavWindow
+        )
+        val navChanged = lastNavSignature != null && lastNavSignature != navSig
         lastNavSignature = navSig
 
-        val themeSig = "${state.themeStyle.rawValue}-${state.safeAreaMode.rawValue}"
-        val themeChanged = lastThemeSignature.isNotEmpty() && themeSig != lastThemeSignature
+        val themeSig = ThemeSignature(
+            themeOrdinal = state.themeStyle.ordinal,
+            safeAreaOrdinal = state.safeAreaMode.ordinal,
+            showPowerWaveformCard = state.showPowerWaveformCard
+        )
+        val themeChanged = lastThemeSignature != null && lastThemeSignature != themeSig
         lastThemeSignature = themeSig
 
         val wasIdleDraining = isIdleDraining

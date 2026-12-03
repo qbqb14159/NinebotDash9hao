@@ -72,26 +72,27 @@ extension FighterHUDRenderer {
         }
         ctx.restoreGState()
 
-        // 1.2 放射状星际穿越光速粒子流（40 条随速/随功率加速的径向射线）
+        // 1.2 放射状星际穿越光速粒子流（24 条随速/随功率加速的径向射线，兼顾流光观感与 H.264 编码稳态）
         ctx.saveGState()
         ctx.setLineCap(.round)
         let particleSpeed = 0.32 + load * 2.15 + Double(heatIntensity) * 1.1
-        let streakCount = 40
+        let streakCount = 24
         for i in 0..<streakCount {
             let seed = Double(i) * 1.61803398875
             let angle = CGFloat((Double(i) / Double(streakCount)) * Double.pi * 2.0 + sin(seed * 7.1) * 0.08)
-            let phase = (state.animationTime * particleSpeed + seed.truncatingRemainder(dividingBy: 1.0))
+            let phase = (state.animationTime.finiteOr(0) * particleSpeed + seed.truncatingRemainder(dividingBy: 1.0))
                 .truncatingRemainder(dividingBy: 1.0)
-            let rStart = CGFloat(68.0 + phase * phase * 330.0)
-            let streakLen = CGFloat(10.0 + phase * (24.0 + load * 62.0 + Double(heatIntensity) * 34.0))
+            let safePhase = phase < 0 ? phase + 1.0 : phase
+            let rStart = CGFloat(68.0 + safePhase * safePhase * 330.0)
+            let streakLen = CGFloat(10.0 + safePhase * (24.0 + load * 62.0 + Double(heatIntensity) * 34.0))
             let rEnd = rStart + streakLen
 
             let p1 = CGPoint(x: center.x + cos(angle) * rStart, y: center.y + sin(angle) * rStart)
             let p2 = CGPoint(x: center.x + cos(angle) * rEnd, y: center.y + sin(angle) * rEnd)
 
-            let alpha = CGFloat(sin(phase * .pi)) * (0.28 + CGFloat(load) * 0.52 + heatIntensity * 0.20)
+            let alpha = CGFloat(sin(safePhase * .pi)) * (0.28 + CGFloat(load) * 0.52 + heatIntensity * 0.20)
             let lineW: CGFloat = (i % 4 == 0 ? 2.4 : 1.3) + heatIntensity * 0.9
-            ctx.setStrokeColor(FighterHUDTheme.lerpColor(primaryRGB, (1.0, 0.88, 0.65), t: CGFloat(phase) * 0.45, alpha: min(0.95, alpha)))
+            ctx.setStrokeColor(FighterHUDTheme.lerpColor(primaryRGB, (1.0, 0.88, 0.65), t: CGFloat(safePhase) * 0.45, alpha: min(0.95, alpha)))
             ctx.setLineWidth(lineW)
             ctx.move(to: p1)
             ctx.addLine(to: p2)
@@ -109,26 +110,29 @@ extension FighterHUDRenderer {
             let kneeTopY: CGFloat = 148
             let kneeBotY: CGFloat = 280
 
-            // 主多边形外括号线
+            // 主多边形外括号线（轻量双层光晕描边替代 CPU 高斯模糊）
             let bracket = CGMutablePath()
             bracket.move(to: CGPoint(x: innerX, y: topY))
             bracket.addLine(to: CGPoint(x: outerX, y: kneeTopY))
             bracket.addLine(to: CGPoint(x: outerX, y: kneeBotY))
             bracket.addLine(to: CGPoint(x: innerX, y: botY))
 
-            ctx.addPath(bracket)
-            ctx.setStrokeColor(FighterHUDTheme.lerpColor(primaryRGB, (1.0, 0.92, 0.85), t: 0.2, alpha: 0.92))
-            ctx.setLineWidth(3.2)
             ctx.setLineJoin(.round)
             ctx.setLineCap(.round)
-            ctx.setShadow(offset: .zero, blur: 10 + heatIntensity * 8, color: primaryColor)
+            ctx.addPath(bracket)
+            ctx.setStrokeColor(primaryColor.copy(alpha: 0.24 + heatIntensity * 0.16) ?? primaryColor)
+            ctx.setLineWidth(8.0 + heatIntensity * 2.5)
             ctx.strokePath()
-            ctx.setShadow(offset: .zero, blur: 0, color: nil)
+
+            ctx.addPath(bracket)
+            ctx.setStrokeColor(FighterHUDTheme.lerpColor(primaryRGB, (1.0, 0.92, 0.85), t: 0.2, alpha: 0.94))
+            ctx.setLineWidth(3.2)
+            ctx.strokePath()
 
             // 沿括号内侧的 14 格功率/速度动态刻度
             let segCount = 14
             let fillFrac = side < 0 ? CGFloat(min(1.0, powerRatio)) : CGFloat(speedRatio)
-            let litCount = Int((fillFrac * CGFloat(segCount)).rounded())
+            let litCount = Double(fillFrac * CGFloat(segCount)).safeRoundedInt()
             for seg in 0..<segCount {
                 let frac = CGFloat(seg) / CGFloat(segCount - 1)
                 let y = botY - 26 - frac * (botY - topY - 52)
@@ -164,16 +168,15 @@ extension FighterHUDRenderer {
 
         drawText(modeBadge, at: CGPoint(x: center.x, y: 89), font: FighterHUDTheme.font(.boldDisplay, size: 13), color: primaryColor, alignment: .center, in: ctx)
 
-        let speedText = "\(max(0, Int(state.speedKmh.rounded())))"
-        ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: 16 + heatIntensity * 12, color: FighterHUDTheme.lerpColor(primaryRGB, (1.0, 0.20, 0.14), t: heatIntensity, alpha: 0.72))
+        let speedText = "\(max(0, state.speedKmh.safeRoundedInt()))"
+        let speedHaloColor = FighterHUDTheme.lerpColor(primaryRGB, (1.0, 0.20, 0.14), t: heatIntensity, alpha: 0.32)
+        drawText(speedText, at: CGPoint(x: center.x + 2, y: 122), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 136), color: speedHaloColor, alignment: .center, in: ctx)
         drawText(speedText, at: CGPoint(x: center.x, y: 120), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 136), color: FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
-        ctx.restoreGState()
 
         drawText("KM/H", at: CGPoint(x: center.x, y: 268), font: FighterHUDTheme.font(.boldDisplay, size: 16), color: primaryColor, alignment: .center, in: ctx)
 
         // 底部中央功率百分比条
-        let pct = Int((min(1.0, abs(Double(rawPower)) / maxP) * 100.0).rounded())
+        let pct = (min(1.0, abs(Double(rawPower)) / maxP) * 100.0).safeRoundedInt()
         drawText(
             isRegen ? "动能回收 \(abs(rawPower)) W" : "POWER  \(pct)%",
             at: CGPoint(x: center.x, y: 296),
@@ -322,7 +325,7 @@ extension FighterHUDRenderer {
 
         // 速度表中央数字读数 + 档位提示
         drawText(isSweeping ? "SELF CHECK" : (state.isRedline ? "SPORT MAX" : "READY"), at: CGPoint(x: speedCenter.x, y: speedCenter.y - 46), font: FighterHUDTheme.font(.boldDisplay, size: 11), color: isSweeping ? FighterHUDTheme.hudAmber : FighterHUDTheme.hudEmerald, alignment: .center, in: ctx)
-        drawText("\(max(0, Int(state.speedKmh.rounded())))", at: CGPoint(x: speedCenter.x, y: speedCenter.y + 24), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 46), color: FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: speedCenter.x, y: speedCenter.y + 24), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 46), color: FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
         drawText("KM/H", at: CGPoint(x: speedCenter.x, y: speedCenter.y + 72), font: FighterHUDTheme.font(.boldDisplay, size: 11.5), color: FighterHUDTheme.hudLabelGray, alignment: .center, in: ctx)
 
         // 速度表经典拟物激光红针
@@ -416,10 +419,13 @@ extension FighterHUDRenderer {
         path.closeSubpath()
 
         ctx.addPath(path)
+        ctx.setStrokeColor(color.copy(alpha: 0.30) ?? color)
+        ctx.setLineWidth(4.0)
+        ctx.strokePath()
+
+        ctx.addPath(path)
         ctx.setFillColor(color)
-        ctx.setShadow(offset: .zero, blur: 8, color: color)
         ctx.fillPath()
-        ctx.setShadow(offset: .zero, blur: 0, color: nil)
 
         // 中心金属轴帽
         ctx.setFillColor(FighterHUDTheme.cgColor(0x1E293B))
@@ -489,13 +495,13 @@ extension FighterHUDRenderer {
         ctx.fill(CGRect(x: 24, y: yBase - 6, width: 800, height: 1.0))
         ctx.restoreGState()
 
-        let mins = max(0, Int((state.rideDurationSeconds / 60.0).rounded()))
+        let mins = max(0, (state.rideDurationSeconds / 60.0).safeRoundedInt())
         let items: [(String, String, CGFloat)] = [
             ("单次里程", String(format: "%.1f km", state.tripDistanceKm), 104),
             ("骑行时长", "\(mins) min", 268),
             ("平均速度", String(format: "%.0f km/h", state.avgSpeedKmh), 424),
             ("本程极速", String(format: "%.0f km/h", state.maxSpeedKmh), 584),
-            ("当前时间", Self.timeFormatter.string(from: state.timestamp), 748)
+            ("当前时间", Self.formatHHMM(state.timestamp), 748)
         ]
         for (title, val, cx) in items {
             drawText(title, at: CGPoint(x: cx, y: yBase + 2), font: FighterHUDTheme.font(.mediumUI, size: 11), color: FighterHUDTheme.hudLabelGray, alignment: .center, in: ctx)

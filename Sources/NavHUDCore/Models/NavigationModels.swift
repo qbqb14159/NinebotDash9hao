@@ -225,26 +225,29 @@ public struct NavHUDState: Sendable {
     }
 
     public var formattedTurnDistance: String {
-        if distanceToTurnMeters < 10 {
+        let d = distanceToTurnMeters.finiteOr(0)
+        if d < 10 {
             return "前方"
-        } else if distanceToTurnMeters < 1000 {
-            let rounded = Int((distanceToTurnMeters / 5.0).rounded()) * 5
+        } else if d < 1000 {
+            let rounded = (d / 5.0).safeRoundedInt() * 5
             return "\(max(5, rounded))米"
         } else {
-            return String(format: "%.1f公里", distanceToTurnMeters / 1000.0)
+            return String(format: "%.1f公里", d / 1000.0)
         }
     }
 
     public var formattedRemainingDistance: String {
-        if remainingDistanceMeters < 1000 {
-            return "余 \(Int(remainingDistanceMeters.rounded()))m"
+        let d = max(0, remainingDistanceMeters.finiteOr(0))
+        if d < 1000 {
+            return "余 \(d.safeRoundedInt())m"
         } else {
-            return String(format: "余 %.1fkm", remainingDistanceMeters / 1000.0)
+            return String(format: "余 %.1fkm", d / 1000.0)
         }
     }
 
     public var formattedETA: String {
-        let minutes = max(1, Int((remainingDurationSeconds / 60.0).rounded()))
+        let sec = max(0, remainingDurationSeconds.finiteOr(0))
+        let minutes = max(1, (sec / 60.0).safeRoundedInt())
         if minutes < 60 {
             return "约\(minutes)分"
         } else {

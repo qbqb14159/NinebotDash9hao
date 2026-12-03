@@ -288,7 +288,8 @@ class YYBMSBluetoothManager(
             if (usePassiveAutoConnect) "等待保护板靠近（${_state.value.boundDeviceName}）…" else "正在连接 ${_state.value.boundDeviceName}…",
             YYBMSConnectionPhase.CONNECTING
         )
-        val device = adapter!!.getRemoteDevice(targetAddr)
+        val bt = adapter ?: return
+        val device = bt.getRemoteDevice(targetAddr)
         gatt = device.connectGatt(appContext, usePassiveAutoConnect, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
@@ -428,7 +429,7 @@ class YYBMSBluetoothManager(
         val activeGatt = gatt ?: return
         val w = writer ?: return
         if (!isEnabled || writePending || sendQueue.isEmpty()) return
-        val chunk = sendQueue.removeFirst()
+        val chunk = sendQueue.first()
         val writeType = if ((w.properties and BluetoothGattCharacteristic.PROPERTY_WRITE) != 0) {
             BluetoothGattCharacteristic.WRITE_TYPE_DEFAULT
         } else {
@@ -445,8 +446,11 @@ class YYBMSBluetoothManager(
             @Suppress("DEPRECATION")
             activeGatt.writeCharacteristic(w)
         }
-        if (!ok) {
+        if (ok) {
+            sendQueue.removeFirst()
+        } else {
             writePending = false
+            mainHandler.postDelayed({ pumpWrites() }, 30L)
         }
     }
 
@@ -654,7 +658,7 @@ class YYBMSBluetoothManager(
         @Deprecated("Legacy API < 33")
         override fun onCharacteristicChanged(g: BluetoothGatt, characteristic: BluetoothGattCharacteristic) {
             @Suppress("DEPRECATION")
-            val v = characteristic.value ?: return
+            val v = characteristic.value?.copyOf() ?: return
             onNotifyBytes(g, characteristic, v)
         }
 

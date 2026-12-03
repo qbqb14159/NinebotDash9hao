@@ -2,6 +2,18 @@
 
 > 本项目仅供个人自用学习与研究，下载后请于 24 小时内删除，作者不承担任何侵权或使用责任。
 
+## v1.2.1 (Build 20 · iOS & Android 最大稳定性重构版) - 2026-12-03
+- **彻底解决 30/60 FPS 车机卡顿并收敛无线链路甜区（双端同步）**：
+  - 5 寸 / 7 寸车机投屏收敛至 `15 / 20（推荐）/ 25 / 30 FPS` 稳态档位，移除极易打爆九号 2.4GHz 热点队列（RTT 飙升 >1s）的 45/60 FPS 档位；分档收紧基础码率（5 寸 1.2–1.8 Mbps、7 寸 1.6–2.4 Mbps），旧版已保存 45/60 FPS 升级时自动平滑迁移至 30 FPS。
+  - 25/30 FPS 投屏自动将前端状态调度器切至 60Hz（16ms），彻底消除 30 FPS 与 33ms 主定时器的拍频跳帧；修复 18Hz BLE 车速回调触发 `onFrameTick` 时 `tickDt` 最小 16ms 钳位导致的动画虚拟时间膨胀。
+  - **渲染热路径全面去模糊化与减负**：双端 21 套皮肤清零 CPU/离屏 `setShadow` / `setShadowLayer` 高斯模糊（改用轻量双层半透明描边光晕），轻量化「曲速穿梭」（5 环 / 12 星流）与「星际光速」（24 星流）降低 H.264 Baseline P 帧膨胀；iOS 修复 `DateFormatter` 静态实例多线程竞争，Android 引入 3-Bitmap 环形复用消除预览 GC 抖动；双端投屏期手机小窗预览自动降频至 5Hz 避让车机编码，锁屏后台彻底停绘预览。
+- **全量代码审计 P0/P1 稳定性 Bug 修复（iOS + Android 双端同步）**：
+  - **iOS 专项**：`controlSocket.receive()` 与 7 寸 KCP 吞掉瞬态网络错误防止锁屏断流；`Session.fail()` 异常停播同步释放静音保活与后台定位；`NinebotH264Encoder` 回调箱加锁并在 invalidate 前排空帧与缓冲池；`BackgroundKeepAlive` 强制主线程操作并支持热重启不中断音乐；`NinebotUDPSocket.send` 退避休眠不再持锁；`KeychainStore` 改用 `SecItemUpdate` 防写入失败丢密钥；`NinebotVehicleBLEManager` 补齐外设身份守卫、FIFO `MainActor.assumeIsolated` 与分片背压队列；修复 `bladeSport` 右侧功率被九号右上安全区裁切、导航停止后异步任务复活及切屏协议未热重启投屏。
+  - **Android 专项**：修复 `NinebotH264Encoder.drainOutput()` 遇 `INFO_OUTPUT_BUFFERS_CHANGED` 死循环及 `start()` 失败跳过分级回退/泄漏 Surface；合并拆分下发的 SPS/PPS 配置帧；修复 `LiveTelemetryManager` 首次授权后 GPS 永久不启动与 Android 8/9 `AbstractMethodError`；`CastForegroundService` 改用 `START_NOT_STICKY` 防僵尸锁屏唤醒与静态回调内存泄漏；`Session.fail()` 同步停前台服务与释放后台定位，修复 5012 端口 Socket 泄漏、UDP 收包线程异常空转与先点投屏再连热点的动态 Wi-Fi 重绑；修复 `NinebotVehicleBLEManager` GATT MTU/服务发现并发冲突、API < 33 通知数组覆盖竞态与写队列卡死；修复 `NinebotKCPTransport` 32 位时间戳回绕与即时 flush；设置页帧率滑块改为松手提交防拖拽风暴；修复主题库官方主题计数硬编码与诊断中心超 1500 条不刷新。
+  - **全链路 `NaN/Inf` 崩溃免疫**：双端 `DisplayTelemetryAnimator`、`HUDRenderState`、`NavHUDState`、`CoordinateTransform` 及全部 21 套主题防 `NaN/Inf` 强转崩溃并统一规范航向角至 `0..359°`。
+- **运行时性能诊断落盘与导出增强（双端同步）**：
+  - 投屏运行期每 30 秒自动落盘 `CAST_PERF` 采样、停播/异常前落盘 `CAST_PERF_SUMMARY` 汇总，停播后保留最近一轮实测帧率与耗时不再归零；JSON 导出包补全 `sentFrames` / `encoderErrorCount` / `localWiFiIP` / `targetIP` 并对 `NaN` 免疫；双端 `DiagnosticStore` 改为启动异步加载不阻塞主线程，Android `DiagnosticDoctor` 对齐 iOS 补全全部体检规则。
+
 ## v1.2.0 (Build 19 · iOS & Android 双端同步) - 2026-12-03
 - **彻底修复 Android 未连车机 Wi-Fi 时停止投屏无响应与推流低帧撕裂（双端同步加固）**：
   - **停止投屏秒响应**：双端 `NinebotCastEngine` 新增会话代际锁（`sessionGeneration`）防旧会话回调覆盖 UI 状态，`stop()` 无条件同步复位停止态；Android `NetworkInterfaceDiscovery` 排除蜂窝 `rmnet` 网卡误报，未连接车机 Wi-Fi 时不再空跑 GPU/H.264 编码并立即提示检查热点。

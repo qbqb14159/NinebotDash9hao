@@ -12,6 +12,8 @@ import com.ninebotfighterhud.app.core.models.HUDRenderState
 import com.ninebotfighterhud.app.core.models.HUDSafeAreaMode
 import com.ninebotfighterhud.app.core.models.ManeuverType
 import com.ninebotfighterhud.app.core.models.NavDisplayMode
+import com.ninebotfighterhud.app.core.models.finiteOr
+import com.ninebotfighterhud.app.core.models.safeRoundToInt
 import com.ninebotfighterhud.app.core.navigation.CoordinateTransform
 import java.util.Locale
 import kotlin.math.PI
@@ -157,12 +159,9 @@ internal fun FighterHUDRenderer.drawThemedMiniMapViewport(
             s.strokePaint.strokeJoin = Paint.Join.ROUND
 
             s.strokePaint.color = FighterHUDTheme.withAlpha(style.accentColor, if (style.isLight) 0.30f else 0.42f)
-            s.strokePaint.strokeWidth = 10f
-            if (!style.isLight) {
-                s.strokePaint.setShadowLayer(8f, 0f, 0f, style.accentColor)
-            } else {
-                s.strokePaint.clearShadowLayer()
-            }
+            s.strokePaint.strokeWidth = 12f
+            s.strokePaint.clearShadowLayer()
+            s.strokePaint.color = FighterHUDTheme.withAlpha(style.accentColor, if (style.isLight) 0.25f else 0.28f)
             canvas.drawPath(s.path, s.strokePaint)
 
             s.strokePaint.color = style.accentColor
@@ -670,7 +669,7 @@ private fun FighterHUDRenderer.drawCentralGTSpeedDial(
     drawText("km/h", cx, cy - 50f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 12f, FighterHUDTheme.HUD_SUBTEXT, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
     drawText(
-        text = max(0, state.speedKmh.roundToInt()).toString(),
+        text = max(0, state.speedKmh.safeRoundToInt()).toString(),
         x = cx,
         y = cy - 38f,
         style = FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY,
@@ -763,7 +762,7 @@ internal fun FighterHUDRenderer.drawBMWMSportTheme(state: HUDRenderState, canvas
 
     val speedColor = if (state.isRedline) FighterHUDTheme.HUD_CRIMSON else FighterHUDTheme.HUD_WHITE
     drawText(
-        text = max(0, state.speedKmh.roundToInt()).toString(),
+        text = max(0, state.speedKmh.safeRoundToInt()).toString(),
         x = 332f,
         y = 96f,
         style = FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY,
@@ -943,7 +942,7 @@ internal fun FighterHUDRenderer.drawDucatiTrackTheme(state: HUDRenderState, canv
     // 中央巨幅赛道车速 + MOTOR OUTPUT 功率卡
     val centerX = 426f
     drawText(
-        text = max(0, state.speedKmh.roundToInt()).toString(),
+        text = max(0, state.speedKmh.safeRoundToInt()).toString(),
         x = centerX,
         y = 114f,
         style = FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY,
@@ -1036,12 +1035,13 @@ private fun FighterHUDRenderer.drawMotoGPLedPowerStrip(
         } else {
             if (t >= 0.82) FighterHUDTheme.argb(0x3D141F) else FighterHUDTheme.argb(0x1C2330)
         }
-        s.fillPaint.color = color
+        s.fillPaint.clearShadowLayer()
         if (isLit) {
-            s.fillPaint.setShadowLayer(6f, 0f, 0f, color)
-        } else {
-            s.fillPaint.clearShadowLayer()
+            s.fillPaint.color = FighterHUDTheme.withAlpha(color, 0.28f)
+            s.rectF.set(bx - 1.2f, by - 1.2f, bx + blockW + 1.2f, by + bh + 1.2f)
+            canvas.drawRoundRect(s.rectF, 3.5f, 3.5f, s.fillPaint)
         }
+        s.fillPaint.color = color
         s.rectF.set(bx, by, bx + blockW, by + bh)
         canvas.drawRoundRect(s.rectF, 2.5f, 2.5f, s.fillPaint)
     }
@@ -1147,7 +1147,7 @@ internal fun FighterHUDRenderer.drawKinetikRedTheme(state: HUDRenderState, canva
         drawDialArc(arcCx, arcCy, arcR, regenStartDeg - sweep, sweep, 14f, FighterHUDTheme.HUD_EMERALD, glow = true, canvas = canvas)
     }
 
-    drawText(max(0, state.speedKmh.roundToInt()).toString(), arcCx, 150f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 92f, if (state.isRedline) FighterHUDTheme.HUD_CRIMSON else FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), arcCx, 150f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 92f, if (state.isRedline) FighterHUDTheme.HUD_CRIMSON else FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText("km/h  ·  ${formatAccelText(state)}", arcCx, 252f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 13f, if (state.longitudinalG < -0.05) FighterHUDTheme.HUD_CRIMSON else FighterHUDTheme.HUD_SUBTEXT, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText(power?.let { "$it W" } ?: "-- W", arcCx, 278f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 28f, if (isRegen) FighterHUDTheme.HUD_EMERALD else FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText(if (isRegen) "动能回收" else "实时功率", arcCx, 312f, FighterHUDTheme.FontStyle.MEDIUM_UI, 11.5f, FighterHUDTheme.HUD_LABEL_GRAY, FighterHUDRenderer.TextAlignment.CENTER, canvas)
@@ -1256,7 +1256,7 @@ internal fun FighterHUDRenderer.drawDaylightProTheme(state: HUDRenderState, canv
     drawText("${state.sourceBadge.label}实时", pillLeft + 28f, pillTop + 7f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 13f, darkInk, FighterHUDRenderer.TextAlignment.LEFT, canvas)
     drawText(String.format(Locale.US, "里程 %.1f km", state.tripDistanceKm), pillRight - 14f, pillTop + 7f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 12.5f, mutedInk, FighterHUDRenderer.TextAlignment.RIGHT, canvas)
 
-    drawText(max(0, state.speedKmh.roundToInt()).toString(), cMidX, cTop + 64f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 148f, if (state.isRedline) FighterHUDTheme.argb(0xDC2626) else darkInk, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), cMidX, cTop + 64f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 148f, if (state.isRedline) FighterHUDTheme.argb(0xDC2626) else darkInk, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText("KM/H", cMidX, cTop + 230f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 22f, if (state.isRedline) FighterHUDTheme.argb(0xDC2626) else brightBlue, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
     val sBarLeft = cLeft + 24f
@@ -1446,7 +1446,7 @@ internal fun FighterHUDRenderer.drawScuderiaYellowTheme(state: HUDRenderState, c
     s.strokePaint.strokeWidth = 2.0f
     canvas.drawRoundRect(s.rectF, 16f, 16f, s.strokePaint)
 
-    drawText(max(0, state.speedKmh.roundToInt()).toString(), dialCx, lcdTop + 4f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 80f, if (state.isRedline) rosso else FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), dialCx, lcdTop + 4f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 80f, if (state.isRedline) rosso else FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText("KM/H", dialCx, lcdBottom - 22f, FighterHUDTheme.FontStyle.BOLD_ITALIC_UI, 12.5f, giallo, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
     val power = state.powerWatts
@@ -1506,9 +1506,12 @@ internal fun FighterHUDRenderer.drawScuderiaYellowTheme(state: HUDRenderState, c
 
 internal fun FighterHUDRenderer.drawWarpTunnelTheme(state: HUDRenderState, canvas: Canvas) {
     val s = scratch
+    if (state.safeAreaMode == HUDSafeAreaMode.PHONE_STANDALONE) {
+        drawRightStandaloneBMSPod(state, canvas)
+    }
     val cx = 424f
     val cy = 214f
-    val speedFrac = (state.speedKmh / state.maxSpeedScale.kmh.toDouble()).toFloat().coerceIn(0f, 1f)
+    val speedFrac = (state.speedKmh.finiteOr(0.0) / state.maxSpeedScale.kmh.toDouble()).toFloat().coerceIn(0f, 1f)
     val powerW = state.powerWatts ?: 0
     val isRegen = powerW < -20
     val accent = when {
@@ -1517,14 +1520,16 @@ internal fun FighterHUDRenderer.drawWarpTunnelTheme(state: HUDRenderState, canva
         else -> FighterHUDTheme.argb(0x38BDF8)
     }
 
-    // 1. 3D 透视八角曲速隧道
+    // 1. 3D 透视八角曲速隧道（5 层透视环，对齐 iOS v1.2.1）
     s.strokePaint.shader = null
     s.strokePaint.clearShadowLayer()
     s.strokePaint.pathEffect = null
     val flowRate = 0.28 + speedFrac.toDouble() * 2.4
-    val phase = ((state.animationTime * flowRate) % 1.0 + 1.0) % 1.0
-    for (ringIdx in 0 until 7) {
-        val depth = (ringIdx.toDouble() + phase) / 7.0
+    val animT = state.animationTime.finiteOr(0.0)
+    val phase = ((animT * flowRate) % 1.0 + 1.0) % 1.0
+    val ringCount = 5
+    for (ringIdx in 0 until ringCount) {
+        val depth = (ringIdx.toDouble() + phase) / ringCount.toDouble()
         val scale = depth.pow(1.85).toFloat()
         val rx = 42f + scale * 395f
         val ry = 24f + scale * 230f
@@ -1543,11 +1548,12 @@ internal fun FighterHUDRenderer.drawWarpTunnelTheme(state: HUDRenderState, canva
         canvas.drawPath(s.path, s.strokePaint)
     }
 
-    // 2. 放射状随速拉长星流光束（18 道）
+    // 2. 放射状随速拉长星流光束（12 道，对齐 iOS v1.2.1）
     s.strokePaint.strokeCap = Paint.Cap.ROUND
-    for (idx in 0 until 18) {
-        val ang = (idx.toDouble() / 18.0) * (PI * 2.0) + 0.17
-        val starPhase = (((state.animationTime * (0.45 + speedFrac.toDouble() * 2.8) + idx * 0.37) % 1.0) + 1.0) % 1.0
+    val streakCount = 12
+    for (idx in 0 until streakCount) {
+        val ang = (idx.toDouble() / streakCount.toDouble()) * (PI * 2.0) + 0.17
+        val starPhase = (((animT * (0.45 + speedFrac.toDouble() * 2.8) + idx * 0.37) % 1.0) + 1.0) % 1.0
         val rStart = 76f + starPhase.pow(1.7).toFloat() * 310f
         val streakLen = 14f + speedFrac * 68f * starPhase.toFloat()
         val cosA = cos(ang).toFloat()
@@ -1585,7 +1591,7 @@ internal fun FighterHUDRenderer.drawWarpTunnelTheme(state: HUDRenderState, canva
 
     // 5. 居中发光巨幅主车速
     drawText(
-        text = max(0, state.speedKmh.roundToInt()).toString(),
+        text = max(0, state.speedKmh.safeRoundToInt()).toString(),
         x = cx,
         y = 112f,
         style = FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY,
@@ -1635,11 +1641,13 @@ internal fun FighterHUDRenderer.drawWarpTunnelTheme(state: HUDRenderState, canva
 
     val fillW = max(0f, barW * 0.5f * normVal)
     if (fillW > 2f) {
+        s.fillPaint.clearShadowLayer()
+        s.rectF.set(barMidX - fillW - 2f, barTop - 2f, barMidX + fillW + 2f, barTop + barH + 2f)
+        s.fillPaint.color = FighterHUDTheme.withAlpha(fillColor, 0.25f)
+        canvas.drawRoundRect(s.rectF, 9f, 9f, s.fillPaint)
         s.rectF.set(barMidX - fillW, barTop, barMidX + fillW, barTop + barH)
         s.fillPaint.color = fillColor
-        s.fillPaint.setShadowLayer(10f, 0f, 0f, fillColor)
         canvas.drawRoundRect(s.rectF, 7f, 7f, s.fillPaint)
-        s.fillPaint.clearShadowLayer()
     }
     drawText(centerLabel, cx, 342f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 17f, FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
@@ -1658,25 +1666,31 @@ internal fun FighterHUDRenderer.drawWarpTunnelTheme(state: HUDRenderState, canva
 
 internal fun FighterHUDRenderer.drawBladeSportTheme(state: HUDRenderState, canvas: Canvas) {
     val s = scratch
+    if (state.safeAreaMode == HUDSafeAreaMode.PHONE_STANDALONE) {
+        drawRightStandaloneBMSPod(state, canvas)
+    }
     val orange = FighterHUDTheme.argb(0xFF5A1F)
     val crimson = FighterHUDTheme.HUD_CRIMSON
     val emerald = FighterHUDTheme.HUD_EMERALD
     val powerW = state.powerWatts ?: 0
     val isRegen = powerW < -20
-    val maxP = max(500.0, state.maxPowerWatts)
+    val maxP = max(500.0, state.maxPowerWatts.finiteOr(3600.0))
     val powerFrac = if (state.powerWatts != null) {
         (max(0, powerW).toDouble() / maxP).toFloat().coerceIn(0f, 1f)
     } else {
-        (state.longitudinalG / 0.65).toFloat().coerceIn(0f, 1f)
+        (state.longitudinalG.finiteOr(0.0) / 0.65).toFloat().coerceIn(0f, 1f)
     }
     val peakFrac = (state.peakPowerWatts.toDouble() / maxP).toFloat().coerceIn(0f, 1f)
 
     // 1. 经典重机 TFT 折线功率条（24 格）
     val totalSegs = 24
-    val litCount = (powerFrac * totalSegs).roundToInt()
-    val peakIndex = if (state.peakPowerWatts > 80) min(totalSegs - 1, max(0, (peakFrac * totalSegs).roundToInt() - 1)) else -1
+    val litCount = (powerFrac * totalSegs).safeRoundToInt()
+    val peakIndex = if (state.peakPowerWatts > 80) min(totalSegs - 1, max(0, (peakFrac * totalSegs).safeRoundToInt() - 1)) else -1
 
     s.fillPaint.shader = null
+    s.fillPaint.clearShadowLayer()
+    s.strokePaint.shader = null
+    s.strokePaint.clearShadowLayer()
     for (i in 0 until totalSegs) {
         val t = i.toFloat() / (totalSegs - 1).toFloat()
         val x = 54f + t * 530f
@@ -1716,46 +1730,45 @@ internal fun FighterHUDRenderer.drawBladeSportTheme(state: HUDRenderState, canva
 
         if (isLit || isPeak) {
             if (isPeak || i >= 19) {
-                s.fillPaint.setShadowLayer(10f, 0f, 0f, segColor)
-            } else {
-                s.fillPaint.clearShadowLayer()
+                s.strokePaint.color = FighterHUDTheme.withAlpha(segColor, 0.35f)
+                s.strokePaint.strokeWidth = 4.0f
+                canvas.drawPath(s.path, s.strokePaint)
             }
             s.fillPaint.color = if (isPeak && !isLit) FighterHUDTheme.HUD_WHITE else segColor
         } else {
-            s.fillPaint.clearShadowLayer()
             s.fillPaint.color = FighterHUDTheme.argb(0x1C2430)
         }
         canvas.drawPath(s.path, s.fillPaint)
     }
-    s.fillPaint.clearShadowLayer()
 
     // 2. 左侧独立翠绿动能回收槽
-    val regenFrac = if (isRegen) (abs(powerW.toDouble()) / max(200.0, state.maxRegenWatts)).toFloat().coerceIn(0f, 1f) else 0f
+    val regenFrac = if (isRegen) (abs(powerW.toDouble()) / max(200.0, state.maxRegenWatts.finiteOr(1200.0))).toFloat().coerceIn(0f, 1f) else 0f
     s.rectF.set(24f, 120f, 36f, 330f)
     s.fillPaint.color = FighterHUDTheme.argb(0x15202B)
     canvas.drawRoundRect(s.rectF, 6f, 6f, s.fillPaint)
     if (regenFrac > 0.02f) {
         val h = 210f * regenFrac
+        s.rectF.set(22.5f, 330f - h - 1.5f, 37.5f, 331.5f)
+        s.fillPaint.color = FighterHUDTheme.withAlpha(emerald, 0.28f)
+        canvas.drawRoundRect(s.rectF, 7.5f, 7.5f, s.fillPaint)
         s.rectF.set(24f, 330f - h, 36f, 330f)
         s.fillPaint.color = emerald
-        s.fillPaint.setShadowLayer(8f, 0f, 0f, emerald)
         canvas.drawRoundRect(s.rectF, 6f, 6f, s.fillPaint)
-        s.fillPaint.clearShadowLayer()
     }
 
     // 3. 中央超大斜体主车速
-    drawText(max(0, state.speedKmh.roundToInt()).toString(), 410f, 132f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 152f, if (state.isRedline) crimson else FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), 410f, 132f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 152f, if (state.isRedline) crimson else FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText("KM/H", 545f, 266f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 16f, orange, FighterHUDRenderer.TextAlignment.LEFT, canvas)
 
-    // 4. 右侧实时功率 / 峰值（无功率回退纵向 G）
+    // 4. 右侧实时功率 / 峰值（严格位于九号右上安全区 y=272 以下与底栏分隔线 y=368 之间）
     if (state.powerWatts != null) {
         val p = state.powerWatts
-        drawText(if (p < -20) "动能回收" else "实时功率", 642f, 246f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 12f, FighterHUDTheme.HUD_LABEL_GRAY, FighterHUDRenderer.TextAlignment.LEFT, canvas)
-        drawText("$p W", 642f, 264f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 30f, if (p < -20) emerald else orange, FighterHUDRenderer.TextAlignment.LEFT, canvas)
-        drawText("峰值 ${state.peakPowerWatts} W", 642f, 304f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 13f, FighterHUDTheme.HUD_SOFT_WHITE, FighterHUDRenderer.TextAlignment.LEFT, canvas)
+        drawText(if (p < -20) "动能回收" else "实时功率", 642f, 278f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 12f, FighterHUDTheme.HUD_LABEL_GRAY, FighterHUDRenderer.TextAlignment.LEFT, canvas)
+        drawText("$p W", 642f, 296f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 30f, if (p < -20) emerald else orange, FighterHUDRenderer.TextAlignment.LEFT, canvas)
+        drawText("峰值 ${state.peakPowerWatts} W", 642f, 336f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 13f, FighterHUDTheme.HUD_SOFT_WHITE, FighterHUDRenderer.TextAlignment.LEFT, canvas)
     } else {
-        drawText("纵向加速", 642f, 246f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 12f, FighterHUDTheme.HUD_LABEL_GRAY, FighterHUDRenderer.TextAlignment.LEFT, canvas)
-        drawText(String.format(Locale.US, "%+.2f G", state.longitudinalG), 642f, 264f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 28f, orange, FighterHUDRenderer.TextAlignment.LEFT, canvas)
+        drawText("纵向加速", 642f, 278f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 12f, FighterHUDTheme.HUD_LABEL_GRAY, FighterHUDRenderer.TextAlignment.LEFT, canvas)
+        drawText(String.format(Locale.US, "%+.2f G", state.longitudinalG), 642f, 296f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 28f, orange, FighterHUDRenderer.TextAlignment.LEFT, canvas)
     }
 
     // 5. 底部锐利橙红分隔线与四联数据条
@@ -1816,17 +1829,17 @@ private fun FighterHUDRenderer.drawDialArc(
     val s = scratch
     s.strokePaint.shader = null
     s.strokePaint.pathEffect = null
+    s.strokePaint.clearShadowLayer()
+    s.strokePaint.strokeCap = Paint.Cap.BUTT
+    s.ovalF.set(cx - radius, cy - radius, cx + radius, cy + radius)
+    if (glow) {
+        s.strokePaint.color = FighterHUDTheme.withAlpha(color, 0.25f)
+        s.strokePaint.strokeWidth = width + 4.5f
+        canvas.drawArc(s.ovalF, startDeg, sweepDeg, false, s.strokePaint)
+    }
     s.strokePaint.color = color
     s.strokePaint.strokeWidth = width
-    s.strokePaint.strokeCap = Paint.Cap.BUTT
-    if (glow) {
-        s.strokePaint.setShadowLayer(8f, 0f, 0f, color)
-    } else {
-        s.strokePaint.clearShadowLayer()
-    }
-    s.ovalF.set(cx - radius, cy - radius, cx + radius, cy + radius)
     canvas.drawArc(s.ovalF, startDeg, sweepDeg, false, s.strokePaint)
-    if (glow) s.strokePaint.clearShadowLayer()
 }
 
 private fun FighterHUDRenderer.drawDialNeedle(
@@ -1842,14 +1855,20 @@ private fun FighterHUDRenderer.drawDialNeedle(
     val s = scratch
     val cosA = cos(angleRad).toFloat()
     val sinA = sin(angleRad).toFloat()
+    val x0 = cx + cosA * innerRadius
+    val y0 = cy + sinA * innerRadius
+    val x1 = cx + cosA * outerRadius
+    val y1 = cy + sinA * outerRadius
     s.strokePaint.shader = null
     s.strokePaint.pathEffect = null
+    s.strokePaint.clearShadowLayer()
+    s.strokePaint.strokeCap = Paint.Cap.ROUND
+    s.strokePaint.color = FighterHUDTheme.withAlpha(color, 0.28f)
+    s.strokePaint.strokeWidth = width + 4.0f
+    canvas.drawLine(x0, y0, x1, y1, s.strokePaint)
     s.strokePaint.color = color
     s.strokePaint.strokeWidth = width
-    s.strokePaint.strokeCap = Paint.Cap.ROUND
-    s.strokePaint.setShadowLayer(10f, 0f, 0f, color)
-    canvas.drawLine(cx + cosA * innerRadius, cy + sinA * innerRadius, cx + cosA * outerRadius, cy + sinA * outerRadius, s.strokePaint)
-    s.strokePaint.clearShadowLayer()
+    canvas.drawLine(x0, y0, x1, y1, s.strokePaint)
 }
 
 private fun FighterHUDRenderer.drawKeyValuePair(

@@ -4,11 +4,12 @@ import SwiftUI
 /// 原汁原味 iOS 系统设置风格（支持跟随系统 / 浅色 / 深色外观切换）
 struct SettingsView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
+    @State private var cachedWiFiIP: String? = nil
 
     private var appVersionText: String {
         let info = Bundle.main.infoDictionary
-        let ver = info?["CFBundleShortVersionString"] as? String ?? "1.1.1"
-        let build = info?["CFBundleVersion"] as? String ?? "17"
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "1.2.1"
+        let build = info?["CFBundleVersion"] as? String ?? "20"
         return "v\(ver) (Build \(build))"
     }
 
@@ -133,7 +134,7 @@ struct SettingsView: View {
                             .frame(width: 150)
                     }
 
-                    if let wifiIP = NetworkInterfaceDiscovery.wifiIPv4Address() {
+                    if let wifiIP = cachedWiFiIP {
                         HStack(spacing: 8) {
                             Text("当前 Wi-Fi (en0)")
                                 .font(.caption)
@@ -337,6 +338,9 @@ struct SettingsView: View {
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.large)
+            .onAppear {
+                cachedWiFiIP = NetworkInterfaceDiscovery.wifiIPv4Address()
+            }
         }
     }
 }

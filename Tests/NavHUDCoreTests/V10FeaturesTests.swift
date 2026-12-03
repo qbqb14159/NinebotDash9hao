@@ -135,15 +135,23 @@ final class V10FeaturesTests: XCTestCase {
         }
     }
 
-    func testV120HighFPSPresetsBitrateScalingAndSweepKeepAwake() {
-        XCTAssertEqual(DashboardScreenSize.fiveInch.maxFPS, 60)
-        XCTAssertEqual(DashboardScreenSize.sevenInch.maxFPS, 45)
-        XCTAssertEqual(DashboardScreenSize.fiveInch.fpsPresets, [20, 25, 30, 45, 60])
-        XCTAssertEqual(DashboardScreenSize.sevenInch.fpsPresets, [20, 25, 30, 45])
+    func testV121StableFPSCapLegacyMigrationAndSweepKeepAwake() throws {
+        XCTAssertEqual(DashboardScreenSize.fiveInch.maxFPS, 30)
+        XCTAssertEqual(DashboardScreenSize.sevenInch.maxFPS, 30)
+        XCTAssertEqual(DashboardScreenSize.fiveInch.fpsPresets, [15, 20, 25, 30])
+        XCTAssertEqual(DashboardScreenSize.sevenInch.fpsPresets, [15, 20, 25, 30])
+        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 15), 1_200_000)
         XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 20), 1_500_000)
-        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 30), 2_000_000)
-        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 45), 2_600_000)
-        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 60), 3_200_000)
+        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 25), 1_700_000)
+        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 30), 1_800_000)
+        XCTAssertEqual(DashboardScreenSize.sevenInch.bitrate(forFPS: 30), 2_400_000)
+
+        // 旧版 v1.2.0 保存了 targetFPS = 60 / 45 时，升级解码必须自动收敛到 30 FPS
+        let legacyJSON = #"{"screenSize":"fiveInch","targetFPS":60,"maxPowerWatts":999999}"#
+        let migrated = try JSONDecoder().decode(AppSettings.self, from: Data(legacyJSON.utf8))
+        XCTAssertEqual(migrated.targetFPS, 30)
+        XCTAssertEqual(migrated.effectiveFPS, 30)
+        XCTAssertEqual(migrated.maxPowerWatts, 50_000)
 
         var sweepCadence = StreamCadenceController(activeFPS: 30, idleFPS: 2, idleDrainEnabled: true)
         let sweepState = HUDRenderState(themeStyle: .classicTwinDial, speedKmh: 0, sweepProgress: 0.35)
@@ -151,5 +159,84 @@ final class V10FeaturesTests: XCTestCase {
         let decision = sweepCadence.evaluateFrame(now: 2.5, state: sweepState)
         XCTAssertFalse(sweepCadence.isIdleDraining)
         XCTAssertTrue(decision.shouldEmit)
+    }
+
+    func testV121NaNAndInfinityImmunityAcrossAnimatorNavigationAndAll21Themes() {
+        // 1. DisplayTelemetryAnimator 遇 NaN/Inf 不中毒、不崩溃
+        let animator = DisplayTelemetryAnimator()
+        let out1 = animator.step(targetSpeedKmh: 42.0, targetLongitudinalG: 0.25, targetPowerWatts: 1800, dt: 0.033)
+        XCTAssertEqual(out1.speedKmh, 42.0, accuracy: 0.01)
+        let out2 = animator.step(targetSpeedKmh: .nan, targetLongitudinalG: .infinity, targetPowerWatts: 1200, dt: .nan)
+        XCTAssertTrue(out2.speedKmh.isFinite)
+        XCTAssertTrue(out2.longitudinalG.isFinite)
+
+        // 2. NavHUDState & CoordinateTransform 边界值防崩溃
+        let badNav = NavHUDState(
+            isNavigating: true,
+            maneuver: .turnLeft,
+            distanceToTurnMeters: .nan,
+            roadName: "测试路",
+            actionText: "左转",
+            remainingDistanceMeters: .infinity,
+            remainingDurationSeconds: .nan
+        )
+        XCTAssertEqual(badNav.formattedTurnDistance, "前方")
+        XCTAssertEqual(badNav.formattedRemainingDistance, "余 0m")
+        XCTAssertEqual(badNav.formattedETA, "约1分")
+
+        let polarTile = CoordinateTransform.tileCoordinates(for: GeoCoordinate(latitude: 90.0, longitude: .nan), zoom: 17)
+        XCTAssertTrue(polarTile.x.isFinite && polarTile.y.isFinite)
+
+        // 3. 全部 21 套主题输入 NaN/Inf 车速/航向/加速度均不触发 Int(Double) fatal trap
+        let renderer = FighterHUDRenderer()
+        for theme in HUDThemeStyle.allCases {
+            var badState = HUDRenderState(
+                themeStyle: theme,
+                speedKmh: .nan,
+                longitudinalG: .infinity,
+                powerWatts: 1650,
+                maxPowerWatts: .nan,
+                headingDegrees: .nan,
+                navState: badNav,
+                animationTime: .nan
+            )
+            XCTAssertEqual(badState.normalizedHeadingInt, 0)
+            XCTAssertEqual(badState.compassCardinal, "N")
+            XCTAssertNotNil(renderer.renderImage(state: badState, size: .fiveInch), "Theme \(theme.rawValue) failed under NaN state")
+
+            badState.headingDegrees = -1.0
+            XCTAssertEqual(badState.normalizedHeadingInt, 359)
+            badState.headingDegrees = 360.0
+            XCTAssertEqual(badState.normalizedHeadingInt, 0)
+        }
+    }
+
+    func testV121BladeSportPowerReadoutNotClippedByTopRightSafeArea() {
+        let renderer = FighterHUDRenderer()
+        let state = HUDRenderState(
+            themeStyle: .bladeSport,
+            speedKmh: 48.0,
+            powerWatts: 2400,
+            peakPowerWatts: 3100,
+            safeAreaMode: .ninebotAvoidance
+        )
+        guard let cg = renderer.renderImage(state: state, size: .fiveInch),
+              let data = cg.dataProvider?.data,
+              let ptr = CFDataGetBytePtr(data) else {
+            XCTFail("Failed to render bladeSport")
+            return
+        }
+        let bpr = cg.bytesPerRow
+        // 检查 y = 278..352, x = 640..780 区域存在非黑像素（实时功率读数完整可见，未被 y<=272 安全区裁掉）
+        var litPixels = 0
+        for y in 278...352 {
+            for x in 640...780 {
+                let off = y * bpr + x * 4
+                if Int(ptr[off]) + Int(ptr[off + 1]) + Int(ptr[off + 2]) > 40 {
+                    litPixels += 1
+                }
+            }
+        }
+        XCTAssertGreaterThan(litPixels, 200, "bladeSport right-side power readout should be clearly visible below y=272")
     }
 }

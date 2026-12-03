@@ -178,7 +178,13 @@ class AmapWebService {
             try {
                 if (conn.responseCode != 200) return@runCatching null
                 val raw = BitmapFactory.decodeStream(conn.inputStream) ?: return@runCatching null
-                val styled = if (lightMode) raw else stylizeToFighterDarkMap(raw)
+                val styled = if (lightMode) raw else {
+                    try {
+                        stylizeToFighterDarkMap(raw)
+                    } finally {
+                        raw.recycle()
+                    }
+                }
                 tileCache.put(key, styled)
                 styled
             } finally {

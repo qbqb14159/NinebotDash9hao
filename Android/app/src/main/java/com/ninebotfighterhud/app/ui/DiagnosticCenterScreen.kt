@@ -66,11 +66,11 @@ fun DiagnosticCenterScreen(
     val context = LocalContext.current
     var selectedCategory by remember { mutableStateOf<DiagnosticCategory?>(null) }
 
-    val snapshot = remember(ui.diagnosticEntryCount, ui.castTelemetry, ui.isNavigating) {
+    val snapshot = remember(ui.diagnosticRevision, ui.castTelemetry, ui.isNavigating) {
         coordinator.currentHealthSnapshot()
     }
     val findings = remember(snapshot) { coordinator.currentFindings() }
-    val entries = remember(ui.diagnosticEntryCount, selectedCategory) {
+    val entries = remember(ui.diagnosticRevision, selectedCategory) {
         coordinator.diagnosticStore.filteredEntries(category = selectedCategory, newestFirst = true).take(120)
     }
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss.SSS", Locale.US) }
@@ -80,13 +80,17 @@ fun DiagnosticCenterScreen(
             Toast.makeText(context, "导出文件失败", Toast.LENGTH_SHORT).show()
             return
         }
-        val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = mime
-            putExtra(Intent.EXTRA_STREAM, uri)
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        runCatching {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, "分享诊断报告"))
+        }.onFailure {
+            Toast.makeText(context, "未找到可用的分享应用", Toast.LENGTH_SHORT).show()
         }
-        context.startActivity(Intent.createChooser(intent, "分享诊断报告"))
     }
 
     Scaffold(

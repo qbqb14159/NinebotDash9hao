@@ -51,22 +51,30 @@ public final class DisplayTelemetryAnimator {
         dt rawDt: TimeInterval,
         speedSpringOmegaOverride: Double? = nil
     ) -> Output {
-        let dt = min(max(rawDt, 0.004), 0.15)
-        let targetSpeed = max(0, targetSpeedKmh)
+        let safeRawDt = rawDt.isFinite ? rawDt : (1.0 / 30.0)
+        let dt = min(max(safeRawDt, 0.004), 0.15)
+        let safeTargetSpeed = targetSpeedKmh.isFinite ? max(0, targetSpeedKmh) : max(0, displayedSpeedKmh)
+        let safeTargetG = targetLongitudinalG.isFinite ? min(max(targetLongitudinalG, -4.0), 4.0) : displayedG
+        let targetSpeed = safeTargetSpeed
 
         if !initialized {
             initialized = true
             displayedSpeedKmh = targetSpeed
             speedVelocityKmhPerSec = 0
-            displayedG = targetLongitudinalG
+            displayedG = safeTargetG
             displayedPowerWatts = targetPowerWatts.map(Double.init)
             return Output(speedKmh: displayedSpeedKmh, longitudinalG: displayedG, powerWatts: targetPowerWatts)
         }
 
+        if !displayedSpeedKmh.isFinite { displayedSpeedKmh = targetSpeed }
+        if !speedVelocityKmhPerSec.isFinite { speedVelocityKmhPerSec = 0 }
+        if !displayedG.isFinite { displayedG = safeTargetG }
+
         // 1. 速度临界阻尼弹簧解析步进（任意 dt 无条件稳定、零过冲）
         //    原车蓝牙霍尔车速可传入更高自然频率（如 60.0）消除二次平滑拖尾，GPS 模式维持 26.0 防跳字
         let error = targetSpeed - displayedSpeedKmh
-        let w = speedSpringOmegaOverride ?? speedSpringOmega
+        let rawW = speedSpringOmegaOverride ?? speedSpringOmega
+        let w = (rawW.isFinite && rawW > 0.1) ? rawW : speedSpringOmega
         let expFactor = exp(-w * dt)
         let c1 = -error
         let c2 = speedVelocityKmhPerSec - w * error
@@ -85,8 +93,8 @@ public final class DisplayTelemetryAnimator {
             proposedVel = -maxSpeedSlewDownKmhPerSec
         }
 
-        displayedSpeedKmh = max(0, proposedSpeed)
-        speedVelocityKmhPerSec = proposedVel
+        displayedSpeedKmh = proposedSpeed.isFinite ? max(0, proposedSpeed) : targetSpeed
+        speedVelocityKmhPerSec = proposedVel.isFinite ? proposedVel : 0
 
         if targetSpeed < 0.6 && displayedSpeedKmh < 0.9 {
             displayedSpeedKmh = 0
@@ -95,18 +103,19 @@ public final class DisplayTelemetryAnimator {
 
         // 2. 纵向 G 值 70ms 平滑
         let gAlpha = 1.0 - exp(-dt / 0.07)
-        displayedG += (targetLongitudinalG - displayedG) * gAlpha
+        let nextG = displayedG + (safeTargetG - displayedG) * gAlpha
+        displayedG = nextG.isFinite ? nextG : safeTargetG
 
         // 3. 彦阳电机功率快起慢落（负载上升 35ms 秒冲，松油回落 160ms 优雅回弹）
         let smoothedPowerInt: Int?
         if let targetPower = targetPowerWatts.map(Double.init) {
-            if let current = displayedPowerWatts {
+            if let current = displayedPowerWatts, current.isFinite {
                 let isMagnitudeRising = abs(targetPower) > abs(current)
                 let tau = isMagnitudeRising ? powerAttackTau : powerReleaseTau
                 let pAlpha = 1.0 - exp(-dt / tau)
                 let next = current + (targetPower - current) * pAlpha
-                displayedPowerWatts = next
-                smoothedPowerInt = Int(next.rounded())
+                displayedPowerWatts = next.isFinite ? next : targetPower
+                smoothedPowerInt = (displayedPowerWatts ?? targetPower).safeRoundedInt(fallback: targetPowerWatts ?? 0)
             } else {
                 displayedPowerWatts = targetPower
                 smoothedPowerInt = targetPowerWatts

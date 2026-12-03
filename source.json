@@ -13,16 +13,26 @@
       "bundleIdentifier": "com.ninebotfighterhud.app",
       "developerName": "qbqb14159",
       "subtitle": "九号 5\"/7\" 无线投屏 HUD · 21 套主题",
-      "localizedDescription": "面向九号 5 寸（848×480）与 7 寸（1024×600）全彩仪表的无线投屏 HUD：\n• 21 套像素级仪表皮肤（含星际光速与复古双盘 1.4s 满格扫表），全系可选右上实时功率波形浮窗并严格避让九号原生安全区；\n• 解锁 5 寸最高 60 FPS / 7 寸最高 45 FPS 推流与分档码率自适应，支持调帧率即时生效；\n• 九号 V2 蓝牙只读 15–18Hz 霍尔车速、3 位小数霍尔/GPS 稳态自动标定、0x23:0x71 自动开屏与退屏联动；\n• 彦阳保护板（YYBMS）严格只读 Modbus FC03 功率、SOC 与逐串单体电压；\n• 高德 Web 服务电动自行车导航与 12 秒渐隐下雨提醒横幅。\n\n声明：本项目仅供个人自用学习与研究，下载后请于 24 小时内删除，作者不承担任何侵权或使用责任。",
+      "localizedDescription": "面向九号 5 寸（848×480）与 7 寸（1024×600）全彩仪表的无线投屏 HUD：\n• 21 套像素级仪表皮肤（含星际光速与复古双盘 1.4s 满格扫表），全系零模糊轻量化渲染、可选右上实时功率波形浮窗并严格避让九号原生安全区；\n• 收敛 15/20/25/30 FPS 车机无线稳态甜区与分档码率自适应，60Hz 调度防跳帧，支持调帧率即时生效；\n• 九号 V2 蓝牙只读 15–18Hz 霍尔车速、3 位小数霍尔/GPS 稳态自动标定、0x23:0x71 自动开屏与退屏联动；\n• 彦阳保护板（YYBMS）严格只读 Modbus FC03 功率、SOC 与逐串单体电压；\n• 高德 Web 服务电动自行车导航与 12 秒渐隐下雨提醒横幅。\n\n声明：本项目仅供个人自用学习与研究，下载后请于 24 小时内删除，作者不承担任何侵权或使用责任。",
       "iconURL": "https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
       "tintColor": "#007AFF",
       "category": "navigation",
-      "version": "1.2.0",
-      "versionDate": "2026-12-03T11:34:00Z",
-      "versionDescription": "v1.2.0 (Build 19 · iOS & Android 双端同步)：\n• 彻底修复 Android 未连车机 Wi-Fi 时停止投屏无响应及投屏低帧/撕裂（独立收包线程测真实 RTT、4 级渐进 Baseline+0 B-frames 回退、全帧排空不丢参考帧、拥塞隔帧前置到编码前、低延迟 Wi-Fi 锁与会话代际锁）；\n• 解锁 5 寸 45/60 FPS 与 7 寸 45 FPS 档位及分档码率、Android 升至 AVCLevel31/32、高精度自适应调度与调帧率即时无缝生效；\n• 新增「星际光速」与「复古双盘（含 1.4s 满格扫表自检）」2 套皮肤（总计 21 套）及全皮肤通用「实时功率波形浮窗」；\n• 诊断中心与精简 JSON 导出新增实测推流帧率（actualFPS）与单帧编码耗时（framePipelineMs）。",
-      "downloadURL": "https://github.com/qbqb14159/NinebotFighterHUD/releases/download/v1.2.0/NinebotFighterHUD-1.2.0-unsigned.ipa",
-      "size": 3274068,
+      "version": "1.2.1",
+      "versionDate": "2026-12-03T13:50:00Z",
+      "versionDescription": "v1.2.1 (Build 20 · iOS & Android 最大稳定性重构版)：\n• 彻底解决 30/60 FPS 车机无线链路卡顿：5 寸/7 寸收敛至 15/20/25/30 FPS 稳态档位并收紧码率（旧版 45/60 自动平滑迁移至 30），25/30 FPS 自动切 60Hz 调度消除拍频跳帧；\n• 渲染热路径全面去模糊化与减负：双端 21 套皮肤清零离屏高斯模糊、轻量化粒子特效，投屏期手机预览降频 5Hz、后台锁屏彻底停绘预览；\n• 全量代码审计修复数十项双端 P0/P1 稳定性缺陷（编码器排空与分级回退、瞬态网络防断流、Wi-Fi 动态重绑、蓝牙分包顺序与写队列防卡死、定位/前台服务加固、全链路 NaN/Inf 防崩溃、光刃安全区修复）；\n• 新增投屏期每 30 秒 CAST_PERF 性能落盘与停播汇总，JSON 导出补全发帧数与编码异常计数。",
+      "downloadURL": "https://github.com/qbqb14159/NinebotFighterHUD/releases/download/v1.2.1/NinebotFighterHUD-1.2.1-unsigned.ipa",
+      "size": 3294885,
       "versions": [
+        {
+          "version": "1.2.1",
+          "buildVersion": "20",
+          "date": "2026-12-03T13:50:00Z",
+          "localizedDescription": "v1.2.1 (Build 20 · iOS & Android 最大稳定性重构版)：\n• 彻底解决 30/60 FPS 车机无线链路卡顿：5 寸/7 寸收敛至 15/20/25/30 FPS 稳态档位并收紧码率（旧版 45/60 自动平滑迁移至 30），25/30 FPS 自动切 60Hz 调度消除拍频跳帧；\n• 渲染热路径全面去模糊化与减负：双端 21 套皮肤清零离屏高斯模糊、轻量化粒子特效，投屏期手机预览降频 5Hz、后台锁屏彻底停绘预览；\n• 全量代码审计修复数十项双端 P0/P1 稳定性缺陷（编码器排空与分级回退、瞬态网络防断流、Wi-Fi 动态重绑、蓝牙分包顺序与写队列防卡死、定位/前台服务加固、全链路 NaN/Inf 防崩溃、光刃安全区修复）；\n• 新增投屏期每 30 秒 CAST_PERF 性能落盘与停播汇总，JSON 导出补全发帧数与编码异常计数。",
+          "downloadURL": "https://github.com/qbqb14159/NinebotFighterHUD/releases/download/v1.2.1/NinebotFighterHUD-1.2.1-unsigned.ipa",
+          "size": 3294885,
+          "sha256": "6ab68141baea76a96953fb569717c99853f829b47e7ebb6355a6595047dfb926",
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.2.0",
           "buildVersion": "19",
@@ -67,6 +77,16 @@
     }
   ],
   "news": [
+    {
+      "title": "v1.2.1 双端最大稳定性重构版（收敛 30 FPS 甜区 · 零模糊渲染 · 全量修 Bug）",
+      "identifier": "ninebotfighterhud-news-v121",
+      "caption": "解决 30/60 FPS 车机卡顿并收敛至 15–30 FPS 稳态档位，全系皮肤清零高斯模糊并降频预览，全量代码审计修复数十项双端 P0/P1 稳定性缺陷。",
+      "date": "2026-12-03T13:50:00Z",
+      "tintColor": "#007AFF",
+      "notify": true,
+      "appID": "com.ninebotfighterhud.app",
+      "url": "https://github.com/qbqb14159/NinebotFighterHUD/releases/tag/v1.2.1"
+    },
     {
       "title": "v1.2.0 双端重磅发布（21 套皮肤 · 60 FPS 解锁 · 推流彻底防撕裂）",
       "identifier": "ninebotfighterhud-news-v120",

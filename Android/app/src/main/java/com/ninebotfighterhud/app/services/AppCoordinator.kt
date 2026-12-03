@@ -40,6 +40,7 @@ import com.ninebotfighterhud.app.core.telemetry.MockRideSimulator
 import com.ninebotfighterhud.app.core.weather.AmapWeatherService
 import com.ninebotfighterhud.app.core.weather.WeatherHUDState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -85,6 +86,7 @@ data class AppCoordinatorUiState(
     val castTelemetry: NinebotCastEngine.CastTelemetry = NinebotCastEngine.CastTelemetry(),
     val diagnosticAlertCount: Int = 0,
     val diagnosticEntryCount: Int = 0,
+    val diagnosticRevision: Long = 0L,
     val availableUpdate: AppReleaseUpdateInfo? = null,
     val dismissedUpdateVersion: String? = null,
     val isCheckingUpdate: Boolean = false,
@@ -100,7 +102,8 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     val storage = SecureStorage(application)
     val diagnosticStore: DiagnosticStore = DiagnosticStore(
         maxEntries = 1500,
-        persistenceFile = File(File(application.filesDir, "Diagnostics"), "session-latest.jsonl")
+        persistenceFile = File(File(application.filesDir, "Diagnostics"), "session-latest.jsonl"),
+        loadAsync = true
     )
     val bmsManager = YYBMSBluetoothManager(application, storage)
     val vehicleBLEManager = NinebotVehicleBLEManager(application, storage)
@@ -130,6 +133,13 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         Thread(r, "NinebotHUD-Preview").apply { isDaemon = true }
     }
     private val previewInFlight = AtomicBoolean(false)
+    private val previewBitmapRing = arrayOfNulls<Bitmap>(3)
+    private var previewBitmapIndex = 0
+    @Volatile
+    private var cachedWifiIP: String? = null
+    private var searchJob: Job? = null
+    private var routeJob: Job? = null
+    private var mapFetchJob: Job? = null
 
     var activeTabIndex: Int = 0
         set(value) {
@@ -185,13 +195,17 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         override fun run() {
             if (!frameSchedulerRunning) return
             onFrameTick(forceMetrics = false)
-            val delayMs = if (_uiState.value.castTelemetry.isCasting && _uiState.value.settings.effectiveFPS > 30) 16L else 33L
+            val delayMs = if (_uiState.value.castTelemetry.isCasting && _uiState.value.settings.effectiveFPS >= 25) 16L else 33L
             mainHandler.postDelayed(this, delayMs)
         }
     }
 
     init {
-        val loadedSettings = storage.loadSettings()
+        val rawLoaded = storage.loadSettings()
+        val loadedSettings = rawLoaded.normalized()
+        if (loadedSettings != rawLoaded) {
+            storage.saveSettings(loadedSettings)
+        }
         val loadedRecents = storage.loadRecentDestinations()
         cachedAmapKey = storage.loadAmapKey()
         _uiState.value = _uiState.value.copy(
@@ -305,7 +319,11 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         vehicleBLEManager.onSpeedUpdate = { _, _ ->
             val s = _uiState.value.settings
             if (!s.mockModeEnabled && s.preferNinebotBLESpeed && _uiState.value.castTelemetry.isCasting) {
-                onFrameTick(forceMetrics = false)
+                if (Looper.myLooper() == Looper.getMainLooper()) {
+                    onFrameTick(forceMetrics = false)
+                } else {
+                    mainHandler.post { onFrameTick(forceMetrics = false) }
+                }
             }
         }
         vehicleBLEManager.onDashboardRequestedStop = {
@@ -340,7 +358,13 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         castEngine.onTelemetryUpdate = { tel ->
             val prev = _uiState.value.castTelemetry
             if (prev != tel) {
+                if (tel.localWiFiIP != null) cachedWifiIP = tel.localWiFiIP
                 _uiState.value = _uiState.value.copy(castTelemetry = tel)
+                if (prev.isCasting && !tel.isCasting) {
+                    // 异步推流失败/结束时同步释放后台定位保活与后台调度器，杜绝常驻耗电
+                    telemetryManager.setBackgroundKeepAliveEnabled(false)
+                    if (isAppInBackground) stopFrameScheduler()
+                }
                 if (tel.portOccupiedWarning && !prev.portOccupiedWarning) {
                     recordDiagnostic(DiagnosticLevel.ERROR, DiagnosticCategory.CAST, "CAST_PORT_BUSY", "检测到 5012/5013 端口被占用")
                 }
@@ -358,6 +382,18 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         castEngine.onLog = { msg ->
             val lvl = if (msg.contains("异常") || msg.contains("失败") || msg.contains("重建") || msg.contains("占用")) DiagnosticLevel.WARN else DiagnosticLevel.INFO
             recordDiagnostic(lvl, DiagnosticCategory.CAST, "CAST_EVENT", msg)
+        }
+        castEngine.onPerfDiagnostic = { code, msg, meta ->
+            recordDiagnostic(DiagnosticLevel.INFO, DiagnosticCategory.CAST, code, msg, meta)
+        }
+        diagnosticStore.onEntriesChanged = {
+            mainHandler.post {
+                val count = diagnosticStore.entryCount
+                val rev = diagnosticStore.revision
+                if (_uiState.value.diagnosticEntryCount != count || _uiState.value.diagnosticRevision != rev) {
+                    _uiState.value = _uiState.value.copy(diagnosticEntryCount = count, diagnosticRevision = rev)
+                }
+            }
         }
     }
 
@@ -423,8 +459,13 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             }
             castEngine.requestImmediateFrame(forceKeyframe = old.themeStyle != next.themeStyle)
         }
-        if (old.targetFPS != next.targetFPS && _uiState.value.castTelemetry.isCasting) {
-            appendLog("投屏帧率已切换至 ${next.effectiveFPS} FPS，正在无缝重启推流…")
+        val castTransportChanged = old.effectiveFPS != next.effectiveFPS ||
+            old.screenSize != next.screenSize ||
+            old.targetIP != next.targetIP ||
+            old.idleLowFPSDrainEnabled != next.idleLowFPSDrainEnabled ||
+            old.lockScreenKeepAlive != next.lockScreenKeepAlive
+        if (castTransportChanged && _uiState.value.castTelemetry.isCasting) {
+            appendLog("投屏参数已更新（${next.screenSize.shortTitle} · ${next.effectiveFPS} FPS · ${next.targetIP}），正在无缝重启推流…")
             castEngine.start(next)
         }
         scheduleImmediateFrameRender()
@@ -452,7 +493,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     private fun onFrameTick(forceMetrics: Boolean) {
         val nowMillis = System.currentTimeMillis()
         val uptime = uptimeSec()
-        val tickDt = if (lastFrameTickUptime > 0.0) (uptime - lastFrameTickUptime).coerceIn(0.016, 0.15) else (1.0 / 15.0)
+        val tickDt = if (lastFrameTickUptime > 0.0) (uptime - lastFrameTickUptime).coerceIn(0.002, 0.15) else (1.0 / 30.0)
         lastFrameTickUptime = uptime
         val elapsed = uptime - animStartUptime
         val settings = _uiState.value.settings
@@ -651,16 +692,23 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             if (_metrics.value != nextMetrics) _metrics.value = nextMetrics
         }
 
-        // 2.5 每 2 秒静默体检
+        // 2.5 后台锁屏投屏时跳过前台体检与离屏预览渲染，零后台浪费
+        if (isAppInBackground) return
+
+        // 每 2 秒静默体检（Wi-Fi IP 改由异步 IO 刷新，不阻塞主线程）
         if (uptime - lastHealthAuditAt >= 2.0) {
             lastHealthAuditAt = uptime
+            viewModelScope.launch(Dispatchers.IO) {
+                cachedWifiIP = NetworkInterfaceDiscovery.wifiIPv4Address(getApplication())
+            }
             refreshDiagnosticBadge()
         }
 
-        // 3. 15Hz 后台线程离屏预览渲染（有背压保护，不堆积）
-        val shouldRenderPreview = !isAppInBackground && (isFullScreenPresented || isThemeGalleryPresented || activeTabIndex == 0)
-        if (!shouldRenderPreview && !forceMetrics) return
-        if (!forceMetrics && (uptime - lastPreviewRenderedAt) < 0.064) return
+        // 3. 后台线程离屏预览渲染（3-Bitmap 环形复用零 GC 抖动 + 投屏期降频 5Hz 避让编码线程）
+        val shouldRenderPreview = isFullScreenPresented || isThemeGalleryPresented || activeTabIndex == 0
+        if (!shouldRenderPreview) return
+        val previewMinInterval = if (_uiState.value.castTelemetry.isCasting && !isFullScreenPresented) 0.20 else 0.064
+        if (!forceMetrics && (uptime - lastPreviewRenderedAt) < previewMinInterval) return
         if (!previewInFlight.compareAndSet(false, true)) return
         lastPreviewRenderedAt = uptime
 
@@ -675,25 +723,45 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             targetH = max(200, (targetW / ratio).roundToInt())
         }
 
-        previewExecutor.execute {
-            val t0 = SystemClock.elapsedRealtimeNanos()
-            val bmp = previewRenderer.renderBitmap(state, targetW, targetH)
-            val ms = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
-            mainHandler.post {
-                previewInFlight.set(false)
-                avgPreviewRenderMs = if (avgPreviewRenderMs <= 0.1) ms else avgPreviewRenderMs * 0.85 + ms * 0.15
-                _previewBitmap.value = bmp
+        val slot = previewBitmapIndex
+        previewBitmapIndex = (previewBitmapIndex + 1) % previewBitmapRing.size
+        val reusableBmp = previewBitmapRing[slot]
+
+        val submitted = runCatching {
+            previewExecutor.execute {
+                var bmp: Bitmap? = null
+                var ms = 0.0
+                try {
+                    val t0 = SystemClock.elapsedRealtimeNanos()
+                    bmp = previewRenderer.renderBitmap(state, targetW, targetH, reusable = reusableBmp)
+                    ms = (SystemClock.elapsedRealtimeNanos() - t0) / 1_000_000.0
+                } finally {
+                    val rendered = bmp
+                    mainHandler.post {
+                        previewInFlight.set(false)
+                        if (rendered != null) {
+                            previewBitmapRing[slot] = rendered
+                            avgPreviewRenderMs = if (avgPreviewRenderMs <= 0.1) ms else avgPreviewRenderMs * 0.85 + ms * 0.15
+                            _previewBitmap.value = rendered
+                        }
+                    }
+                }
             }
+        }.isSuccess
+        if (!submitted) {
+            previewInFlight.set(false)
         }
     }
 
     private fun handleMockModeToggle(enabled: Boolean) {
         if (enabled) {
+            telemetryManager.pauseForBackground()
             appendLog("已开启模拟骑行与彦阳模拟功率模式（无车调试）")
         } else {
             latestMockReading = null
             telemetryManager.start()
             if (bmsManager.state.value.boundDeviceAddress != null) bmsManager.start()
+            if (vehicleBLEManager.state.value.credentials?.isConfigured == true) vehicleBLEManager.connectIfConfigured()
             appendLog("已切回实车 GPS + IMU + 彦阳保护板实时遥测")
         }
     }
@@ -920,7 +988,8 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         val key = cachedAmapKey
         val nearGCJ02 = telemetryManager.currentSnapshot().lastCoordinateWGS84?.let(CoordinateTransform::wgs84ToGCJ02)
         _uiState.value = _uiState.value.copy(isSearchingPOI = true)
-        viewModelScope.launch {
+        searchJob?.cancel()
+        searchJob = viewModelScope.launch {
             runCatching { amapService.searchInputTips(q, nearGCJ02, key) }
                 .onSuccess { tips ->
                     _uiState.value = _uiState.value.copy(
@@ -931,6 +1000,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                     recordAmapSuccess("AMAP_POI_OK", "目的地联想命中 ${tips.size} 条结果")
                 }
                 .onFailure { e ->
+                    if (e is kotlinx.coroutines.CancellationException) return@launch
                     _uiState.value = _uiState.value.copy(isSearchingPOI = false, navStatusBanner = e.localizedMessage)
                     recordAmapFailure(e, "目的地搜索")
                 }
@@ -964,7 +1034,8 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         val mode = _uiState.value.settings.cyclingRouteMode
         _uiState.value = _uiState.value.copy(navStatusBanner = "正在规划${mode.title}路线…")
 
-        viewModelScope.launch {
+        routeJob?.cancel()
+        routeJob = viewModelScope.launch {
             runCatching { amapService.planRoute(originGCJ02, destinationGCJ02, name, mode, key) }
                 .onSuccess { route ->
                     navEngine.startNavigation(route)
@@ -978,6 +1049,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                     scheduleImmediateFrameRender()
                 }
                 .onFailure { e ->
+                    if (e is kotlinx.coroutines.CancellationException) return@launch
                     _uiState.value = _uiState.value.copy(navStatusBanner = e.localizedMessage)
                     recordAmapFailure(e, "路线规划")
                 }
@@ -985,6 +1057,12 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopNavigation() {
+        routeJob?.cancel()
+        routeJob = null
+        mapFetchJob?.cancel()
+        mapFetchJob = null
+        isRerouting = false
+        isFetchingMap = false
         navEngine.stopNavigation()
         _uiState.value = _uiState.value.copy(
             isNavigating = false,
@@ -1000,15 +1078,21 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         isRerouting = true
         _uiState.value = _uiState.value.copy(navStatusBanner = "检测到偏航，正在自动重算路线…")
         appendLog("触发偏航自动重算")
-        viewModelScope.launch {
+        routeJob?.cancel()
+        routeJob = viewModelScope.launch {
             try {
                 val route = amapService.planRoute(trigger.originGCJ02, trigger.destinationGCJ02, trigger.destinationName, trigger.mode, cachedAmapKey)
+                if (!_uiState.value.isNavigating) return@launch
                 navEngine.startNavigation(route)
                 _uiState.value = _uiState.value.copy(navStatusBanner = "偏航重算完成：继续前往 ${trigger.destinationName}")
                 recordAmapSuccess("AMAP_REROUTE_OK", "偏航自动重算完成")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (e: Exception) {
-                _uiState.value = _uiState.value.copy(navStatusBanner = "偏航重算暂不可用，保持雷达引导")
-                recordAmapFailure(e, "偏航重算")
+                if (_uiState.value.isNavigating) {
+                    _uiState.value = _uiState.value.copy(navStatusBanner = "偏航重算暂不可用，保持雷达引导")
+                    recordAmapFailure(e, "偏航重算")
+                }
             } finally {
                 isRerouting = false
             }
@@ -1020,7 +1104,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         if (s.navDisplayMode != NavDisplayMode.DARK_STREET_MAP ||
             s.navWindowMode == HUDNavWindowMode.OFF ||
             !_uiState.value.isNavigating ||
-            isFetchingMap
+            (isFetchingMap && !force)
         ) return
         val gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
         val moved = lastMapFetchLocation?.let { CoordinateTransform.distanceMeters(it, gcj) >= 35.0 } ?: true
@@ -1029,14 +1113,22 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         lastMapFetchAt = uptime
         lastMapFetchLocation = gcj
         val lightMode = s.themeStyle.prefersLightMap
-        viewModelScope.launch(Dispatchers.IO) {
+        mapFetchJob?.cancel()
+        mapFetchJob = viewModelScope.launch(Dispatchers.IO) {
             try {
                 val snap = amapService.fetchDarkStreetSnapshot(gcj, 17, lightMode)
                 mainHandler.post {
+                    if (!_uiState.value.isNavigating) return@post
                     if (snap != null) {
                         navEngine.updateMapSnapshot(snap.bitmap, gcj, snap.metersPerPixel, isWeakNetwork = false)
                     } else {
-                        navEngine.updateMapSnapshot(null, gcj, 1.2, isWeakNetwork = true)
+                        val existing = navEngine.hudState
+                        navEngine.updateMapSnapshot(
+                            existing.mapSnapshotBitmap,
+                            existing.mapCenterGCJ02 ?: gcj,
+                            existing.mapMetersPerPixel,
+                            isWeakNetwork = true
+                        )
                     }
                 }
             } finally {
@@ -1112,9 +1204,10 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         metadata: Map<String, String> = emptyMap()
     ) {
         diagnosticStore.record(level, category, code, message, metadata)
-        val count = diagnosticStore.allEntries().size
-        if (_uiState.value.diagnosticEntryCount != count) {
-            _uiState.value = _uiState.value.copy(diagnosticEntryCount = count)
+        val count = diagnosticStore.entryCount
+        val rev = diagnosticStore.revision
+        if (_uiState.value.diagnosticEntryCount != count || _uiState.value.diagnosticRevision != rev) {
+            _uiState.value = _uiState.value.copy(diagnosticEntryCount = count, diagnosticRevision = rev)
         }
         if (level.rank >= DiagnosticLevel.WARN.rank) refreshDiagnosticBadge()
     }
@@ -1172,7 +1265,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             isCasting = cast.isCasting,
             castStatusText = cast.statusText,
             instrumentConnected = cast.instrumentConnected,
-            localWiFiIP = NetworkInterfaceDiscovery.wifiIPv4Address() ?: cast.localWiFiIP,
+            localWiFiIP = cast.localWiFiIP ?: cachedWifiIP,
             targetIP = s.targetIP,
             targetFPS = s.effectiveFPS,
             actualFPS = cast.actualFPS,
@@ -1258,6 +1351,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
+        CastForegroundService.onStopRequested = null
         stopFrameScheduler()
         castEngine.shutdown()
         telemetryManager.shutdown()

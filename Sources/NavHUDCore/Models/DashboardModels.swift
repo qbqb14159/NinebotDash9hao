@@ -63,31 +63,32 @@ public enum DashboardScreenSize: String, CaseIterable, Codable, Sendable, Identi
 
     public var maxFPS: Int {
         switch self {
-        case .fiveInch: return 60
-        case .sevenInch: return 45
+        case .fiveInch: return 30
+        case .sevenInch: return 30
         }
     }
 
-    /// 推流帧率快捷预设档位
+    /// 推流帧率快捷预设档位（v1.2.1 聚焦车机无线链路稳态甜区，移除易致车机缓冲爆涨的 45/60 档）
     public var fpsPresets: [Int] {
         switch self {
-        case .fiveInch: return [20, 25, 30, 45, 60]
-        case .sevenInch: return [20, 25, 30, 45]
+        case .fiveInch: return [15, 20, 25, 30]
+        case .sevenInch: return [15, 20, 25, 30]
         }
     }
 
-    /// 按目标帧率自适应基础编码码率（高帧率提供充裕预算，拥塞控制器仍按 RTT 自动回落保护）
+    /// 按目标帧率自适应基础编码码率（克制 2.4GHz 车机热点队列积压，拥塞控制器仍按 RTT 自动回落保护）
     public func bitrate(forFPS fps: Int) -> Int {
         switch self {
         case .fiveInch:
+            if fps <= 15 { return 1_200_000 }
             if fps <= 20 { return 1_500_000 }
-            if fps <= 30 { return 2_000_000 }
-            if fps <= 45 { return 2_600_000 }
-            return 3_200_000
+            if fps <= 25 { return 1_700_000 }
+            return 1_800_000
         case .sevenInch:
+            if fps <= 15 { return 1_600_000 }
             if fps <= 20 { return 2_000_000 }
-            if fps <= 30 { return 2_600_000 }
-            return 3_200_000
+            if fps <= 25 { return 2_200_000 }
+            return 2_400_000
         }
     }
 
@@ -481,18 +482,24 @@ public struct AppSettings: Codable, Equatable, Sendable {
         themeStyle = try c.decodeIfPresent(HUDThemeStyle.self, forKey: .themeStyle) ?? .fighterNav
         screenSize = try c.decodeIfPresent(DashboardScreenSize.self, forKey: .screenSize) ?? .fiveInch
         targetIP = try c.decodeIfPresent(String.self, forKey: .targetIP) ?? "192.168.1.1"
-        targetFPS = try c.decodeIfPresent(Int.self, forKey: .targetFPS) ?? 20
+        let decodedFPS = try c.decodeIfPresent(Int.self, forKey: .targetFPS) ?? screenSize.recommendedFPS
+        targetFPS = min(max(5, decodedFPS), screenSize.maxFPS)
         idleLowFPSDrainEnabled = try c.decodeIfPresent(Bool.self, forKey: .idleLowFPSDrainEnabled) ?? true
         maxSpeedScale = try c.decodeIfPresent(MaxSpeedScale.self, forKey: .maxSpeedScale) ?? .kmh80
-        maxPowerWatts = try c.decodeIfPresent(Double.self, forKey: .maxPowerWatts) ?? 3600
-        maxRegenWatts = try c.decodeIfPresent(Double.self, forKey: .maxRegenWatts) ?? 1200
+        let decodedMaxPower = try c.decodeIfPresent(Double.self, forKey: .maxPowerWatts) ?? 3600
+        maxPowerWatts = decodedMaxPower.isFinite ? min(max(500, decodedMaxPower), 50_000) : 3600
+        let decodedMaxRegen = try c.decodeIfPresent(Double.self, forKey: .maxRegenWatts) ?? 1200
+        maxRegenWatts = decodedMaxRegen.isFinite ? min(max(200, decodedMaxRegen), 20_000) : 1200
         accelerationUnit = try c.decodeIfPresent(AccelerationUnit.self, forKey: .accelerationUnit) ?? .gForce
         navDisplayMode = try c.decodeIfPresent(NavDisplayMode.self, forKey: .navDisplayMode) ?? .darkStreetMap
         cyclingRouteMode = try c.decodeIfPresent(CyclingRouteMode.self, forKey: .cyclingRouteMode) ?? .electrobike
         safeAreaMode = try c.decodeIfPresent(HUDSafeAreaMode.self, forKey: .safeAreaMode) ?? .ninebotAvoidance
-        batteryNominalVoltage = try c.decodeIfPresent(Double.self, forKey: .batteryNominalVoltage) ?? 54.0
-        batteryCapacityAh = try c.decodeIfPresent(Double.self, forKey: .batteryCapacityAh) ?? 90.0
-        whPerKm = try c.decodeIfPresent(Double.self, forKey: .whPerKm) ?? 28.0
+        let decodedVoltage = try c.decodeIfPresent(Double.self, forKey: .batteryNominalVoltage) ?? 54.0
+        batteryNominalVoltage = decodedVoltage.isFinite ? min(max(12.0, decodedVoltage), 200.0) : 54.0
+        let decodedCap = try c.decodeIfPresent(Double.self, forKey: .batteryCapacityAh) ?? 90.0
+        batteryCapacityAh = decodedCap.isFinite ? min(max(5.0, decodedCap), 500.0) : 90.0
+        let decodedWhPerKm = try c.decodeIfPresent(Double.self, forKey: .whPerKm) ?? 28.0
+        whPerKm = decodedWhPerKm.isFinite ? min(max(5.0, decodedWhPerKm), 300.0) : 28.0
         mockModeEnabled = try c.decodeIfPresent(Bool.self, forKey: .mockModeEnabled) ?? false
         lockScreenKeepAlive = try c.decodeIfPresent(Bool.self, forKey: .lockScreenKeepAlive) ?? true
         gpsLagPreset = try c.decodeIfPresent(GPSLagPreset.self, forKey: .gpsLagPreset) ?? .recommended
@@ -679,13 +686,41 @@ public struct HUDRenderState: Sendable {
     }
 
     public var isRedline: Bool {
-        speedKmh >= maxSpeedScale.redlineThreshold
+        speedKmh.isFinite && speedKmh >= maxSpeedScale.redlineThreshold
+    }
+
+    public var normalizedHeadingInt: Int {
+        guard headingDegrees.isFinite else { return 0 }
+        let rounded = Int(headingDegrees.rounded())
+        return ((rounded % 360) + 360) % 360
     }
 
     public var compassCardinal: String {
+        guard headingDegrees.isFinite else { return "N" }
         let dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
         let normalized = ((headingDegrees.truncatingRemainder(dividingBy: 360)) + 360).truncatingRemainder(dividingBy: 360)
-        let idx = Int(((normalized + 22.5) / 45.0).rounded(.down)) % 8
-        return dirs[idx]
+        let idx = ((normalized + 22.5) / 45.0).safeRoundedInt(.down) % 8
+        return dirs[max(0, min(7, idx))]
+    }
+}
+
+public extension Double {
+    /// 防止 `NaN` / `±Inf` 在 `Int(Double)` 时触发 Swift fatal trap
+    func safeRoundedInt(_ rule: FloatingPointRoundingRule = .toNearestOrAwayFromZero, fallback: Int = 0) -> Int {
+        guard isFinite else { return fallback }
+        let r = rounded(rule)
+        guard r.isFinite, r >= Double(Int.min / 2), r <= Double(Int.max / 2) else { return fallback }
+        return Int(r)
+    }
+
+    /// 将非有限浮点值收敛为安全默认值
+    func finiteOr(_ fallback: Double = 0) -> Double {
+        isFinite ? self : fallback
+    }
+}
+
+public extension CGFloat {
+    func finiteOr(_ fallback: CGFloat = 0) -> CGFloat {
+        isFinite ? self : fallback
     }
 }

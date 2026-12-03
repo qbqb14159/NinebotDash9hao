@@ -8,6 +8,8 @@ import android.graphics.Shader
 import com.ninebotfighterhud.app.core.models.AccelerationUnit
 import com.ninebotfighterhud.app.core.models.HUDRenderState
 import com.ninebotfighterhud.app.core.models.HUDSafeAreaMode
+import com.ninebotfighterhud.app.core.models.finiteOr
+import com.ninebotfighterhud.app.core.models.safeRoundToInt
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.abs
@@ -87,17 +89,18 @@ internal fun FighterHUDRenderer.drawInterstellarWarpTheme(state: HUDRenderState,
     canvas.drawRect(0f, 0f, FighterHUDTheme.BASE_WIDTH, FighterHUDTheme.BASE_HEIGHT, s.fillPaint)
     s.fillPaint.shader = null
 
-    // 1.2 放射状星际穿越光速粒子流（40 条随速/随功率加速的径向射线）
+    // 1.2 放射状星际穿越光速粒子流（24 条随速/随功率加速的径向射线，对齐 iOS v1.2.1 稳态渲染）
     s.strokePaint.shader = null
     s.strokePaint.clearShadowLayer()
     s.strokePaint.pathEffect = null
     s.strokePaint.strokeCap = Paint.Cap.ROUND
     val particleSpeed = 0.32 + load * 2.15 + heatIntensity * 1.1
-    val streakCount = 40
+    val streakCount = 24
+    val animT = state.animationTime.finiteOr(0.0)
     for (i in 0 until streakCount) {
         val seed = i * 1.61803398875
         val angle = ((i.toDouble() / streakCount) * PI * 2.0 + sin(seed * 7.1) * 0.08).toFloat()
-        val rawPhase = state.animationTime * particleSpeed + (seed % 1.0)
+        val rawPhase = animT * particleSpeed + (seed % 1.0)
         val phase = ((rawPhase % 1.0) + 1.0) % 1.0
         val rStart = (68.0 + phase * phase * 330.0).toFloat()
         val streakLen = (10.0 + phase * (24.0 + load * 62.0 + heatIntensity * 34.0)).toFloat()
@@ -126,15 +129,17 @@ internal fun FighterHUDRenderer.drawInterstellarWarpTheme(state: HUDRenderState,
         s.path.lineTo(outerX, kneeBotY)
         s.path.lineTo(innerX, botY)
 
-        s.strokePaint.color = rgbColor(lerpRgb(primaryRgb, Triple(1.0f, 0.92f, 0.85f), 0.2f), 0.92f)
-        s.strokePaint.strokeWidth = 3.2f
-        s.strokePaint.setShadowLayer(10f + heatIntensity * 8f, 0f, 0f, primaryColor)
+        s.strokePaint.color = FighterHUDTheme.withAlpha(primaryColor, 0.24f + heatIntensity * 0.16f)
+        s.strokePaint.strokeWidth = 8.0f + heatIntensity * 2.5f
         canvas.drawPath(s.path, s.strokePaint)
-        s.strokePaint.clearShadowLayer()
+
+        s.strokePaint.color = rgbColor(lerpRgb(primaryRgb, Triple(1.0f, 0.92f, 0.85f), 0.2f), 0.94f)
+        s.strokePaint.strokeWidth = 3.2f
+        canvas.drawPath(s.path, s.strokePaint)
 
         val segCount = 14
         val fillFrac = if (side < 0f) min(1.0, powerRatio).toFloat() else speedRatio.toFloat()
-        val litCount = (fillFrac * segCount).roundToInt()
+        val litCount = (fillFrac * segCount).safeRoundToInt()
         for (seg in 0 until segCount) {
             val frac = seg.toFloat() / (segCount - 1)
             val y = botY - 26f - frac * (botY - topY - 52f)
@@ -164,7 +169,7 @@ internal fun FighterHUDRenderer.drawInterstellarWarpTheme(state: HUDRenderState,
 
     val speedGlow = rgbColor(lerpRgb(primaryRgb, Triple(1.0f, 0.20f, 0.14f), heatIntensity), 0.72f)
     drawText(
-        text = max(0, state.speedKmh.roundToInt()).toString(),
+        text = max(0, state.speedKmh.safeRoundToInt()).toString(),
         x = cx,
         y = 120f,
         style = FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY,
@@ -177,7 +182,7 @@ internal fun FighterHUDRenderer.drawInterstellarWarpTheme(state: HUDRenderState,
     )
     drawText("KM/H", cx, 268f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 16f, primaryColor, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
-    val pct = (min(1.0, abs(rawPower.toDouble()) / maxP) * 100.0).roundToInt()
+    val pct = (min(1.0, abs(rawPower.toDouble()) / maxP) * 100.0).safeRoundToInt()
     drawText(
         if (isRegen) "动能回收 ${abs(rawPower)} W" else "POWER  $pct%",
         cx, 296f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 14f,
@@ -337,7 +342,7 @@ internal fun FighterHUDRenderer.drawClassicTwinDialTheme(state: HUDRenderState, 
         if (isSweeping) FighterHUDTheme.HUD_AMBER else FighterHUDTheme.HUD_EMERALD,
         FighterHUDRenderer.TextAlignment.CENTER, canvas
     )
-    drawText(max(0, state.speedKmh.roundToInt()).toString(), sx, sy + 24f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 46f, FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), sx, sy + 24f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 46f, FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText("KM/H", sx, sy + 72f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 11.5f, FighterHUDTheme.HUD_LABEL_GRAY, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
     drawMechanicalNeedle(
@@ -451,11 +456,16 @@ private fun FighterHUDRenderer.drawMechanicalNeedle(
     s.path.lineTo(cx - perpX, cy - perpY)
     s.path.close()
 
+    s.strokePaint.shader = null
+    s.strokePaint.clearShadowLayer()
+    s.strokePaint.color = FighterHUDTheme.withAlpha(color, 0.30f)
+    s.strokePaint.strokeWidth = 4.0f
+    canvas.drawPath(s.path, s.strokePaint)
+
     s.fillPaint.shader = null
-    s.fillPaint.color = color
-    s.fillPaint.setShadowLayer(8f, 0f, 0f, color)
-    canvas.drawPath(s.path, s.fillPaint)
     s.fillPaint.clearShadowLayer()
+    s.fillPaint.color = color
+    canvas.drawPath(s.path, s.fillPaint)
 
     s.fillPaint.color = FighterHUDTheme.argb(0x1E293B)
     canvas.drawCircle(cx, cy, 10f, s.fillPaint)
@@ -522,7 +532,7 @@ private fun FighterHUDRenderer.drawTwinDialFooter(state: HUDRenderState, canvas:
     s.fillPaint.color = FighterHUDTheme.argb(0xFFFFFF, 0.10f)
     canvas.drawRect(24f, yBase - 6f, 824f, yBase - 5f, s.fillPaint)
 
-    val mins = max(0, (state.rideDurationSeconds / 60.0).roundToInt())
+    val mins = max(0, (state.rideDurationSeconds / 60.0).safeRoundToInt())
     s.date.time = state.timestampMillis
     val timeStr = s.timeFormatter.format(s.date)
     val items = listOf(
@@ -580,7 +590,7 @@ internal fun FighterHUDRenderer.drawPowerWaveformOverlay(state: HUDRenderState, 
 
     s.strokePaint.color = FighterHUDTheme.argb(0x64748B, 0.45f)
     s.strokePaint.strokeWidth = 0.9f
-    s.strokePaint.pathEffect = DashPathEffect(floatArrayOf(3f, 3f), 0f)
+    s.strokePaint.pathEffect = s.waveformDashEffect
     canvas.drawLine(pLeft, zeroY, pLeft + pWidth, zeroY, s.strokePaint)
     s.strokePaint.pathEffect = null
 
@@ -643,9 +653,9 @@ private fun lerpRgb(
 }
 
 private fun rgbColor(rgb: Triple<Float, Float, Float>, alpha: Float): Int {
-    val a = (alpha.coerceIn(0f, 1f) * 255f).roundToInt()
-    val r = (rgb.first.coerceIn(0f, 1f) * 255f).roundToInt()
-    val g = (rgb.second.coerceIn(0f, 1f) * 255f).roundToInt()
-    val b = (rgb.third.coerceIn(0f, 1f) * 255f).roundToInt()
+    val a = (alpha.finiteOr(0f).coerceIn(0f, 1f) * 255f).safeRoundToInt()
+    val r = (rgb.first.finiteOr(0f).coerceIn(0f, 1f) * 255f).safeRoundToInt()
+    val g = (rgb.second.finiteOr(0f).coerceIn(0f, 1f) * 255f).safeRoundToInt()
+    val b = (rgb.third.finiteOr(0f).coerceIn(0f, 1f) * 255f).safeRoundToInt()
     return (a shl 24) or (r shl 16) or (g shl 8) or b
 }
