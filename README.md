@@ -49,26 +49,35 @@
 - `Package.swift` & `Sources/NavHUDCore/`：核心逻辑与渲染库（YYBMS 协议、高德导航、GPS+IMU 融合、九号推流封包、CoreGraphics 离屏仪表渲染）
 - `Sources/CKCP/`：KCP 低延迟传输核心（MIT，用于九号 7 寸屏）
 - `App/`：iOS 16.0+ SwiftUI 应用与系统硬件服务层（CoreBluetooth / CoreLocation / CoreMotion / VideoToolbox / AVFoundation）
+- `Android/`：Android 8.0+ (API 26–36) 原生 Jetpack Compose Material 3 应用（100% 功能与 19 套仪表盘像素 UI 同步对齐）
 - `Tests/NavHUDCoreTests/`：覆盖 YYBMS 实车报文、九号协议、导航偏航、速度融合、坐标系防反相与 HUD 安全区的单元测试
 - `NinebotFighterHUD.xcodeproj`：Xcode 工程文件
-- `Scripts/build_unsigned_ipa.sh`：一键编译构建未签名自签 IPA 脚本
+- `Scripts/build_unsigned_ipa.sh`：一键编译构建 iOS 未签名自签 IPA 脚本
+- `Scripts/build_android_apk.sh`：一键单元测试并编译打包 Android APK 脚本
 
 ---
 
 ## 构建与测试
 
-1. **命令行一键构建未签名 IPA**（需 macOS + Xcode）：
+1. **构建 iOS 未签名 IPA**（需 macOS + Xcode）：
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.1.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   产物输出至 `dist/NinebotFighterHUD-1.1.1-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
 
-2. **使用 Xcode 编译运行**：
+2. **构建 Android APK**（需 JDK + Android SDK）：
+   ```bash
+   bash Scripts/build_android_apk.sh
+   ```
+   产物输出至 `dist/NinebotFighterHUD-1.1.1-android.apk`。
+
+3. **使用 Xcode 编译运行 iOS**：
    打开 `NinebotFighterHUD.xcodeproj`，在 `Signing & Capabilities` 中选择你的 Apple ID / Team 后真机编译运行。
 
-3. **运行核心单元测试**：
+4. **运行核心单元测试**：
    ```bash
    swift test
+   ./Android/gradlew -p Android :app:testDebugUnitTest
    ```
 
 ---
@@ -77,6 +86,7 @@
 
 完整变更记录亦见 [CHANGELOG.md](CHANGELOG.md)：
 
+- **v1.1.1（Build 17 · iOS & Android 双端同步）**：首发原生 **Android APK**（Jetpack Compose Material 3 规范、功能与全 19 套仪表盘 UI 100% 同步）；彻底修复彦阳保护板离车挂起连接 15 秒误报「服务发现超时」并导致 `disconnecting` 永久死锁无法自动回连的问题，补齐回前台自动唤醒；修复彦阳解绑/重绑状态与 UI 显示错乱、新增扫描开关切换与解绑二次确认；修复 iOS「免九号出行开屏」页偶发自动切换黑夜模式（同步 UIKit `UIWindow` 外观 + 解耦 18Hz 蓝牙车速与页面表单重绘）；补齐诊断日志全格式车辆 SN 脱敏、`0x71/0xFF` 重复退屏日志去重与 YYBMS 异常体检。
 - **v1.1.0（Build 16）**：全链路低延迟升级（九号蓝牙车速升级 15–18Hz 单在途闭环采样、取消原车霍尔车速二次弹簧滞后、新增 50Hz IMU 加速超前补偿、5 寸推荐帧率提升至 20 FPS、`CVPixelBufferPool` 池化零分配渲染）；新增**霍尔 vs GPS 稳态自动标定与 3 位小数倍率校准**；落地 10 项全量代码 Review 优化（车机退屏 `0x71/0xFF` 联动停流、后台 30Hz 定时挂起省电、BLE 认证超时熔断、单程清零与极速对齐霍尔、诊断报告补齐车辆蓝牙专段并异步落盘、清理敏感凭证引导文案）。
 - **v1.0.0（Build 15）**：新增高德天气数据源与 12 秒渐隐下雨提醒横幅；全 19 套主题统一左上角可开关高德导航窗；新增 9 套仪表主题（总计 19 套）与独立主题库；新增终点自动结束导航与原车单次里程只读同步。
 - **v0.9.0（Build 14）**：新增可选本机按 P 键设备配对（二次弹窗防误触，日常连接严格只读）与 GitHub Releases 静默版本检测提醒。

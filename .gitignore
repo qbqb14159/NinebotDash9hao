@@ -13,5 +13,13 @@ xcuserdata/
 *.dSYM.zip
 *.dSYM
 
-# Local build outputs (IPA is distributed via GitHub Releases)
+# Local build outputs (IPA & APK are distributed via GitHub Releases)
 dist/
+*.apk
+
+# Android / Gradle
+Android/.gradle/
+Android/local.properties
+Android/build/
+Android/app/build/
+Android/.idea/

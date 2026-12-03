@@ -19,6 +19,7 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
 
     var onReading: ((YYBMSReading) -> Void)?
     var onLog: ((String) -> Void)?
+    var onUnbound: (() -> Void)?
 
     private struct CandidateLink {
         let writer: CBCharacteristic
@@ -48,15 +49,18 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
     private var isEnabled = false
     private var autoReconnect = true
     private var scanRequested = false
+    private var isUserScanning = false
     private var writePending = false
     private var sendQueue: [Data] = []
     private var queuedAt: TimeInterval = 0
+    /// 仅在物理蓝牙建链成功（didConnect）后开始计时，防止离车挂起连接被误判为「服务发现超时」
     private var connectedAt: TimeInterval?
     private var channelAt: TimeInterval?
     private var lastValidAt: TimeInterval?
     private var retryDelay: TimeInterval = 1.5
     private var consecutiveDirectTimeouts: Int = 0
-    private var disconnecting = Set<UUID>()
+    /// 仅追踪真正已建链（.connected）外设的断开确认，并带 3s 自动过期防 CoreBluetooth 丢回调永久死锁
+    private var disconnectingDeadlines: [UUID: TimeInterval] = [:]
     private var lastScanListRefreshUptime: TimeInterval = 0
 
     func setCurrentPolarity(_ polarity: YYBMSCurrentPolarity) {
@@ -136,12 +140,54 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
     }
 
     func startScan() {
+        if isScanning {
+            stopScan()
+            return
+        }
         if !isEnabled { start() }
         scanRequested = true
+        isUserScanning = true
+        disconnectingDeadlines.removeAll()
         foundMap.removeAll()
         peripheralsByID.removeAll()
         refreshSortedDevices()
         beginScan()
+    }
+
+    func stopScan() {
+        scanTimeoutWork?.cancel()
+        scanTimeoutWork = nil
+        central?.stopScan()
+        let wasScanning = isScanning
+        isScanning = false
+        scanRequested = false
+        isUserScanning = false
+        if wasScanning && peripheral == nil {
+            if boundDeviceID != nil {
+                updateStatus("已停止扫描，恢复自动等待连接…", phase: .reconnecting)
+                connectBoundOrScan()
+            } else {
+                let msg = foundMap.isEmpty ? "已停止扫描，未发现保护板" : "请选择要绑定的彦阳保护板"
+                updateStatus(msg, phase: .idle)
+            }
+        }
+    }
+
+    func ensureConnectedOnForeground() {
+        guard boundDeviceID != nil, phase != .protocolError else { return }
+        if !isEnabled {
+            start()
+            return
+        }
+        autoReconnect = true
+        pruneExpiredDisconnecting()
+        guard let central, central.state == .poweredOn else { return }
+        if peripheral == nil && !isScanning {
+            retryDelay = 1.5
+            reconnectWork?.cancel()
+            reconnectWork = nil
+            connectBoundOrScan()
+        }
     }
 
     func bindAndConnect(deviceID: UUID) {
@@ -153,8 +199,12 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
         defaults.set(device.name, forKey: nameKey)
 
         autoReconnect = true
-        retryDelay = 2.0
+        retryDelay = 1.5
+        consecutiveDirectTimeouts = 0
+        disconnectingDeadlines.removeAll()
         latestSample = nil
+        activeChannelDescription = nil
+        activeProtocolName = nil
         reconnectWork?.cancel()
         reconnectWork = nil
         scanTimeoutWork?.cancel()
@@ -162,20 +212,26 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
         central?.stopScan()
         isScanning = false
         scanRequested = false
+        isUserScanning = false
         clearConnection()
+        refreshSortedDevices()
         connectBoundOrScan()
     }
 
     func retryConnect() {
         if !isEnabled { start(); return }
         autoReconnect = true
-        retryDelay = 2.0
+        retryDelay = 1.5
+        consecutiveDirectTimeouts = 0
+        disconnectingDeadlines.removeAll()
         reconnectWork?.cancel()
         reconnectWork = nil
         scanTimeoutWork?.cancel()
         scanTimeoutWork = nil
         central?.stopScan()
         isScanning = false
+        scanRequested = false
+        isUserScanning = false
         clearConnection()
         connectBoundOrScan()
     }
@@ -185,13 +241,31 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
         boundDeviceName = "未绑定"
         defaults.removeObject(forKey: idKey)
         defaults.removeObject(forKey: nameKey)
+        disconnectingDeadlines.removeAll()
+        consecutiveDirectTimeouts = 0
+        retryDelay = 1.5
         reconnectWork?.cancel()
         reconnectWork = nil
+        scanTimeoutWork?.cancel()
+        scanTimeoutWork = nil
+        central?.stopScan()
+        isScanning = false
+        scanRequested = false
+        isUserScanning = false
+        activeChannelDescription = nil
+        activeProtocolName = nil
         clearConnection()
+        refreshSortedDevices()
+        onUnbound?()
         updateStatus("已解绑保护板，请重新扫描选择", phase: .idle)
     }
 
     // MARK: - Connection Lifecycle
+
+    private func pruneExpiredDisconnecting() {
+        let now = ProcessInfo.processInfo.systemUptime
+        disconnectingDeadlines = disconnectingDeadlines.filter { $0.value > now }
+    }
 
     private func connectBoundOrScan() {
         guard isEnabled, autoReconnect, let central, central.state == .poweredOn, peripheral == nil else { return }
@@ -199,7 +273,8 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
             beginScan()
             return
         }
-        guard !disconnecting.contains(targetID) else {
+        pruneExpiredDisconnecting()
+        guard disconnectingDeadlines[targetID] == nil else {
             scheduleReconnect()
             return
         }
@@ -208,17 +283,21 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
             central.stopScan()
             isScanning = false
             scanTimeoutWork?.cancel()
+            scanTimeoutWork = nil
             peripheral = target
             target.delegate = self
             parser.reset()
-            connectedAt = ProcessInfo.processInfo.systemUptime
-            updateStatus("正在连接 \(boundDeviceName)…", phase: .connecting)
+            // 注意：connectedAt 仅在 didConnect 物理建链后才开始计时，
+            // 这样离车挂起 central.connect() 可零耗电长期等待车辆靠近秒连，绝不会 15s 误报「服务发现超时」。
+            connectedAt = nil
+            updateStatus("等待并连接 \(boundDeviceName)…", phase: .connecting)
             central.connect(target, options: nil)
         } else {
-            // 直连旧句柄连续超时时主动扫描一次，刷新系统蓝牙外设句柄
+            // 连续出现物理建链后服务发现超时时，主动扫描刷新系统蓝牙外设句柄
             consecutiveDirectTimeouts = 0
             peripheralsByID.removeValue(forKey: targetID)
             scanRequested = true
+            isUserScanning = false
             beginScan()
         }
     }
@@ -241,6 +320,7 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
                 self.central?.stopScan()
                 self.isScanning = false
                 self.scanRequested = false
+                self.isUserScanning = false
                 if self.peripheral == nil {
                     let msg = self.foundMap.isEmpty ? "未发现保护板，请确认蓝牙模块已上电" : "请选择要绑定的彦阳保护板"
                     self.updateStatus(msg, phase: self.boundDeviceID == nil ? .idle : .reconnecting)
@@ -385,9 +465,15 @@ final class YYBMSBluetoothManager: NSObject, ObservableObject {
         sendQueue.removeAll()
         parser.reset()
         previous?.delegate = nil
-        if let previous, previous.state != .disconnected {
-            disconnecting.insert(previous.identifier)
-            central?.cancelPeripheralConnection(previous)
+        if let previous {
+            if previous.state == .connected {
+                // 仅对真正已物理建链的外设等待短暂断开回调（最多 3 秒兜底，绝不永久锁死）
+                disconnectingDeadlines[previous.identifier] = ProcessInfo.processInfo.systemUptime + 3.0
+                central?.cancelPeripheralConnection(previous)
+            } else if previous.state == .connecting {
+                // 取消尚在挂起中的连接时 CoreBluetooth 不保证触发 didDisconnect，直接取消且不加锁
+                central?.cancelPeripheralConnection(previous)
+            }
         }
     }
 
@@ -488,7 +574,12 @@ extension YYBMSBluetoothManager: CBCentralManagerDelegate, CBPeripheralDelegate 
                 self.refreshSortedDevices()
             }
 
-            if self.autoReconnect, self.boundDeviceID == item.identifier, self.peripheral == nil {
+            if self.boundDeviceID == item.identifier, name != "未命名 BLE 设备", self.boundDeviceName != name {
+                self.boundDeviceName = name
+                self.defaults.set(name, forKey: self.nameKey)
+            }
+
+            if !self.isUserScanning, self.autoReconnect, self.boundDeviceID == item.identifier, self.peripheral == nil {
                 self.connectBoundOrScan()
             }
         }
@@ -497,6 +588,13 @@ extension YYBMSBluetoothManager: CBCentralManagerDelegate, CBPeripheralDelegate 
     nonisolated func centralManager(_ central: CBCentralManager, didConnect item: CBPeripheral) {
         Task { @MainActor [weak self] in
             guard let self, self.isEnabled, item === self.peripheral else { return }
+            if let realName = item.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !realName.isEmpty,
+               self.boundDeviceID == item.identifier,
+               self.boundDeviceName != realName {
+                self.boundDeviceName = realName
+                self.defaults.set(realName, forKey: self.nameKey)
+            }
             self.connectedAt = ProcessInfo.processInfo.systemUptime
             self.updateStatus("蓝牙已连上，正在发现彦阳服务通道…", phase: .discovering)
             let services = Array(Set(YYBMSChannel.allChannels.map(\.serviceUUID))).map(CBUUID.init(string:))
@@ -517,7 +615,7 @@ extension YYBMSBluetoothManager: CBCentralManagerDelegate, CBPeripheralDelegate 
     }
 
     private func handleDisconnect(_ item: CBPeripheral, reason: String) {
-        if disconnecting.remove(item.identifier) != nil {
+        if disconnectingDeadlines.removeValue(forKey: item.identifier) != nil {
             if isEnabled, peripheral == nil { scheduleReconnect() }
             return
         }

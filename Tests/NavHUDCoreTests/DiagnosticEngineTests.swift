@@ -84,4 +84,25 @@ final class DiagnosticEngineTests: XCTestCase {
         XCTAssertEqual(jsonObj?["appVersion"] as? String, "0.3.0")
         XCTAssertEqual((jsonObj?["entries"] as? [[String: Any]])?.count, 2)
     }
+
+    func testV111FullSNMaskingAndYYBMSUnavailableFinding() {
+        let line1 = DiagnosticDoctor.maskSensitiveText("正在连接九号蓝牙：2VDAF2535J0279")
+        XCTAssertFalse(line1.contains("2VDAF2535J0279"))
+        XCTAssertTrue(line1.contains("九号蓝牙：2VDA****0279"))
+
+        let line2 = DiagnosticDoctor.maskSensitiveText("已发送 V2 0x5B 预通信握手帧（BLE名=2VDAF2535J0279）")
+        XCTAssertFalse(line2.contains("2VDAF2535J0279"))
+        XCTAssertTrue(line2.contains("BLE名=2VDA****0279"))
+
+        let line3 = DiagnosticDoctor.maskSensitiveText("已绑定九号车辆蓝牙：2VDAF2535J0279 · SN=2VDAF2535J0279")
+        XCTAssertFalse(line3.contains("2VDAF2535J0279"))
+        XCTAssertTrue(line3.contains("车辆蓝牙：2VDA****0279"))
+        XCTAssertTrue(line3.contains("SN=2VDA****0279"))
+
+        var snap = DiagnosticHealthSnapshot()
+        snap.bmsBoundName = "YY-NBCL-44A8"
+        snap.bmsPhase = "协议异常"
+        let findings = DiagnosticDoctor.evaluate(snapshot: snap)
+        XCTAssertTrue(findings.contains(where: { $0.id == "bms_unavailable" }))
+    }
 }

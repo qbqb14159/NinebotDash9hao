@@ -44,6 +44,9 @@ final class AppCoordinator: ObservableObject {
     @Published var settings: AppSettings {
         didSet {
             saveSettings()
+            if oldValue.appColorScheme != settings.appColorScheme {
+                applyWindowAppearance(settings.appColorScheme)
+            }
             if oldValue.screenSize != settings.screenSize {
                 settings.targetIP = settings.screenSize.defaultTargetIP
                 settings.targetFPS = settings.screenSize.recommendedFPS
@@ -253,6 +256,10 @@ final class AppCoordinator: ObservableObject {
         }
         refreshDiagnosticBadge()
         scheduleImmediateFrameRender()
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.applyWindowAppearance(self.settings.appColorScheme)
+        }
 
         // 启动后延迟 2.5 秒静默检查 GitHub Releases 新版本（无网/连车机热点时静默跳过，绝不打扰）
         Task { [weak self] in
@@ -313,6 +320,11 @@ final class AppCoordinator: ObservableObject {
         bmsManager.onReading = { [weak self] reading in
             guard let self, !self.settings.mockModeEnabled else { return }
             self.peakTracker.ingest(reading)
+        }
+        bmsManager.onUnbound = { [weak self] in
+            guard let self else { return }
+            self.peakTracker.reset()
+            self.scheduleImmediateFrameRender()
         }
         bmsManager.onLog = { [weak self] msg in
             let level: DiagnosticLevel = (msg.contains("失败") || msg.contains("超时") || msg.contains("未授权") || msg.contains("关闭")) ? .warn : .info
@@ -760,6 +772,19 @@ final class AppCoordinator: ObservableObject {
 
     // MARK: - Casting & Controls
 
+    /// 同步 UIKit 底层 UIWindow 的 overrideUserInterfaceStyle，彻底杜绝 NavigationStack 推入子页或 Sheet 偶发漂移黑夜模式
+    func applyWindowAppearance(_ preference: AppColorSchemePreference) {
+        let style = preference.uiInterfaceStyle
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                if window.overrideUserInterfaceStyle != style {
+                    window.overrideUserInterfaceStyle = style
+                }
+            }
+        }
+    }
+
     func handleScenePhaseChange(_ phase: ScenePhase) {
         switch phase {
         case .background:
@@ -772,9 +797,12 @@ final class AppCoordinator: ObservableObject {
             }
         case .active:
             isAppInBackground = false
+            applyWindowAppearance(settings.appColorScheme)
             startFrameScheduler()
             if !settings.mockModeEnabled {
                 telemetryManager.resumeFromBackgroundIfNeeded()
+                bmsManager.ensureConnectedOnForeground()
+                vehicleBLEManager.ensureConnectedOnForeground()
             }
             scheduleImmediateFrameRender()
         default:
@@ -1134,8 +1162,8 @@ final class AppCoordinator: ObservableObject {
     func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
         var snap = DiagnosticHealthSnapshot()
         let info = Bundle.main.infoDictionary
-        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.1.0"
-        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "16"
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.1.1"
+        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "17"
         snap.deviceModel = UIDevice.current.model
         snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         snap.screenSizeTitle = settings.screenSize.title

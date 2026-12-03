@@ -119,10 +119,13 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private var keepaliveReplyCount: Int = 0
     private var dashboardExitedThisSession: Bool = false
 
-    // 新鲜车速、单次里程与胎压时间戳
+    // 新鲜车速、单次里程与胎压时间戳（原始 18Hz 车速不直接触发 @Published，防止设置页 Form 每秒 18 次重建与外观闪烁）
+    private var rawLiveVehicleSpeedKmh: Double?
     private var lastSpeedUptime: TimeInterval = 0
+    private var lastPublishedSpeedUptime: TimeInterval = 0
     private var lastTripDistanceUptime: TimeInterval = 0
     private var lastTirePressureUptime: TimeInterval = 0
+    private var lastDashExitLogUptime: TimeInterval = 0
 
     private nonisolated static let nusServiceCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusServiceUUID)
     private nonisolated static let nusWriteCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusWriteCharUUID)
@@ -138,14 +141,14 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
 
     /// 3 秒内新鲜的原车霍尔实时车速（原始未校准 km/h，蓝牙断开或超时自动返回 nil，无缝回退 GPS+IMU）
     var freshVehicleSpeedKmh: Double? {
-        guard connectionState.isAuthenticated, let speed = liveVehicleSpeedKmh else { return nil }
+        guard connectionState.isAuthenticated, let speed = rawLiveVehicleSpeedKmh else { return nil }
         let age = ProcessInfo.processInfo.systemUptime - lastSpeedUptime
         return age <= 3.0 ? speed : nil
     }
 
     /// 原车霍尔车速新鲜度（秒），供霍尔/GPS 自动校准器校验同步窗口
     var freshVehicleSpeedAgeSeconds: TimeInterval? {
-        guard connectionState.isAuthenticated, liveVehicleSpeedKmh != nil, lastSpeedUptime > 0 else { return nil }
+        guard connectionState.isAuthenticated, rawLiveVehicleSpeedKmh != nil, lastSpeedUptime > 0 else { return nil }
         let age = max(0, ProcessInfo.processInfo.systemUptime - lastSpeedUptime)
         return age <= 3.0 ? age : nil
     }
@@ -252,6 +255,19 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         consecutiveAuthTimeouts = 0
         authTimeoutHalted = false
         reconnectWorkItem?.cancel()
+        attemptConnect(credentials: creds)
+    }
+
+    /// 回到前台时的温和连接检查：不打断已建链或正在挂起连接的会话，仅在断开且未熔断时立刻唤醒重连
+    func ensureConnectedOnForeground() {
+        guard let creds = credentials, creds.isConfigured,
+              shouldStayConnected,
+              !authTimeoutHalted,
+              activePeripheral == nil,
+              !isScanning else { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        reconnectAttempt = 0
         attemptConnect(credentials: creds)
     }
 
@@ -594,15 +610,25 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                     handleTFTResponse(resp)
                     return
                 }
-                // 只读车速应答：DIS 0x01:0x26（单在途闭环：收到回复后立即按 55ms 最小间隔排下一帧）
+                // 只读车速应答：DIS 0x01:0x26（单在途闭环：底层 18Hz 零延迟直推投屏；UI 仅在变化且 ≤4Hz 时刷新，消除表单高频重绘）
                 if resp.sourceBoard == NinebotVehicleBLEConstants.disBoard
                     && resp.command == 0x04
                     && resp.register == NinebotVehicleBLEConstants.speedRegister,
                    let kmh = NinebotRegisterResponse.decodeSpeedKmh(from: resp.payload) {
                     let now = ProcessInfo.processInfo.systemUptime
-                    liveVehicleSpeedKmh = kmh
+                    rawLiveVehicleSpeedKmh = kmh
                     lastSpeedUptime = now
                     isSpeedQueryInFlight = false
+                    let shouldPublishUI: Bool
+                    if let prev = liveVehicleSpeedKmh {
+                        shouldPublishUI = abs(prev - kmh) >= 0.05 && (now - lastPublishedSpeedUptime) >= 0.25
+                    } else {
+                        shouldPublishUI = true
+                    }
+                    if shouldPublishUI {
+                        liveVehicleSpeedKmh = kmh
+                        lastPublishedSpeedUptime = now
+                    }
                     onSpeedUpdate?(kmh, now)
                     scheduleNextSpeedQuery(now: now)
                 }
@@ -611,7 +637,9 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                     && resp.command == 0x04
                     && resp.register == NinebotVehicleBLEConstants.tripDistanceRegister,
                    let tripKm = NinebotRegisterResponse.decodeTripDistanceKm(from: resp.payload) {
-                    liveVehicleTripDistanceKm = tripKm
+                    if liveVehicleTripDistanceKm != tripKm {
+                        liveVehicleTripDistanceKm = tripKm
+                    }
                     lastTripDistanceUptime = ProcessInfo.processInfo.systemUptime
                 }
                 // 只读原厂胎压/胎温应答：BLE 0x04:0x8A（10 字节）
@@ -619,7 +647,9 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                     && resp.command == 0x04
                     && resp.register == NinebotVehicleBLEConstants.tirePressureRegister,
                    let tp = TirePressureReading.decode(resp.payload), tp.hasSamples {
-                    liveTirePressure = tp
+                    if liveTirePressure != tp {
+                        liveTirePressure = tp
+                    }
                     lastTirePressureUptime = ProcessInfo.processInfo.systemUptime
                 }
             } catch {
@@ -683,7 +713,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                 projectionState = .active(mode: mode, keepaliveReplies: keepaliveReplyCount)
             } catch {}
         case 0xFF:
-            // 车机端主动退出投屏 -> 立刻回空载荷 ACK，不再自动重发开屏，并联动停止 UDP 推流
+            // 车机端主动退出投屏 -> 立刻回空载荷 ACK，不再自动重发开屏，并联动停止 UDP 推流（2s 内重复重传静默回 ACK 不刷屏）
             let alreadyExited = dashboardExitedThisSession
             projectionRetryWorkItem?.cancel()
             dashboardExitedThisSession = true
@@ -692,7 +722,11 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
             if let (wire, _) = try? session.makeTFTProjectionFrame(command: .exitAck) {
                 writeFrame(wire)
             }
-            onLog?("收到仪表端主动退屏通知 (0x71/0xFF)，已回复确认 ACK")
+            let now = ProcessInfo.processInfo.systemUptime
+            if !alreadyExited || (now - lastDashExitLogUptime) >= 2.0 {
+                lastDashExitLogUptime = now
+                onLog?("收到仪表端主动退屏通知 (0x71/0xFF)，已回复确认 ACK")
+            }
             if !alreadyExited {
                 onDashboardRequestedStop?()
             }
@@ -820,10 +854,12 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         session = nil
         handshakePhase = .none
         accumulator.reset()
+        rawLiveVehicleSpeedKmh = nil
         liveVehicleSpeedKmh = nil
         liveVehicleTripDistanceKm = nil
         liveTirePressure = nil
         lastSpeedUptime = 0
+        lastPublishedSpeedUptime = 0
         lastTripDistanceUptime = 0
         lastTirePressureUptime = 0
         lastSpeedQuerySentUptime = 0

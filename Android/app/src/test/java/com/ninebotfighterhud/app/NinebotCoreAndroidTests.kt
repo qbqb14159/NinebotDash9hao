@@ -1,0 +1,254 @@
+package com.ninebotfighterhud.app
+
+import com.ninebotfighterhud.app.core.ble.NinebotFrameAccumulator
+import com.ninebotfighterhud.app.core.ble.NinebotHexUtils
+import com.ninebotfighterhud.app.core.ble.NinebotRegisterResponse
+import com.ninebotfighterhud.app.core.ble.NinebotTFTProjectionCommand
+import com.ninebotfighterhud.app.core.ble.NinebotTFTProjectionMode
+import com.ninebotfighterhud.app.core.ble.NinebotV2CryptoException
+import com.ninebotfighterhud.app.core.ble.NinebotV2ReadOnlySession
+import com.ninebotfighterhud.app.core.ble.NinebotV2SessionCipher
+import com.ninebotfighterhud.app.core.ble.TirePressureReading
+import com.ninebotfighterhud.app.core.bms.YYBMSProtocol
+import com.ninebotfighterhud.app.core.diagnostics.AppUpdateChecker
+import com.ninebotfighterhud.app.core.diagnostics.DiagnosticDoctor
+import com.ninebotfighterhud.app.core.diagnostics.DiagnosticHealthSnapshot
+import com.ninebotfighterhud.app.core.models.CyclingRouteMode
+import com.ninebotfighterhud.app.core.models.GeoCoordinate
+import com.ninebotfighterhud.app.core.models.HUDRenderState
+import com.ninebotfighterhud.app.core.models.HUDThemeStyle
+import com.ninebotfighterhud.app.core.models.ManeuverType
+import com.ninebotfighterhud.app.core.models.NavRoute
+import com.ninebotfighterhud.app.core.models.NavStep
+import com.ninebotfighterhud.app.core.navigation.CoordinateTransform
+import com.ninebotfighterhud.app.core.navigation.NavigationEngine
+import com.ninebotfighterhud.app.core.streaming.NinebotCongestionGovernor
+import com.ninebotfighterhud.app.core.streaming.NinebotH264Packetizer
+import com.ninebotfighterhud.app.core.streaming.StreamCadenceController
+import com.ninebotfighterhud.app.core.telemetry.DisplayTelemetryAnimator
+import com.ninebotfighterhud.app.core.telemetry.HallGPSSpeedCalibrator
+import com.ninebotfighterhud.app.core.weather.AmapWeatherService
+import com.ninebotfighterhud.app.core.weather.WeatherHUDState
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class NinebotCoreAndroidTests {
+    @Test
+    fun hallCalibratorOverAndUnderReportingAndThreeDecimals() {
+        val cal1 = HallGPSSpeedCalibrator()
+        var s1: HallGPSSpeedCalibrator.CalibrationSuggestion? = null
+        for (i in 0 until 8) {
+            cal1.ingest(
+                HallGPSSpeedCalibrator.PairedSample(
+                    uptime = 100.0 + i,
+                    rawHallSpeedKmh = 50.0,
+                    gpsSpeedKmh = 45.0,
+                    gpsLocked = true,
+                    gpsHorizontalAccuracy = 4.5,
+                    gpsSpeedAccuracy = 0.4
+                ),
+                currentMultiplier = 1.000
+            )?.let { s1 = it }
+        }
+        assertNotNull(s1)
+        assertEquals(0.900, s1!!.suggestedMultiplier, 0.0005)
+        assertEquals("0.900", s1!!.formattedSuggestedMultiplier)
+        assertEquals(45.0, HallGPSSpeedCalibrator.calibratedDisplaySpeed(50.0, s1!!.suggestedMultiplier), 0.05)
+
+        val cal2 = HallGPSSpeedCalibrator()
+        var s2: HallGPSSpeedCalibrator.CalibrationSuggestion? = null
+        for (i in 0 until 8) {
+            cal2.ingest(
+                HallGPSSpeedCalibrator.PairedSample(
+                    uptime = 200.0 + i,
+                    rawHallSpeedKmh = 45.0,
+                    gpsSpeedKmh = 50.0,
+                    gpsLocked = true,
+                    gpsHorizontalAccuracy = 5.0
+                ),
+                currentMultiplier = 1.000
+            )?.let { s2 = it }
+        }
+        assertNotNull(s2)
+        assertEquals(1.111, s2!!.suggestedMultiplier, 0.0005)
+
+        val cal3 = HallGPSSpeedCalibrator()
+        var s3: HallGPSSpeedCalibrator.CalibrationSuggestion? = null
+        for (i in 0 until 8) {
+            cal3.ingest(
+                HallGPSSpeedCalibrator.PairedSample(
+                    uptime = 300.0 + i,
+                    rawHallSpeedKmh = 40.0,
+                    gpsSpeedKmh = 37.0,
+                    gpsLocked = true,
+                    gpsHorizontalAccuracy = 5.0
+                ),
+                currentMultiplier = 1.000
+            )?.let { s3 = it }
+        }
+        assertEquals(0.925, s3!!.suggestedMultiplier, 0.0005)
+    }
+
+    @Test
+    fun hallLeadCompensationDeadbandAndBumpAttenuation() {
+        val cruise = HallGPSSpeedCalibrator.calibratedDisplaySpeed(40.0, 0.950, longitudinalG = 0.02, bumpIntensity = 0.0, leadCompensationEnabled = true, leadSeconds = 0.16)
+        assertEquals(38.0, cruise, 0.001)
+        val accel = HallGPSSpeedCalibrator.calibratedDisplaySpeed(40.0, 1.000, longitudinalG = 0.30, bumpIntensity = 0.0, leadCompensationEnabled = true, leadSeconds = 0.16)
+        assertTrue(accel > 41.0 && accel <= 46.0)
+        val bumpy = HallGPSSpeedCalibrator.calibratedDisplaySpeed(40.0, 1.000, longitudinalG = 0.30, bumpIntensity = 0.50, leadCompensationEnabled = true, leadSeconds = 0.16)
+        assertEquals(40.0, bumpy, 0.001)
+    }
+
+    @Test
+    fun ninebotV2HandshakeAndWhitelistedProjectionAndSpeedDecode() {
+        val key = NinebotHexUtils.decodeHex("039682829313fb618dac54c3a61f15ba")!!
+        val sn = "2VDAF2535J0279"
+        val authParam = ByteArray(16) { (it + 1).toByte() }
+
+        val client = NinebotV2ReadOnlySession(bleName = sn, sn = sn, bleKey = key)
+        val preCommWire = client.makePreCommChallenge()
+        assertTrue(preCommWire.size >= 13)
+
+        val vehicle = NinebotV2SessionCipher()
+        vehicle.configurePreComm(sn)
+        val preCommResp = vehicle.encryptMockVehiclePreCommResponse(authParam = authParam, vehicleSN = sn.toByteArray())
+        val authWire = client.handlePreCommResponse(preCommResp)
+
+        vehicle.activateAuthSession(key, authParam)
+        val decAuth = vehicle.decryptFrame(authWire)
+        assertEquals(0x5D, decAuth.plain[5].toInt() and 0xFF)
+
+        val authResp = vehicle.encryptMockVehicleAuthResponse(authIndex = 1, counter = decAuth.counter + 1L)
+        val info = client.handleAuthResponse(authResp)
+        assertTrue(client.isAuthenticated)
+        assertEquals(sn, info.sn)
+
+        // 白名单 0x23:0x71 开屏
+        val startWire = client.makeTFTProjectionFrame(command = NinebotTFTProjectionCommand.Start(NinebotTFTProjectionMode.SIMPLE_NAVI)).wire
+        val decStart = vehicle.decryptFrame(startWire)
+        assertEquals(0x23, decStart.plain[4].toInt() and 0xFF)
+        assertEquals(0x71, decStart.plain[5].toInt() and 0xFF)
+
+        // 禁止向非 TFT 板发送 0x71
+        var blocked = false
+        try {
+            client.makeTFTProjectionFrame(tftBoard = 0x01, command = NinebotTFTProjectionCommand.Stop)
+        } catch (_: NinebotV2CryptoException.ForbiddenTargetBoard) {
+            blocked = true
+        }
+        assertTrue(blocked)
+
+        // 拆包重组 + 速度/里程/胎压解析
+        val acc = NinebotFrameAccumulator()
+        val p1 = preCommResp.copyOfRange(0, 10)
+        val p2 = preCommResp.copyOfRange(10, preCommResp.size)
+        assertTrue(acc.feed(p1).isEmpty())
+        assertEquals(1, acc.feed(p2).size)
+
+        assertEquals(42.5, NinebotRegisterResponse.decodeSpeedKmh(byteArrayOf(0xA9.toByte(), 0x01))!!, 0.001)
+        assertEquals(12.34, NinebotRegisterResponse.decodeTripDistanceKm(byteArrayOf(0xD2.toByte(), 0x04))!!, 0.001)
+        assertNull(NinebotRegisterResponse.decodeTripDistanceKm(byteArrayOf(0xFF.toByte(), 0xFF.toByte())))
+        val tp = TirePressureReading.decode(byteArrayOf(0, 0, 125, 110, 68, 66, 0, 0, 0, 0))
+        assertNotNull(tp)
+        assertEquals(2.2, tp!!.frontPressureBar!!, 0.01)
+        assertEquals(2.5, tp.rearPressureBar!!, 0.01)
+    }
+
+    @Test
+    fun yybmsReadOnlyWhitelistRejectsWriteCommands() {
+        val readProfile = YYBMSProtocol.appendCRC(byteArrayOf(0x01, 0x03, 0x00, 0x3F, 0x00, 0x04))
+        assertTrue(YYBMSProtocol.permitsOutbound(readProfile))
+
+        val writeSingle = YYBMSProtocol.appendCRC(byteArrayOf(0x01, 0x06, 0x00, 0x01, 0x00, 0x01))
+        assertFalse(YYBMSProtocol.permitsOutbound(writeSingle))
+
+        val unwhitelistedRead = YYBMSProtocol.appendCRC(byteArrayOf(0x01, 0x03, 0x01, 0x00, 0x00, 0x02))
+        assertFalse(YYBMSProtocol.permitsOutbound(unwhitelistedRead))
+    }
+
+    @Test
+    fun streamCadenceCongestionAndPacketizer() {
+        val hb = NinebotH264Packetizer.heartbeat(7L)
+        assertEquals(20, hb.size)
+        val packetizer = NinebotH264Packetizer()
+        val pkts = packetizer.packets(ByteArray(3000) { 0x11 }, 1234L, isKeyframe = true)
+        assertEquals(3, pkts.size)
+
+        val gov = NinebotCongestionGovernor(1_500_000)
+        assertEquals(1_500_000, gov.effectiveBitrate)
+        val adj = gov.recordRtt(210.0, 5.0)
+        assertNotNull(adj)
+        assertEquals(1, gov.level)
+
+        val cadence = StreamCadenceController(activeFPS = 20, idleFPS = 2, idleDrainEnabled = true)
+        val st0 = HUDRenderState(themeStyle = HUDThemeStyle.FIGHTER_NAV, speedKmh = 0.0)
+        cadence.evaluateFrame(0.0, st0)
+        cadence.evaluateFrame(2.5, st0)
+        assertTrue(cadence.isIdleDraining)
+        val dTheme = cadence.evaluateFrame(2.55, st0.copy(themeStyle = HUDThemeStyle.WARP_TUNNEL))
+        assertTrue(dTheme.shouldEmit && dTheme.shouldForceKeyframe)
+    }
+
+    @Test
+    fun displayAnimatorNavAutoArriveWeatherAndDiagnostics() {
+        // 校验原车蓝牙霍尔 omega=60 比 GPS 默认 omega=26 响应显著更快（在摆率上限内对比）
+        val animHall = DisplayTelemetryAnimator()
+        val animGps = DisplayTelemetryAnimator()
+        animHall.step(20.0, 0.0, 0, 0.033)
+        animGps.step(20.0, 0.0, 0, 0.033)
+        val fastHall = animHall.step(23.0, 0.2, 1200, 0.033, speedSpringOmegaOverride = 60.0)
+        val slowGps = animGps.step(23.0, 0.2, 1200, 0.033)
+        assertTrue(fastHall.speedKmh > slowGps.speedKmh + 0.8)
+        assertTrue(fastHall.speedKmh <= 23.01)
+
+        // 校验全 19 套主题枚举齐备
+        assertEquals(19, HUDThemeStyle.entries.size)
+
+        val dest = GeoCoordinate(40.0010, 116.4720)
+        val route = NavRoute(
+            "终点", dest, CyclingRouteMode.ELECTROBIKE, 100.0, 20.0,
+            listOf(NavStep("到达", "测试路", "到达", ManeuverType.DESTINATION, 100.0, 20.0, listOf(GeoCoordinate(40.0005, 116.4720), dest)))
+        )
+        val nav = NavigationEngine()
+        nav.startNavigation(route)
+        nav.updateLocation(dest, 5.0, 10.0, alreadyGCJ02 = true)
+        assertTrue(nav.hudState.isNavigating)
+        nav.updateLocation(dest, 0.0, 13.5, alreadyGCJ02 = true)
+        assertTrue(nav.didAutoArrive)
+        assertFalse(nav.hudState.isNavigating)
+
+        val w = WeatherHUDState.sampleRainPreview(100.0)
+        assertTrue(w.bannerAlpha(105.0) > 0.9)
+        assertEquals(0.0, w.bannerAlpha(115.0), 0.001)
+        assertTrue(AmapWeatherService.isWetWeather("中雨"))
+
+        val masked = DiagnosticDoctor.maskSensitiveText(
+            "SN=2VDAF2535J0279 BLE名=2VDAF2535J0279 正在连接九号蓝牙：2VDAF2535J0279 key=039682829313fb618dac54c3a61f15ba mac=D5:A1:FB:30:E1:9E"
+        )
+        assertFalse(masked.contains("2VDAF2535J0279"))
+        assertTrue(masked.contains("SN=2VDA****0279"))
+        assertTrue(masked.contains("BLE名=2VDA****0279"))
+        assertTrue(masked.contains("九号蓝牙：2VDA****0279"))
+        assertTrue(masked.contains("0396****15ba"))
+        assertTrue(masked.contains("D5:A1:**:**:E1:9E"))
+
+        val snap = DiagnosticHealthSnapshot(
+            vehicleBLEConfigured = true,
+            vehicleBLEAuthTimeoutHalted = true,
+            bmsBoundName = "YY-NBCL-44A8",
+            bmsPhase = "协议异常"
+        )
+        val findings = DiagnosticDoctor.evaluate(snap)
+        assertTrue(findings.any { it.id == "nb_ble_auth_timeout" })
+        assertTrue(findings.any { it.id == "bms_unavailable" })
+        assertTrue(AppUpdateChecker.isNewerVersion("v1.2.0", "1.1.1"))
+        assertFalse(AppUpdateChecker.isNewerVersion("v1.1.1", "1.1.1"))
+
+        val gcj = CoordinateTransform.wgs84ToGCJ02(GeoCoordinate(39.9087, 116.3975))
+        assertTrue(CoordinateTransform.distanceMeters(GeoCoordinate(39.9087, 116.3975), gcj) > 200.0)
+    }
+}

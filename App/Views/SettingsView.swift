@@ -7,8 +7,8 @@ struct SettingsView: View {
 
     private var appVersionText: String {
         let info = Bundle.main.infoDictionary
-        let ver = info?["CFBundleShortVersionString"] as? String ?? "1.1.0"
-        let build = info?["CFBundleVersion"] as? String ?? "16"
+        let ver = info?["CFBundleShortVersionString"] as? String ?? "1.1.1"
+        let build = info?["CFBundleVersion"] as? String ?? "17"
         return "v\(ver) (Build \(build))"
     }
 

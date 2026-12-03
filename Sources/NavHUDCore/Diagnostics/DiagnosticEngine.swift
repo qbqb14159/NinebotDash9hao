@@ -244,10 +244,17 @@ public enum DiagnosticDoctor {
             guard parts.count == 6 else { return "**:**:**:**" }
             return "\(parts[0]):\(parts[1]):**:**:\(parts[4]):\(parts[5])"
         }
-        // 3. 车辆 SN（如 SN=2VDAF2535J0279 -> SN=2VDA****0279）
-        result = replaceRegex(in: result, pattern: #"SN=[A-Za-z0-9_-]{8,24}"#) { token in
-            let val = String(token.dropFirst(3))
-            return "SN=\(val.prefix(4))****\(val.suffix(4))"
+        // 3. 车辆 SN / BLE 广播名（支持 SN=、BLE名=、九号蓝牙：、车辆蓝牙：、SN/名称：等全部日志格式，杜绝明文 SN 泄露）
+        result = replaceRegex(
+            in: result,
+            pattern: #"(SN=|BLE名=|九号蓝牙：|车辆蓝牙：|SN/名称：)([A-Za-z0-9_-]{8,24})"#
+        ) { token in
+            let prefixes = ["SN=", "BLE名=", "九号蓝牙：", "车辆蓝牙：", "SN/名称："]
+            for p in prefixes where token.hasPrefix(p) {
+                let val = String(token.dropFirst(p.count))
+                return "\(p)\(val.prefix(4))****\(val.suffix(4))"
+            }
+            return token
         }
         return result
     }
@@ -367,6 +374,17 @@ public enum DiagnosticDoctor {
                     title: "保护板蓝牙出现 \(snapshot.bmsCRCErrorCount) 次 Modbus CRC 校验失败",
                     detail: "蓝牙信号干扰、分包粘包或周围强电磁干扰会导致错帧。",
                     suggestedFix: "可导出本报告中的「YYBMS 最近原始 HEX 帧」用于精准排查固件寄存器差异。"
+                ))
+            }
+            if snapshot.bmsBoundName != "未绑定"
+                && (snapshot.bmsPhase.contains("蓝牙") || snapshot.bmsPhase.contains("协议")) {
+                findings.append(DiagnosticFinding(
+                    id: "bms_unavailable",
+                    severity: .warning,
+                    category: .bms,
+                    title: "彦阳保护板连接受阻（\(snapshot.bmsPhase)）",
+                    detail: "已绑定保护板「\(snapshot.bmsBoundName)」，当前处于异常状态。",
+                    suggestedFix: "确认手机蓝牙权限与开关已打开；若报协议校验异常，请点击「电池」页重新扫描绑定。"
                 ))
             }
             if let age = snapshot.bmsLastValidAgeSeconds, age > 5.0, snapshot.bmsBoundName != "未绑定" {

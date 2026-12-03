@@ -1,10 +1,19 @@
 import NavHUDCore
 import SwiftUI
+import UIKit
 
 extension AppColorSchemePreference {
     var swiftUIScheme: ColorScheme? {
         switch self {
         case .system: return nil
+        case .light: return .light
+        case .dark: return .dark
+        }
+    }
+
+    var uiInterfaceStyle: UIUserInterfaceStyle {
+        switch self {
+        case .system: return .unspecified
         case .light: return .light
         case .dark: return .dark
         }

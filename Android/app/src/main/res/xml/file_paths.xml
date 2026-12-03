@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path name="diag_exports" path="NinebotDiagExports/" />
+    <files-path name="diag_logs" path="Diagnostics/" />
+</paths>

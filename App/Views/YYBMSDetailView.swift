@@ -18,6 +18,7 @@ private struct YYBMSDetailContentView: View {
     @ObservedObject var coordinator: AppCoordinator
     @ObservedObject var bmsManager: YYBMSBluetoothManager
     @ObservedObject var metricsStore: LiveMetricsStore
+    @State private var showUnbindConfirm = false
 
     var body: some View {
         let reading = metricsStore.metrics.activeBMSReading
@@ -25,10 +26,17 @@ private struct YYBMSDetailContentView: View {
             List {
                 // 1. 连接状态与极性配置
                 Section("连接状态（严格只读 Modbus FC03）") {
-                    HStack {
+                    HStack(alignment: .center, spacing: 10) {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(coordinator.settings.mockModeEnabled ? "模拟彦阳保护板（调试中）" : bmsManager.boundDeviceName)
-                                .font(.headline)
+                            Text(
+                                coordinator.settings.mockModeEnabled
+                                    ? "模拟彦阳保护板（调试中）"
+                                    : (bmsManager.boundDeviceID != nil ? bmsManager.boundDeviceName : "未绑定彦阳保护板")
+                            )
+                            .font(.headline)
+                            .foregroundStyle(
+                                coordinator.settings.mockModeEnabled || bmsManager.boundDeviceID != nil ? .primary : .secondary
+                            )
                             Text(coordinator.settings.mockModeEnabled ? "当前由模拟骑行器生成实时功率与 20 串电芯数据" : bmsManager.statusText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -36,6 +44,8 @@ private struct YYBMSDetailContentView: View {
                         Spacer()
                         Text(coordinator.settings.mockModeEnabled ? "模拟中" : bmsManager.phase.rawValue)
                             .font(.caption.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
                             .padding(.horizontal, 10)
                             .padding(.vertical, 4)
                             .background(phaseColor.opacity(0.15), in: Capsule())
@@ -56,27 +66,38 @@ private struct YYBMSDetailContentView: View {
                     .padding(.vertical, 2)
 
                     if !coordinator.settings.mockModeEnabled {
-                        HStack(spacing: 10) {
-                            Button {
+                        Button {
+                            if bmsManager.isScanning {
+                                bmsManager.stopScan()
+                            } else {
                                 bmsManager.startScan()
-                            } label: {
-                                Label(bmsManager.isScanning ? "扫描中…" : "扫描保护板", systemImage: "dot.radiowaves.left.and.right")
                             }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-
-                            if bmsManager.boundDeviceID != nil {
-                                Button("重连") {
-                                    bmsManager.retryConnect()
+                        } label: {
+                            HStack {
+                                Label(
+                                    bmsManager.isScanning ? "停止扫描保护板" : "扫描附近彦阳保护板",
+                                    systemImage: bmsManager.isScanning ? "stop.circle.fill" : "dot.radiowaves.left.and.right"
+                                )
+                                .font(.subheadline.weight(.semibold))
+                                Spacer()
+                                if bmsManager.isScanning {
+                                    ProgressView()
+                                        .controlSize(.small)
                                 }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                            }
+                        }
 
-                                Button("解绑", role: .destructive) {
-                                    bmsManager.unbindDevice()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.small)
+                        if bmsManager.boundDeviceID != nil {
+                            Button {
+                                bmsManager.retryConnect()
+                            } label: {
+                                Label("立即重连当前保护板", systemImage: "arrow.clockwise")
+                            }
+
+                            Button(role: .destructive) {
+                                showUnbindConfirm = true
+                            } label: {
+                                Label("解绑当前保护板", systemImage: "link.badge.minus")
                             }
                         }
                     }
@@ -211,8 +232,12 @@ private struct YYBMSDetailContentView: View {
                                         }
                                         Spacer()
                                         if bmsManager.boundDeviceID == device.id {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(.green)
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "checkmark.circle.fill")
+                                                Text("已绑定")
+                                                    .font(.caption.weight(.semibold))
+                                            }
+                                            .foregroundStyle(.green)
                                         } else {
                                             Text("绑定连接")
                                                 .font(.caption.weight(.semibold))
@@ -232,6 +257,18 @@ private struct YYBMSDetailContentView: View {
             .listStyle(.insetGrouped)
             .navigationTitle("电池")
             .navigationBarTitleDisplayMode(.large)
+            .confirmationDialog(
+                "确认解绑「\(bmsManager.boundDeviceName)」？",
+                isPresented: $showUnbindConfirm,
+                titleVisibility: .visible
+            ) {
+                Button("解绑保护板", role: .destructive) {
+                    bmsManager.unbindDevice()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("解绑后会立即断开当前连接并停止自动回连，可随时重新扫描绑定。")
+            }
         }
     }
 

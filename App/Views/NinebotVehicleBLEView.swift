@@ -334,7 +334,9 @@ struct NinebotVehicleBLEView: View {
         }
         .navigationTitle("免九号出行开屏")
         .navigationBarTitleDisplayMode(.inline)
+        .preferredColorScheme(coordinator.settings.appColorScheme.swiftUIScheme)
         .onAppear {
+            coordinator.applyWindowAppearance(coordinator.settings.appColorScheme)
             multiplierText = String(format: "%.3f", coordinator.settings.hallSpeedMultiplier)
             if let creds = ble.credentials {
                 snInput = creds.sn
@@ -377,6 +379,7 @@ struct NinebotVehicleBLEView: View {
                     }
                 }
             }
+            .preferredColorScheme(coordinator.settings.appColorScheme.swiftUIScheme)
         }
     }
 
