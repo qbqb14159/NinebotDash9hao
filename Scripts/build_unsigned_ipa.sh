@@ -3,8 +3,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="NinebotFighterHUD"
-VERSION="1.1.1"
-BUILD_NUMBER="16"
+# 单一真相源：直接从 App/Info.plist 读取版本号与 Build 号，杜绝脚本硬编码漂移
+read -r VERSION BUILD_NUMBER < <(python3 - "$ROOT_DIR/App/Info.plist" << 'PYEOF'
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    info = plistlib.load(f)
+print(info["CFBundleShortVersionString"], info["CFBundleVersion"])
+PYEOF
+)
 BUNDLE_ID="com.ninebotfighterhud.app"
 MIN_IOS="16.0"
 

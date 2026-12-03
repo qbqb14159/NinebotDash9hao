@@ -92,11 +92,14 @@ class NinebotCastEngine(private val context: Context) {
 
     var onTelemetryUpdate: ((CastTelemetry) -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
+    var onRenderAnomaly: ((String, String) -> Unit)? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stateLock = Any()
     private var latestState = HUDRenderState()
-    private val renderer = FighterHUDRenderer()
+    private val renderer = FighterHUDRenderer().apply {
+        onRenderAnomaly = { tag, raw -> this@NinebotCastEngine.onRenderAnomaly?.invoke(tag, raw) }
+    }
     private val executor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "NinebotHUD-Cast").apply {
             priority = Thread.MAX_PRIORITY

@@ -17,12 +17,22 @@
       "iconURL": "https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
       "tintColor": "#007AFF",
       "category": "navigation",
-      "version": "1.1.1",
-      "versionDate": "2026-12-03T02:31:00Z",
-      "versionDescription": "v1.1.1 (Build 17)：\n• 彻底修复彦阳保护板离车挂起连接 15 秒误报超时并导致永久死锁无法自动回连的问题，新增切回前台自动唤醒；\n• 修复彦阳解绑/重绑状态与 UI 显示错乱，新增扫描开关切换与解绑二次确认；\n• 修复「免九号出行开屏」页偶发自动切换黑夜模式（同步 UIWindow 外观 + 解耦 18Hz 表单重绘）；\n• 补齐诊断日志全格式车辆 SN 脱敏、车机重复退屏去重与 YYBMS 异常体检。",
-      "downloadURL": "https://github.com/qbqb14159/NinebotFighterHUD/releases/download/v1.1.1/NinebotFighterHUD-1.1.1-unsigned.ipa",
-      "size": 3171075,
+      "version": "1.1.2",
+      "versionDate": "2026-12-03T06:16:30Z",
+      "versionDescription": "v1.1.2 (Build 18 · iOS & Android 双端同步)：\n• 彻底修复 9 套扩展表盘彦阳正功率显示 0、负功率显示 nan 的格式化类型 Bug，并同步动能回收绿色高亮；\n• 双端渲染器新增运行期 NaN/Inf 异常文本拦截哨兵，异常自动替换为 -- 并记录诊断告警；\n• 全面升级诊断日志与精简 JSON 导出（附带实时遥测 snapshot、默认聚焦本次会话 ≤240 条、历史明文 SN 二次强制脱敏）；\n• 修复打包脚本构建号硬编码漂移，新增全 19 套主题防 0/nan 守卫单测与发版前自动门禁。",
+      "downloadURL": "https://github.com/qbqb14159/NinebotFighterHUD/releases/download/v1.1.2/NinebotFighterHUD-1.1.2-unsigned.ipa",
+      "size": 3241935,
       "versions": [
+        {
+          "version": "1.1.2",
+          "buildVersion": "18",
+          "date": "2026-12-03T06:16:30Z",
+          "localizedDescription": "v1.1.2 (Build 18 · iOS & Android 双端同步)：\n• 彻底修复 9 套扩展表盘彦阳正功率显示 0、负功率显示 nan 的格式化类型 Bug，并同步动能回收绿色高亮；\n• 双端渲染器新增运行期 NaN/Inf 异常文本拦截哨兵，异常自动替换为 -- 并记录诊断告警；\n• 全面升级诊断日志与精简 JSON 导出（附带实时遥测 snapshot、默认聚焦本次会话 ≤240 条、历史明文 SN 二次强制脱敏）；\n• 修复打包脚本构建号硬编码漂移，新增全 19 套主题防 0/nan 守卫单测与发版前自动门禁。",
+          "downloadURL": "https://github.com/qbqb14159/NinebotFighterHUD/releases/download/v1.1.2/NinebotFighterHUD-1.1.2-unsigned.ipa",
+          "size": 3241935,
+          "sha256": "356164143d05b37eb3e861a81185cd826656eff2e773f9444b56838139d18abd",
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.1.1",
           "buildVersion": "17",
@@ -47,6 +57,16 @@
     }
   ],
   "news": [
+    {
+      "title": "v1.1.2 双端同步发布（修复功率 0/nan · 日志与门禁全面升级）",
+      "identifier": "ninebotfighterhud-news-v112",
+      "caption": "彻底修复 9 套扩展表盘正功率显示 0、负功率显示 nan，新增 NaN/Inf 渲染哨兵、精简遥测快照 JSON 导出与双端发版质量门禁。",
+      "date": "2026-12-03T06:16:30Z",
+      "tintColor": "#007AFF",
+      "notify": true,
+      "appID": "com.ninebotfighterhud.app",
+      "url": "https://github.com/qbqb14159/NinebotFighterHUD/releases/tag/v1.1.2"
+    },
     {
       "title": "v1.1.1 双端同步发布（支持 SideStore 一键更新）",
       "identifier": "ninebotfighterhud-news-v111",

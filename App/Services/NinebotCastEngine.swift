@@ -32,6 +32,9 @@ final class NinebotCastEngine: @unchecked Sendable {
 
     var onTelemetryUpdate: ((CastTelemetry) -> Void)?
     var onLog: ((String) -> Void)?
+    var onRenderAnomaly: ((String, String) -> Void)? {
+        didSet { renderer.onRenderAnomaly = onRenderAnomaly }
+    }
 
     func updateHUDState(_ state: HUDRenderState) {
         stateLock.lock()

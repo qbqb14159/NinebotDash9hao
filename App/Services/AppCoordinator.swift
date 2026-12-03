@@ -82,6 +82,15 @@ final class AppCoordinator: ObservableObject {
                let coord = telemetryManager.currentSnapshot().lastCoordinateWGS84 {
                 maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
             }
+            if oldValue.themeStyle != settings.themeStyle {
+                recordDiagnostic(
+                    level: .info,
+                    category: .system,
+                    code: "THEME_CHANGE",
+                    message: "切换仪表皮肤：\(oldValue.themeStyle.title) -> \(settings.themeStyle.title)",
+                    metadata: ["theme": settings.themeStyle.rawValue]
+                )
+            }
             if oldValue.themeStyle != settings.themeStyle
                 || oldValue.safeAreaMode != settings.safeAreaMode
                 || oldValue.navWindowMode != settings.navWindowMode
@@ -190,6 +199,10 @@ final class AppCoordinator: ObservableObject {
     private var cachedAdcode: String?
     private var isFetchingWeather: Bool = false
     private var mockRainPreviewSinceUptime: TimeInterval = 0
+    private var renderAnomalyCount: Int = 0
+    private var lastRenderAnomaly: String?
+    private var lastRenderAnomalyLogAt: TimeInterval = 0
+    private var lastBMSTelemetryLogAt: TimeInterval = 0
 
     init() {
         let diagURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
@@ -317,13 +330,49 @@ final class AppCoordinator: ObservableObject {
     // MARK: - Setup
 
     private func setupCallbacks() {
+        let anomalyHandler: (String, String) -> Void = { [weak self] themeTag, rawText in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.renderAnomalyCount += 1
+                self.lastRenderAnomaly = "[\(themeTag)] \(rawText)"
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.lastRenderAnomalyLogAt >= 5.0 {
+                    self.lastRenderAnomalyLogAt = now
+                    self.recordDiagnostic(
+                        level: .warn,
+                        category: .system,
+                        code: "HUD_RENDER_ANOMALY",
+                        message: "HUD 渲染哨兵拦截异常文本（已自动替换为 --）：[\(themeTag)] \(rawText)",
+                        metadata: ["theme": themeTag, "count": "\(self.renderAnomalyCount)"]
+                    )
+                    self.refreshDiagnosticBadge()
+                }
+            }
+        }
+        previewRenderer.onRenderAnomaly = anomalyHandler
+        castEngine.onRenderAnomaly = anomalyHandler
+
         bmsManager.onReading = { [weak self] reading in
             guard let self, !self.settings.mockModeEnabled else { return }
             self.peakTracker.ingest(reading)
+            let now = ProcessInfo.processInfo.systemUptime
+            if self.lastBMSTelemetryLogAt == 0 || (self.castTelemetry.isCasting && now - self.lastBMSTelemetryLogAt >= 60.0) {
+                self.lastBMSTelemetryLogAt = now
+                let aStr = reading.current.map { String(format: "%+.1fA", $0) } ?? "--A"
+                let wStr = reading.power.map { "\($0)W" } ?? "--W"
+                let socStr = reading.soc.map { "\($0)%" } ?? "--%"
+                self.recordDiagnostic(
+                    level: .info,
+                    category: .bms,
+                    code: "BMS_TELEMETRY",
+                    message: "彦阳遥测采样：\(String(format: "%.1fV", reading.voltage)) · \(aStr) · \(wStr) · SOC \(socStr)（方向=\(self.settings.bmsCurrentPolarity.title)）"
+                )
+            }
         }
         bmsManager.onUnbound = { [weak self] in
             guard let self else { return }
             self.peakTracker.reset()
+            self.lastBMSTelemetryLogAt = 0
             self.scheduleImmediateFrameRender()
         }
         bmsManager.onLog = { [weak self] msg in
@@ -1162,12 +1211,13 @@ final class AppCoordinator: ObservableObject {
     func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
         var snap = DiagnosticHealthSnapshot()
         let info = Bundle.main.infoDictionary
-        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.1.1"
-        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "17"
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.1.2"
+        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "18"
         snap.deviceModel = UIDevice.current.model
         snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         snap.screenSizeTitle = settings.screenSize.title
         snap.themeTitle = "\(settings.themeStyle.title) (\(settings.themeStyle.englishTag))"
+        snap.currentThemeId = settings.themeStyle.rawValue
         snap.mockModeEnabled = settings.mockModeEnabled
 
         // 投屏链路
@@ -1184,6 +1234,8 @@ final class AppCoordinator: ObservableObject {
         snap.effectiveBitrateKbps = castTelemetry.effectiveBitrateKbps
         snap.portOccupiedWarning = castTelemetry.portOccupiedWarning
         snap.avgPreviewRenderMs = avgPreviewRenderMs
+        snap.renderAnomalyCount = renderAnomalyCount
+        snap.lastRenderAnomaly = lastRenderAnomaly
 
         // 彦阳保护板
         snap.bmsPhase = bmsManager.phase.rawValue
@@ -1192,9 +1244,15 @@ final class AppCoordinator: ObservableObject {
         snap.bmsProtocolName = bmsManager.activeProtocolName
         snap.bmsPacketsReceived = bmsManager.packetsReceivedCount
         snap.bmsCRCErrorCount = bmsManager.crcErrorCount
-        snap.bmsHasAlarm = bmsManager.freshReading?.hasAlarm ?? false
-        snap.bmsAlarmSummary = bmsManager.freshReading?.alarmSummary
+        let activeBMS = settings.mockModeEnabled ? latestMockReading : bmsManager.freshReading
+        snap.bmsHasAlarm = activeBMS?.hasAlarm ?? false
+        snap.bmsAlarmSummary = activeBMS?.alarmSummary
         snap.bmsLastValidAgeSeconds = bmsManager.lastValidAgeSeconds
+        snap.bmsVoltageVolts = activeBMS?.voltage
+        snap.bmsCurrentAmps = activeBMS?.current
+        snap.bmsPowerWatts = activeBMS?.power
+        snap.bmsSocPercent = activeBMS?.soc
+        snap.bmsDirectionMode = settings.bmsCurrentPolarity.title
         snap.bmsRecentHexFrames = bmsManager.recentRawHexFrames
 
         // 高德导航（直接读取内存缓存 Key，避免每 2 秒体检打主线程 Keychain IPC）
@@ -1228,6 +1286,14 @@ final class AppCoordinator: ObservableObject {
         snap.isStationaryLocked = telDiag.isStationaryLocked
         snap.bumpIntensity = telDiag.bumpIntensity
         snap.effectiveLagSec = telDiag.effectiveLagSec
+        if let rawHall = vehicleBLEManager.freshVehicleSpeedKmh, settings.preferNinebotBLESpeed, !settings.mockModeEnabled {
+            snap.liveSpeedKmh = rawHall * settings.hallSpeedMultiplier
+            snap.liveSpeedSource = "九号霍尔"
+        } else {
+            let telSnap = telemetryManager.currentSnapshot()
+            snap.liveSpeedKmh = telSnap.speedKmh
+            snap.liveSpeedSource = settings.mockModeEnabled ? "模拟" : (telSnap.gpsLocked ? "GPS融合" : "惯导")
+        }
 
         return snap
     }

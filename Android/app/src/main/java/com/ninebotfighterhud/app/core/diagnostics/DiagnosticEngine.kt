@@ -60,12 +60,13 @@ data class DiagnosticFinding(
 )
 
 data class DiagnosticHealthSnapshot(
-    var appVersion: String = "1.1.0",
-    var buildNumber: String = "16",
+    var appVersion: String = "1.1.2",
+    var buildNumber: String = "18",
     var osVersion: String = "",
     var deviceModel: String = "",
     var screenSizeTitle: String = "",
     var themeTitle: String = "",
+    var currentThemeId: String = "",
     var mockModeEnabled: Boolean = false,
     var isCasting: Boolean = false,
     var castStatusText: String = "未投屏",
@@ -80,6 +81,8 @@ data class DiagnosticHealthSnapshot(
     var effectiveBitrateKbps: Int = 1500,
     var portOccupiedWarning: Boolean = false,
     var avgPreviewRenderMs: Double = 0.0,
+    var renderAnomalyCount: Int = 0,
+    var lastRenderAnomaly: String? = null,
     var bmsPhase: String = "未连接",
     var bmsBoundName: String = "未绑定",
     var bmsActiveChannel: String? = null,
@@ -89,6 +92,11 @@ data class DiagnosticHealthSnapshot(
     var bmsHasAlarm: Boolean = false,
     var bmsAlarmSummary: String? = null,
     var bmsLastValidAgeSeconds: Double? = null,
+    var bmsVoltageVolts: Double? = null,
+    var bmsCurrentAmps: Double? = null,
+    var bmsPowerWatts: Int? = null,
+    var bmsSocPercent: Int? = null,
+    var bmsDirectionMode: String = "",
     var bmsRecentHexFrames: List<String> = emptyList(),
     var amapKeyConfigured: Boolean = false,
     var amapKeyMasked: String = "未配置",
@@ -113,7 +121,9 @@ data class DiagnosticHealthSnapshot(
     var imuForwardBiasG: Double = 0.0,
     var isStationaryLocked: Boolean = false,
     var bumpIntensity: Double = 0.0,
-    var effectiveLagSec: Double = 1.4
+    var effectiveLagSec: Double = 1.4,
+    var liveSpeedKmh: Double = 0.0,
+    var liveSpeedSource: String = ""
 )
 
 object DiagnosticDoctor {
@@ -246,6 +256,35 @@ object DiagnosticDoctor {
                     "定位权限未授权",
                     "当前定位权限为「${snapshot.locationAuthStatus}」，无法获取车速、导航与霍尔校准。",
                     "请在系统应用权限中开启「精确位置」并建议设为「始终允许」。"
+                )
+            )
+        }
+
+        val v = snapshot.bmsVoltageVolts
+        val a = snapshot.bmsCurrentAmps
+        val p = snapshot.bmsPowerWatts
+        if (!snapshot.mockModeEnabled && v != null && a != null && p != null && v.isFinite() && a.isFinite()) {
+            val expectedW = v * a
+            val tol = kotlin.math.max(120.0, kotlin.math.abs(expectedW) * 0.25)
+            if (kotlin.math.abs(p.toDouble() - expectedW) > tol) {
+                findings.add(
+                    DiagnosticFinding(
+                        "bms_power_mismatch", DiagnosticSeverity.WARNING, DiagnosticCategory.BMS,
+                        "保护板功率与电压×电流偏差过大",
+                        "实时功率=${p}W，但总压×电流≈${kotlin.math.round(expectedW).toInt()}W（${String.format(Locale.US, "%.1fV × %+.1fA", v, a)}）。",
+                        "请导出当前诊断包中的 YYBMS 原始 HEX 帧，核对保护板固件的电流方向或功率寄存器缩放。"
+                    )
+                )
+            }
+        }
+
+        if (snapshot.renderAnomalyCount > 0) {
+            findings.add(
+                DiagnosticFinding(
+                    "hud_render_anomaly", DiagnosticSeverity.WARNING, DiagnosticCategory.SYSTEM,
+                    "HUD 渲染拦截到 ${snapshot.renderAnomalyCount} 次异常数值",
+                    "最近拦截：${snapshot.lastRenderAnomaly ?: "未知"}（皮肤：${snapshot.themeTitle}），已自动替换为 -- 防止错误上屏。",
+                    "请导出精简 JSON 诊断包反馈给开发者定位对应表盘字段。"
                 )
             )
         }
@@ -383,9 +422,13 @@ class DiagnosticStore(
         lines.add("- **九号投屏**：状态=${snapshot.castStatusText} | 已握手=${if (snapshot.instrumentConnected) "是" else "否"} | Wi-Fi=${snapshot.localWiFiIP ?: "无"} -> 目标=${snapshot.targetIP} | 目标帧率=${snapshot.targetFPS}fps | RTT=${snapshot.rttMilliseconds?.let { "${it}ms" } ?: "--"} | 拥塞=L${snapshot.congestionLevel} (${snapshot.effectiveBitrateKbps}kbps) | 已发帧=${snapshot.sentFrames} | 编码异常=${snapshot.encoderErrorCount} | 端口冲突=${if (snapshot.portOccupiedWarning) "是" else "否"} | 渲染=${String.format(Locale.US, "%.1f", snapshot.avgPreviewRenderMs)}ms")
         val hallText = snapshot.vehicleBLEHallSpeedKmh?.let { String.format(Locale.US, "%.1fkm/h", it) } ?: "--"
         lines.add("- **九号车辆蓝牙**：凭证=${if (snapshot.vehicleBLEConfigured) "已配置" else "未配置"} | 会话=${snapshot.vehicleBLEStatus} | 开屏=${snapshot.vehicleBLEProjectionStatus} | 原始霍尔=$hallText | 速度倍率=${String.format(Locale.US, "%.3f", snapshot.vehicleBLEHallMultiplier)}×")
-        lines.add("- **彦阳保护板**：状态=${snapshot.bmsPhase} | 绑定=${snapshot.bmsBoundName} | 通道=${snapshot.bmsActiveChannel ?: "--"} | 协议=${snapshot.bmsProtocolName ?: "--"} | 收包=${snapshot.bmsPacketsReceived} | CRC错=${snapshot.bmsCRCErrorCount} | 告警=${snapshot.bmsAlarmSummary ?: "无"}")
+        val bmsV = snapshot.bmsVoltageVolts?.let { String.format(Locale.US, "%.1fV", it) } ?: "--V"
+        val bmsA = snapshot.bmsCurrentAmps?.let { String.format(Locale.US, "%+.1fA", it) } ?: "--A"
+        val bmsW = snapshot.bmsPowerWatts?.let { "${it}W" } ?: "--W"
+        val bmsSoc = snapshot.bmsSocPercent?.let { "$it%" } ?: "--%"
+        lines.add("- **彦阳保护板**：状态=${snapshot.bmsPhase} | 绑定=${snapshot.bmsBoundName} | 通道=${snapshot.bmsActiveChannel ?: "--"} | 协议=${snapshot.bmsProtocolName ?: "--"} | 遥测=$bmsV $bmsA $bmsW SOC=$bmsSoc 方向=${snapshot.bmsDirectionMode.ifEmpty { "--" }} | 收包=${snapshot.bmsPacketsReceived} | CRC错=${snapshot.bmsCRCErrorCount} | 告警=${snapshot.bmsAlarmSummary ?: "无"}")
         lines.add("- **高德导航**：Key=${snapshot.amapKeyMasked} | 成功=${snapshot.amapRequestSuccessCount} | 失败=${snapshot.amapRequestFailCount} | 最近错误=${snapshot.amapLastErrorCode ?: "无"} ${snapshot.amapLastErrorMessage.orEmpty()}")
-        lines.add("- **速度与惯导**：定位权限=${snapshot.locationAuthStatus} | GPS锁星=${if (snapshot.gpsLocked) "是" else "否"} | 精度=${snapshot.gpsHorizontalAccuracy?.let { String.format(Locale.US, "%.1fm", it) } ?: "--"} | 50Hz IMU=${if (snapshot.imuActive) "运行中" else "未运行"} | 补偿τ=${String.format(Locale.US, "%.2fs", snapshot.effectiveLagSec)} | 颠簸指数=${String.format(Locale.US, "%.0f%%", snapshot.bumpIntensity * 100)} | 零偏=${String.format(Locale.US, "%+.4fG", snapshot.imuForwardBiasG)} | ZUPT静止锁=${if (snapshot.isStationaryLocked) "是" else "否"}")
+        lines.add("- **速度与惯导**：车速=${String.format(Locale.US, "%.1fkm/h", snapshot.liveSpeedKmh)}(${snapshot.liveSpeedSource.ifEmpty { "--" }}) | 定位权限=${snapshot.locationAuthStatus} | GPS锁星=${if (snapshot.gpsLocked) "是" else "否"} | 精度=${snapshot.gpsHorizontalAccuracy?.let { String.format(Locale.US, "%.1fm", it) } ?: "--"} | 50Hz IMU=${if (snapshot.imuActive) "运行中" else "未运行"} | 补偿τ=${String.format(Locale.US, "%.2fs", snapshot.effectiveLagSec)} | 颠簸指数=${String.format(Locale.US, "%.0f%%", snapshot.bumpIntensity * 100)} | 零偏=${String.format(Locale.US, "%+.4fG", snapshot.imuForwardBiasG)} | ZUPT静止锁=${if (snapshot.isStationaryLocked) "是" else "否"} | 渲染拦截=${snapshot.renderAnomalyCount}")
         lines.add("")
         if (snapshot.bmsRecentHexFrames.isNotEmpty()) {
             lines.add("## 3. YYBMS 最近原始报文 HEX（供协议核对）")
@@ -410,30 +453,73 @@ class DiagnosticStore(
         return out
     }
 
-    fun exportJSONBundleFile(snapshot: DiagnosticHealthSnapshot, directory: File): File {
+    fun exportJSONBundleFile(
+        snapshot: DiagnosticHealthSnapshot,
+        directory: File,
+        maxEntries: Int = 240,
+        currentSessionOnly: Boolean = true
+    ): File {
         directory.mkdirs()
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val out = File(directory, "NinebotHUD-Android-Diag-v${snapshot.appVersion}-$stamp.json")
+        val allCount = allEntries().size
+        val selected = (if (currentSessionOnly) currentSessionEntries(maxEntries) else allEntries().takeLast(maxEntries))
+            .map { sanitizedEntry(it) }
+        val snapObj = JSONObject().apply {
+            put("screenSizeTitle", snapshot.screenSizeTitle)
+            put("themeTitle", snapshot.themeTitle)
+            put("currentThemeId", snapshot.currentThemeId)
+            put("mockModeEnabled", snapshot.mockModeEnabled)
+            put("isCasting", snapshot.isCasting)
+            put("castStatusText", snapshot.castStatusText)
+            put("instrumentConnected", snapshot.instrumentConnected)
+            put("targetFPS", snapshot.targetFPS)
+            put("rttMilliseconds", snapshot.rttMilliseconds ?: JSONObject.NULL)
+            put("congestionLevel", snapshot.congestionLevel)
+            put("effectiveBitrateKbps", snapshot.effectiveBitrateKbps)
+            put("avgPreviewRenderMs", kotlin.math.round(snapshot.avgPreviewRenderMs * 10.0) / 10.0)
+            put("renderAnomalyCount", snapshot.renderAnomalyCount)
+            put("lastRenderAnomaly", snapshot.lastRenderAnomaly?.let { DiagnosticDoctor.maskSensitiveText(it) } ?: JSONObject.NULL)
+            put("liveSpeedKmh", kotlin.math.round(snapshot.liveSpeedKmh * 10.0) / 10.0)
+            put("liveSpeedSource", snapshot.liveSpeedSource)
+            put("bmsPhase", snapshot.bmsPhase)
+            put("bmsBoundName", snapshot.bmsBoundName)
+            put("bmsProtocolName", snapshot.bmsProtocolName ?: JSONObject.NULL)
+            put("bmsVoltageVolts", snapshot.bmsVoltageVolts ?: JSONObject.NULL)
+            put("bmsCurrentAmps", snapshot.bmsCurrentAmps ?: JSONObject.NULL)
+            put("bmsPowerWatts", snapshot.bmsPowerWatts ?: JSONObject.NULL)
+            put("bmsSocPercent", snapshot.bmsSocPercent ?: JSONObject.NULL)
+            put("bmsDirectionMode", snapshot.bmsDirectionMode)
+            put("bmsPacketsReceived", snapshot.bmsPacketsReceived)
+            put("bmsCRCErrorCount", snapshot.bmsCRCErrorCount)
+            put("vehicleBLEStatus", DiagnosticDoctor.maskSensitiveText(snapshot.vehicleBLEStatus))
+            put("vehicleBLEHallSpeedKmh", snapshot.vehicleBLEHallSpeedKmh ?: JSONObject.NULL)
+            put("vehicleBLEHallMultiplier", snapshot.vehicleBLEHallMultiplier)
+        }
         val root = JSONObject().apply {
             put("exportedAtMillis", System.currentTimeMillis())
+            put("sessionStartMillis", sessionStartMillis)
             put("appVersion", snapshot.appVersion)
             put("buildNumber", snapshot.buildNumber)
             put("deviceModel", snapshot.deviceModel)
             put("osVersion", snapshot.osVersion)
+            put("totalStoredEntries", allCount)
+            put("exportedEntryCount", selected.size)
+            put("snapshot", snapObj)
             put("findings", JSONArray().apply {
                 DiagnosticDoctor.evaluate(snapshot).forEach { f ->
                     put(JSONObject().apply {
                         put("severity", f.severity.chineseLabel)
                         put("category", f.category.displayName)
                         put("title", f.title)
-                        put("detail", f.detail)
+                        put("detail", DiagnosticDoctor.maskSensitiveText(f.detail))
                         put("suggestedFix", f.suggestedFix)
                     })
                 }
             })
-            put("bmsRecentHexFrames", JSONArray(snapshot.bmsRecentHexFrames))
+            put("bmsRecentHexFrames", JSONArray(snapshot.bmsRecentHexFrames.takeLast(10)))
             put("entries", JSONArray().apply {
-                allEntries().forEach { put(entryToJson(it)) }
+                selected.forEach { put(entryToJson(it)) }
             })
         }
         out.writeText(root.toString(2), Charsets.UTF_8)
@@ -448,7 +534,7 @@ class DiagnosticStore(
             }.get()
         }.getOrNull() ?: return
         val lines = content.lineSequence().filter { it.isNotBlank() }.toList().takeLast(maxEntries)
-        val restored = lines.mapNotNull { jsonToEntry(it) }
+        val restored = lines.mapNotNull { jsonToEntry(it)?.let { e -> sanitizedEntry(e) } }
         synchronized(lock) { entries.addAll(restored) }
     }
 
@@ -456,6 +542,16 @@ class DiagnosticStore(
         private val IO_EXECUTOR = Executors.newSingleThreadExecutor { r ->
             Thread(r, "NinebotHUD-DiagIO").apply { isDaemon = true }
         }
+
+        private fun sanitizedEntry(e: DiagnosticEntry): DiagnosticEntry = DiagnosticEntry(
+            id = e.id,
+            timestampMillis = e.timestampMillis,
+            level = e.level,
+            category = e.category,
+            code = e.code,
+            message = DiagnosticDoctor.maskSensitiveText(e.message),
+            metadata = e.metadata.mapValues { (_, v) -> DiagnosticDoctor.maskSensitiveText(v) }
+        )
 
         private fun entryToJson(e: DiagnosticEntry): JSONObject = JSONObject().apply {
             put("id", e.id)

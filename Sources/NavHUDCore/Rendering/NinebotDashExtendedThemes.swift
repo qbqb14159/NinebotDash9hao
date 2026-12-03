@@ -108,7 +108,7 @@ extension FighterHUDRenderer {
         drawText("KM/H", at: CGPoint(x: center.x, y: center.y + 58), font: FighterHUDTheme.font(.boldDisplay, size: 15), color: FighterHUDTheme.cgColor(0x38BDF8), alignment: .center, in: ctx)
 
         // 底部功率弧读数
-        let powerText = state.powerWatts.map { String(format: "%.0f W", $0) } ?? "-- W"
+        let powerText = state.powerWatts.map { "\($0) W" } ?? "-- W"
         drawText(powerText, at: CGPoint(x: center.x, y: center.y + 94), font: FighterHUDTheme.font(.boldDisplay, size: 22), color: (state.powerWatts ?? 0) < -20 ? FighterHUDTheme.hudEmerald : FighterHUDTheme.hudSoftWhite, alignment: .center, in: ctx)
 
         // 左右底栏精简遥测
@@ -182,7 +182,8 @@ extension FighterHUDRenderer {
 
         // 中部加速度与功率标签条
         let accelColor = state.longitudinalG < -0.05 ? neonPink : neonCyan
-        drawText(String(format: "G %.2f  |  %@", state.longitudinalG, state.powerWatts.map { String(format: "%.0fW", $0) } ?? "--W"), at: CGPoint(x: 424, y: 296), font: FighterHUDTheme.font(.boldDisplay, size: 18), color: accelColor, alignment: .center, in: ctx)
+        let powerLabel = state.powerWatts.map { "\($0)W" } ?? "--W"
+        drawText(String(format: "G %.2f  |  %@", state.longitudinalG, powerLabel), at: CGPoint(x: 424, y: 296), font: FighterHUDTheme.font(.boldDisplay, size: 18), color: accelColor, alignment: .center, in: ctx)
 
         drawExtendedFooterStrip(state: state, accent: neonPink, in: ctx)
     }
@@ -568,24 +569,27 @@ extension FighterHUDRenderer {
         ctx.fill(CGRect(x: 24, y: yBase - 8, width: 800, height: 1.0))
         ctx.restoreGState()
 
-        let powerStr = state.powerWatts.map { String(format: "%.0fW", $0) } ?? "--W"
+        let isRegen = (state.powerWatts ?? 0) < -20
+        let powerStr = state.powerWatts.map { "\($0)W" } ?? "--W"
+        let powerTitle = isRegen ? "动能回收" : "实时功率"
         let socStr = state.socPercent.map { "\($0)%" } ?? "--%"
         let voltStr = state.voltageVolts.map { String(format: "%.1fV", $0) } ?? "--V"
         let tripStr = String(format: "%.1f km", state.tripDistanceKm)
         let maxStr = String(format: "%.0f km/h", state.maxSpeedKmh)
         let timeStr = Self.timeFormatter.string(from: state.timestamp)
 
-        let items: [(String, String, CGFloat)] = [
-            ("实时功率", powerStr, 92),
-            ("电池电量", "\(socStr) · \(voltStr)", 256),
-            ("本次里程", tripStr, 424),
-            ("极速记录", maxStr, 592),
-            ("当前时间", timeStr, 756)
+        let items: [(String, String, CGFloat, Bool)] = [
+            (powerTitle, powerStr, 92, true),
+            ("电池电量", "\(socStr) · \(voltStr)", 256, false),
+            ("本次里程", tripStr, 424, false),
+            ("极速记录", maxStr, 592, false),
+            ("当前时间", timeStr, 756, false)
         ]
 
-        for (label, value, cx) in items {
-            drawText(label, at: CGPoint(x: cx, y: yBase + 2), font: FighterHUDTheme.font(.mediumUI, size: 11), color: FighterHUDTheme.hudLabelGray, alignment: .center, in: ctx)
-            drawText(value, at: CGPoint(x: cx, y: yBase + 20), font: FighterHUDTheme.font(.boldDisplay, size: 18), color: label == "实时功率" ? accent : FighterHUDTheme.hudWhite, alignment: .center, in: ctx)
+        for (label, value, cx, isPower) in items {
+            let valueColor: CGColor = isPower ? (isRegen ? FighterHUDTheme.hudEmerald : accent) : FighterHUDTheme.hudWhite
+            drawText(label, at: CGPoint(x: cx, y: yBase + 2), font: FighterHUDTheme.font(.mediumUI, size: 11), color: isPower && isRegen ? FighterHUDTheme.hudEmerald : FighterHUDTheme.hudLabelGray, alignment: .center, in: ctx)
+            drawText(value, at: CGPoint(x: cx, y: yBase + 20), font: FighterHUDTheme.font(.boldDisplay, size: 18), color: valueColor, alignment: .center, in: ctx)
         }
     }
 }

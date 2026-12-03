@@ -158,6 +158,70 @@ final class HUDRendererTests: XCTestCase {
         }
     }
 
+    /// 守卫测试（v1.1.2）：遍历全部 19 套主题 × 正功率/负功率/零功率/无功率，确保绝不出现 0W 误显或 nan/inf
+    func testAll19ThemesPowerFormattingAndNoNaNOrZeroBug() throws {
+        let testRenderer = FighterHUDRenderer()
+        var anomalies: [String] = []
+        testRenderer.onRenderAnomaly = { tag, raw in
+            anomalies.append("[\(tag)] \(raw)")
+        }
+
+        let scenarios: [(label: String, power: Int?, current: Double?, expectedToken: String?)] = [
+            ("正功率 +1850W", 1850, 24.5, "1850"),
+            ("负功率回收 -620W", -620, -8.2, "-620"),
+            ("零功率 0W", 0, 0.0, nil),
+            ("未连保护板 nil", nil, nil, nil)
+        ]
+
+        for theme in HUDThemeStyle.allCases {
+            for scenario in scenarios {
+                var state = makeCruiseState()
+                state.themeStyle = theme
+                state.powerWatts = scenario.power
+                state.currentAmps = scenario.current
+                state.safeAreaMode = .ninebotAvoidance
+
+                var captured: [String] = []
+                testRenderer.textCaptureHandler = { text in
+                    captured.append(text)
+                }
+
+                let img = try XCTUnwrap(testRenderer.renderImage(state: state, size: .fiveInch))
+                XCTAssertEqual(img.width, 848)
+
+                for text in captured {
+                    let check = FighterHUDRenderer.sanitizeDisplayText(text)
+                    XCTAssertFalse(
+                        check.hadAnomaly,
+                        "主题 \(theme.rawValue) 在 \(scenario.label) 下绘制了异常数值文本: \(text)"
+                    )
+                }
+
+                if let expected = scenario.expectedToken {
+                    let joined = captured.joined(separator: " | ")
+                    XCTAssertTrue(
+                        joined.contains(expected),
+                        "主题 \(theme.rawValue) 在 \(scenario.label) 下未正确显示功率 \(expected)，实际绘制: \(joined)"
+                    )
+                }
+            }
+        }
+        XCTAssertTrue(anomalies.isEmpty, "全部 19 套主题正常渲染不应触发异常拦截: \(anomalies)")
+
+        // 验证运行期哨兵能精准拦截异常数值且不误伤正常英文主题标题
+        XCTAssertEqual(FighterHUDRenderer.sanitizeDisplayText("nanW").text, "--W")
+        XCTAssertTrue(FighterHUDRenderer.sanitizeDisplayText("nanW").hadAnomaly)
+        XCTAssertEqual(FighterHUDRenderer.sanitizeDisplayText("-nan W").text, "-- W")
+        XCTAssertTrue(FighterHUDRenderer.sanitizeDisplayText("G 0.24  |  nanW").hadAnomaly)
+        XCTAssertEqual(FighterHUDRenderer.sanitizeDisplayText("G 0.24  |  nanW").text, "G 0.24  |  --W")
+        XCTAssertTrue(FighterHUDRenderer.sanitizeDisplayText("-inf km/h").hadAnomaly)
+
+        XCTAssertFalse(FighterHUDRenderer.sanitizeDisplayText("WINDLINE AERO").hadAnomaly)
+        XCTAssertFalse(FighterHUDRenderer.sanitizeDisplayText("ORBITAL POST").hadAnomaly)
+        XCTAssertFalse(FighterHUDRenderer.sanitizeDisplayText("INFO 1850W").hadAnomaly)
+        XCTAssertFalse(FighterHUDRenderer.sanitizeDisplayText("南大路(地铁站)").hadAnomaly)
+    }
+
     private func rgbaPixels(from image: CGImage) throws -> [UInt8] {
         let width = image.width
         let height = image.height

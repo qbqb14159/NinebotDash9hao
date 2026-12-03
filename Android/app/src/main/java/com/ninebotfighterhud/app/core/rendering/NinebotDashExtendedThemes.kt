@@ -640,6 +640,7 @@ private fun FighterHUDRenderer.drawExtendedFooterStrip(state: HUDRenderState, ac
     s.fillPaint.color = FighterHUDTheme.argb(0xFFFFFF, 0.08f)
     canvas.drawRect(24f, yBase - 8f, 824f, yBase - 7f, s.fillPaint)
 
+    val isRegen = (state.powerWatts ?: 0) < -20
     val powerStr = state.powerWatts?.let { "${it}W" } ?: "--W"
     val socStr = state.socPercent?.let { "$it%" } ?: "--%"
     val voltStr = state.voltageVolts?.let { String.format(Locale.US, "%.1fV", it) } ?: "--V"
@@ -647,12 +648,14 @@ private fun FighterHUDRenderer.drawExtendedFooterStrip(state: HUDRenderState, ac
     val maxStr = String.format(Locale.US, "%.0f km/h", state.maxSpeedKmh)
     val timeStr = formatTime(state.timestampMillis)
 
-    val labels = arrayOf("实时功率", "电池电量", "本次里程", "极速记录", "当前时间")
+    val labels = arrayOf(if (isRegen) "动能回收" else "实时功率", "电池电量", "本次里程", "极速记录", "当前时间")
     val values = arrayOf(powerStr, "$socStr · $voltStr", tripStr, maxStr, timeStr)
     val xs = floatArrayOf(92f, 256f, 424f, 592f, 756f)
 
     for (i in labels.indices) {
-        drawText(labels[i], xs[i], yBase + 2f, FighterHUDTheme.FontStyle.MEDIUM_UI, 11f, FighterHUDTheme.HUD_LABEL_GRAY, FighterHUDRenderer.TextAlignment.CENTER, canvas)
-        drawText(values[i], xs[i], yBase + 20f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 18f, if (i == 0) accent else FighterHUDTheme.HUD_WHITE, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+        val labelColor = if (i == 0 && isRegen) FighterHUDTheme.HUD_EMERALD else FighterHUDTheme.HUD_LABEL_GRAY
+        val valueColor = if (i == 0) (if (isRegen) FighterHUDTheme.HUD_EMERALD else accent) else FighterHUDTheme.HUD_WHITE
+        drawText(labels[i], xs[i], yBase + 2f, FighterHUDTheme.FontStyle.MEDIUM_UI, 11f, labelColor, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+        drawText(values[i], xs[i], yBase + 20f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 18f, valueColor, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     }
 }

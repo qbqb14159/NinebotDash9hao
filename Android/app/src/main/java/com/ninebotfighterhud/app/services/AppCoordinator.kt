@@ -170,6 +170,10 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     private var tripMaxSpeedKmh = 0.0
     private var vehicleTripBaseOffsetKm: Double? = null
     private var isAppInBackground = false
+    private var renderAnomalyCount = 0
+    private var lastRenderAnomaly: String? = null
+    private var lastRenderAnomalyLogAt = 0.0
+    private var lastBMSTelemetryLogAt = 0.0
 
     private var frameSchedulerRunning = false
     private val frameTickRunnable = object : Runnable {
@@ -240,11 +244,48 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     }
 
     private fun setupCallbacks() {
+        val anomalyHandler: (String, String) -> Unit = { themeTag, rawText ->
+            mainHandler.post {
+                renderAnomalyCount += 1
+                lastRenderAnomaly = "[$themeTag] $rawText"
+                val now = uptimeSec()
+                if (now - lastRenderAnomalyLogAt >= 5.0) {
+                    lastRenderAnomalyLogAt = now
+                    recordDiagnostic(
+                        DiagnosticLevel.WARN,
+                        DiagnosticCategory.SYSTEM,
+                        "HUD_RENDER_ANOMALY",
+                        "HUD 渲染哨兵拦截异常文本（已自动替换为 --）：[$themeTag] $rawText",
+                        mapOf("theme" to themeTag, "count" to renderAnomalyCount.toString())
+                    )
+                    refreshDiagnosticBadge()
+                }
+            }
+        }
+        previewRenderer.onRenderAnomaly = anomalyHandler
+        castEngine.onRenderAnomaly = anomalyHandler
+
         bmsManager.onReading = { reading ->
-            if (!_uiState.value.settings.mockModeEnabled) peakTracker.ingest(reading)
+            if (!_uiState.value.settings.mockModeEnabled) {
+                peakTracker.ingest(reading)
+                val now = uptimeSec()
+                if (lastBMSTelemetryLogAt == 0.0 || (_uiState.value.castTelemetry.isCasting && now - lastBMSTelemetryLogAt >= 60.0)) {
+                    lastBMSTelemetryLogAt = now
+                    val aStr = reading.current?.let { String.format(Locale.US, "%+.1fA", it) } ?: "--A"
+                    val wStr = reading.power?.let { "${it}W" } ?: "--W"
+                    val socStr = reading.soc?.let { "$it%" } ?: "--%"
+                    recordDiagnostic(
+                        DiagnosticLevel.INFO,
+                        DiagnosticCategory.BMS,
+                        "BMS_TELEMETRY",
+                        "彦阳遥测采样：${String.format(Locale.US, "%.1fV", reading.voltage)} · $aStr · $wStr · SOC $socStr（方向=${_uiState.value.settings.bmsCurrentPolarity.title}）"
+                    )
+                }
+            }
         }
         bmsManager.onUnbound = {
             peakTracker.reset()
+            lastBMSTelemetryLogAt = 0.0
             scheduleImmediateFrameRender()
         }
         bmsManager.onLog = { msg ->
@@ -355,6 +396,15 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             telemetryManager.currentSnapshot().lastCoordinateWGS84?.let {
                 maybeRefreshDarkMapSnapshot(it, uptimeSec(), force = true)
             }
+        }
+        if (old.themeStyle != next.themeStyle) {
+            recordDiagnostic(
+                DiagnosticLevel.INFO,
+                DiagnosticCategory.SYSTEM,
+                "THEME_CHANGE",
+                "切换仪表皮肤：${old.themeStyle.title} -> ${next.themeStyle.title}",
+                mapOf("theme" to next.themeStyle.rawValue)
+            )
         }
         if (old.themeStyle != next.themeStyle ||
             old.safeAreaMode != next.safeAreaMode ||
@@ -1046,6 +1096,15 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         val vBle = vehicleBLEManager.state.value
         val tel = telemetryManager.diagnosticInfo()
 
+        val activeBMS = if (s.mockModeEnabled) latestMockReading else bmsManager.freshReading
+        val rawHall = vehicleBLEManager.freshVehicleSpeedKmh
+        val telSnap = telemetryManager.currentSnapshot()
+        val (liveSpeed, liveSrc) = if (rawHall != null && s.preferNinebotBLESpeed && !s.mockModeEnabled) {
+            (rawHall * s.hallSpeedMultiplier) to "九号霍尔"
+        } else {
+            telSnap.speedKmh to (if (s.mockModeEnabled) "模拟" else if (telSnap.gpsLocked) "GPS融合" else "惯导")
+        }
+
         return DiagnosticHealthSnapshot(
             appVersion = BuildConfig.VERSION_NAME,
             buildNumber = BuildConfig.VERSION_CODE.toString(),
@@ -1053,6 +1112,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
             screenSizeTitle = s.screenSize.title,
             themeTitle = "${s.themeStyle.title} (${s.themeStyle.englishTag})",
+            currentThemeId = s.themeStyle.rawValue,
             mockModeEnabled = s.mockModeEnabled,
             isCasting = cast.isCasting,
             castStatusText = cast.statusText,
@@ -1067,15 +1127,22 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             effectiveBitrateKbps = cast.effectiveBitrateKbps,
             portOccupiedWarning = cast.portOccupiedWarning,
             avgPreviewRenderMs = avgPreviewRenderMs,
+            renderAnomalyCount = renderAnomalyCount,
+            lastRenderAnomaly = lastRenderAnomaly,
             bmsPhase = bmsState.phase.displayName,
             bmsBoundName = bmsState.boundDeviceName,
             bmsActiveChannel = bmsManager.activeChannelDescription,
             bmsProtocolName = bmsManager.activeProtocolName,
             bmsPacketsReceived = bmsManager.packetsReceivedCount,
             bmsCRCErrorCount = bmsManager.crcErrorCount,
-            bmsHasAlarm = bmsManager.freshReading?.hasAlarm ?: false,
-            bmsAlarmSummary = bmsManager.freshReading?.alarmSummary,
+            bmsHasAlarm = activeBMS?.hasAlarm ?: false,
+            bmsAlarmSummary = activeBMS?.alarmSummary,
             bmsLastValidAgeSeconds = bmsManager.lastValidAgeSeconds,
+            bmsVoltageVolts = activeBMS?.voltage,
+            bmsCurrentAmps = activeBMS?.current,
+            bmsPowerWatts = activeBMS?.power,
+            bmsSocPercent = activeBMS?.soc,
+            bmsDirectionMode = s.bmsCurrentPolarity.title,
             bmsRecentHexFrames = bmsManager.recentRawHexFrames.toList(),
             amapKeyConfigured = cachedAmapKey.isNotEmpty(),
             amapKeyMasked = DiagnosticDoctor.maskKey(cachedAmapKey),
@@ -1100,7 +1167,9 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             imuForwardBiasG = tel.imuForwardBiasG,
             isStationaryLocked = tel.isStationaryLocked,
             bumpIntensity = tel.bumpIntensity,
-            effectiveLagSec = tel.effectiveLagSec
+            effectiveLagSec = tel.effectiveLagSec,
+            liveSpeedKmh = liveSpeed,
+            liveSpeedSource = liveSrc
         )
     }
 

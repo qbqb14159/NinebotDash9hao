@@ -67,7 +67,7 @@ struct DiagnosticCenterView: View {
                 }
 
                 HStack {
-                    Text("本地持久化最多保留 1500 条（高德 Key 自动脱敏）")
+                    Text("本地最多保留 1500 条 · 密钥与 SN 自动脱敏 · JSON 导出聚焦本次会话与遥测快照")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     Spacer()

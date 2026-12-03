@@ -26,6 +26,30 @@ public final class FighterHUDRenderer: @unchecked Sendable {
     private let poolLock = NSLock()
     private var pixelBufferPools: [PoolKey: CVPixelBufferPool] = [:]
 
+    /// 运行期异常文本哨兵回调（themeTag, rawText），命中 NaN / Inf 时自动上报诊断中心并拦截上屏
+    public var onRenderAnomaly: ((String, String) -> Void)?
+    /// 单元测试文本观测钩子（生产环境为 nil，零开销）
+    public var textCaptureHandler: ((String) -> Void)?
+
+    private static let invalidNumericRegex = try! NSRegularExpression(
+        pattern: #"(?:^|(?<=[^A-Za-z]))[-+]?(?:[Nn][Aa][Nn]|[Ii][Nn][Ff](?:[Ii][Nn][Ii][Tt][Yy])?)(?=$|[\s|·/°%℃]|[WwVvAaGg](?=$|[^A-Za-z]))"#
+    )
+
+    /// 过滤渲染层意外流入的 NaN / Inf 数值文本，防止异常字符直接投屏到车机
+    public static func sanitizeDisplayText(_ text: String) -> (text: String, hadAnomaly: Bool) {
+        let lower = text.lowercased()
+        guard lower.contains("nan") || lower.contains("inf") else {
+            return (text, false)
+        }
+        let ns = text as NSString
+        let fullRange = NSRange(location: 0, length: ns.length)
+        guard invalidNumericRegex.firstMatch(in: text, range: fullRange) != nil else {
+            return (text, false)
+        }
+        let cleaned = invalidNumericRegex.stringByReplacingMatches(in: text, range: fullRange, withTemplate: "--")
+        return (cleaned, true)
+    }
+
     public init() {}
 
     private func dequeuePooledPixelBuffer(width: Int, height: Int) -> CVPixelBuffer? {
@@ -168,6 +192,8 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         ctx.setShouldAntialias(true)
 
         // 3. 按当前主题渲染主画面（统一 848×480 坐标系，共 19 套皮肤）
+        Thread.current.threadDictionary["nhud.activeThemeTag"] = state.themeStyle.rawValue
+        defer { Thread.current.threadDictionary.removeObject(forKey: "nhud.activeThemeTag") }
         switch state.themeStyle {
         case .fighterNav:
             drawCenterAmbientGlow(state: state, in: ctx)
@@ -1477,7 +1503,13 @@ public final class FighterHUDRenderer: @unchecked Sendable {
     ) {
         guard !text.isEmpty else { return }
 
-        var displayText = text
+        let sanitized = Self.sanitizeDisplayText(text)
+        if sanitized.hadAnomaly {
+            let tag = (Thread.current.threadDictionary["nhud.activeThemeTag"] as? String) ?? "unknown"
+            onRenderAnomaly?(tag, text)
+        }
+        var displayText = sanitized.text
+        textCaptureHandler?(displayText)
         var line = makeLine(displayText, font: font, color: color)
         var width = CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil))
 

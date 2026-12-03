@@ -141,12 +141,13 @@ public struct DiagnosticFinding: Identifiable, Equatable, Sendable {
 /// 实时全景运行快照：用于在诊断页和导出报告顶部呈现“一秒定位根因”的关键状态
 public struct DiagnosticHealthSnapshot: Equatable, Sendable {
     // 应用与设备环境
-    public var appVersion: String = "0.3.0"
-    public var buildNumber: String = "3"
+    public var appVersion: String = "1.1.2"
+    public var buildNumber: String = "18"
     public var osVersion: String = ""
     public var deviceModel: String = ""
     public var screenSizeTitle: String = ""
     public var themeTitle: String = ""
+    public var currentThemeId: String = ""
     public var mockModeEnabled: Bool = false
 
     // 投屏链路
@@ -163,6 +164,8 @@ public struct DiagnosticHealthSnapshot: Equatable, Sendable {
     public var effectiveBitrateKbps: Int = 1500
     public var portOccupiedWarning: Bool = false
     public var avgPreviewRenderMs: Double = 0
+    public var renderAnomalyCount: Int = 0
+    public var lastRenderAnomaly: String? = nil
 
     // 彦阳保护板（YYBMS）
     public var bmsPhase: String = "未连接"
@@ -174,6 +177,11 @@ public struct DiagnosticHealthSnapshot: Equatable, Sendable {
     public var bmsHasAlarm: Bool = false
     public var bmsAlarmSummary: String? = nil
     public var bmsLastValidAgeSeconds: Double? = nil
+    public var bmsVoltageVolts: Double? = nil
+    public var bmsCurrentAmps: Double? = nil
+    public var bmsPowerWatts: Int? = nil
+    public var bmsSocPercent: Int? = nil
+    public var bmsDirectionMode: String = ""
     public var bmsRecentHexFrames: [String] = []
 
     // 高德导航与蜂窝共存
@@ -205,6 +213,8 @@ public struct DiagnosticHealthSnapshot: Equatable, Sendable {
     public var isStationaryLocked: Bool = false
     public var bumpIntensity: Double = 0
     public var effectiveLagSec: Double = 1.4
+    public var liveSpeedKmh: Double = 0
+    public var liveSpeedSource: String = ""
 
     public init() {}
 }
@@ -397,6 +407,23 @@ public enum DiagnosticDoctor {
                     suggestedFix: "检查车辆是否已上电、蓝牙是否开启，或确认没有另一台手机/App 占着保护板蓝牙连接。"
                 ))
             }
+            if let v = snapshot.bmsVoltageVolts,
+               let a = snapshot.bmsCurrentAmps,
+               let p = snapshot.bmsPowerWatts,
+               v.isFinite, a.isFinite {
+                let expectedW = v * a
+                let tolerance = max(120.0, abs(expectedW) * 0.25)
+                if abs(Double(p) - expectedW) > tolerance {
+                    findings.append(DiagnosticFinding(
+                        id: "bms_power_mismatch",
+                        severity: .warning,
+                        category: .bms,
+                        title: "保护板功率与电压×电流偏差过大",
+                        detail: "实时功率=\(p)W，但总压×电流≈\(Int(expectedW.rounded()))W（\(String(format: "%.1fV × %+.1fA", v, a))）。",
+                        suggestedFix: "请导出当前诊断包中的 YYBMS 原始 HEX 帧，核对保护板固件的电流方向或功率寄存器缩放。"
+                    ))
+                }
+            }
         }
 
         // 4. 高德导航与 Key 诊断
@@ -472,6 +499,17 @@ public enum DiagnosticDoctor {
                 title: "HUD 离屏渲染耗时偏高（\(String(format: "%.1f", snapshot.avgPreviewRenderMs)) ms/帧）",
                 detail: "正常应低于 15 ms，耗时过高可能是设备过热降频或低电量模式。",
                 suggestedFix: "关闭低电量模式或将推流帧率设为 15 FPS。"
+            ))
+        }
+
+        if snapshot.renderAnomalyCount > 0 {
+            findings.append(DiagnosticFinding(
+                id: "hud_render_anomaly",
+                severity: .warning,
+                category: .system,
+                title: "HUD 渲染拦截到 \(snapshot.renderAnomalyCount) 次异常数值",
+                detail: "最近拦截：\(snapshot.lastRenderAnomaly ?? "未知")（皮肤：\(snapshot.themeTitle)），已自动替换为 -- 防止错误上屏。",
+                suggestedFix: "请导出精简 JSON 诊断包反馈给开发者定位对应表盘字段。"
             ))
         }
 
@@ -669,9 +707,13 @@ public final class DiagnosticStore: @unchecked Sendable {
         lines.append("- **九号投屏**：状态=\(snapshot.castStatusText) | 已握手=\(snapshot.instrumentConnected ? "是" : "否") | Wi-Fi=\(snapshot.localWiFiIP ?? "无") -> 目标=\(snapshot.targetIP) | 目标帧率=\(snapshot.targetFPS)fps | RTT=\(snapshot.rttMilliseconds.map { "\($0)ms" } ?? "--") | 拥塞=L\(snapshot.congestionLevel) (\(snapshot.effectiveBitrateKbps)kbps) | 已发帧=\(snapshot.sentFrames) | 编码异常=\(snapshot.encoderErrorCount) | 端口冲突=\(snapshot.portOccupiedWarning ? "是" : "否") | 渲染=\(String(format: "%.1f", snapshot.avgPreviewRenderMs))ms")
         let hallText = snapshot.vehicleBLEHallSpeedKmh.map { String(format: "%.1fkm/h", $0) } ?? "--"
         lines.append("- **九号车辆蓝牙**：凭证=\(snapshot.vehicleBLEConfigured ? "已配置" : "未配置") | 会话=\(snapshot.vehicleBLEStatus) | 开屏=\(snapshot.vehicleBLEProjectionStatus) | 原始霍尔=\(hallText) | 速度倍率=\(String(format: "%.3f", snapshot.vehicleBLEHallMultiplier))×")
-        lines.append("- **彦阳保护板**：状态=\(snapshot.bmsPhase) | 绑定=\(snapshot.bmsBoundName) | 通道=\(snapshot.bmsActiveChannel ?? "--") | 协议=\(snapshot.bmsProtocolName ?? "--") | 收包=\(snapshot.bmsPacketsReceived) | CRC错=\(snapshot.bmsCRCErrorCount) | 告警=\(snapshot.bmsAlarmSummary ?? "无")")
+        let bmsV = snapshot.bmsVoltageVolts.map { String(format: "%.1fV", $0) } ?? "--V"
+        let bmsA = snapshot.bmsCurrentAmps.map { String(format: "%+.1fA", $0) } ?? "--A"
+        let bmsW = snapshot.bmsPowerWatts.map { "\($0)W" } ?? "--W"
+        let bmsSoc = snapshot.bmsSocPercent.map { "\($0)%" } ?? "--%"
+        lines.append("- **彦阳保护板**：状态=\(snapshot.bmsPhase) | 绑定=\(snapshot.bmsBoundName) | 通道=\(snapshot.bmsActiveChannel ?? "--") | 协议=\(snapshot.bmsProtocolName ?? "--") | 遥测=\(bmsV) \(bmsA) \(bmsW) SOC=\(bmsSoc) 方向=\(snapshot.bmsDirectionMode.isEmpty ? "--" : snapshot.bmsDirectionMode) | 收包=\(snapshot.bmsPacketsReceived) | CRC错=\(snapshot.bmsCRCErrorCount) | 告警=\(snapshot.bmsAlarmSummary ?? "无")")
         lines.append("- **高德导航**：Key=\(snapshot.amapKeyMasked) | 成功=\(snapshot.amapRequestSuccessCount) | 失败=\(snapshot.amapRequestFailCount) | 最近错误=\(snapshot.amapLastErrorCode ?? "无") \(snapshot.amapLastErrorMessage ?? "")")
-        lines.append("- **速度与惯导**：定位权限=\(snapshot.locationAuthStatus) | GPS锁星=\(snapshot.gpsLocked ? "是" : "否") | 精度=\(snapshot.gpsHorizontalAccuracy.map { String(format: "%.1fm", $0) } ?? "--") | 50Hz IMU=\(snapshot.imuActive ? "运行中" : "未运行") | 补偿τ=\(String(format: "%.2fs", snapshot.effectiveLagSec)) | 颠簸指数=\(String(format: "%.0f%%", snapshot.bumpIntensity * 100)) | 零偏=\(String(format: "%+.4fG", snapshot.imuForwardBiasG)) | ZUPT静止锁=\(snapshot.isStationaryLocked ? "是" : "否")")
+        lines.append("- **速度与惯导**：车速=\(String(format: "%.1fkm/h", snapshot.liveSpeedKmh))(\(snapshot.liveSpeedSource.isEmpty ? "--" : snapshot.liveSpeedSource)) | 定位权限=\(snapshot.locationAuthStatus) | GPS锁星=\(snapshot.gpsLocked ? "是" : "否") | 精度=\(snapshot.gpsHorizontalAccuracy.map { String(format: "%.1fm", $0) } ?? "--") | 50Hz IMU=\(snapshot.imuActive ? "运行中" : "未运行") | 补偿τ=\(String(format: "%.2fs", snapshot.effectiveLagSec)) | 颠簸指数=\(String(format: "%.0f%%", snapshot.bumpIntensity * 100)) | 零偏=\(String(format: "%+.4fG", snapshot.imuForwardBiasG)) | ZUPT静止锁=\(snapshot.isStationaryLocked ? "是" : "否") | 渲染拦截=\(snapshot.renderAnomalyCount)")
         lines.append("")
 
         if !snapshot.bmsRecentHexFrames.isEmpty {
@@ -707,17 +749,54 @@ public final class DiagnosticStore: @unchecked Sendable {
         return url
     }
 
-    /// 导出结构化 JSON 原始日志包（供脚本自动化分析）
+    /// 导出结构化 JSON 诊断包（默认聚焦当前会话最近 240 条 + 实时全景快照 + 强制二次脱敏，大幅减小体积方便定位）
     public func exportJSONBundleFile(
         snapshot: DiagnosticHealthSnapshot,
-        directory: URL
+        directory: URL,
+        maxEntries: Int = 240,
+        currentSessionOnly: Bool = true
     ) throws -> URL {
+        struct ExportSnapshot: Codable {
+            let screenSizeTitle: String
+            let themeTitle: String
+            let currentThemeId: String
+            let mockModeEnabled: Bool
+            let isCasting: Bool
+            let castStatusText: String
+            let instrumentConnected: Bool
+            let targetFPS: Int
+            let rttMilliseconds: Int?
+            let congestionLevel: Int
+            let effectiveBitrateKbps: Int
+            let avgPreviewRenderMs: Double
+            let renderAnomalyCount: Int
+            let lastRenderAnomaly: String?
+            let liveSpeedKmh: Double
+            let liveSpeedSource: String
+            let bmsPhase: String
+            let bmsBoundName: String
+            let bmsProtocolName: String?
+            let bmsVoltageVolts: Double?
+            let bmsCurrentAmps: Double?
+            let bmsPowerWatts: Int?
+            let bmsSocPercent: Int?
+            let bmsDirectionMode: String
+            let bmsPacketsReceived: Int
+            let bmsCRCErrorCount: Int
+            let vehicleBLEStatus: String
+            let vehicleBLEHallSpeedKmh: Double?
+            let vehicleBLEHallMultiplier: Double
+        }
         struct ExportPayload: Codable {
             let exportedAt: Date
+            let sessionStartAt: Date
             let appVersion: String
             let buildNumber: String
             let deviceModel: String
             let osVersion: String
+            let totalStoredEntries: Int
+            let exportedEntryCount: Int
+            let snapshot: ExportSnapshot
             let findings: [ExportFinding]
             let bmsRecentHexFrames: [String]
             let entries: [DiagnosticEntry]
@@ -738,19 +817,59 @@ public final class DiagnosticStore: @unchecked Sendable {
                 severity: $0.severity.chineseLabel,
                 category: $0.category.rawValue,
                 title: $0.title,
-                detail: $0.detail,
+                detail: DiagnosticDoctor.maskSensitiveText($0.detail),
                 suggestedFix: $0.suggestedFix
             )
         }
+        let allCount = allEntries().count
+        let rawSelected = currentSessionOnly
+            ? currentSessionEntries(limit: maxEntries)
+            : Array(allEntries().suffix(maxEntries))
+        let safeEntries = rawSelected.map { Self.sanitizedEntry($0) }
+        let exportSnap = ExportSnapshot(
+            screenSizeTitle: snapshot.screenSizeTitle,
+            themeTitle: snapshot.themeTitle,
+            currentThemeId: snapshot.currentThemeId,
+            mockModeEnabled: snapshot.mockModeEnabled,
+            isCasting: snapshot.isCasting,
+            castStatusText: snapshot.castStatusText,
+            instrumentConnected: snapshot.instrumentConnected,
+            targetFPS: snapshot.targetFPS,
+            rttMilliseconds: snapshot.rttMilliseconds,
+            congestionLevel: snapshot.congestionLevel,
+            effectiveBitrateKbps: snapshot.effectiveBitrateKbps,
+            avgPreviewRenderMs: (snapshot.avgPreviewRenderMs * 10).rounded() / 10,
+            renderAnomalyCount: snapshot.renderAnomalyCount,
+            lastRenderAnomaly: snapshot.lastRenderAnomaly.map { DiagnosticDoctor.maskSensitiveText($0) },
+            liveSpeedKmh: (snapshot.liveSpeedKmh * 10).rounded() / 10,
+            liveSpeedSource: snapshot.liveSpeedSource,
+            bmsPhase: snapshot.bmsPhase,
+            bmsBoundName: snapshot.bmsBoundName,
+            bmsProtocolName: snapshot.bmsProtocolName,
+            bmsVoltageVolts: snapshot.bmsVoltageVolts,
+            bmsCurrentAmps: snapshot.bmsCurrentAmps,
+            bmsPowerWatts: snapshot.bmsPowerWatts,
+            bmsSocPercent: snapshot.bmsSocPercent,
+            bmsDirectionMode: snapshot.bmsDirectionMode,
+            bmsPacketsReceived: snapshot.bmsPacketsReceived,
+            bmsCRCErrorCount: snapshot.bmsCRCErrorCount,
+            vehicleBLEStatus: DiagnosticDoctor.maskSensitiveText(snapshot.vehicleBLEStatus),
+            vehicleBLEHallSpeedKmh: snapshot.vehicleBLEHallSpeedKmh,
+            vehicleBLEHallMultiplier: snapshot.vehicleBLEHallMultiplier
+        )
         let payload = ExportPayload(
             exportedAt: Date(),
+            sessionStartAt: sessionStartDate,
             appVersion: snapshot.appVersion,
             buildNumber: snapshot.buildNumber,
             deviceModel: snapshot.deviceModel,
             osVersion: snapshot.osVersion,
+            totalStoredEntries: allCount,
+            exportedEntryCount: safeEntries.count,
+            snapshot: exportSnap,
             findings: findings,
-            bmsRecentHexFrames: snapshot.bmsRecentHexFrames,
-            entries: allEntries()
+            bmsRecentHexFrames: Array(snapshot.bmsRecentHexFrames.suffix(10)),
+            entries: safeEntries
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -758,6 +877,22 @@ public final class DiagnosticStore: @unchecked Sendable {
         let data = try encoder.encode(payload)
         try data.write(to: url, options: .atomic)
         return url
+    }
+
+    private static func sanitizedEntry(_ entry: DiagnosticEntry) -> DiagnosticEntry {
+        var safeMeta: [String: String] = [:]
+        for (k, v) in entry.metadata {
+            safeMeta[k] = DiagnosticDoctor.maskSensitiveText(v)
+        }
+        return DiagnosticEntry(
+            id: entry.id,
+            timestamp: entry.timestamp,
+            level: entry.level,
+            category: entry.category,
+            code: entry.code,
+            message: DiagnosticDoctor.maskSensitiveText(entry.message),
+            metadata: safeMeta
+        )
     }
 
     // MARK: - Persistence Helpers
@@ -778,7 +913,7 @@ public final class DiagnosticStore: @unchecked Sendable {
         for line in slice {
             if let lineData = line.data(using: .utf8),
                let entry = try? decoder.decode(DiagnosticEntry.self, from: lineData) {
-                restored.append(entry)
+                restored.append(Self.sanitizedEntry(entry))
             }
         }
         entries = restored

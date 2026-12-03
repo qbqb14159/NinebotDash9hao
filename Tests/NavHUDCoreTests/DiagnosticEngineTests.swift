@@ -105,4 +105,66 @@ final class DiagnosticEngineTests: XCTestCase {
         let findings = DiagnosticDoctor.evaluate(snapshot: snap)
         XCTAssertTrue(findings.contains(where: { $0.id == "bms_unavailable" }))
     }
+
+    func testV112CompactJSONExportIncludesSnapshotRemasksLegacyLogsAndDetectsAnomalies() throws {
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("NinebotDiagV112-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+
+        // 1. 模拟旧版本磁盘遗留的未脱敏明文 SN 日志，验证加载和导出时强制二次脱敏
+        let logFile = tmpDir.appendingPathComponent("legacy.jsonl")
+        let legacyEntry = DiagnosticEntry(
+            timestamp: Date(timeIntervalSinceNow: -86400),
+            level: .info,
+            category: .cast,
+            code: "NB_BLE",
+            message: "正在连接九号蓝牙：2VDAF2535J0279",
+            metadata: ["sn": "SN=2VDAF2535J0279"]
+        )
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        var rawLine = try enc.encode(legacyEntry)
+        rawLine.append(0x0A)
+        try rawLine.write(to: logFile)
+
+        let store = DiagnosticStore(maxEntries: 50, persistenceURL: logFile)
+        XCTAssertFalse(store.allEntries().first?.message.contains("2VDAF2535J0279") ?? true)
+        XCTAssertTrue(store.allEntries().first?.message.contains("2VDA****0279") ?? false)
+
+        // 2. 记录一条本次会话日志并导出 JSON，验证默认聚焦当前会话且携带完整 snapshot
+        store.record(level: .info, category: .bms, code: "BMS_TELEMETRY", message: "彦阳遥测采样：78.5V · +20.0A · +1570W")
+
+        var snap = DiagnosticHealthSnapshot()
+        snap.appVersion = "1.1.2"
+        snap.buildNumber = "18"
+        snap.currentThemeId = "cyberSport"
+        snap.themeTitle = "运动霓虹 (CYBER SPORT)"
+        snap.bmsVoltageVolts = 78.5
+        snap.bmsCurrentAmps = 20.0
+        snap.bmsPowerWatts = 1570
+        snap.bmsSocPercent = 82
+        snap.renderAnomalyCount = 1
+        snap.lastRenderAnomaly = "[cyberSport] nanW"
+
+        let jsonURL = try store.exportJSONBundleFile(snapshot: snap, directory: tmpDir)
+        let jsonStr = try String(contentsOf: jsonURL, encoding: .utf8)
+        XCTAssertFalse(jsonStr.contains("2VDAF2535J0279"))
+
+        let jsonObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(jsonStr.utf8)) as? [String: Any])
+        XCTAssertEqual(jsonObj["exportedEntryCount"] as? Int, 1)
+        XCTAssertEqual(jsonObj["totalStoredEntries"] as? Int, 2)
+        let snapDict = try XCTUnwrap(jsonObj["snapshot"] as? [String: Any])
+        XCTAssertEqual(snapDict["currentThemeId"] as? String, "cyberSport")
+        XCTAssertEqual(snapDict["bmsPowerWatts"] as? Int, 1570)
+        XCTAssertEqual(snapDict["renderAnomalyCount"] as? Int, 1)
+
+        // 3. 验证渲染异常与功率异常体检规则
+        let findings1 = DiagnosticDoctor.evaluate(snapshot: snap)
+        XCTAssertTrue(findings1.contains(where: { $0.id == "hud_render_anomaly" }))
+        XCTAssertFalse(findings1.contains(where: { $0.id == "bms_power_mismatch" }))
+
+        snap.bmsPowerWatts = 0 // 78.5V * 20A = 1570W 却报 0W -> 触发偏差告警
+        let findings2 = DiagnosticDoctor.evaluate(snapshot: snap)
+        XCTAssertTrue(findings2.contains(where: { $0.id == "bms_power_mismatch" }))
+    }
 }

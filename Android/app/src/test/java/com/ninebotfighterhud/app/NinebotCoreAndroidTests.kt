@@ -11,8 +11,13 @@ import com.ninebotfighterhud.app.core.ble.NinebotV2SessionCipher
 import com.ninebotfighterhud.app.core.ble.TirePressureReading
 import com.ninebotfighterhud.app.core.bms.YYBMSProtocol
 import com.ninebotfighterhud.app.core.diagnostics.AppUpdateChecker
+import com.ninebotfighterhud.app.core.diagnostics.DiagnosticCategory
 import com.ninebotfighterhud.app.core.diagnostics.DiagnosticDoctor
 import com.ninebotfighterhud.app.core.diagnostics.DiagnosticHealthSnapshot
+import com.ninebotfighterhud.app.core.diagnostics.DiagnosticLevel
+import com.ninebotfighterhud.app.core.diagnostics.DiagnosticStore
+import com.ninebotfighterhud.app.core.rendering.FighterHUDRenderer
+import java.io.File
 import com.ninebotfighterhud.app.core.models.CyclingRouteMode
 import com.ninebotfighterhud.app.core.models.GeoCoordinate
 import com.ninebotfighterhud.app.core.models.HUDRenderState
@@ -250,5 +255,57 @@ class NinebotCoreAndroidTests {
 
         val gcj = CoordinateTransform.wgs84ToGCJ02(GeoCoordinate(39.9087, 116.3975))
         assertTrue(CoordinateTransform.distanceMeters(GeoCoordinate(39.9087, 116.3975), gcj) > 200.0)
+    }
+
+    @Test
+    fun renderTextSanitizerAndV112DiagnosticsGuard() {
+        val (clean1, hit1) = FighterHUDRenderer.sanitizeDisplayText("nanW")
+        assertTrue(hit1)
+        assertEquals("--W", clean1)
+
+        val (clean2, hit2) = FighterHUDRenderer.sanitizeDisplayText("G 0.24  |  -nan W")
+        assertTrue(hit2)
+        assertEquals("G 0.24  |  -- W", clean2)
+
+        val (_, hit3) = FighterHUDRenderer.sanitizeDisplayText("-inf km/h")
+        assertTrue(hit3)
+
+        assertFalse(FighterHUDRenderer.sanitizeDisplayText("WINDLINE AERO").second)
+        assertFalse(FighterHUDRenderer.sanitizeDisplayText("ORBITAL POST").second)
+        assertFalse(FighterHUDRenderer.sanitizeDisplayText("INFO 1850W").second)
+
+        val store = DiagnosticStore(maxEntries = 50, persistenceFile = null)
+        store.record(
+            DiagnosticLevel.INFO,
+            DiagnosticCategory.CAST,
+            "NB_BLE",
+            "正在连接九号蓝牙：2VDAF2535J0279",
+            mapOf("sn" to "SN=2VDAF2535J0279")
+        )
+        assertFalse(store.allEntries().first().message.contains("2VDAF2535J0279"))
+        assertTrue(store.allEntries().first().message.contains("2VDA****0279"))
+        assertEquals("SN=2VDA****0279", store.allEntries().first().metadata["sn"])
+
+        store.record(DiagnosticLevel.INFO, DiagnosticCategory.BMS, "BMS_TELEMETRY", "彦阳遥测采样：78.5V · +20.0A · +1570W")
+        val snap = DiagnosticHealthSnapshot(
+            appVersion = "1.1.2",
+            buildNumber = "18",
+            currentThemeId = "cyberSport",
+            themeTitle = "运动霓虹 (CYBER SPORT)",
+            bmsVoltageVolts = 78.5,
+            bmsCurrentAmps = 20.0,
+            bmsPowerWatts = 0,
+            renderAnomalyCount = 2,
+            lastRenderAnomaly = "[cyberSport] nanW"
+        )
+        val findings = DiagnosticDoctor.evaluate(snap)
+        assertTrue(findings.any { it.id == "hud_render_anomaly" })
+        assertTrue(findings.any { it.id == "bms_power_mismatch" })
+
+        val md = store.buildMarkdownSummary(snap)
+        assertFalse(md.contains("2VDAF2535J0279"))
+        assertTrue(md.contains("HUD 渲染拦截到 2 次异常数值"))
+        assertTrue(md.contains("78.5V"))
+        assertTrue(md.contains("渲染拦截=2"))
     }
 }

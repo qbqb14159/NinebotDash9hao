@@ -64,7 +64,13 @@ class FighterHUDRenderer {
         val fontMetrics = Paint.FontMetrics()
         val timeFormatter = SimpleDateFormat("HH:mm", Locale.US)
         val date = Date()
+        var currentThemeTag: String = ""
     }
+
+    /** 运行期异常文本哨兵回调（themeTag, rawText），命中 NaN / Inf 时上报诊断中心并拦截上屏 */
+    var onRenderAnomaly: ((String, String) -> Unit)? = null
+    /** 单元测试文本观测钩子（生产环境为 null，零开销） */
+    var textCaptureHandler: ((String) -> Unit)? = null
 
     private val scratchLocal = object : ThreadLocal<RenderScratch>() {
         override fun initialValue(): RenderScratch = RenderScratch()
@@ -124,6 +130,7 @@ class FighterHUDRenderer {
             canvas.scale(width / FighterHUDTheme.BASE_WIDTH, height / FighterHUDTheme.BASE_HEIGHT)
 
             // 3. 按当前主题渲染主画面（统一 848×480 坐标系，共 19 套皮肤）
+            s.currentThemeTag = state.themeStyle.rawValue
             when (state.themeStyle) {
                 HUDThemeStyle.FIGHTER_NAV -> {
                     drawCenterAmbientGlow(state, canvas)
@@ -1584,10 +1591,15 @@ class FighterHUDRenderer {
     ) {
         if (text.isEmpty()) return
         val s = scratch
+        val (safeText, hadAnomaly) = sanitizeDisplayText(text)
+        if (hadAnomaly) {
+            onRenderAnomaly?.invoke(s.currentThemeTag.ifEmpty { "unknown" }, text)
+        }
+        textCaptureHandler?.invoke(safeText)
         val paint = s.textPaint
         FighterHUDTheme.applyFont(paint, style, size)
 
-        var displayText = text
+        var displayText = safeText
         if (maxWidth != null && paint.measureText(displayText) > maxWidth && displayText.length > 2) {
             var end = displayText.length
             while (end > 2) {
@@ -1627,6 +1639,25 @@ class FighterHUDRenderer {
             paint.clearShadowLayer()
             paint.color = color
             canvas.drawText(displayText, x, baselineY, paint)
+        }
+    }
+
+    companion object {
+        private val INVALID_NUMERIC_REGEX = Regex(
+            "(?:^|(?<=[^A-Za-z]))[-+]?(?:[Nn][Aa][Nn]|[Ii][Nn][Ff](?:[Ii][Nn][Ii][Tt][Yy])?)(?=$|[\\s|·/°%℃]|[WwVvAaGg](?=$|[^A-Za-z]))"
+        )
+
+        /** 过滤渲染层意外流入的 NaN / Inf 数值文本，防止异常字符直接投屏到车机 */
+        fun sanitizeDisplayText(text: String): Pair<String, Boolean> {
+            val lower = text.lowercase(Locale.US)
+            if (!lower.contains("nan") && !lower.contains("inf")) {
+                return text to false
+            }
+            if (!INVALID_NUMERIC_REGEX.containsMatchIn(text)) {
+                return text to false
+            }
+            val cleaned = INVALID_NUMERIC_REGEX.replace(text, "--")
+            return cleaned to true
         }
     }
 }
