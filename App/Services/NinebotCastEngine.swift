@@ -20,6 +20,8 @@ final class NinebotCastEngine: @unchecked Sendable {
         var isIdleDraining: Bool = false
         var localWiFiIP: String? = nil
         var portOccupiedWarning: Bool = false
+        var actualFPS: Double = 0
+        var framePipelineMs: Double = 0
     }
 
     private let queue = DispatchQueue(label: "com.ninebotfighterhud.cast", qos: .userInitiated)
@@ -28,6 +30,8 @@ final class NinebotCastEngine: @unchecked Sendable {
 
     private let stateLock = NSLock()
     private var latestHUDState = HUDRenderState()
+    private let sessionLock = NSLock()
+    private var sessionGeneration: UInt64 = 0
     private var activeSession: Session?
 
     var onTelemetryUpdate: ((CastTelemetry) -> Void)?
@@ -48,14 +52,25 @@ final class NinebotCastEngine: @unchecked Sendable {
         return latestHUDState
     }
 
+    private func isCurrentGeneration(_ gen: UInt64) -> Bool {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        return sessionGeneration == gen
+    }
+
     func start(settings: AppSettings) {
-        stop()
+        stopInternal(emitStoppedState: false)
 
         let localIP = NetworkInterfaceDiscovery.wifiIPv4Address() ?? "0.0.0.0"
         if settings.lockScreenKeepAlive {
             keepAlive.onLog = onLog
             keepAlive.start()
         }
+
+        sessionLock.lock()
+        sessionGeneration &+= 1
+        let gen = sessionGeneration
+        sessionLock.unlock()
 
         let session = Session(
             queue: queue,
@@ -65,36 +80,62 @@ final class NinebotCastEngine: @unchecked Sendable {
             stateProvider: { [weak self] in self?.snapshotHUDState() ?? HUDRenderState() },
             onUpdate: { [weak self] telemetry in
                 DispatchQueue.main.async {
-                    self?.onTelemetryUpdate?(telemetry)
+                    guard let self, self.isCurrentGeneration(gen) else { return }
+                    self.onTelemetryUpdate?(telemetry)
                 }
             },
             onLog: { [weak self] msg in
                 DispatchQueue.main.async {
-                    self?.onLog?(msg)
+                    guard let self, self.isCurrentGeneration(gen) else { return }
+                    self.onLog?(msg)
                 }
             }
         )
+        sessionLock.lock()
         activeSession = session
+        sessionLock.unlock()
         queue.async {
             session.start()
         }
     }
 
     func requestImmediateFrame(forceKeyframe: Bool = false) {
-        guard let session = activeSession else { return }
+        sessionLock.lock()
+        let session = activeSession
+        sessionLock.unlock()
+        guard let session else { return }
         session.requestImmediateFrame(forceKeyframe: forceKeyframe)
     }
 
     func stop() {
+        stopInternal(emitStoppedState: true)
+    }
+
+    private func stopInternal(emitStoppedState: Bool) {
         keepAlive.stop()
-        guard let previous = activeSession else { return }
+        sessionLock.lock()
+        let previous = activeSession
         activeSession = nil
-        previous.cancel()
-        queue.async {
-            previous.close()
+        sessionGeneration &+= 1
+        let stopGen = sessionGeneration
+        sessionLock.unlock()
+
+        previous?.cancel()
+        if let previous {
+            queue.async {
+                previous.close()
+            }
         }
-        DispatchQueue.main.async { [weak self] in
-            self?.onTelemetryUpdate?(CastTelemetry(isCasting: false, statusText: "投屏已停止"))
+        if emitStoppedState {
+            let stopped = CastTelemetry(isCasting: false, statusText: "投屏已停止")
+            if Thread.isMainThread {
+                onTelemetryUpdate?(stopped)
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.isCurrentGeneration(stopGen) else { return }
+                    self.onTelemetryUpdate?(stopped)
+                }
+            }
         }
     }
 
@@ -136,7 +177,10 @@ final class NinebotCastEngine: @unchecked Sendable {
         private var lastReplyAt: TimeInterval?
         private var lastKeyframeAt: TimeInterval = -.infinity
         private var lastCodecFailureAt: TimeInterval = -.infinity
+        private var lastStatusEmittedAt: TimeInterval = -.infinity
         private var sentFrames: Int = 0
+        private var sentFrameTimestamps: [TimeInterval] = []
+        private var emaPipelineMs: Double = 0
         private var acknowledgedKCP = false
         private var telemetry = CastTelemetry()
 
@@ -158,8 +202,9 @@ final class NinebotCastEngine: @unchecked Sendable {
             self.stateProvider = stateProvider
             self.onUpdate = onUpdate
             self.onLog = onLog
-            self.congestion = NinebotCongestionGovernor(baseBitrate: settings.screenSize.bitrate)
-            self.telemetry.effectiveBitrateKbps = settings.screenSize.bitrate / 1000
+            let baseBitrate = settings.screenSize.bitrate(forFPS: settings.effectiveFPS)
+            self.congestion = NinebotCongestionGovernor(baseBitrate: baseBitrate)
+            self.telemetry.effectiveBitrateKbps = baseBitrate / 1000
             self.cadence = StreamCadenceController(
                 activeFPS: settings.effectiveFPS,
                 idleFPS: 2,
@@ -213,12 +258,14 @@ final class NinebotCastEngine: @unchecked Sendable {
                 videoSocket = try NinebotUDPSocket(localIP: localIP, localPort: vPort, remoteIP: settings.targetIP, remotePort: vPort)
                 controlSocket = try NinebotUDPSocket(localIP: localIP, localPort: cPort, remoteIP: settings.targetIP, remotePort: cPort)
 
-                onLog("投屏已启动：\(settings.screenSize.title) · 本地 \(localIP) -> 仪表 \(settings.targetIP) · \(settings.effectiveFPS) FPS")
+                onLog("投屏已启动：\(settings.screenSize.title) · 本地 \(localIP) -> 仪表 \(settings.targetIP) · \(settings.effectiveFPS) FPS · \(telemetry.effectiveBitrateKbps) kbps")
                 emitStatus("等待九号仪表回应…")
 
-                let tickMs = 10
+                // 按目标帧率自适应调度周期：45/60 FPS 用 4ms，25-40 FPS 用 5ms，其余 8ms，消除 10ms 量化抖动
+                let fps = settings.effectiveFPS
+                let tickMs = fps >= 40 ? 4 : (fps >= 25 ? 5 : 8)
                 let src = DispatchSource.makeTimerSource(queue: queue)
-                src.schedule(deadline: .now(), repeating: .milliseconds(tickMs), leeway: .milliseconds(2))
+                src.schedule(deadline: .now(), repeating: .milliseconds(tickMs), leeway: .milliseconds(1))
                 src.setEventHandler { [weak self] in
                     self?.tick()
                 }
@@ -276,6 +323,8 @@ final class NinebotCastEngine: @unchecked Sendable {
                         emitStatus("仪表已回应，等待 KCP 画面确认…")
                     } else if cadence.isIdleDraining {
                         emitStatus("仪表已连接 · 等红灯低帧排空中")
+                    } else if telemetry.actualFPS >= 1.0 {
+                        emitStatus(String(format: "仪表已回应 · 实测 %.1f / %d FPS", telemetry.actualFPS, settings.effectiveFPS))
                     } else {
                         emitStatus("仪表已回应 · 正在推流（\(settings.effectiveFPS) FPS）")
                     }
@@ -319,16 +368,18 @@ final class NinebotCastEngine: @unchecked Sendable {
             now: TimeInterval,
             forceKeyframe: Bool = false
         ) throws {
+            let needKeyframe = forceKeyframe || encoder == nil || (now - lastKeyframeAt) >= 1.0
+            // 拥塞 >= 2 级时必须在渲染与硬编「之前」隔帧节流，绝不丢弃已编码输出的 P 帧（否则破坏参考链导致画面撕裂）
+            if !isSevenInch && congestion.shouldSkipFrameForDrain(isKeyframe: needKeyframe) {
+                return
+            }
+
+            let pipeStart = ProcessInfo.processInfo.systemUptime
             let size = settings.screenSize
             guard let pixelBuffer = renderer.renderPixelBuffer(state: state, width: size.pixelWidth, height: size.pixelHeight) else {
                 return
             }
-            guard let encoded = encodeH264(pixelBuffer, at: now, forceKeyframeNow: forceKeyframe) else { return }
-
-            // 拥塞 >= 2 级时对非关键帧隔帧排空，帮助车机嵌入式解码 FIFO 快速追回实时
-            if !isSevenInch && congestion.shouldSkipFrameForDrain(isKeyframe: encoded.isKeyframe) {
-                return
-            }
+            guard let encoded = encodeH264(pixelBuffer, at: now, forceKeyframeNow: needKeyframe) else { return }
 
             let tsMs = UInt32(truncatingIfNeeded: Int64(now * 1_000))
             let packets = h264Packetizer.packets(
@@ -354,8 +405,23 @@ final class NinebotCastEngine: @unchecked Sendable {
                         }
                     }
                 }
+                let pipeMs = (ProcessInfo.processInfo.systemUptime - pipeStart) * 1000.0
+                emaPipelineMs = emaPipelineMs == 0 ? pipeMs : (emaPipelineMs * 0.8 + pipeMs * 0.2)
                 sentFrames += 1
+                sentFrameTimestamps.append(now)
+                while let first = sentFrameTimestamps.first, now - first > 1.0 {
+                    sentFrameTimestamps.removeFirst()
+                }
+                let measuredFPS: Double
+                if sentFrameTimestamps.count >= 2, let first = sentFrameTimestamps.first {
+                    let span = max(0.25, now - first)
+                    measuredFPS = Double(sentFrameTimestamps.count - 1) / span
+                } else {
+                    measuredFPS = Double(sentFrameTimestamps.count)
+                }
                 telemetry.sentFrames = sentFrames
+                telemetry.actualFPS = (measuredFPS * 10.0).rounded() / 10.0
+                telemetry.framePipelineMs = (emaPipelineMs * 10.0).rounded() / 10.0
                 if encoded.isKeyframe { lastKeyframeAt = now }
             } catch let err as NinebotSocketError where err.isTransient {
                 lastKeyframeAt = -.infinity
@@ -372,7 +438,7 @@ final class NinebotCastEngine: @unchecked Sendable {
                 if encoder == nil {
                     guard now - lastCodecFailureAt >= 0.5 else { return nil }
                     let size = settings.screenSize
-                    let profile = isSevenInch ? kVTProfileLevel_H264_Baseline_3_1 : kVTProfileLevel_H264_Baseline_AutoLevel
+                    let profile = (isSevenInch && settings.effectiveFPS <= 35) ? kVTProfileLevel_H264_Baseline_3_1 : kVTProfileLevel_H264_Baseline_AutoLevel
                     encoder = try NinebotH264Encoder(
                         width: size.pixelWidth,
                         height: size.pixelHeight,
@@ -435,7 +501,10 @@ final class NinebotCastEngine: @unchecked Sendable {
         }
 
         private func emitStatus(_ text: String) {
-            if text != telemetry.statusText || sentFrames % 15 == 0 {
+            guard isActive else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if text != telemetry.statusText || (now - lastStatusEmittedAt) >= 0.5 {
+                lastStatusEmittedAt = now
                 telemetry.statusText = text
                 onUpdate(telemetry)
             }

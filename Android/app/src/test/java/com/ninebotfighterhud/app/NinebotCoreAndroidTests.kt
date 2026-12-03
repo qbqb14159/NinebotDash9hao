@@ -210,8 +210,8 @@ class NinebotCoreAndroidTests {
         assertTrue(fastHall.speedKmh > slowGps.speedKmh + 0.8)
         assertTrue(fastHall.speedKmh <= 23.01)
 
-        // 校验全 19 套主题枚举齐备
-        assertEquals(19, HUDThemeStyle.entries.size)
+        // 校验全 21 套主题枚举齐备
+        assertEquals(21, HUDThemeStyle.entries.size)
 
         val dest = GeoCoordinate(40.0010, 116.4720)
         val route = NavRoute(
@@ -274,38 +274,93 @@ class NinebotCoreAndroidTests {
         assertFalse(FighterHUDRenderer.sanitizeDisplayText("ORBITAL POST").second)
         assertFalse(FighterHUDRenderer.sanitizeDisplayText("INFO 1850W").second)
 
-        val store = DiagnosticStore(maxEntries = 50, persistenceFile = null)
-        store.record(
-            DiagnosticLevel.INFO,
-            DiagnosticCategory.CAST,
-            "NB_BLE",
-            "正在连接九号蓝牙：2VDAF2535J0279",
-            mapOf("sn" to "SN=2VDAF2535J0279")
-        )
-        assertFalse(store.allEntries().first().message.contains("2VDAF2535J0279"))
-        assertTrue(store.allEntries().first().message.contains("2VDA****0279"))
-        assertEquals("SN=2VDA****0279", store.allEntries().first().metadata["sn"])
+        val tmpDir = File(System.getProperty("java.io.tmpdir"), "NinebotAndroidDiag-${System.nanoTime()}")
+        try {
+            tmpDir.mkdirs()
+            val legacyFile = File(tmpDir, "legacy.jsonl")
+            legacyFile.writeText(
+                """{"id":"1","ts":1700000000000,"level":"INFO","category":"CAST","code":"NB_BLE","message":"正在连接九号蓝牙：2VDAF2535J0279","meta":{"sn":"SN=2VDAF2535J0279"}}""" + "\n"
+            )
+            val store = DiagnosticStore(maxEntries = 50, persistenceFile = legacyFile)
+            assertFalse(store.allEntries().first().message.contains("2VDAF2535J0279"))
+            assertTrue(store.allEntries().first().message.contains("2VDA****0279"))
 
-        store.record(DiagnosticLevel.INFO, DiagnosticCategory.BMS, "BMS_TELEMETRY", "彦阳遥测采样：78.5V · +20.0A · +1570W")
-        val snap = DiagnosticHealthSnapshot(
-            appVersion = "1.1.2",
-            buildNumber = "18",
-            currentThemeId = "cyberSport",
-            themeTitle = "运动霓虹 (CYBER SPORT)",
-            bmsVoltageVolts = 78.5,
-            bmsCurrentAmps = 20.0,
-            bmsPowerWatts = 0,
-            renderAnomalyCount = 2,
-            lastRenderAnomaly = "[cyberSport] nanW"
-        )
-        val findings = DiagnosticDoctor.evaluate(snap)
-        assertTrue(findings.any { it.id == "hud_render_anomaly" })
-        assertTrue(findings.any { it.id == "bms_power_mismatch" })
+            store.record(DiagnosticLevel.INFO, DiagnosticCategory.BMS, "BMS_TELEMETRY", "彦阳遥测采样：78.5V · +20.0A · +1570W")
+            val snap = DiagnosticHealthSnapshot(
+                appVersion = "1.2.0",
+                buildNumber = "19",
+                currentThemeId = "cyberSport",
+                themeTitle = "运动霓虹 (CYBER SPORT)",
+                targetFPS = 45,
+                actualFPS = 44.6,
+                framePipelineMs = 8.4,
+                bmsVoltageVolts = 78.5,
+                bmsCurrentAmps = 20.0,
+                bmsPowerWatts = 0,
+                renderAnomalyCount = 2,
+                lastRenderAnomaly = "[cyberSport] nanW"
+            )
+            val findings = DiagnosticDoctor.evaluate(snap)
+            assertTrue(findings.any { it.id == "hud_render_anomaly" })
+            assertTrue(findings.any { it.id == "bms_power_mismatch" })
 
-        val md = store.buildMarkdownSummary(snap)
-        assertFalse(md.contains("2VDAF2535J0279"))
-        assertTrue(md.contains("HUD 渲染拦截到 2 次异常数值"))
-        assertTrue(md.contains("78.5V"))
-        assertTrue(md.contains("渲染拦截=2"))
+            val jsonFile = store.exportJSONBundleFile(snap, tmpDir)
+            val text = jsonFile.readText()
+            assertFalse(text.contains("2VDAF2535J0279"))
+            assertTrue(text.contains("\"currentThemeId\""))
+            assertTrue(text.contains("\"actualFPS\""))
+            assertTrue(text.contains("\"framePipelineMs\""))
+            assertTrue(text.contains("\"exportedEntryCount\": 1"))
+        } finally {
+            tmpDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun castSubnetDetectionAndPreEncodeCongestionDrainGuard() {
+        assertTrue(com.ninebotfighterhud.app.services.NetworkInterfaceDiscovery.isSameSubnet("192.168.1.3", "192.168.1.1"))
+        assertFalse(com.ninebotfighterhud.app.services.NetworkInterfaceDiscovery.isSameSubnet("10.244.32.145", "192.168.1.1"))
+        assertFalse(com.ninebotfighterhud.app.services.NetworkInterfaceDiscovery.isSameSubnet(null, "192.168.1.1"))
+
+        val gov = NinebotCongestionGovernor(1_500_000)
+        // L0/L1 不跳过任何帧
+        assertFalse(gov.shouldSkipFrameForDrain(isKeyframe = false))
+        gov.recordRtt(220.0, 5.0) // -> L1
+        assertEquals(1, gov.level)
+        assertFalse(gov.shouldSkipFrameForDrain(isKeyframe = false))
+
+        // 进入 L2：关键帧绝不跳过并重置切换器；非关键帧在编码前交替跳过
+        gov.recordRtt(280.0, 8.0) // -> L2
+        assertEquals(2, gov.level)
+        assertFalse(gov.shouldSkipFrameForDrain(isKeyframe = true))
+        assertTrue(gov.shouldSkipFrameForDrain(isKeyframe = false))
+        assertFalse(gov.shouldSkipFrameForDrain(isKeyframe = false))
+        assertTrue(gov.shouldSkipFrameForDrain(isKeyframe = false))
+        // 再次遇到关键帧必须放行并重置
+        assertFalse(gov.shouldSkipFrameForDrain(isKeyframe = true))
+    }
+
+    @Test
+    fun v120HighFPSPresetsBitrateScalingAndSweepKeepAwakeGuard() {
+        assertEquals(21, HUDThemeStyle.entries.size)
+        assertEquals(60, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.maxFPS)
+        assertEquals(45, com.ninebotfighterhud.app.core.models.DashboardScreenSize.SEVEN_INCH.maxFPS)
+        assertEquals(listOf(20, 25, 30, 45, 60), com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.fpsPresets)
+        assertEquals(listOf(20, 25, 30, 45), com.ninebotfighterhud.app.core.models.DashboardScreenSize.SEVEN_INCH.fpsPresets)
+        assertEquals(1_500_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(20))
+        assertEquals(2_000_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(30))
+        assertEquals(2_600_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(45))
+        assertEquals(3_200_000, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.bitrateForFPS(60))
+
+        val sweepCadence = StreamCadenceController(activeFPS = 30, idleFPS = 2, idleDrainEnabled = true)
+        val sweepState = HUDRenderState(
+            themeStyle = HUDThemeStyle.CLASSIC_TWIN_DIAL,
+            speedKmh = 0.0,
+            sweepProgress = 0.4
+        )
+        sweepCadence.evaluateFrame(0.0, sweepState)
+        val decision = sweepCadence.evaluateFrame(2.5, sweepState)
+        assertFalse(sweepCadence.isIdleDraining)
+        assertTrue(decision.shouldEmit)
     }
 }

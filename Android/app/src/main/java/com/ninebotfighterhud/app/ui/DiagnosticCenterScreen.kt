@@ -179,7 +179,7 @@ fun DiagnosticCenterScreen(
             item("diag_counters") {
                 SectionCard("实时链路计数器") {
                     Text(
-                        "• 九号投屏：${snapshot.castStatusText} | Wi-Fi ${snapshot.localWiFiIP ?: "无"} -> ${snapshot.targetIP} | ${snapshot.targetFPS}fps | RTT ${snapshot.rttMilliseconds?.let { "${it}ms" } ?: "--"} | 已发 ${snapshot.sentFrames} 帧",
+                        "• 九号投屏：${snapshot.castStatusText} | Wi-Fi ${snapshot.localWiFiIP ?: "无"} -> ${snapshot.targetIP} | 实测 ${String.format(Locale.US, "%.1f", snapshot.actualFPS)}/${snapshot.targetFPS}fps | 编码 ${String.format(Locale.US, "%.1f", snapshot.framePipelineMs)}ms | RTT ${snapshot.rttMilliseconds?.let { "${it}ms" } ?: "--"} | L${snapshot.congestionLevel} ${snapshot.effectiveBitrateKbps}k | 已发 ${snapshot.sentFrames} 帧",
                         style = MaterialTheme.typography.bodySmall,
                         fontFamily = FontFamily.Monospace
                     )

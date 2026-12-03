@@ -23,7 +23,7 @@ object FighterHUDTheme {
      */
     val NINEBOT_TOP_RIGHT_SAFE_RECT = RectF(618f, 44f, 848f, 272f)
 
-    /** 统一左上角高德导航视口（全 19 套主题共享固定左上角锚点与统一 216×204 分辨率） */
+    /** 统一左上角高德导航视口（全 21 套主题共享固定左上角锚点与统一 216×204 分辨率） */
     val UNIFIED_NAV_OVERLAY_RECT = RectF(10f, 54f, 226f, 258f)
 
     /** 左侧导航视口（与统一左上角导航窗保持同锚点同分辨率） */

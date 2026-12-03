@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -20,6 +21,7 @@ import com.ninebotfighterhud.app.ui.MainActivity
  */
 class CastForegroundService : Service() {
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -52,11 +54,29 @@ class CastForegroundService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
-        wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NinebotFighterHUD::CastWakeLock").apply {
-            setReferenceCounted(false)
-            acquire(6 * 60 * 60 * 1000L) // 最长 6 小时自动保护释放
+        if (wakeLock?.isHeld != true) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NinebotFighterHUD::CastWakeLock")?.apply {
+                setReferenceCounted(false)
+                acquire(6 * 60 * 60 * 1000L) // 最长 6 小时自动保护释放
+            }
+        }
+        if (wifiLock?.isHeld != true) {
+            val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+            if (wm != null) {
+                val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                }
+                wifiLock = runCatching {
+                    wm.createWifiLock(mode, "NinebotFighterHUD::CastWifiLock").apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }.getOrNull()
+            }
         }
     }
 
@@ -65,6 +85,10 @@ class CastForegroundService : Service() {
             if (wakeLock?.isHeld == true) wakeLock?.release()
         }
         wakeLock = null
+        runCatching {
+            if (wifiLock?.isHeld == true) wifiLock?.release()
+        }
+        wifiLock = null
     }
 
     private fun ensureChannel() {

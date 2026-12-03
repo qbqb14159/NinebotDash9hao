@@ -15,10 +15,10 @@
 
 ### 核心特性
 
-1. **19 套 5 寸 / 7 寸像素级定制仪表皮肤 + 独立主题库 + 全系左上角统一导航窗开关**
-   - **13 套官方旗舰皮肤**：战机导航（Fighter NAV）、超跑导航（GT NAV）、宝马 M 导航（M-SPORT）、杜卡迪赛道（Track Evo）、动能竞速（Kinetik）、极简高亮（Daylight）、纯血超跑（Pure GT）、跃马黄表（Scuderia）、曲速穿梭（WarpTunnel）、锋线竞速（Blade Sport）、**钛曜巨盘（Apex Dial）**、**运动霓虹（Cyber Sport）**、**超维引擎（Hyperdrive）**。
-   - **6 套创意系列皮肤**：**月球（Moon）**、**光点（Light Dots）**、**掌上街机（Pocket Arcade）**、**投币乐园（Coin-Op）**、**风线（Windline）**、**轨道哨站（Orbital Post）**。
-   - **全系左上角统一高德导航窗**：所有 19 套主题共用固定左上角统一分辨率导航视口（`216×204` @ 5"，7" 等比缩放），支持「导航自动 / 常驻显示 / 关闭」三档一键切换，且全系严格避让九号顶部与右上安全区。
+1. **21 套 5 寸 / 7 寸像素级定制仪表皮肤 + 独立主题库 + 全系左上角统一导航窗与实时功率波形浮窗**
+   - **15 套官方旗舰皮肤**：战机导航（Fighter NAV）、超跑导航（GT NAV）、宝马 M 导航（M-SPORT）、杜卡迪赛道（Track Evo）、动能竞速（Kinetik）、极简高亮（Daylight）、纯血超跑（Pure GT）、跃马黄表（Scuderia）、曲速穿梭（WarpTunnel）、锋线竞速（Blade Sport）、钛曜巨盘（Apex Dial）、运动霓虹（Cyber Sport）、超维引擎（Hyperdrive）、**星际光速（Starlight）**、**复古双盘（Twin Dial · 含 1.4s 满格扫表自检）**。
+   - **6 套创意系列皮肤**：月球（Moon）、光点（Light Dots）、掌上街机（Pocket Arcade）、投币乐园（Coin-Op）、风线（Windline）、轨道哨站（Orbital Post）。
+   - **全系左上角统一高德导航窗 & 实时功率波形浮窗**：所有 21 套主题共用固定左上角统一分辨率导航视口（`216×204` @ 5"，7" 等比缩放），支持「导航自动 / 常驻显示 / 关闭」三档一键切换，并可选开启右上安全区下方的近 15 秒实时功率/回充波形浮窗，全系严格避让九号顶部与右上安全区。
    - **高德天气数据源与下雨提醒横幅**：复用已配置高德 Web 服务 Key（15 分钟静默刷新、跨区 >3 km 自动逆地理），雨雪天顶部自动浮现 12 秒渐隐 / 10 分钟复现的无框提醒横幅（模拟骑行模式支持一键预览下雨横幅）。
 
 2. **九号低延迟无线投屏 & 霍尔车速自校准**
@@ -49,7 +49,7 @@
 - `Package.swift` & `Sources/NavHUDCore/`：核心逻辑与渲染库（YYBMS 协议、高德导航、GPS+IMU 融合、九号推流封包、CoreGraphics 离屏仪表渲染）
 - `Sources/CKCP/`：KCP 低延迟传输核心（MIT，用于九号 7 寸屏）
 - `App/`：iOS 16.0+ SwiftUI 应用与系统硬件服务层（CoreBluetooth / CoreLocation / CoreMotion / VideoToolbox / AVFoundation）
-- `Android/`：Android 8.0+ (API 26–36) 原生 Jetpack Compose Material 3 应用（100% 功能与 19 套仪表盘像素 UI 同步对齐）
+- `Android/`：Android 8.0+ (API 26–36) 原生 Jetpack Compose Material 3 应用（100% 功能与 21 套仪表盘像素 UI 同步对齐）
 - `Tests/NavHUDCoreTests/`：覆盖 YYBMS 实车报文、九号协议、导航偏航、速度融合、坐标系防反相与 HUD 安全区的单元测试
 - `NinebotFighterHUD.xcodeproj`：Xcode 工程文件
 - `Scripts/build_unsigned_ipa.sh`：一键编译构建 iOS 未签名自签 IPA 脚本
@@ -63,7 +63,7 @@
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.1.1-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   产物输出至 `dist/NinebotFighterHUD-1.2.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
    - **SideStore / AltStore / Feather 订阅源（手机免电脑一键覆盖更新）**：
      ```
      https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/source.json
@@ -73,7 +73,7 @@
    ```bash
    bash Scripts/build_android_apk.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.1.1-android.apk`。
+   产物输出至 `dist/NinebotFighterHUD-1.2.0-android.apk`。
 
 3. **使用 Xcode 编译运行 iOS**：
    打开 `NinebotFighterHUD.xcodeproj`，在 `Signing & Capabilities` 中选择你的 Apple ID / Team 后真机编译运行。
@@ -90,6 +90,8 @@
 
 完整变更记录亦见 [CHANGELOG.md](CHANGELOG.md)：
 
+- **v1.2.0（Build 19 · iOS & Android 双端同步）**：彻底修复 Android 未连车机 Wi-Fi 时停止投屏无响应及投屏低帧/画面撕裂（独立收包线程测真实 RTT、4 级渐进 Baseline+0 B-frames 编码回退、全帧排空不丢参考帧、拥塞隔帧前置到编码前、低延迟 Wi-Fi 锁、会话代际锁防回写）；解锁 5 寸 45/60 FPS 与 7 寸 45 FPS 档位及分档码率、Android 升至 `AVCLevel31/32`、推流调度高精度自适应与调帧率即时生效；新增 **星际光速（STARLIGHT）** 与 **复古双盘（TWIN DIAL · 含 1.4s 满格扫表自检）** 2 套皮肤（总计 21 套）及全皮肤通用 **实时功率波形浮窗**；诊断中心与 JSON 导出包新增实测推流帧率（`actualFPS`）与单帧编码耗时（`framePipelineMs`）。
+- **v1.1.2（Build 18 · iOS & Android 双端同步）**：修复 9 套扩展表盘彦阳正功率显示 `0`、负功率显示 `nan` 及动能回收绿色高亮；新增双端运行期 `NaN/Inf` 渲染文本拦截哨兵、精简会话 JSON 诊断快照导出与发版前自动化质量门禁。
 - **v1.1.1（Build 17 · iOS & Android 双端同步）**：首发原生 **Android APK**（Jetpack Compose Material 3 规范、功能与全 19 套仪表盘 UI 100% 同步）；彻底修复彦阳保护板离车挂起连接 15 秒误报「服务发现超时」并导致 `disconnecting` 永久死锁无法自动回连的问题，补齐回前台自动唤醒；修复彦阳解绑/重绑状态与 UI 显示错乱、新增扫描开关切换与解绑二次确认；修复 iOS「免九号出行开屏」页偶发自动切换黑夜模式（同步 UIKit `UIWindow` 外观 + 解耦 18Hz 蓝牙车速与页面表单重绘）；补齐诊断日志全格式车辆 SN 脱敏、`0x71/0xFF` 重复退屏日志去重与 YYBMS 异常体检。
 - **v1.1.0（Build 16）**：全链路低延迟升级（九号蓝牙车速升级 15–18Hz 单在途闭环采样、取消原车霍尔车速二次弹簧滞后、新增 50Hz IMU 加速超前补偿、5 寸推荐帧率提升至 20 FPS、`CVPixelBufferPool` 池化零分配渲染）；新增**霍尔 vs GPS 稳态自动标定与 3 位小数倍率校准**；落地 10 项全量代码 Review 优化（车机退屏 `0x71/0xFF` 联动停流、后台 30Hz 定时挂起省电、BLE 认证超时熔断、单程清零与极速对齐霍尔、诊断报告补齐车辆蓝牙专段并异步落盘、清理敏感凭证引导文案）。
 - **v1.0.0（Build 15）**：新增高德天气数据源与 12 秒渐隐下雨提醒横幅；全 19 套主题统一左上角可开关高德导航窗；新增 9 套仪表主题（总计 19 套）与独立主题库；新增终点自动结束导航与原车单次里程只读同步。

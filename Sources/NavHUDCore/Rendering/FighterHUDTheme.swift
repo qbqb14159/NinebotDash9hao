@@ -12,7 +12,7 @@ public enum FighterHUDTheme {
     /// 九号原生右上角悬浮卡片安全避让矩形（九号避让模式下保持纯黑零绘制）
     public static let ninebotTopRightSafeRect = CGRect(x: 618, y: 44, width: 230, height: 228)
 
-    /// 统一左上角高德导航视口（全 19 套主题共享固定左上角锚点与统一分辨率，严格避开九号顶栏与右上禁区）
+    /// 统一左上角高德导航视口（全 21 套主题共享固定左上角锚点与统一分辨率，严格避开九号顶栏与右上禁区）
     public static let unifiedNavOverlayRect = CGRect(x: 10, y: 54, width: 216, height: 204)
     /// 左侧导航视口（与统一左上角导航窗保持同锚点同分辨率）
     public static let leftNavRect = unifiedNavOverlayRect

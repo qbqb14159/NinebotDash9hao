@@ -62,6 +62,7 @@ public struct StreamCadenceController: Sendable {
             || abs(state.powerWatts ?? 0) >= 60
             || abs(state.longitudinalG) >= 0.06
             || state.isRedline
+            || state.sweepProgress < 1.0
             || navChanged
             || themeChanged
 
@@ -79,7 +80,7 @@ public struct StreamCadenceController: Sendable {
         let wokeFromIdle = wasIdleDraining && !isIdleDraining
         let targetFPS = isIdleDraining ? idleFPS : activeFPS
         let interval = 1.0 / Double(max(1, targetFPS))
-        if forceImmediate || themeChanged || navChanged || wokeFromIdle || (now - lastFrameSentAt) >= interval - 0.002 {
+        if forceImmediate || themeChanged || navChanged || wokeFromIdle || (now - lastFrameSentAt) >= interval - 0.0015 {
             lastFrameSentAt = now
             return FrameDecision(shouldEmit: true, shouldForceKeyframe: themeChanged)
         }

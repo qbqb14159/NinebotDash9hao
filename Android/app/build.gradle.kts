@@ -11,8 +11,8 @@ android {
         applicationId = "com.ninebotfighterhud.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 18
-        versionName = "1.1.2"
+        versionCode = 19
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -71,5 +71,6 @@ dependencies {
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

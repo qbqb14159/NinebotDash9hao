@@ -89,22 +89,27 @@ final class V10FeaturesTests: XCTestCase {
         XCTAssertNil(NinebotRegisterResponse.decodeTripDistanceKm(from: Data([0x01])))
     }
 
-    func testAll19ThemesWithNavWindowAndRainBannerRespectNinebotSafeArea() throws {
-        XCTAssertEqual(HUDThemeStyle.allCases.count, 19)
+    func testAll21ThemesWithNavWindowRainAndWaveformRespectNinebotSafeArea() throws {
+        XCTAssertEqual(HUDThemeStyle.allCases.count, 21)
         let renderer = FighterHUDRenderer()
         let rain = WeatherHUDState.sampleRainPreview(since: 100.0)
 
         for theme in HUDThemeStyle.allCases {
             var state = HUDRenderState(
                 themeStyle: theme,
-                speedKmh: 48,
-                powerWatts: 1850,
+                speedKmh: 62,
+                powerWatts: 3400,
+                peakPowerWatts: 3600,
                 socPercent: 84,
                 voltageVolts: 55.2,
                 navWindowMode: .alwaysOn,
                 safeAreaMode: .ninebotAvoidance,
                 weatherState: rain,
-                nowUptime: 103.0
+                nowUptime: 103.0,
+                animationTime: 2.35,
+                powerHistoryWatts: [-200, 0, 800, 1600, 2800, 3400, 2900, 1200],
+                showPowerWaveformCard: true,
+                sweepProgress: theme == .classicTwinDial ? 0.45 : 1.0
             )
             state.navState.isNavigating = true
             state.navState.distanceToTurnMeters = 120
@@ -128,5 +133,23 @@ final class V10FeaturesTests: XCTestCase {
                 XCTAssertEqual(Int(r) + Int(g) + Int(b), 0, "Theme \(theme.rawValue) leaked pixel at (\(x),\(y))")
             }
         }
+    }
+
+    func testV120HighFPSPresetsBitrateScalingAndSweepKeepAwake() {
+        XCTAssertEqual(DashboardScreenSize.fiveInch.maxFPS, 60)
+        XCTAssertEqual(DashboardScreenSize.sevenInch.maxFPS, 45)
+        XCTAssertEqual(DashboardScreenSize.fiveInch.fpsPresets, [20, 25, 30, 45, 60])
+        XCTAssertEqual(DashboardScreenSize.sevenInch.fpsPresets, [20, 25, 30, 45])
+        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 20), 1_500_000)
+        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 30), 2_000_000)
+        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 45), 2_600_000)
+        XCTAssertEqual(DashboardScreenSize.fiveInch.bitrate(forFPS: 60), 3_200_000)
+
+        var sweepCadence = StreamCadenceController(activeFPS: 30, idleFPS: 2, idleDrainEnabled: true)
+        let sweepState = HUDRenderState(themeStyle: .classicTwinDial, speedKmh: 0, sweepProgress: 0.35)
+        _ = sweepCadence.evaluateFrame(now: 0.0, state: sweepState)
+        let decision = sweepCadence.evaluateFrame(now: 2.5, state: sweepState)
+        XCTAssertFalse(sweepCadence.isIdleDraining)
+        XCTAssertTrue(decision.shouldEmit)
     }
 }

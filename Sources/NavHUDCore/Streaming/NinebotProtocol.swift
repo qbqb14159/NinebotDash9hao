@@ -367,6 +367,7 @@ public final class NinebotCongestionGovernor: @unchecked Sendable {
         return nil
     }
 
+    /// 拥塞 >= 2 级时必须在**渲染与 H.264 编码之前**调用隔帧节流，绝不可丢弃已编码输出的 P 帧（否则破坏参考链引发花屏撕裂）
     public func shouldSkipFrameForDrain(isKeyframe: Bool) -> Bool {
         guard !isKeyframe, level >= 2 else {
             if isKeyframe { skipToggle = false }

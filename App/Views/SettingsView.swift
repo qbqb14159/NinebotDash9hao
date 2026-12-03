@@ -163,6 +163,19 @@ struct SettingsView: View {
                         }
                     }
 
+                    HStack(spacing: 6) {
+                        ForEach(coordinator.settings.screenSize.fpsPresets, id: \.self) { fps in
+                            let selected = coordinator.settings.effectiveFPS == fps
+                            Button("\(fps)") {
+                                coordinator.settings.targetFPS = fps
+                            }
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .frame(maxWidth: .infinity)
+                            .buttonStyle(.bordered)
+                            .tint(selected ? .blue : .secondary)
+                        }
+                    }
+
                     Toggle("等红灯低帧排空（清车机缓冲防发糊）", isOn: $coordinator.settings.idleLowFPSDrainEnabled)
                     Toggle("锁屏静音后台保活（放兜里不中断）", isOn: $coordinator.settings.lockScreenKeepAlive)
                     Toggle(isOn: $coordinator.settings.weatherAlertEnabled) {

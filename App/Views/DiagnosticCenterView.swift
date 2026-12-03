@@ -119,7 +119,15 @@ struct DiagnosticCenterView: View {
             Section("实时协议与传感器探针") {
                 LabeledContent("九号投屏链路") {
                     Text(snapshot.instrumentConnected
-                        ? "L\(snapshot.congestionLevel) · \(snapshot.effectiveBitrateKbps)k · \(snapshot.rttMilliseconds.map { "\($0)ms" } ?? "--")"
+                        ? String(
+                            format: "%.1f/%d FPS · 编码 %.1fms · RTT %@ · L%d %dk",
+                            snapshot.actualFPS,
+                            snapshot.targetFPS,
+                            snapshot.framePipelineMs,
+                            snapshot.rttMilliseconds.map { "\($0)ms" } ?? "--",
+                            snapshot.congestionLevel,
+                            snapshot.effectiveBitrateKbps
+                        )
                         : snapshot.castStatusText)
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(snapshot.portOccupiedWarning ? .red : .primary)

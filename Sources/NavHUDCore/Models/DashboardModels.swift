@@ -63,16 +63,36 @@ public enum DashboardScreenSize: String, CaseIterable, Codable, Sendable, Identi
 
     public var maxFPS: Int {
         switch self {
-        case .fiveInch: return 30
-        case .sevenInch: return 25
+        case .fiveInch: return 60
+        case .sevenInch: return 45
+        }
+    }
+
+    /// 推流帧率快捷预设档位
+    public var fpsPresets: [Int] {
+        switch self {
+        case .fiveInch: return [20, 25, 30, 45, 60]
+        case .sevenInch: return [20, 25, 30, 45]
+        }
+    }
+
+    /// 按目标帧率自适应基础编码码率（高帧率提供充裕预算，拥塞控制器仍按 RTT 自动回落保护）
+    public func bitrate(forFPS fps: Int) -> Int {
+        switch self {
+        case .fiveInch:
+            if fps <= 20 { return 1_500_000 }
+            if fps <= 30 { return 2_000_000 }
+            if fps <= 45 { return 2_600_000 }
+            return 3_200_000
+        case .sevenInch:
+            if fps <= 20 { return 2_000_000 }
+            if fps <= 30 { return 2_600_000 }
+            return 3_200_000
         }
     }
 
     public var bitrate: Int {
-        switch self {
-        case .fiveInch: return 1_500_000
-        case .sevenInch: return 2_000_000
-        }
+        bitrate(forFPS: recommendedFPS)
     }
 
     public var cgSize: CGSize {
@@ -157,7 +177,7 @@ public enum HUDSafeAreaMode: String, CaseIterable, Codable, Sendable, Identifiab
     }
 }
 
-/// 全主题统一左上角高德导航窗开关（固定在左上角、统一分辨率，对全部 19 套主题生效）
+/// 全主题统一左上角高德导航窗开关（固定在左上角、统一分辨率，对全部 21 套主题生效）
 public enum HUDNavWindowMode: String, CaseIterable, Codable, Sendable, Identifiable {
     case autoOnNav = "auto"
     case alwaysOn = "always"
@@ -182,8 +202,8 @@ public enum HUDNavWindowMode: String, CaseIterable, Codable, Sendable, Identifia
     }
 }
 
-/// 19 套内置旗舰 5 寸 / 7 寸仪表 UI 皮肤（全系支持统一左上角导航窗开关 + 胎压 + 下雨横幅）：
-/// - 官方经典（13 套）：战机导航、超跑导航、宝马 M、杜卡迪赛道、动能竞速、极简高亮、纯血超跑、跃马黄表、曲速穿梭、锋线竞速、钛曜巨盘、运动霓虹、超维引擎
+/// 21 套内置旗舰 5 寸 / 7 寸仪表 UI 皮肤（全系支持统一左上角导航窗开关 + 胎压 + 下雨横幅 + 实时功率波形）：
+/// - 官方经典（15 套）：战机导航、超跑导航、宝马 M、杜卡迪赛道、动能竞速、极简高亮、纯血超跑、跃马黄表、曲速穿梭、锋线竞速、钛曜巨盘、运动霓虹、超维引擎、星际光速、复古双盘
 /// - 创意精选（6 套）：月球、光点、掌上街机、投币乐园、风线、轨道哨站
 public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case fighterNav = "fighterNav"
@@ -199,6 +219,8 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
     case apexDial = "apexDial"
     case cyberSport = "cyberSport"
     case hyperdrive = "hyperdrive"
+    case interstellarWarp = "interstellarWarp"
+    case classicTwinDial = "classicTwinDial"
     case moon = "moon"
     case lightDots = "lightDots"
     case pocketArcade = "pocketArcade"
@@ -251,6 +273,8 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .apexDial: return "钛曜巨盘"
         case .cyberSport: return "运动霓虹"
         case .hyperdrive: return "超维引擎"
+        case .interstellarWarp: return "星际光速"
+        case .classicTwinDial: return "复古双盘"
         case .moon: return "月球"
         case .lightDots: return "光点"
         case .pocketArcade: return "掌上街机"
@@ -275,6 +299,8 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .apexDial: return "APEX DIAL"
         case .cyberSport: return "CYBER NEON"
         case .hyperdrive: return "HYPERDRIVE"
+        case .interstellarWarp: return "STARLIGHT"
+        case .classicTwinDial: return "TWIN DIAL"
         case .moon: return "MOON HALO"
         case .lightDots: return "LIGHT DOTS"
         case .pocketArcade: return "ARCADE"
@@ -299,6 +325,8 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .apexDial: return "钛曜巨盘 · 克制原厂风钛灰朱红超大单表盘"
         case .cyberSport: return "运动霓虹 · 赛博青紫双弧与分段电光能量轨"
         case .hyperdrive: return "超维引擎 · 科幻双翼对称矢量与中心核心环"
+        case .interstellarWarp: return "星际光速 · 放射粒子流 + 满功率全屏红温爆燃"
+        case .classicTwinDial: return "复古双盘 · 机械速度/功率双圆表 + 满格扫表自检"
         case .moon: return "月球 · 极简纯黑随负荷变色月面光环"
         case .lightDots: return "光点 · 恒定节拍金色脉冲星阵"
         case .pocketArcade: return "掌上街机 · 复古 8-bit 像素荧光座舱"
@@ -323,6 +351,8 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .apexDial: return (0.92, 0.28, 0.22)
         case .cyberSport: return (0.72, 0.35, 1.0)
         case .hyperdrive: return (0.0, 0.95, 0.78)
+        case .interstellarWarp: return (1.0, 0.44, 0.16)
+        case .classicTwinDial: return (0.98, 0.52, 0.18)
         case .moon: return (0.85, 0.88, 0.96)
         case .lightDots: return (1.0, 0.78, 0.24)
         case .pocketArcade: return (0.20, 0.95, 0.48)
@@ -441,6 +471,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var navWindowMode: HUDNavWindowMode = .autoOnNav
     public var weatherAlertEnabled: Bool = true
     public var mockRainPreviewEnabled: Bool = false
+    public var powerWaveformOverlayEnabled: Bool = false
 
     public init() {}
 
@@ -480,6 +511,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
         navWindowMode = try c.decodeIfPresent(HUDNavWindowMode.self, forKey: .navWindowMode) ?? .autoOnNav
         weatherAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .weatherAlertEnabled) ?? true
         mockRainPreviewEnabled = try c.decodeIfPresent(Bool.self, forKey: .mockRainPreviewEnabled) ?? false
+        powerWaveformOverlayEnabled = try c.decodeIfPresent(Bool.self, forKey: .powerWaveformOverlayEnabled) ?? false
     }
 
     public var effectiveFPS: Int {
@@ -548,7 +580,12 @@ public struct HUDRenderState: Sendable {
     /// 动画相位（秒，用于微妙雷达扫描与红线脉冲）
     public var animationTime: TimeInterval
 
-    /// 统一判定当前帧是否需要在左上角显示高德导航窗（全 19 套主题统一受 `navWindowMode` 控制）
+    /// 实时功率波形历史（近 15 秒 60 点）、功率波形浮窗开关、双圆扫表自检相位（0..<1 扫表中，1.0 正常）
+    public var powerHistoryWatts: [Int]
+    public var showPowerWaveformCard: Bool
+    public var sweepProgress: Double
+
+    /// 统一判定当前帧是否需要在左上角显示高德导航窗（全 21 套主题统一受 `navWindowMode` 控制）
     public var shouldShowNavWindow: Bool {
         switch navWindowMode {
         case .off: return false
@@ -594,7 +631,10 @@ public struct HUDRenderState: Sendable {
         safeAreaMode: HUDSafeAreaMode = .ninebotAvoidance,
         weatherState: WeatherHUDState = WeatherHUDState(),
         nowUptime: TimeInterval = 0,
-        animationTime: TimeInterval = 0
+        animationTime: TimeInterval = 0,
+        powerHistoryWatts: [Int] = [],
+        showPowerWaveformCard: Bool = false,
+        sweepProgress: Double = 1.0
     ) {
         self.themeStyle = themeStyle
         self.timestamp = timestamp
@@ -633,6 +673,9 @@ public struct HUDRenderState: Sendable {
         self.weatherState = weatherState
         self.nowUptime = nowUptime
         self.animationTime = animationTime
+        self.powerHistoryWatts = powerHistoryWatts
+        self.showPowerWaveformCard = showPowerWaveformCard
+        self.sweepProgress = sweepProgress
     }
 
     public var isRedline: Bool {

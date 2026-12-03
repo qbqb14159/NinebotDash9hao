@@ -35,7 +35,7 @@ struct NavigationSearchView: View {
                     .pickerStyle(.segmented)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("仪表左上角导航窗（全 19 套主题统一开关）")
+                        Text("仪表左上角导航窗（全 21 套主题统一开关）")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Picker("仪表左上角导航窗", selection: $coordinator.settings.navWindowMode) {

@@ -22,6 +22,8 @@ final class LiveMetricsStore: ObservableObject {
         var navTurnSummary: String = ""
         var navRemainingSummary: String = ""
         var navETASummary: String = ""
+        var speedKmh: Double = 0
+        var sourceBadge: TelemetrySourceBadge = .gpsOnly
     }
 
     @Published private(set) var metrics = Metrics()
@@ -94,8 +96,17 @@ final class AppCoordinator: ObservableObject {
             if oldValue.themeStyle != settings.themeStyle
                 || oldValue.safeAreaMode != settings.safeAreaMode
                 || oldValue.navWindowMode != settings.navWindowMode
-                || oldValue.navDisplayMode != settings.navDisplayMode {
+                || oldValue.navDisplayMode != settings.navDisplayMode
+                || oldValue.powerWaveformOverlayEnabled != settings.powerWaveformOverlayEnabled {
+                if oldValue.themeStyle != settings.themeStyle && settings.themeStyle == .classicTwinDial {
+                    triggerGaugeSweep()
+                }
                 castEngine.requestImmediateFrame(forceKeyframe: oldValue.themeStyle != settings.themeStyle)
+            }
+            if oldValue.targetFPS != settings.targetFPS && castTelemetry.isCasting {
+                appendLog("投屏帧率已切换至 \(settings.effectiveFPS) FPS，正在无缝重启推流…")
+                restartFrameSchedulerForCurrentCadence()
+                castEngine.start(settings: settings)
             }
             scheduleImmediateFrameRender()
         }
@@ -203,6 +214,10 @@ final class AppCoordinator: ObservableObject {
     private var lastRenderAnomaly: String?
     private var lastRenderAnomalyLogAt: TimeInterval = 0
     private var lastBMSTelemetryLogAt: TimeInterval = 0
+    private var powerHistoryWatts: [Int] = []
+    private var lastPowerSampleAt: TimeInterval = 0
+    private var gaugeSweepStartUptime: TimeInterval = 0
+    private var currentSchedulerIntervalMs: Int = 33
 
     init() {
         let diagURL = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?
@@ -451,17 +466,33 @@ final class AppCoordinator: ObservableObject {
         }
     }
 
-    /// 30Hz 轻量状态调度器：每 33ms 步进临界阻尼动画器并推送给投屏引擎（消除 15Hz 采样错相滞后），
-    /// 首页预览离屏渲染维持 15Hz 节流、数字卡片维持 4Hz 节流，零额外 CPU/GPU 负担且绝不阻塞滚动。
+    /// 自适应状态调度器：常规 30Hz (33ms)；高帧率投屏（>30 FPS）自动切至 60Hz (16ms) 确保高帧动画相位与速度丝滑推进
+    private var desiredSchedulerIntervalMs: Int {
+        (castTelemetry.isCasting && settings.effectiveFPS > 30) ? 16 : 33
+    }
+
     private func startFrameScheduler() {
-        guard frameTimer == nil else { return }
+        let intervalMs = desiredSchedulerIntervalMs
+        if frameTimer != nil && currentSchedulerIntervalMs == intervalMs { return }
+        stopFrameScheduler()
+        currentSchedulerIntervalMs = intervalMs
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(4))
+        timer.schedule(deadline: .now(), repeating: .milliseconds(intervalMs), leeway: .milliseconds(intervalMs <= 16 ? 2 : 4))
         timer.setEventHandler { [weak self] in
             self?.onFrameTick(forceMetrics: false)
         }
         timer.resume()
         frameTimer = timer
+    }
+
+    private func restartFrameSchedulerForCurrentCadence() {
+        if frameTimer != nil {
+            startFrameScheduler()
+        }
+    }
+
+    func triggerGaugeSweep() {
+        gaugeSweepStartUptime = ProcessInfo.processInfo.systemUptime
     }
 
     private func stopFrameScheduler() {
@@ -672,6 +703,26 @@ final class AppCoordinator: ObservableObject {
             state.powerWatts = animated.powerWatts
         }
 
+        // 0.5 实时功率波形 4Hz 环形采样（近 15 秒 60 点）与复古双盘 1.4s 满格扫表相位
+        if uptime - lastPowerSampleAt >= 0.25 {
+            lastPowerSampleAt = uptime
+            powerHistoryWatts.append(state.powerWatts ?? 0)
+            if powerHistoryWatts.count > 60 {
+                powerHistoryWatts.removeFirst(powerHistoryWatts.count - 60)
+            }
+        }
+        state.powerHistoryWatts = powerHistoryWatts
+        state.showPowerWaveformCard = settings.powerWaveformOverlayEnabled
+        if gaugeSweepStartUptime > 0 {
+            let sweepElapsed = uptime - gaugeSweepStartUptime
+            if sweepElapsed < 1.4 {
+                state.sweepProgress = max(0.0, min(1.0, sweepElapsed / 1.4))
+            } else {
+                gaugeSweepStartUptime = 0
+                state.sweepProgress = 1.0
+            }
+        }
+
         // 1. 始终把最新纯值状态交给后台投屏引擎（零主线程渲染开销）
         castEngine.updateHUDState(state)
 
@@ -692,7 +743,9 @@ final class AppCoordinator: ObservableObject {
                 activeBMSReading: activeTabIndex == 2 ? activeBMS : nil,
                 navTurnSummary: nav.isNavigating ? "\(nav.formattedTurnDistance) · \(nav.maneuver.chineseVerb) \(nav.roadName)" : "",
                 navRemainingSummary: nav.isNavigating ? nav.formattedRemainingDistance : "",
-                navETASummary: nav.isNavigating ? nav.formattedETA : ""
+                navETASummary: nav.isNavigating ? nav.formattedETA : "",
+                speedKmh: (state.speedKmh * 10).rounded() / 10.0,
+                sourceBadge: state.sourceBadge
             ))
         }
 
@@ -868,9 +921,13 @@ final class AppCoordinator: ObservableObject {
             telemetryManager.setBackgroundLocationEnabled(false)
             if isAppInBackground {
                 stopFrameScheduler()
+            } else {
+                restartFrameSchedulerForCurrentCadence()
             }
         } else {
-            startFrameScheduler()
+            if settings.themeStyle == .classicTwinDial {
+                triggerGaugeSweep()
+            }
             if let wifiIP = NetworkInterfaceDiscovery.wifiIPv4Address(),
                let inferred = NetworkInterfaceDiscovery.inferredGatewayIP(from: wifiIP),
                inferred == "192.168.169.1" || inferred == "192.168.1.1" || inferred == "192.168.49.1" {
@@ -880,6 +937,7 @@ final class AppCoordinator: ObservableObject {
                 telemetryManager.setBackgroundLocationEnabled(true)
             }
             castEngine.start(settings: settings)
+            startFrameScheduler()
             if settings.ninebotBLEAutoWakeEnabled && vehicleBLEManager.credentials?.isConfigured == true {
                 vehicleBLEManager.requestProjectionStart(mode: settings.ninebotTFTProjectionMode)
             }
@@ -890,6 +948,7 @@ final class AppCoordinator: ObservableObject {
         telemetryManager.resetTrip()
         mockSimulator.resetTrip()
         peakTracker.reset()
+        powerHistoryWatts.removeAll()
         tripMaxSpeedKmh = 0
         vehicleTripBaseOffsetKm = vehicleBLEManager.freshVehicleTripDistanceKm
         appendLog("单次行程数据、极速与峰值功率已清零")
@@ -1211,8 +1270,8 @@ final class AppCoordinator: ObservableObject {
     func currentHealthSnapshot() -> DiagnosticHealthSnapshot {
         var snap = DiagnosticHealthSnapshot()
         let info = Bundle.main.infoDictionary
-        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.1.2"
-        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "18"
+        snap.appVersion = info?["CFBundleShortVersionString"] as? String ?? "1.2.0"
+        snap.buildNumber = info?["CFBundleVersion"] as? String ?? "19"
         snap.deviceModel = UIDevice.current.model
         snap.osVersion = "\(UIDevice.current.systemName) \(UIDevice.current.systemVersion)"
         snap.screenSizeTitle = settings.screenSize.title
@@ -1227,6 +1286,8 @@ final class AppCoordinator: ObservableObject {
         snap.localWiFiIP = NetworkInterfaceDiscovery.wifiIPv4Address() ?? castTelemetry.localWiFiIP
         snap.targetIP = settings.targetIP
         snap.targetFPS = settings.effectiveFPS
+        snap.actualFPS = castTelemetry.actualFPS
+        snap.framePipelineMs = castTelemetry.framePipelineMs
         snap.rttMilliseconds = castTelemetry.rttMilliseconds
         snap.sentFrames = castTelemetry.sentFrames
         snap.encoderErrorCount = castTelemetry.encoderErrorCount
@@ -1286,14 +1347,8 @@ final class AppCoordinator: ObservableObject {
         snap.isStationaryLocked = telDiag.isStationaryLocked
         snap.bumpIntensity = telDiag.bumpIntensity
         snap.effectiveLagSec = telDiag.effectiveLagSec
-        if let rawHall = vehicleBLEManager.freshVehicleSpeedKmh, settings.preferNinebotBLESpeed, !settings.mockModeEnabled {
-            snap.liveSpeedKmh = rawHall * settings.hallSpeedMultiplier
-            snap.liveSpeedSource = "九号霍尔"
-        } else {
-            let telSnap = telemetryManager.currentSnapshot()
-            snap.liveSpeedKmh = telSnap.speedKmh
-            snap.liveSpeedSource = settings.mockModeEnabled ? "模拟" : (telSnap.gpsLocked ? "GPS融合" : "惯导")
-        }
+        snap.liveSpeedKmh = metricsStore.metrics.speedKmh
+        snap.liveSpeedSource = metricsStore.metrics.sourceBadge.rawValue
 
         return snap
     }

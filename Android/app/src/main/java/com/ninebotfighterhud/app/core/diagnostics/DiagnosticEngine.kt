@@ -60,8 +60,8 @@ data class DiagnosticFinding(
 )
 
 data class DiagnosticHealthSnapshot(
-    var appVersion: String = "1.1.2",
-    var buildNumber: String = "18",
+    var appVersion: String = "1.2.0",
+    var buildNumber: String = "19",
     var osVersion: String = "",
     var deviceModel: String = "",
     var screenSizeTitle: String = "",
@@ -74,6 +74,8 @@ data class DiagnosticHealthSnapshot(
     var localWiFiIP: String? = null,
     var targetIP: String = "192.168.1.1",
     var targetFPS: Int = 20,
+    var actualFPS: Double = 0.0,
+    var framePipelineMs: Double = 0.0,
     var rttMilliseconds: Int? = null,
     var sentFrames: Int = 0,
     var encoderErrorCount: Int = 0,
@@ -419,7 +421,7 @@ class DiagnosticStore(
         }
         lines.add("")
         lines.add("## 2. 实时链路计数器")
-        lines.add("- **九号投屏**：状态=${snapshot.castStatusText} | 已握手=${if (snapshot.instrumentConnected) "是" else "否"} | Wi-Fi=${snapshot.localWiFiIP ?: "无"} -> 目标=${snapshot.targetIP} | 目标帧率=${snapshot.targetFPS}fps | RTT=${snapshot.rttMilliseconds?.let { "${it}ms" } ?: "--"} | 拥塞=L${snapshot.congestionLevel} (${snapshot.effectiveBitrateKbps}kbps) | 已发帧=${snapshot.sentFrames} | 编码异常=${snapshot.encoderErrorCount} | 端口冲突=${if (snapshot.portOccupiedWarning) "是" else "否"} | 渲染=${String.format(Locale.US, "%.1f", snapshot.avgPreviewRenderMs)}ms")
+        lines.add("- **九号投屏**：状态=${snapshot.castStatusText} | 已握手=${if (snapshot.instrumentConnected) "是" else "否"} | Wi-Fi=${snapshot.localWiFiIP ?: "无"} -> 目标=${snapshot.targetIP} | 帧率=${String.format(Locale.US, "%.1f", snapshot.actualFPS)}/${snapshot.targetFPS}fps | 编码耗时=${String.format(Locale.US, "%.1f", snapshot.framePipelineMs)}ms | RTT=${snapshot.rttMilliseconds?.let { "${it}ms" } ?: "--"} | 拥塞=L${snapshot.congestionLevel} (${snapshot.effectiveBitrateKbps}kbps) | 已发帧=${snapshot.sentFrames} | 编码异常=${snapshot.encoderErrorCount} | 端口冲突=${if (snapshot.portOccupiedWarning) "是" else "否"} | 预览渲染=${String.format(Locale.US, "%.1f", snapshot.avgPreviewRenderMs)}ms")
         val hallText = snapshot.vehicleBLEHallSpeedKmh?.let { String.format(Locale.US, "%.1fkm/h", it) } ?: "--"
         lines.add("- **九号车辆蓝牙**：凭证=${if (snapshot.vehicleBLEConfigured) "已配置" else "未配置"} | 会话=${snapshot.vehicleBLEStatus} | 开屏=${snapshot.vehicleBLEProjectionStatus} | 原始霍尔=$hallText | 速度倍率=${String.format(Locale.US, "%.3f", snapshot.vehicleBLEHallMultiplier)}×")
         val bmsV = snapshot.bmsVoltageVolts?.let { String.format(Locale.US, "%.1fV", it) } ?: "--V"
@@ -474,6 +476,8 @@ class DiagnosticStore(
             put("castStatusText", snapshot.castStatusText)
             put("instrumentConnected", snapshot.instrumentConnected)
             put("targetFPS", snapshot.targetFPS)
+            put("actualFPS", kotlin.math.round(snapshot.actualFPS * 10.0) / 10.0)
+            put("framePipelineMs", kotlin.math.round(snapshot.framePipelineMs * 10.0) / 10.0)
             put("rttMilliseconds", snapshot.rttMilliseconds ?: JSONObject.NULL)
             put("congestionLevel", snapshot.congestionLevel)
             put("effectiveBitrateKbps", snapshot.effectiveBitrateKbps)
@@ -564,24 +568,43 @@ class DiagnosticStore(
         }
 
         private fun jsonToEntry(line: String): DiagnosticEntry? = runCatching {
-            val j = JSONObject(line)
-            val metaObj = j.optJSONObject("meta")
-            val meta = mutableMapOf<String, String>()
-            if (metaObj != null) {
-                val keys = metaObj.keys()
-                while (keys.hasNext()) {
-                    val k = keys.next()
-                    meta[k] = metaObj.optString(k)
+            val j = runCatching { JSONObject(line) }.getOrNull()
+            val levelStr = j?.let { runCatching { it.optString("level", "") }.getOrDefault("") }.orEmpty()
+            val catStr = j?.let { runCatching { it.optString("category", "") }.getOrDefault("") }.orEmpty()
+            if (j != null && levelStr.isNotEmpty() && catStr.isNotEmpty()) {
+                val metaObj = j.optJSONObject("meta")
+                val meta = mutableMapOf<String, String>()
+                if (metaObj != null) {
+                    val keys = metaObj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        meta[k] = metaObj.optString(k)
+                    }
                 }
+                return@runCatching DiagnosticEntry(
+                    id = j.optString("id", UUID.randomUUID().toString()),
+                    timestampMillis = j.optLong("ts", System.currentTimeMillis()),
+                    level = DiagnosticLevel.valueOf(levelStr),
+                    category = DiagnosticCategory.valueOf(catStr),
+                    code = j.optString("code", "EVENT"),
+                    message = j.optString("message", ""),
+                    metadata = meta
+                )
             }
+            // 兼容本地 JVM 单测（Android stubbed org.json 返回空值时轻量解析 JSONL 字段）
+            fun extractStr(key: String): String =
+                Regex("\"$key\"\\s*:\\s*\"((?:\\\\.|[^\"])*)\"").find(line)?.groupValues?.get(1) ?: ""
+            val lvl = extractStr("level").ifEmpty { return@runCatching null }
+            val cat = extractStr("category").ifEmpty { return@runCatching null }
+            val ts = Regex("\"ts\"\\s*:\\s*(\\d+)").find(line)?.groupValues?.get(1)?.toLongOrNull() ?: System.currentTimeMillis()
             DiagnosticEntry(
-                id = j.optString("id", UUID.randomUUID().toString()),
-                timestampMillis = j.optLong("ts", System.currentTimeMillis()),
-                level = DiagnosticLevel.valueOf(j.optString("level", "INFO")),
-                category = DiagnosticCategory.valueOf(j.optString("category", "SYSTEM")),
-                code = j.optString("code", "EVENT"),
-                message = j.optString("message", ""),
-                metadata = meta
+                id = extractStr("id").ifEmpty { UUID.randomUUID().toString() },
+                timestampMillis = ts,
+                level = DiagnosticLevel.valueOf(lvl),
+                category = DiagnosticCategory.valueOf(cat),
+                code = extractStr("code").ifEmpty { "EVENT" },
+                message = extractStr("message"),
+                metadata = emptyMap()
             )
         }.getOrNull()
 

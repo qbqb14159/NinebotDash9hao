@@ -158,7 +158,7 @@ final class HUDRendererTests: XCTestCase {
         }
     }
 
-    /// 守卫测试（v1.1.2）：遍历全部 19 套主题 × 正功率/负功率/零功率/无功率，确保绝不出现 0W 误显或 nan/inf
+    /// 守卫测试（v1.2.0）：遍历全部 21 套主题 × 正功率/负功率/零功率/无功率，确保绝不出现 0W 误显或 nan/inf
     func testAll19ThemesPowerFormattingAndNoNaNOrZeroBug() throws {
         let testRenderer = FighterHUDRenderer()
         var anomalies: [String] = []
@@ -206,7 +206,7 @@ final class HUDRendererTests: XCTestCase {
                 }
             }
         }
-        XCTAssertTrue(anomalies.isEmpty, "全部 19 套主题正常渲染不应触发异常拦截: \(anomalies)")
+        XCTAssertTrue(anomalies.isEmpty, "全部 21 套主题正常渲染不应触发异常拦截: \(anomalies)")
 
         // 验证运行期哨兵能精准拦截异常数值且不误伤正常英文主题标题
         XCTAssertEqual(FighterHUDRenderer.sanitizeDisplayText("nanW").text, "--W")

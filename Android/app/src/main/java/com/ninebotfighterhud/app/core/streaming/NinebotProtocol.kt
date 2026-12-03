@@ -243,6 +243,10 @@ class NinebotCongestionGovernor(baseBitrate: Int) {
         return null
     }
 
+    /**
+     * 拥塞 >= 2 级时在**渲染与 H.264 编码之前**隔帧节流，帮助车机解码器排空 FIFO；
+     * 绝不可在编码输出之后再丢弃 P 帧（否则会破坏参考帧链导致画面撕裂与花屏）。
+     */
     fun shouldSkipFrameForDrain(isKeyframe: Boolean): Boolean {
         if (isKeyframe || level < 2) {
             if (isKeyframe) skipToggle = false

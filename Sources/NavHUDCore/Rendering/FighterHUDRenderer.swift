@@ -191,7 +191,7 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
 
-        // 3. 按当前主题渲染主画面（统一 848×480 坐标系，共 19 套皮肤）
+        // 3. 按当前主题渲染主画面（统一 848×480 坐标系，共 21 套皮肤）
         Thread.current.threadDictionary["nhud.activeThemeTag"] = state.themeStyle.rawValue
         defer { Thread.current.threadDictionary.removeObject(forKey: "nhud.activeThemeTag") }
         switch state.themeStyle {
@@ -231,6 +231,10 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             drawCyberSportTheme(state: state, in: ctx)
         case .hyperdrive:
             drawHyperdriveTheme(state: state, in: ctx)
+        case .interstellarWarp:
+            drawInterstellarWarpTheme(state: state, in: ctx)
+        case .classicTwinDial:
+            drawClassicTwinDialTheme(state: state, in: ctx)
         case .moon:
             drawMoonTheme(state: state, in: ctx)
         case .lightDots:
@@ -259,6 +263,11 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         // 3.6 原厂胎压/胎温紧凑无框副条（仅在开启开关且收到实车有效传感器数据时绘制，无传感器零像素占位）
         if let tp = state.tirePressure, tp.hasSamples {
             drawCompactTirePressureStrip(tp, state: state, yOffset: weatherBannerAlpha > 0.01 ? 78 : 50, in: ctx)
+        }
+
+        // 3.7 全主题通用「实时功率波形浮窗」（默认关闭，严格位于九号右上安全区下方）
+        if state.showPowerWaveformCard {
+            drawPowerWaveformOverlay(state: state, in: ctx)
         }
 
         // 4. 硬安全区守卫：九号避让模式下强制清理顶部原生栏与右上悬浮卡区域，确保全主题零像素越界

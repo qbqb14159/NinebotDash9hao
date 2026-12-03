@@ -29,7 +29,7 @@ enum class DashboardScreenSize(
         pixelWidth = 848,
         pixelHeight = 480,
         recommendedFPS = 20,
-        maxFPS = 30,
+        maxFPS = 60,
         bitrate = 1_500_000
     ),
     SEVEN_INCH(
@@ -41,11 +41,31 @@ enum class DashboardScreenSize(
         pixelWidth = 1024,
         pixelHeight = 600,
         recommendedFPS = 20,
-        maxFPS = 25,
+        maxFPS = 45,
         bitrate = 2_000_000
     );
 
     val defaultTargetIP: String get() = "192.168.1.1"
+
+    val fpsPresets: List<Int>
+        get() = when (this) {
+            FIVE_INCH -> listOf(20, 25, 30, 45, 60)
+            SEVEN_INCH -> listOf(20, 25, 30, 45)
+        }
+
+    fun bitrateForFPS(fps: Int): Int = when (this) {
+        FIVE_INCH -> when {
+            fps <= 20 -> 1_500_000
+            fps <= 30 -> 2_000_000
+            fps <= 45 -> 2_600_000
+            else -> 3_200_000
+        }
+        SEVEN_INCH -> when {
+            fps <= 20 -> 2_000_000
+            fps <= 30 -> 2_600_000
+            else -> 3_200_000
+        }
+    }
 
     companion object {
         fun fromRaw(raw: String?): DashboardScreenSize =
@@ -118,7 +138,7 @@ enum class HUDNavWindowMode(val rawValue: String, val title: String, val shortTi
     }
 }
 
-/** 19 套内置旗舰 5 寸 / 7 寸仪表 UI 皮肤（与 iOS v1.1.0 100% 对齐） */
+/** 21 套内置旗舰 5 寸 / 7 寸仪表 UI 皮肤（与 iOS v1.2.0 100% 对齐） */
 enum class HUDThemeStyle(
     val rawValue: String,
     val title: String,
@@ -142,6 +162,8 @@ enum class HUDThemeStyle(
     APEX_DIAL("apexDial", "钛曜巨盘", "APEX DIAL", "钛曜巨盘 · 克制原厂风钛灰朱红超大单表盘", 0xFFEB4738, false, false),
     CYBER_SPORT("cyberSport", "运动霓虹", "CYBER NEON", "运动霓虹 · 赛博青紫双弧与分段电光能量轨", 0xFFB859FF, false, false),
     HYPERDRIVE("hyperdrive", "超维引擎", "HYPERDRIVE", "超维引擎 · 科幻双翼对称矢量与中心核心环", 0xFF00F2C7, false, false),
+    INTERSTELLAR_WARP("interstellarWarp", "星际光速", "STARLIGHT", "星际光速 · 放射粒子流 + 满功率全屏红温爆燃", 0xFFFF7029, false, false),
+    CLASSIC_TWIN_DIAL("classicTwinDial", "复古双盘", "TWIN DIAL", "复古双盘 · 机械速度/功率双圆表 + 满格扫表自检", 0xFFFA852E, false, false),
     MOON("moon", "月球", "MOON HALO", "月球 · 极简纯黑随负荷变色月面光环", 0xFFD9E0F5, true, false),
     LIGHT_DOTS("lightDots", "光点", "LIGHT DOTS", "光点 · 恒定节拍金色脉冲星阵", 0xFFFFC73D, true, false),
     POCKET_ARCADE("pocketArcade", "掌上街机", "ARCADE", "掌上街机 · 复古 8-bit 像素荧光座舱", 0xFF33F27A, true, false),
@@ -149,6 +171,7 @@ enum class HUDThemeStyle(
     WINDLINE("windline", "风线", "WINDLINE", "风线 · 极简空气动力流线随速飘带", 0xFF5CD6FF, true, false),
     ORBITAL_POST("orbitalPost", "轨道哨站", "ORBITAL", "轨道哨站 · 航天器遥测轨道标尺与雷达弧", 0xFFFA9E2E, true, false);
 
+    val id: String get() = rawValue
     val hasMiniMap: Boolean get() = hasBuiltInStyledMiniMap
 
     companion object {
@@ -233,7 +256,8 @@ data class AppSettings(
     val ninebotTirePressureEnabled: Boolean = true,
     val navWindowMode: HUDNavWindowMode = HUDNavWindowMode.AUTO_ON_NAV,
     val weatherAlertEnabled: Boolean = true,
-    val mockRainPreviewEnabled: Boolean = false
+    val mockRainPreviewEnabled: Boolean = false,
+    val powerWaveformOverlayEnabled: Boolean = false
 ) {
     val effectiveFPS: Int
         get() = targetFPS.coerceIn(5, screenSize.maxFPS)
@@ -288,7 +312,10 @@ data class HUDRenderState(
     val safeAreaMode: HUDSafeAreaMode = HUDSafeAreaMode.NINEBOT_AVOIDANCE,
     val weatherState: WeatherHUDState = WeatherHUDState(),
     val nowUptime: Double = 0.0,
-    val animationTime: Double = 0.0
+    val animationTime: Double = 0.0,
+    val powerHistoryWatts: List<Int> = emptyList(),
+    val showPowerWaveformCard: Boolean = false,
+    val sweepProgress: Double = 1.0
 ) {
     val shouldShowNavWindow: Boolean
         get() = when (navWindowMode) {

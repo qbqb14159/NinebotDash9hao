@@ -282,7 +282,7 @@ fun CockpitHomeScreen(
                 }
             }
 
-            // 2. 19 套主题快捷横向选择条
+            // 2. 21 套主题快捷横向选择条
             item("theme_strip") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
@@ -429,6 +429,21 @@ fun CockpitHomeScreen(
                         verticalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
                         Text("快捷驾驶控制", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("实时功率波形浮窗", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("在右上安全区下方显示近 15 秒功率与动能回收曲线", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = ui.settings.powerWaveformOverlayEnabled,
+                                onCheckedChange = { checked -> coordinator.updateSettings { it.copy(powerWaveformOverlayEnabled = checked) } }
+                            )
+                        }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),

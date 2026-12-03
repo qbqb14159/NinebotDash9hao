@@ -126,7 +126,8 @@ class SecureStorage(context: Context) {
                 ninebotTirePressureEnabled = j.optBoolean("ninebotTirePressureEnabled", true),
                 navWindowMode = HUDNavWindowMode.fromRaw(j.optString("navWindowMode")),
                 weatherAlertEnabled = j.optBoolean("weatherAlertEnabled", true),
-                mockRainPreviewEnabled = j.optBoolean("mockRainPreviewEnabled", false)
+                mockRainPreviewEnabled = j.optBoolean("mockRainPreviewEnabled", false),
+                powerWaveformOverlayEnabled = j.optBoolean("powerWaveformOverlayEnabled", false)
             ).normalized()
         }.getOrDefault(AppSettings())
     }
@@ -165,6 +166,7 @@ class SecureStorage(context: Context) {
             put("navWindowMode", s.navWindowMode.rawValue)
             put("weatherAlertEnabled", s.weatherAlertEnabled)
             put("mockRainPreviewEnabled", s.mockRainPreviewEnabled)
+            put("powerWaveformOverlayEnabled", s.powerWaveformOverlayEnabled)
         }
         normalPrefs.edit().putString(KEY_SETTINGS, j.toString()).apply()
     }

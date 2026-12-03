@@ -141,8 +141,8 @@ public struct DiagnosticFinding: Identifiable, Equatable, Sendable {
 /// 实时全景运行快照：用于在诊断页和导出报告顶部呈现“一秒定位根因”的关键状态
 public struct DiagnosticHealthSnapshot: Equatable, Sendable {
     // 应用与设备环境
-    public var appVersion: String = "1.1.2"
-    public var buildNumber: String = "18"
+    public var appVersion: String = "1.2.0"
+    public var buildNumber: String = "19"
     public var osVersion: String = ""
     public var deviceModel: String = ""
     public var screenSizeTitle: String = ""
@@ -156,7 +156,9 @@ public struct DiagnosticHealthSnapshot: Equatable, Sendable {
     public var instrumentConnected: Bool = false
     public var localWiFiIP: String? = nil
     public var targetIP: String = "192.168.1.1"
-    public var targetFPS: Int = 15
+    public var targetFPS: Int = 20
+    public var actualFPS: Double = 0
+    public var framePipelineMs: Double = 0
     public var rttMilliseconds: Int? = nil
     public var sentFrames: Int = 0
     public var encoderErrorCount: Int = 0
@@ -704,7 +706,7 @@ public final class DiagnosticStore: @unchecked Sendable {
         lines.append("")
 
         lines.append("## 2. 实时链路计数器")
-        lines.append("- **九号投屏**：状态=\(snapshot.castStatusText) | 已握手=\(snapshot.instrumentConnected ? "是" : "否") | Wi-Fi=\(snapshot.localWiFiIP ?? "无") -> 目标=\(snapshot.targetIP) | 目标帧率=\(snapshot.targetFPS)fps | RTT=\(snapshot.rttMilliseconds.map { "\($0)ms" } ?? "--") | 拥塞=L\(snapshot.congestionLevel) (\(snapshot.effectiveBitrateKbps)kbps) | 已发帧=\(snapshot.sentFrames) | 编码异常=\(snapshot.encoderErrorCount) | 端口冲突=\(snapshot.portOccupiedWarning ? "是" : "否") | 渲染=\(String(format: "%.1f", snapshot.avgPreviewRenderMs))ms")
+        lines.append("- **九号投屏**：状态=\(snapshot.castStatusText) | 已握手=\(snapshot.instrumentConnected ? "是" : "否") | Wi-Fi=\(snapshot.localWiFiIP ?? "无") -> 目标=\(snapshot.targetIP) | 帧率=\(String(format: "%.1f", snapshot.actualFPS))/\(snapshot.targetFPS)fps | 编码耗时=\(String(format: "%.1f", snapshot.framePipelineMs))ms | RTT=\(snapshot.rttMilliseconds.map { "\($0)ms" } ?? "--") | 拥塞=L\(snapshot.congestionLevel) (\(snapshot.effectiveBitrateKbps)kbps) | 已发帧=\(snapshot.sentFrames) | 编码异常=\(snapshot.encoderErrorCount) | 端口冲突=\(snapshot.portOccupiedWarning ? "是" : "否") | 预览渲染=\(String(format: "%.1f", snapshot.avgPreviewRenderMs))ms")
         let hallText = snapshot.vehicleBLEHallSpeedKmh.map { String(format: "%.1fkm/h", $0) } ?? "--"
         lines.append("- **九号车辆蓝牙**：凭证=\(snapshot.vehicleBLEConfigured ? "已配置" : "未配置") | 会话=\(snapshot.vehicleBLEStatus) | 开屏=\(snapshot.vehicleBLEProjectionStatus) | 原始霍尔=\(hallText) | 速度倍率=\(String(format: "%.3f", snapshot.vehicleBLEHallMultiplier))×")
         let bmsV = snapshot.bmsVoltageVolts.map { String(format: "%.1fV", $0) } ?? "--V"
@@ -765,6 +767,8 @@ public final class DiagnosticStore: @unchecked Sendable {
             let castStatusText: String
             let instrumentConnected: Bool
             let targetFPS: Int
+            let actualFPS: Double
+            let framePipelineMs: Double
             let rttMilliseconds: Int?
             let congestionLevel: Int
             let effectiveBitrateKbps: Int
@@ -835,6 +839,8 @@ public final class DiagnosticStore: @unchecked Sendable {
             castStatusText: snapshot.castStatusText,
             instrumentConnected: snapshot.instrumentConnected,
             targetFPS: snapshot.targetFPS,
+            actualFPS: (snapshot.actualFPS * 10).rounded() / 10,
+            framePipelineMs: (snapshot.framePipelineMs * 10).rounded() / 10,
             rttMilliseconds: snapshot.rttMilliseconds,
             congestionLevel: snapshot.congestionLevel,
             effectiveBitrateKbps: snapshot.effectiveBitrateKbps,

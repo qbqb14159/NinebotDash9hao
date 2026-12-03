@@ -281,6 +281,12 @@ struct CockpitHomeView: View {
                 tint: .blue
             )
 
+            Toggle(isOn: $coordinator.settings.powerWaveformOverlayEnabled) {
+                Label("实时功率波形浮窗", systemImage: "chart.xyaxis.line")
+                    .font(.subheadline)
+            }
+            .tint(.cyan)
+
             Toggle(isOn: $coordinator.settings.mockModeEnabled) {
                 Label("模拟骑行 & 模拟功率（无车调试）", systemImage: "waveform.path.ecg")
                     .font(.subheadline)

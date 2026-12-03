@@ -32,9 +32,9 @@ import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * 多皮肤「九号 5 寸 / 7 寸仪表 HUD」离屏渲染引擎（19 套主题，与 iOS CoreGraphics 1:1 像素级对齐）：
+ * 多皮肤「九号 5 寸 / 7 寸仪表 HUD」离屏渲染引擎（21 套主题，与 iOS CoreGraphics 1:1 像素级对齐）：
  * - 基准画布 848×480（5 寸九号全彩仪表像素级排版），支持等比缩放至 1024×600（7 寸）与手机预览画布
- * - 全 19 套皮肤在九号避让模式下强制清理顶部状态栏与右上悬浮卡片纯黑安全区
+ * - 全 21 套皮肤在九号避让模式下强制清理顶部状态栏与右上悬浮卡片纯黑安全区
  * - 线程安全（通过 ThreadLocal 复用 Paint/Path/RectF，零每帧对象分配）
  */
 class FighterHUDRenderer {
@@ -129,8 +129,8 @@ class FighterHUDRenderer {
             // 2. 映射到 top-left 原点 848×480 设计坐标系（Android Canvas 原生即 top-down）
             canvas.scale(width / FighterHUDTheme.BASE_WIDTH, height / FighterHUDTheme.BASE_HEIGHT)
 
-            // 3. 按当前主题渲染主画面（统一 848×480 坐标系，共 19 套皮肤）
-            s.currentThemeTag = state.themeStyle.rawValue
+            // 3. 按当前主题渲染主画面（统一 848×480 坐标系，共 21 套皮肤）
+            s.currentThemeTag = state.themeStyle.id
             when (state.themeStyle) {
                 HUDThemeStyle.FIGHTER_NAV -> {
                     drawCenterAmbientGlow(state, canvas)
@@ -157,6 +157,8 @@ class FighterHUDRenderer {
                 HUDThemeStyle.APEX_DIAL -> drawApexDialTheme(state, canvas)
                 HUDThemeStyle.CYBER_SPORT -> drawCyberSportTheme(state, canvas)
                 HUDThemeStyle.HYPERDRIVE -> drawHyperdriveTheme(state, canvas)
+                HUDThemeStyle.INTERSTELLAR_WARP -> drawInterstellarWarpTheme(state, canvas)
+                HUDThemeStyle.CLASSIC_TWIN_DIAL -> drawClassicTwinDialTheme(state, canvas)
                 HUDThemeStyle.MOON -> drawMoonTheme(state, canvas)
                 HUDThemeStyle.LIGHT_DOTS -> drawLightDotsTheme(state, canvas)
                 HUDThemeStyle.POCKET_ARCADE -> drawPocketArcadeTheme(state, canvas)
@@ -185,6 +187,11 @@ class FighterHUDRenderer {
                     yOffset = if (weatherBannerAlpha > 0.01f) 78f else 50f,
                     canvas = canvas
                 )
+            }
+
+            // 3.7 全主题通用「实时功率波形浮窗」（默认关闭，严格位于九号右上安全区下方）
+            if (state.showPowerWaveformCard) {
+                drawPowerWaveformOverlay(state, canvas)
             }
 
             // 4. 硬安全区守卫：九号避让模式下强制清理顶部原生栏与右上悬浮卡区域，确保全主题零像素越界

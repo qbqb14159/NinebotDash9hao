@@ -197,11 +197,31 @@ fun SettingsScreen(
                         value = s.effectiveFPS.toFloat(),
                         onValueChange = { v ->
                             val snapped = ((v / 5f).roundToInt() * 5).coerceIn(5, s.screenSize.maxFPS)
-                            coordinator.updateSettings { it.copy(targetFPS = snapped) }
+                            if (snapped != s.targetFPS) {
+                                coordinator.updateSettings { it.copy(targetFPS = snapped) }
+                            }
                         },
                         valueRange = 5f..s.screenSize.maxFPS.toFloat(),
                         steps = ((s.screenSize.maxFPS - 5) / 5) - 1
                     )
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        s.screenSize.fpsPresets.forEach { preset ->
+                            val selected = s.effectiveFPS == preset
+                            if (selected) {
+                                FilledTonalButton(
+                                    onClick = { coordinator.updateSettings { it.copy(targetFPS = preset) } },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                                ) { Text("$preset", fontFamily = FontFamily.Monospace) }
+                            } else {
+                                OutlinedButton(
+                                    onClick = { coordinator.updateSettings { it.copy(targetFPS = preset) } },
+                                    modifier = Modifier.weight(1f),
+                                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                                ) { Text("$preset", fontFamily = FontFamily.Monospace) }
+                            }
+                        }
+                    }
 
                     SwitchSettingRow("等红灯低帧排空（清车机缓冲防发糊）", s.idleLowFPSDrainEnabled) { checked ->
                         coordinator.updateSettings { it.copy(idleLowFPSDrainEnabled = checked) }

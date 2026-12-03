@@ -177,10 +177,15 @@ final class TelemetryFusionTests: XCTestCase {
         let adj2 = gov.recordRtt(290, at: 8.0)
         XCTAssertEqual(adj2?.level, 2)
         XCTAssertTrue(gov.isDrainingQueue)
+        // 关键帧必放行并重置状态，非关键帧交替节流（须在编码前判定）
+        XCTAssertFalse(gov.shouldSkipFrameForDrain(isKeyframe: true))
+        XCTAssertTrue(gov.shouldSkipFrameForDrain(isKeyframe: false))
+        XCTAssertFalse(gov.shouldSkipFrameForDrain(isKeyframe: false))
         // RTT 恢复稳定后自动退出排空并回升码率
         _ = gov.recordRtt(25, at: 9.0)
         let recover = gov.recordRtt(25, at: 13.0)
         XCTAssertEqual(recover?.level, 1)
+        XCTAssertFalse(gov.shouldSkipFrameForDrain(isKeyframe: false))
     }
 
     /// 专项守卫 4：行驶中途打开 App 且 IMU 任意水平面与地理正北差 180° 时，加速绝不反降，且收到下一次 GPS 后立刻锁定正确方向

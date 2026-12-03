@@ -67,7 +67,9 @@ data class LiveMetrics(
     val activeBMSReading: YYBMSReading? = null,
     val navTurnSummary: String = "",
     val navRemainingSummary: String = "",
-    val navETASummary: String = ""
+    val navETASummary: String = "",
+    val speedKmh: Double = 0.0,
+    val sourceBadge: TelemetrySourceBadge = TelemetrySourceBadge.GPS_ONLY
 )
 
 data class AppCoordinatorUiState(
@@ -174,13 +176,17 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     private var lastRenderAnomaly: String? = null
     private var lastRenderAnomalyLogAt = 0.0
     private var lastBMSTelemetryLogAt = 0.0
+    private val powerHistoryWatts = ArrayDeque<Int>()
+    private var lastPowerSampleAt = 0.0
+    private var gaugeSweepStartUptime = 0.0
 
     private var frameSchedulerRunning = false
     private val frameTickRunnable = object : Runnable {
         override fun run() {
             if (!frameSchedulerRunning) return
             onFrameTick(forceMetrics = false)
-            mainHandler.postDelayed(this, 33L)
+            val delayMs = if (_uiState.value.castTelemetry.isCasting && _uiState.value.settings.effectiveFPS > 30) 16L else 33L
+            mainHandler.postDelayed(this, delayMs)
         }
     }
 
@@ -403,17 +409,29 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                 DiagnosticCategory.SYSTEM,
                 "THEME_CHANGE",
                 "切换仪表皮肤：${old.themeStyle.title} -> ${next.themeStyle.title}",
-                mapOf("theme" to next.themeStyle.rawValue)
+                mapOf("theme" to next.themeStyle.id)
             )
         }
         if (old.themeStyle != next.themeStyle ||
             old.safeAreaMode != next.safeAreaMode ||
             old.navWindowMode != next.navWindowMode ||
-            old.navDisplayMode != next.navDisplayMode
+            old.navDisplayMode != next.navDisplayMode ||
+            old.powerWaveformOverlayEnabled != next.powerWaveformOverlayEnabled
         ) {
+            if (old.themeStyle != next.themeStyle && next.themeStyle == HUDThemeStyle.CLASSIC_TWIN_DIAL) {
+                triggerGaugeSweep()
+            }
             castEngine.requestImmediateFrame(forceKeyframe = old.themeStyle != next.themeStyle)
         }
+        if (old.targetFPS != next.targetFPS && _uiState.value.castTelemetry.isCasting) {
+            appendLog("投屏帧率已切换至 ${next.effectiveFPS} FPS，正在无缝重启推流…")
+            castEngine.start(next)
+        }
         scheduleImmediateFrameRender()
+    }
+
+    fun triggerGaugeSweep() {
+        gaugeSweepStartUptime = uptimeSec()
     }
 
     private fun startFrameScheduler() {
@@ -584,6 +602,28 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             )
         }
 
+        // 0.5 实时功率波形 4Hz 环形采样（近 15 秒 60 点）与复古双盘 1.4s 满格扫表相位
+        if (uptime - lastPowerSampleAt >= 0.25) {
+            lastPowerSampleAt = uptime
+            powerHistoryWatts.addLast(state.powerWatts ?: 0)
+            while (powerHistoryWatts.size > 60) {
+                powerHistoryWatts.removeFirst()
+            }
+        }
+        val sweepProg = if (gaugeSweepStartUptime > 0.0) {
+            val sweepElapsed = uptime - gaugeSweepStartUptime
+            if (sweepElapsed < 1.4) (sweepElapsed / 1.4).coerceIn(0.0, 1.0)
+            else {
+                gaugeSweepStartUptime = 0.0
+                1.0
+            }
+        } else 1.0
+        state = state.copy(
+            powerHistoryWatts = powerHistoryWatts.toList(),
+            showPowerWaveformCard = settings.powerWaveformOverlayEnabled,
+            sweepProgress = sweepProg
+        )
+
         // 1. 推给后台投屏引擎
         castEngine.updateHUDState(state)
 
@@ -604,7 +644,9 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                 activeBMSReading = if (activeTabIndex == 2) activeBMS else null,
                 navTurnSummary = if (nav.isNavigating) "${nav.formattedTurnDistance} · ${nav.maneuver.chineseVerb} ${nav.roadName}" else "",
                 navRemainingSummary = if (nav.isNavigating) nav.formattedRemainingDistance else "",
-                navETASummary = if (nav.isNavigating) nav.formattedETA else ""
+                navETASummary = if (nav.isNavigating) nav.formattedETA else "",
+                speedKmh = round(state.speedKmh * 10.0) / 10.0,
+                sourceBadge = state.sourceBadge
             )
             if (_metrics.value != nextMetrics) _metrics.value = nextMetrics
         }
@@ -750,11 +792,29 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             telemetryManager.setBackgroundKeepAliveEnabled(false)
             if (isAppInBackground) stopFrameScheduler()
         } else {
+            if (s.themeStyle == HUDThemeStyle.CLASSIC_TWIN_DIAL) {
+                triggerGaugeSweep()
+            }
             startFrameScheduler()
-            NetworkInterfaceDiscovery.wifiIPv4Address()?.let { wifiIP ->
+            val wifiIP = NetworkInterfaceDiscovery.wifiIPv4Address()
+            if (wifiIP == null) {
+                recordDiagnostic(
+                    DiagnosticLevel.WARN,
+                    DiagnosticCategory.CAST,
+                    "CAST_NO_WIFI",
+                    "启动投屏时未检测到 Wi-Fi 连接（目标仪表 ${s.targetIP}），请先连接九号热点"
+                )
+            } else {
                 NetworkInterfaceDiscovery.inferredGatewayIP(wifiIP)?.let { gw ->
                     if (gw in setOf("192.168.169.1", "192.168.1.1", "192.168.49.1")) {
                         appendLog("检测到仪表 Wi-Fi 网卡：$wifiIP（建议仪表 IP：$gw）")
+                    } else if (!NetworkInterfaceDiscovery.isSameSubnet(wifiIP, s.targetIP)) {
+                        recordDiagnostic(
+                            DiagnosticLevel.WARN,
+                            DiagnosticCategory.CAST,
+                            "CAST_SUBNET_MISMATCH",
+                            "当前 Wi-Fi（$wifiIP）与目标仪表 ${s.targetIP} 不在同网段，可能尚未切换至九号热点"
+                        )
                     }
                 }
             }
@@ -770,6 +830,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         telemetryManager.resetTrip()
         mockSimulator.resetTrip()
         peakTracker.reset()
+        powerHistoryWatts.clear()
         tripMaxSpeedKmh = 0.0
         vehicleTripBaseOffsetKm = vehicleBLEManager.freshVehicleTripDistanceKm
         appendLog("单次行程数据、极速与峰值功率已清零")
@@ -1097,13 +1158,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         val tel = telemetryManager.diagnosticInfo()
 
         val activeBMS = if (s.mockModeEnabled) latestMockReading else bmsManager.freshReading
-        val rawHall = vehicleBLEManager.freshVehicleSpeedKmh
-        val telSnap = telemetryManager.currentSnapshot()
-        val (liveSpeed, liveSrc) = if (rawHall != null && s.preferNinebotBLESpeed && !s.mockModeEnabled) {
-            (rawHall * s.hallSpeedMultiplier) to "九号霍尔"
-        } else {
-            telSnap.speedKmh to (if (s.mockModeEnabled) "模拟" else if (telSnap.gpsLocked) "GPS融合" else "惯导")
-        }
+        val liveMetrics = _metrics.value
 
         return DiagnosticHealthSnapshot(
             appVersion = BuildConfig.VERSION_NAME,
@@ -1112,7 +1167,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
             screenSizeTitle = s.screenSize.title,
             themeTitle = "${s.themeStyle.title} (${s.themeStyle.englishTag})",
-            currentThemeId = s.themeStyle.rawValue,
+            currentThemeId = s.themeStyle.id,
             mockModeEnabled = s.mockModeEnabled,
             isCasting = cast.isCasting,
             castStatusText = cast.statusText,
@@ -1120,6 +1175,8 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             localWiFiIP = NetworkInterfaceDiscovery.wifiIPv4Address() ?: cast.localWiFiIP,
             targetIP = s.targetIP,
             targetFPS = s.effectiveFPS,
+            actualFPS = cast.actualFPS,
+            framePipelineMs = cast.framePipelineMs,
             rttMilliseconds = cast.rttMilliseconds,
             sentFrames = cast.sentFrames,
             encoderErrorCount = cast.encoderErrorCount,
@@ -1168,8 +1225,8 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             isStationaryLocked = tel.isStationaryLocked,
             bumpIntensity = tel.bumpIntensity,
             effectiveLagSec = tel.effectiveLagSec,
-            liveSpeedKmh = liveSpeed,
-            liveSpeedSource = liveSrc
+            liveSpeedKmh = liveMetrics.speedKmh,
+            liveSpeedSource = liveMetrics.sourceBadge.label
         )
     }
 
