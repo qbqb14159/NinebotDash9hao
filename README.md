@@ -59,11 +59,15 @@
 
 ## 构建与测试
 
-1. **构建 iOS 未签名 IPA**（需 macOS + Xcode）：
+1. **构建 iOS 未签名 IPA / 手机端 SideStore 一键更新**（需 macOS + Xcode）：
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
    产物输出至 `dist/NinebotFighterHUD-1.1.1-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   - **SideStore / AltStore / Feather 订阅源（手机免电脑一键覆盖更新）**：
+     ```
+     https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/source.json
+     ```
 
 2. **构建 Android APK**（需 JDK + Android SDK）：
    ```bash

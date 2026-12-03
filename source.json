@@ -1,0 +1,61 @@
+{
+  "name": "九号骑行仪表g",
+  "subtitle": "九号 5\"/7\" 无线投屏 HUD · 彦阳保护板 · 高德骑行导航",
+  "description": "九号智能电动车 5 寸 / 7 寸全彩仪表无线投屏 HUD（19 套内置主题），支持彦阳保护板只读遥测、九号 V2 蓝牙自动开屏与 18Hz 霍尔车速校准、高德骑行导航与雨天提醒。本项目仅供个人自用学习研究，下载后请于 24 小时内删除。",
+  "identifier": "com.ninebotfighterhud.source",
+  "sourceURL": "https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/source.json",
+  "iconURL": "https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+  "website": "https://github.com/qbqb14159/NinebotFighterHUD",
+  "tintColor": "#007AFF",
+  "apps": [
+    {
+      "name": "九号骑行仪表g",
+      "bundleIdentifier": "com.ninebotfighterhud.app",
+      "developerName": "qbqb14159",
+      "subtitle": "九号 5\"/7\" 无线投屏 HUD · 19 套主题",
+      "localizedDescription": "面向九号 5 寸（848×480）与 7 寸（1024×600）全彩仪表的无线投屏 HUD：\n• 19 套像素级仪表皮肤，严格避让九号原生顶栏与右上角卡片安全区；\n• 九号 V2 蓝牙只读 15–18Hz 霍尔车速、3 位小数霍尔/GPS 稳态自动标定、0x23:0x71 自动开屏与退屏联动；\n• 彦阳保护板（YYBMS）严格只读 Modbus FC03 功率、SOC 与逐串单体电压；\n• 高德 Web 服务电动自行车导航与 12 秒渐隐下雨提醒横幅。\n\n声明：本项目仅供个人自用学习与研究，下载后请于 24 小时内删除，作者不承担任何侵权或使用责任。",
+      "iconURL": "https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/App/Assets.xcassets/AppIcon.appiconset/AppIcon.png",
+      "tintColor": "#007AFF",
+      "category": "navigation",
+      "version": "1.1.1",
+      "versionDate": "2026-12-03T02:31:00Z",
+      "versionDescription": "v1.1.1 (Build 17)：\n• 彻底修复彦阳保护板离车挂起连接 15 秒误报超时并导致永久死锁无法自动回连的问题，新增切回前台自动唤醒；\n• 修复彦阳解绑/重绑状态与 UI 显示错乱，新增扫描开关切换与解绑二次确认；\n• 修复「免九号出行开屏」页偶发自动切换黑夜模式（同步 UIWindow 外观 + 解耦 18Hz 表单重绘）；\n• 补齐诊断日志全格式车辆 SN 脱敏、车机重复退屏去重与 YYBMS 异常体检。",
+      "downloadURL": "https://github.com/qbqb14159/NinebotFighterHUD/releases/download/v1.1.1/NinebotFighterHUD-1.1.1-unsigned.ipa",
+      "size": 3171075,
+      "versions": [
+        {
+          "version": "1.1.1",
+          "buildVersion": "17",
+          "date": "2026-12-03T02:31:00Z",
+          "localizedDescription": "v1.1.1 (Build 17 · iOS & Android 双端同步)：\n• 彻底修复彦阳保护板离车挂起连接 15 秒误报超时并导致永久死锁无法自动回连的问题，新增切回前台自动唤醒；\n• 修复彦阳解绑/重绑状态与 UI 显示错乱，新增扫描开关切换与解绑二次确认；\n• 修复「免九号出行开屏」页偶发自动切换黑夜模式（同步 UIWindow 外观 + 解耦 18Hz 表单重绘）；\n• 补齐诊断日志全格式车辆 SN 脱敏、车机重复退屏去重与 YYBMS 异常体检。",
+          "downloadURL": "https://github.com/qbqb14159/NinebotFighterHUD/releases/download/v1.1.1/NinebotFighterHUD-1.1.1-unsigned.ipa",
+          "size": 3171075,
+          "sha256": "069439ae301821130f8c49252bc56bfbf0f9e71ae0305249056f4de783549457",
+          "minOSVersion": "16.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [],
+        "privacy": {
+          "NSBluetoothAlwaysUsageDescription": "用于通过低功耗蓝牙只读连接您的彦阳保护板（YYBMS）与九号车辆，在仪表盘实时显示电机功率、电池电量与车速状态。",
+          "NSLocalNetworkUsageDescription": "用于通过九号仪表 Wi-Fi 热点（UDP 5012/5013）将战机导航 HUD 画面实时推流到九号全彩仪表。",
+          "NSLocationWhenInUseUsageDescription": "用于计算实时车速、航向、本次里程，以及配合高德 Web 服务进行电动自行车骑行导航与偏航重算。",
+          "NSLocationAlwaysAndWhenInUseUsageDescription": "建议设为“始终允许”，以便手机锁屏放进口袋骑行时持续更新车速、导航指引并向九号仪表推流。",
+          "NSMotionUsageDescription": "用于以 50Hz 读取六轴惯导数据，与 GPS 融合计算低延迟车速及实时加减速 G 值 / m/s²。"
+        }
+      }
+    }
+  ],
+  "news": [
+    {
+      "title": "v1.1.1 双端同步发布（支持 SideStore 一键更新）",
+      "identifier": "ninebotfighterhud-news-v111",
+      "caption": "修复彦阳保护板自动回连死锁与解绑 UI、修复开屏设置页外观漂移，并同步首发原生 Android APK。",
+      "date": "2026-12-03T02:31:00Z",
+      "tintColor": "#007AFF",
+      "notify": true,
+      "appID": "com.ninebotfighterhud.app",
+      "url": "https://github.com/qbqb14159/NinebotFighterHUD/releases/tag/v1.1.1"
+    }
+  ]
+}
