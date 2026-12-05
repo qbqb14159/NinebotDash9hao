@@ -181,7 +181,8 @@ enum class HUDThemeStyle(
     POCKET_ARCADE("pocketArcade", "掌上街机", "ARCADE", "掌上街机 · 复古 8-bit 像素荧光座舱", 0xFF33F27A, true, false),
     COIN_OP("coinOp", "投币乐园", "COIN-OP", "投币乐园 · 紫晶霓虹棋盘复古街机台", 0xFFD15CFF, true, false),
     WINDLINE("windline", "风线", "WINDLINE", "风线 · 极简空气动力流线随速飘带", 0xFF5CD6FF, true, false),
-    ORBITAL_POST("orbitalPost", "轨道哨站", "ORBITAL", "轨道哨站 · 航天器遥测轨道标尺与雷达弧", 0xFFFA9E2E, true, false);
+    ORBITAL_POST("orbitalPost", "轨道哨站", "ORBITAL", "轨道哨站 · 航天器遥测轨道标尺与雷达弧", 0xFFFA9E2E, true, false),
+    PURE_MAP("pureMap", "全屏地图", "PURE MAP", "全屏地图 · 高德全屏街景基底 + 左栏常驻车速与路线导航", 0xFF1677FF, false, true);
 
     val id: String get() = rawValue
     val hasMiniMap: Boolean get() = hasBuiltInStyledMiniMap

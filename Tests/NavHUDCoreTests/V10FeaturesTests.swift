@@ -90,7 +90,7 @@ final class V10FeaturesTests: XCTestCase {
     }
 
     func testAll21ThemesWithNavWindowRainAndWaveformRespectNinebotSafeArea() throws {
-        XCTAssertEqual(HUDThemeStyle.allCases.count, 21)
+        XCTAssertEqual(HUDThemeStyle.allCases.count, 22)
         let renderer = FighterHUDRenderer()
         let rain = WeatherHUDState.sampleRainPreview(since: 100.0)
 

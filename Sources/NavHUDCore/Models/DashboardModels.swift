@@ -250,6 +250,7 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
     case coinOp = "coinOp"
     case windline = "windline"
     case orbitalPost = "orbitalPost"
+    case pureMap = "pureMap"
 
     public var id: String { rawValue }
 
@@ -263,10 +264,10 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         }
     }
 
-    /// 是否有专属定制风格化小地图窗（其余由统一左上角无框导航窗按开关呈现）
+    /// 是否有专属定制风格化小地图或全屏大地图（其余由统一左上角无框导航窗按开关呈现）
     public var hasBuiltInStyledMiniMap: Bool {
         switch self {
-        case .fighterNav, .gtCockpit, .bmwMSport, .ducatiTrack, .kinetikRed, .daylightPro:
+        case .fighterNav, .gtCockpit, .bmwMSport, .ducatiTrack, .kinetikRed, .daylightPro, .pureMap:
             return true
         default:
             return false
@@ -304,6 +305,7 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .coinOp: return "投币乐园"
         case .windline: return "风线"
         case .orbitalPost: return "轨道哨站"
+        case .pureMap: return "全屏地图"
         }
     }
 
@@ -330,6 +332,7 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .coinOp: return "COIN-OP"
         case .windline: return "WINDLINE"
         case .orbitalPost: return "ORBITAL"
+        case .pureMap: return "PURE MAP"
         }
     }
 
@@ -356,6 +359,7 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .coinOp: return "投币乐园 · 紫晶霓虹棋盘复古街机台"
         case .windline: return "风线 · 极简空气动力流线随速飘带"
         case .orbitalPost: return "轨道哨站 · 航天器遥测轨道标尺与雷达弧"
+        case .pureMap: return "全屏地图 · 高德全屏街景基底 + 左栏常驻车速与路线导航"
         }
     }
 
@@ -382,6 +386,7 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .coinOp: return (0.82, 0.36, 1.0)
         case .windline: return (0.36, 0.84, 1.0)
         case .orbitalPost: return (0.98, 0.62, 0.18)
+        case .pureMap: return (0.09, 0.47, 1.0)
         }
     }
 }

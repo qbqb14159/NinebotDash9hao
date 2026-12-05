@@ -155,6 +155,7 @@ class FighterHUDRenderer {
                 HUDThemeStyle.COIN_OP -> drawCoinOpTheme(state, canvas)
                 HUDThemeStyle.WINDLINE -> drawWindlineTheme(state, canvas)
                 HUDThemeStyle.ORBITAL_POST -> drawOrbitalPostTheme(state, canvas)
+                HUDThemeStyle.PURE_MAP -> drawPureMapTheme(state, canvas)
             }
 
             // 3.3 ~ 3.7 全局 HUD 浮层（九号避让模式下仅裁出信息层，绝不覆盖主题满屏动态背景）

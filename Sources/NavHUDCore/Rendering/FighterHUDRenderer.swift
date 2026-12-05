@@ -222,6 +222,8 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             drawWindlineTheme(state: state, in: ctx)
         case .orbitalPost:
             drawOrbitalPostTheme(state: state, in: ctx)
+        case .pureMap:
+            drawPureMapTheme(state: state, in: ctx)
         }
 
         // 3.3 ~ 3.7 全局 HUD 浮层（九号避让模式下通过 clipOutNinebotKeepouts 裁出避让窗，绝不覆盖主题满屏动态背景）

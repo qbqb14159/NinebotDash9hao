@@ -170,6 +170,7 @@ object FighterHUDTheme {
                 HUDThemeStyle.COIN_OP -> lightPalette(0xA21CAF, 0x0284C7)
                 HUDThemeStyle.WINDLINE -> lightPalette(0x0284C7, 0x0891B2)
                 HUDThemeStyle.ORBITAL_POST -> lightPalette(0xD97706, 0x0284C7)
+                HUDThemeStyle.PURE_MAP -> lightPalette(0x1677FF, 0x00B274)
             }
         }
         return when (style) {
@@ -194,6 +195,7 @@ object FighterHUDTheme {
             HUDThemeStyle.COIN_OP -> darkPalette(0xD946EF, 0x38BDF8, 0x100617, 0x4A1D66)
             HUDThemeStyle.WINDLINE -> darkPalette(0x5CD6FF, 0xA5F3FC, 0x060E16, 0x1B394D)
             HUDThemeStyle.ORBITAL_POST -> darkPalette(0xFA9E2E, 0x67E8F9, 0x0A0E14, 0x333F52)
+            HUDThemeStyle.PURE_MAP -> darkPalette(0x3B82F6, 0x10B981, 0x09111E, 0x1E3A5F)
         }
     }
 

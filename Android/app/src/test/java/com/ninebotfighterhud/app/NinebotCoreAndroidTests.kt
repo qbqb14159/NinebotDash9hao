@@ -210,8 +210,8 @@ class NinebotCoreAndroidTests {
         assertTrue(fastHall.speedKmh > slowGps.speedKmh + 0.8)
         assertTrue(fastHall.speedKmh <= 23.01)
 
-        // 校验全 21 套主题枚举齐备
-        assertEquals(21, HUDThemeStyle.entries.size)
+        // 校验全 22 套主题枚举齐备（含 v1.4.1 新增全屏地图）
+        assertEquals(22, HUDThemeStyle.entries.size)
 
         val dest = GeoCoordinate(40.0010, 116.4720)
         val route = NavRoute(
@@ -342,7 +342,7 @@ class NinebotCoreAndroidTests {
 
     @Test
     fun v121StableFPSCapLegacyMigrationAndNaNImmunityGuard() {
-        assertEquals(21, HUDThemeStyle.entries.size)
+        assertEquals(22, HUDThemeStyle.entries.size)
         assertEquals(30, com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.maxFPS)
         assertEquals(30, com.ninebotfighterhud.app.core.models.DashboardScreenSize.SEVEN_INCH.maxFPS)
         assertEquals(listOf(15, 20, 25, 30), com.ninebotfighterhud.app.core.models.DashboardScreenSize.FIVE_INCH.fpsPresets)

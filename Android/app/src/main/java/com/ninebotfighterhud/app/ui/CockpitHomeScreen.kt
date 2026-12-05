@@ -194,6 +194,7 @@ fun CockpitHomeScreen(
             item("hud_preview") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
                     shape = RoundedCornerShape(24.dp)
                 ) {
                     Column(
@@ -289,6 +290,7 @@ fun CockpitHomeScreen(
             item("theme_strip") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
                     shape = RoundedCornerShape(24.dp)
                 ) {
                     Column(
@@ -455,6 +457,7 @@ fun CockpitHomeScreen(
             item("quick_actions") {
                 Card(
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
                     shape = RoundedCornerShape(24.dp)
                 ) {
                     Column(
@@ -543,6 +546,7 @@ private fun MetricTileCard(
     Card(
         modifier = modifier,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
         shape = RoundedCornerShape(20.dp)
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
