@@ -353,24 +353,24 @@ internal fun FighterHUDRenderer.drawApexDialTheme(state: HUDRenderState, canvas:
     val speedFrac = (state.speedKmh.finiteOr(0.0) / state.maxSpeedScale.kmh.toDouble()).toFloat().coerceIn(0f, 1f)
     val pInfo = formattedPowerReadout(state)
     val dialX = stage.heroCenterX
-    val dialY = 212f
-    val dialR = if (state.shouldShowNavWindow) 142f else 156f
+    val dialY = 200f
+    val dialR = if (state.shouldShowNavWindow) 130f else 138f
 
     s.strokePaint.shader = null
     s.strokePaint.pathEffect = null
     s.strokePaint.color = FighterHUDTheme.withAlpha(palette.accentSecondary, 0.35f)
     s.strokePaint.strokeWidth = 2.0f
-    canvas.drawCircle(dialX, dialY, dialR + 12f, s.strokePaint)
+    canvas.drawCircle(dialX, dialY, dialR + 10f, s.strokePaint)
 
-    drawPrecisionArcGauge(dialX, dialY, dialR, 135f, 270f, speedFrac, 11f, 12, 0.80f, palette.accentPrimary, palette, drawNeedle = false, canvas = canvas)
-    drawPrecisionArcGauge(dialX, dialY, dialR - 22f, 145f, 250f, pInfo.fraction, 5f, 0, 0.82f, if (pInfo.isRegen) palette.accentRegen else palette.accentSecondary, palette, drawNeedle = false, canvas = canvas)
+    drawPrecisionArcGauge(dialX, dialY, dialR, 135f, 270f, speedFrac, 10.5f, 12, 0.80f, palette.accentPrimary, palette, drawNeedle = false, canvas = canvas)
+    drawPrecisionArcGauge(dialX, dialY, dialR - 20f, 145f, 250f, pInfo.fraction, 5f, 0, 0.82f, if (pInfo.isRegen) palette.accentRegen else palette.accentSecondary, palette, drawNeedle = false, canvas = canvas)
 
-    drawText("APEX TITANIUM", dialX, dialY - 84f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 11f, palette.accentSecondary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
-    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), dialX, dialY - 54f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 108f, palette.textPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
-    drawText("KM/H", dialX, dialY + 62f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 12.5f, palette.textMuted, FighterHUDRenderer.TextAlignment.CENTER, canvas)
-    drawText("${pInfo.value} W", dialX, dialY + 84f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 22f, powerColor(pInfo.isRegen, pInfo.fraction, state.powerWatts != null, palette), FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("APEX TITANIUM", dialX, dialY - 76f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 10.5f, palette.accentSecondary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), dialX, dialY - 50f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 98f, palette.textPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("KM/H", dialX, dialY + 52f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 12f, palette.textMuted, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("${pInfo.value} W", dialX, dialY + 72f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 21f, powerColor(pInfo.isRegen, pInfo.fraction, state.powerWatts != null, palette), FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
-    drawCompactGForceStrip(state, dialX, 374f, 88f, palette, canvas)
+    drawCompactGForceStrip(state, dialX, 376f, 88f, palette, canvas)
     drawReactiveFooterBar(state, palette, canvas)
 }
 
@@ -395,9 +395,9 @@ internal fun FighterHUDRenderer.drawCyberSportTheme(state: HUDRenderState, canva
     drawPrecisionArcGauge(heroX, 196f, 130f, 135f, 115f, speedFrac, 11f, 5, 0.80f, palette.accentSecondary, palette, drawNeedle = false, canvas = canvas)
     drawPrecisionArcGauge(heroX, 196f, 130f, 290f, 115f, pInfo.fraction, 11f, 5, 0.80f, if (pInfo.isRegen) palette.accentRegen else palette.accentPrimary, palette, drawNeedle = false, canvas = canvas)
 
-    drawText("CYBER NEON", heroX, 88f, FighterHUDTheme.FontStyle.BOLD_ITALIC_UI, 12f, palette.accentSecondary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
-    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), heroX, 114f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 116f, palette.textPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
-    drawText("KM/H", heroX, 238f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 12.5f, palette.accentPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("CYBER NEON", heroX, 98f, FighterHUDTheme.FontStyle.BOLD_ITALIC_UI, 11f, palette.accentSecondary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), heroX, 118f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 112f, palette.textPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("KM/H", heroX, 236f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 12.5f, palette.accentPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
     drawSegmentedEnergyBar(32f, 318f, if (state.showPowerWaveformCard) 548f else 784f, 14f, 24, pInfo.fraction, peakFrac, pInfo.isRegen, slanted = true, palette = palette, canvas = canvas)
     drawCompactGForceStrip(state, heroX, 368f, 90f, palette, canvas)

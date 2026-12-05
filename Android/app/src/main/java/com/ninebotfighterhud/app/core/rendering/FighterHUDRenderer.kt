@@ -381,31 +381,33 @@ class FighterHUDRenderer {
         val nav = state.navState
         val iconColor = if (nav.isOffRoute) palette.accentWarn else accent
         if (nav.isNavigating) {
-            val iconX = if (isCircular) cardMidX - 58f else cardLeft + 8f
-            drawManeuverIcon(nav.maneuver, iconX, cardTop + 12f, 32f, 32f, 4.0f, iconColor, canvas)
+            val iconX = if (isCircular) cardMidX - 50f else cardLeft + 8f
+            val iconY = if (isCircular) cardTop + 18f else cardTop + 12f
+            val iconSize = if (isCircular) 26f else 32f
+            drawManeuverIcon(nav.maneuver, iconX, iconY, iconSize, iconSize, if (isCircular) 3.6f else 4.0f, iconColor, canvas)
             drawText(
                 if (nav.isOffRoute) "偏航重算" else nav.formattedTurnDistance,
-                iconX + 38f, cardTop + 7f,
+                iconX + (if (isCircular) 30f else 38f), if (isCircular) cardTop + 16f else cardTop + 7f,
                 FighterHUDTheme.FontStyle.BOLD_DISPLAY,
-                if (isCircular) 21f else 24f,
+                if (isCircular) 19f else 24f,
                 if (nav.isOffRoute) palette.accentWarn else palette.textPrimary,
                 TextAlignment.LEFT, canvas,
-                maxWidth = cardW - (if (isCircular) 92f else 52f)
+                maxWidth = cardW - (if (isCircular) 106f else 52f)
             )
             val subtitle = if (nav.roadName.isEmpty()) nav.actionText else "${nav.maneuver.chineseVerb} ${nav.roadName}"
             drawText(
                 subtitle,
-                if (isCircular) cardMidX else cardLeft + 46f, cardTop + 36f,
-                FighterHUDTheme.FontStyle.SEMIBOLD_UI, 12.5f, palette.textSecondary,
+                if (isCircular) cardMidX else cardLeft + 46f, if (isCircular) cardTop + 46f else cardTop + 36f,
+                FighterHUDTheme.FontStyle.SEMIBOLD_UI, if (isCircular) 11.5f else 12.5f, palette.textSecondary,
                 if (isCircular) TextAlignment.CENTER else TextAlignment.LEFT, canvas,
-                maxWidth = cardW - (if (isCircular) 44f else 52f)
+                maxWidth = cardW - (if (isCircular) 58f else 52f)
             )
             if (isCircular) {
                 drawText(
                     "${nav.formattedRemainingDistance} · ${if (nav.isWeakNetwork) "弱网" else nav.formattedETA}",
-                    cardMidX, cardBottom - 24f,
-                    FighterHUDTheme.FontStyle.BOLD_DISPLAY, 11.5f, accent,
-                    TextAlignment.CENTER, canvas, maxWidth = cardW - 42f
+                    cardMidX, cardBottom - 30f,
+                    FighterHUDTheme.FontStyle.BOLD_DISPLAY, 11f, accent,
+                    TextAlignment.CENTER, canvas, maxWidth = cardW - 68f
                 )
             } else {
                 drawText(nav.formattedRemainingDistance, cardLeft + 10f, cardBottom - 22f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 12.5f, palette.textPrimary, TextAlignment.LEFT, canvas)
@@ -750,13 +752,14 @@ class FighterHUDRenderer {
         val skew = if (slanted) 6.0f else 0f
         val bottom = top + height
 
+        val peakIdx = if (peakFraction > 0.05f) ((peakFraction.toDouble() * count).safeRoundToInt() - 1).coerceIn(0, count - 1) else -1
         s.fillPaint.shader = null
         s.fillPaint.clearShadowLayer()
         for (i in 0 until count) {
             val t = i.toFloat() / count.toFloat()
             val x = left + i * (segW + gap)
             val lit = (i + 0.5f) / count.toFloat() <= fraction
-            val isPeak = peakFraction > 0.05f && abs((i + 0.5f) / count.toFloat() - peakFraction) < (1f / count.toFloat())
+            val isPeak = i == peakIdx
             val inRedZone = t >= 0.78f
 
             s.path.reset()
@@ -855,20 +858,16 @@ class FighterHUDRenderer {
 
         if (drawNeedle) {
             val angle = (startDeg + sweepDeg * clamped) * PI / 180.0
-            val tipR = radius - trackWidth * 0.5f - 3f
-            val tailR = 18f
+            val tipR = radius - trackWidth * 0.5f - 2f
+            val innerR = max(radius * 0.66f, tipR - 28f)
+            val cosA = cos(angle).toFloat()
+            val sinA = sin(angle).toFloat()
+            s.strokePaint.color = FighterHUDTheme.withAlpha(needleColor, 0.28f)
+            s.strokePaint.strokeWidth = 6.5f
+            canvas.drawLine(centerX + cosA * innerR, centerY + sinA * innerR, centerX + cosA * tipR, centerY + sinA * tipR, s.strokePaint)
             s.strokePaint.color = needleColor
-            s.strokePaint.strokeWidth = 3.4f
-            canvas.drawLine(
-                centerX - cos(angle).toFloat() * tailR, centerY - sin(angle).toFloat() * tailR,
-                centerX + cos(angle).toFloat() * tipR, centerY + sin(angle).toFloat() * tipR,
-                s.strokePaint
-            )
-            s.fillPaint.shader = null
-            s.fillPaint.color = palette.surfaceFill
-            canvas.drawCircle(centerX, centerY, 8f, s.fillPaint)
-            s.strokePaint.strokeWidth = 2.2f
-            canvas.drawCircle(centerX, centerY, 8f, s.strokePaint)
+            s.strokePaint.strokeWidth = 3.6f
+            canvas.drawLine(centerX + cosA * innerR, centerY + sinA * innerR, centerX + cosA * tipR, centerY + sinA * tipR, s.strokePaint)
         }
     }
 

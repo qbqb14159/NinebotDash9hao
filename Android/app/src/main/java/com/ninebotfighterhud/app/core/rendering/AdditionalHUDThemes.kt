@@ -105,12 +105,13 @@ internal fun FighterHUDRenderer.drawBMWMSportTheme(state: HUDRenderState, canvas
     val blockW = (rampWidth - (blocks - 1) * gap) / blocks
     val baseY = 354f
 
+    val peakIdx = if (peakFrac > 0.05f) (peakFrac.toDouble() * (blocks - 1)).safeRoundToInt().coerceIn(0, blocks - 1) else -1
     for (i in 0 until blocks) {
         val t = i.toFloat() / (blocks - 1).toFloat()
         val h = 14f + t.toDouble().pow(1.35).toFloat() * 44f
         val x = rampLeft + i * (blockW + gap)
         val lit = t <= pInfo.fraction + 0.01f && pInfo.fraction > 0.01f
-        val isPeak = peakFrac > 0.05f && abs(t - peakFrac) < (0.6f / blocks)
+        val isPeak = i == peakIdx
 
         s.path.reset()
         s.path.moveTo(x + 6f, baseY - h)
@@ -185,8 +186,8 @@ internal fun FighterHUDRenderer.drawKinetikRedTheme(state: HUDRenderState, canva
         drawFramelessNavViewport(state, stage.navSlot, palette, isCircular = false, canvas = canvas)
     }
 
-    val arcY = 214f
-    val arcR = if (state.shouldShowNavWindow) 142f else 154f
+    val arcY = 202f
+    val arcR = if (state.shouldShowNavWindow) 132f else 142f
     drawPrecisionArcGauge(
         centerX = heroX, centerY = arcY, radius = arcR,
         startDeg = 150f, sweepDeg = 240f, fraction = pInfo.fraction,
@@ -195,11 +196,11 @@ internal fun FighterHUDRenderer.drawKinetikRedTheme(state: HUDRenderState, canva
         palette = palette, drawNeedle = false, canvas = canvas
     )
 
-    drawText("KINETIK", heroX, arcY - 84f, FighterHUDTheme.FontStyle.BOLD_ITALIC_UI, 12f, palette.accentPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
-    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), heroX, arcY - 58f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 114f, palette.textPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
-    drawText("KM/H", heroX, arcY + 62f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 12.5f, palette.textMuted, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("KINETIK", heroX, arcY - 78f, FighterHUDTheme.FontStyle.BOLD_ITALIC_UI, 12f, palette.accentPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), heroX, arcY - 54f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 108f, palette.textPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("KM/H", heroX, arcY + 58f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 12.5f, palette.textMuted, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 
-    drawText("${pInfo.value} W", heroX, 318f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 28f, powerColor(pInfo.isRegen, pInfo.fraction, state.powerWatts != null, palette), FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("${pInfo.value} W", heroX, 310f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 28f, powerColor(pInfo.isRegen, pInfo.fraction, state.powerWatts != null, palette), FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawCompactGForceStrip(state, heroX, 374f, 92f, palette, canvas)
     drawReactiveFooterBar(state, palette, canvas)
 }
@@ -324,10 +325,17 @@ internal fun FighterHUDRenderer.drawScuderiaYellowTheme(state: HUDRenderState, c
     }
 
     val nAngle = startRad + sweepRad * speedFrac
+    val tipR = dialR - 12f
+    val innerR = max(dialR * 0.66f, tipR - 26f)
+    val cosA = cos(nAngle).toFloat()
+    val sinA = sin(nAngle).toFloat()
+    s.strokePaint.strokeCap = Paint.Cap.ROUND
+    s.strokePaint.color = FighterHUDTheme.argb(0xDC0A2D, 0.28f)
+    s.strokePaint.strokeWidth = 7.2f
+    canvas.drawLine(dialX + cosA * innerR, dialY + sinA * innerR, dialX + cosA * tipR, dialY + sinA * tipR, s.strokePaint)
     s.strokePaint.color = FighterHUDTheme.argb(0xDC0A2D)
     s.strokePaint.strokeWidth = 4.2f
-    s.strokePaint.strokeCap = Paint.Cap.ROUND
-    canvas.drawLine(dialX - cos(nAngle).toFloat() * 18f, dialY - sin(nAngle).toFloat() * 18f, dialX + cos(nAngle).toFloat() * (dialR - 14f), dialY + sin(nAngle).toFloat() * (dialR - 14f), s.strokePaint)
+    canvas.drawLine(dialX + cosA * innerR, dialY + sinA * innerR, dialX + cosA * tipR, dialY + sinA * tipR, s.strokePaint)
 
     drawText("SCUDERIA", dialX, dialY - 68f, FighterHUDTheme.FontStyle.BOLD_ITALIC_UI, 11.5f, FighterHUDTheme.argb(0x111827), FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), dialX, dialY - 42f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 80f, FighterHUDTheme.argb(0x0B0F19), FighterHUDRenderer.TextAlignment.CENTER, canvas)

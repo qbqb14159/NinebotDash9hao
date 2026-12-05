@@ -231,7 +231,7 @@ internal fun FighterHUDRenderer.drawOrbitalPostTheme(state: HUDRenderState, canv
     drawPrecisionArcGauge(heroX, centerY, 120f, 135f, 270f, speedFrac, 8.5f, 10, 0.80f, palette.accentPrimary, palette, drawNeedle = false, canvas = canvas)
     drawPrecisionArcGauge(heroX, centerY, 102f, 145f, 250f, pInfo.fraction, 4.5f, 0, 0.82f, if (pInfo.isRegen) palette.accentRegen else palette.accentSecondary, palette, drawNeedle = false, canvas = canvas)
 
-    drawText("ORBITAL POST · TELEMETRY", heroX, centerY - 74f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 10.5f, palette.accentSecondary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
+    drawText("ORBITAL POST", heroX, centerY - 68f, FighterHUDTheme.FontStyle.SEMIBOLD_UI, 10.5f, palette.accentSecondary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText(max(0, state.speedKmh.safeRoundToInt()).toString(), heroX, centerY - 46f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 96f, palette.textPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
     drawText("KM/H · ${pInfo.value}W", heroX, centerY + 56f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 13.5f, palette.accentPrimary, FighterHUDRenderer.TextAlignment.CENTER, canvas)
 

@@ -480,41 +480,43 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         let iconColor = nav.isOffRoute ? palette.accentWarn : accent
 
         if nav.isNavigating {
-            let iconX = isCircular ? cardRect.midX - 58 : cardRect.minX + 8
+            let iconX = isCircular ? cardRect.midX - 50 : cardRect.minX + 8
+            let iconY = isCircular ? cardRect.minY + 18 : cardRect.minY + 12
+            let iconSize: CGFloat = isCircular ? 26 : 32
             drawManeuverIcon(
                 nav.maneuver,
-                in: CGRect(x: iconX, y: cardRect.minY + 12, width: 32, height: 32),
-                lineWidth: 4.0,
+                in: CGRect(x: iconX, y: iconY, width: iconSize, height: iconSize),
+                lineWidth: isCircular ? 3.6 : 4.0,
                 color: iconColor,
                 in: ctx
             )
             drawText(
                 nav.isOffRoute ? "偏航重算" : nav.formattedTurnDistance,
-                at: CGPoint(x: iconX + 38, y: cardRect.minY + 7),
-                font: FighterHUDTheme.font(.boldDisplay, size: isCircular ? 21 : 24),
+                at: CGPoint(x: iconX + (isCircular ? 30 : 38), y: isCircular ? cardRect.minY + 16 : cardRect.minY + 7),
+                font: FighterHUDTheme.font(.boldDisplay, size: isCircular ? 19 : 24),
                 color: nav.isOffRoute ? palette.accentWarn : primaryText,
                 alignment: .left,
-                maxWidth: cardRect.width - (isCircular ? 92 : 52),
+                maxWidth: cardRect.width - (isCircular ? 106 : 52),
                 in: ctx
             )
             let subtitle = nav.roadName.isEmpty ? nav.actionText : "\(nav.maneuver.chineseVerb) \(nav.roadName)"
             drawText(
                 subtitle,
-                at: CGPoint(x: isCircular ? cardRect.midX : cardRect.minX + 46, y: cardRect.minY + 36),
-                font: FighterHUDTheme.font(.semiboldUI, size: 12.5),
+                at: CGPoint(x: isCircular ? cardRect.midX : cardRect.minX + 46, y: isCircular ? cardRect.minY + 46 : cardRect.minY + 36),
+                font: FighterHUDTheme.font(.semiboldUI, size: isCircular ? 11.5 : 12.5),
                 color: secondaryText,
                 alignment: isCircular ? .center : .left,
-                maxWidth: cardRect.width - (isCircular ? 44 : 52),
+                maxWidth: cardRect.width - (isCircular ? 58 : 52),
                 in: ctx
             )
             if isCircular {
                 drawText(
                     "\(nav.formattedRemainingDistance) · \(nav.isWeakNetwork ? "弱网" : nav.formattedETA)",
-                    at: CGPoint(x: cardRect.midX, y: cardRect.maxY - 24),
-                    font: FighterHUDTheme.font(.boldDisplay, size: 11.5),
+                    at: CGPoint(x: cardRect.midX, y: cardRect.maxY - 30),
+                    font: FighterHUDTheme.font(.boldDisplay, size: 11),
                     color: accent,
                     alignment: .center,
-                    maxWidth: cardRect.width - 42,
+                    maxWidth: cardRect.width - 68,
                     in: ctx
                 )
             } else {
@@ -961,12 +963,13 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         let segW = (rect.width - CGFloat(count - 1) * gap) / CGFloat(count)
         let skew: CGFloat = slanted ? 6.0 : 0.0
 
+        let peakIdx = peakFraction > 0.05 ? min(count - 1, max(0, Int((peakFraction * CGFloat(count)).rounded()) - 1)) : -1
         ctx.saveGState()
         for i in 0..<count {
             let t = CGFloat(i) / CGFloat(count)
             let x = rect.minX + CGFloat(i) * (segW + gap)
             let lit = (CGFloat(i) + 0.5) / CGFloat(count) <= fraction
-            let isPeak = peakFraction > 0.05 && abs((CGFloat(i) + 0.5) / CGFloat(count) - peakFraction) < (1.0 / CGFloat(count))
+            let isPeak = i == peakIdx
             let inRedZone = t >= 0.78
 
             let path = CGMutablePath()
@@ -1075,23 +1078,22 @@ public final class FighterHUDRenderer: @unchecked Sendable {
             }
         }
 
-        // 金属指针
+        // 外缘悬空金属指针（绝不穿过中央速度/功率数字）
         if drawNeedle {
             let angle = startRad + (endRad - startRad) * clamped
-            let tipR = radius - trackWidth * 0.5 - 3
-            let tailR: CGFloat = 18
+            let tipR = radius - trackWidth * 0.5 - 2
+            let innerR = max(radius * 0.66, tipR - 28)
             let nColor = needleColor ?? palette.accentDanger
-            ctx.setStrokeColor(nColor)
-            ctx.setLineWidth(3.4)
-            ctx.move(to: CGPoint(x: center.x - cos(angle) * tailR, y: center.y - sin(angle) * tailR))
+            ctx.setStrokeColor(nColor.copy(alpha: 0.28) ?? nColor)
+            ctx.setLineWidth(6.5)
+            ctx.move(to: CGPoint(x: center.x + cos(angle) * innerR, y: center.y + sin(angle) * innerR))
             ctx.addLine(to: CGPoint(x: center.x + cos(angle) * tipR, y: center.y + sin(angle) * tipR))
             ctx.strokePath()
-
-            ctx.setFillColor(palette.surfaceFill)
-            ctx.fillEllipse(in: CGRect(x: center.x - 8, y: center.y - 8, width: 16, height: 16))
             ctx.setStrokeColor(nColor)
-            ctx.setLineWidth(2.2)
-            ctx.strokeEllipse(in: CGRect(x: center.x - 8, y: center.y - 8, width: 16, height: 16))
+            ctx.setLineWidth(3.6)
+            ctx.move(to: CGPoint(x: center.x + cos(angle) * innerR, y: center.y + sin(angle) * innerR))
+            ctx.addLine(to: CGPoint(x: center.x + cos(angle) * tipR, y: center.y + sin(angle) * tipR))
+            ctx.strokePath()
         }
         ctx.restoreGState()
     }

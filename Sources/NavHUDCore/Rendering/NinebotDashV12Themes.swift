@@ -232,7 +232,7 @@ extension FighterHUDRenderer {
         drawPrecisionArcGauge(center: center, radius: 120, startDeg: 135, sweepDeg: 270, fraction: speedFrac, trackWidth: 8.5, majorTicks: 10, redlineStart: 0.80, activeColor: palette.accentPrimary, palette: palette, drawNeedle: false, in: ctx)
         drawPrecisionArcGauge(center: center, radius: 102, startDeg: 145, sweepDeg: 250, fraction: pInfo.fraction, trackWidth: 4.5, majorTicks: 0, redlineStart: 0.82, activeColor: pInfo.isRegen ? palette.accentRegen : palette.accentSecondary, palette: palette, drawNeedle: false, in: ctx)
 
-        drawText("ORBITAL POST · TELEMETRY", at: CGPoint(x: center.x, y: center.y - 74), font: FighterHUDTheme.font(.semiboldUI, size: 10.5), color: palette.accentSecondary, alignment: .center, in: ctx)
+        drawText("ORBITAL POST", at: CGPoint(x: center.x, y: center.y - 68), font: FighterHUDTheme.font(.semiboldUI, size: 10.5), color: palette.accentSecondary, alignment: .center, in: ctx)
         drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: center.x, y: center.y - 46), font: FighterHUDTheme.font(.boldDisplay, size: 96), color: palette.textPrimary, alignment: .center, in: ctx)
         drawText("KM/H · \(pInfo.value)W", at: CGPoint(x: center.x, y: center.y + 56), font: FighterHUDTheme.font(.boldDisplay, size: 13.5), color: palette.accentPrimary, alignment: .center, in: ctx)
 

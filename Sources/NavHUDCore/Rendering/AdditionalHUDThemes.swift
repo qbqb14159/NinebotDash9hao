@@ -122,13 +122,14 @@ extension FighterHUDRenderer {
         let blockW = (rampWidth - CGFloat(blocks - 1) * gap) / CGFloat(blocks)
         let baseY: CGFloat = 354
 
+        let peakBlockIdx = peakFrac > 0.05 ? min(blocks - 1, max(0, Int(ceil(peakFrac * CGFloat(blocks))) - 1)) : -1
         ctx.saveGState()
         for i in 0..<blocks {
             let t = CGFloat(i) / CGFloat(blocks - 1)
             let h: CGFloat = 14 + pow(t, 1.35) * 44
             let x = rampLeft + CGFloat(i) * (blockW + gap)
             let lit = t <= pInfo.fraction + 0.01 && pInfo.fraction > 0.01
-            let isPeak = peakFrac > 0.05 && abs(t - peakFrac) < (0.6 / CGFloat(blocks))
+            let isPeak = (i == peakBlockIdx)
 
             let path = CGMutablePath()
             path.move(to: CGPoint(x: x + 6, y: baseY - h))
@@ -226,15 +227,15 @@ extension FighterHUDRenderer {
         }
 
         // 240° 开放动能功率主弧包裹大速度
-        let arcCenter = CGPoint(x: heroX, y: 214)
-        let arcRadius: CGFloat = state.shouldShowNavWindow ? 142 : 154
+        let arcCenter = CGPoint(x: heroX, y: 202)
+        let arcRadius: CGFloat = state.shouldShowNavWindow ? 132 : 142
         drawPrecisionArcGauge(
             center: arcCenter,
             radius: arcRadius,
             startDeg: 150,
             sweepDeg: 240,
             fraction: pInfo.fraction,
-            trackWidth: 14.0,
+            trackWidth: 13.0,
             majorTicks: 10,
             redlineStart: 0.78,
             activeColor: pInfo.isRegen ? palette.accentRegen : palette.accentPrimary,
@@ -243,12 +244,12 @@ extension FighterHUDRenderer {
             in: ctx
         )
 
-        drawText("KINETIK", at: CGPoint(x: arcCenter.x, y: arcCenter.y - 84), font: FighterHUDTheme.font(.boldItalicUI, size: 12), color: palette.accentPrimary, alignment: .center, in: ctx)
-        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: arcCenter.x, y: arcCenter.y - 58), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 114), color: palette.textPrimary, alignment: .center, in: ctx)
-        drawText("KM/H", at: CGPoint(x: arcCenter.x, y: arcCenter.y + 62), font: FighterHUDTheme.font(.boldDisplay, size: 12.5), color: palette.textMuted, alignment: .center, in: ctx)
+        drawText("KINETIK", at: CGPoint(x: arcCenter.x, y: arcCenter.y - 78), font: FighterHUDTheme.font(.boldItalicUI, size: 12), color: palette.accentPrimary, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: arcCenter.x, y: arcCenter.y - 54), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 108), color: palette.textPrimary, alignment: .center, in: ctx)
+        drawText("KM/H", at: CGPoint(x: arcCenter.x, y: arcCenter.y + 58), font: FighterHUDTheme.font(.boldDisplay, size: 12.5), color: palette.textMuted, alignment: .center, in: ctx)
 
         // 下方实时功率大读数 + G 值条
-        drawText("\(pInfo.value) W", at: CGPoint(x: arcCenter.x, y: 318), font: FighterHUDTheme.font(.boldDisplay, size: 28), color: powerColor(isRegen: pInfo.isRegen, fraction: pInfo.fraction, hasPower: state.powerWatts != nil, palette: palette), alignment: .center, in: ctx)
+        drawText("\(pInfo.value) W", at: CGPoint(x: arcCenter.x, y: 310), font: FighterHUDTheme.font(.boldDisplay, size: 28), color: powerColor(isRegen: pInfo.isRegen, fraction: pInfo.fraction, hasPower: state.powerWatts != nil, palette: palette), alignment: .center, in: ctx)
         drawCompactGForceStrip(state: state, centerX: arcCenter.x, y: 374, halfWidth: 92, palette: palette, in: ctx)
         drawReactiveFooterBar(state: state, palette: palette, in: ctx)
     }
@@ -435,13 +436,15 @@ extension FighterHUDRenderer {
             ctx.strokePath()
         }
 
-        // 经典法拉利红指针
+        // 经典法拉利红悬空外缘指针（不穿过中心大数字）
         let nAngle = startRad + sweepRad * speedFrac
+        let nIn = dialR * 0.66
+        let nOut = dialR - 10
         ctx.setStrokeColor(FighterHUDTheme.cgColor(0xDC0A2D))
-        ctx.setLineWidth(4.2)
+        ctx.setLineWidth(4.4)
         ctx.setLineCap(.round)
-        ctx.move(to: CGPoint(x: dialCenter.x - cos(nAngle) * 18, y: dialCenter.y - sin(nAngle) * 18))
-        ctx.addLine(to: CGPoint(x: dialCenter.x + cos(nAngle) * (dialR - 14), y: dialCenter.y + sin(nAngle) * (dialR - 14)))
+        ctx.move(to: CGPoint(x: dialCenter.x + cos(nAngle) * nIn, y: dialCenter.y + sin(nAngle) * nIn))
+        ctx.addLine(to: CGPoint(x: dialCenter.x + cos(nAngle) * nOut, y: dialCenter.y + sin(nAngle) * nOut))
         ctx.strokePath()
         ctx.restoreGState()
 

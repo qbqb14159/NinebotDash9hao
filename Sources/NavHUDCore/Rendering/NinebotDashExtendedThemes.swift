@@ -371,26 +371,26 @@ extension FighterHUDRenderer {
         let stage = HUDResponsiveStage.resolve(for: state)
         let speedFrac = CGFloat(min(1.0, max(0.0, state.speedKmh.finiteOr(0) / Double(state.maxSpeedScale.rawValue))))
         let pInfo = formattedPowerReadout(state)
-        let dialCenter = CGPoint(x: stage.heroCenterX, y: 212)
-        let dialR: CGFloat = state.shouldShowNavWindow ? 142 : 156
+        let dialCenter = CGPoint(x: stage.heroCenterX, y: 200)
+        let dialR: CGFloat = state.shouldShowNavWindow ? 130 : 138
 
-        // 钛灰精密外环
+        // 钛灰精密外环（顶部留足九号顶栏边距，底部停在 y<=348 绝不与加减速条重叠）
         ctx.saveGState()
         ctx.setStrokeColor(palette.accentSecondary.copy(alpha: 0.35) ?? palette.surfaceStroke)
         ctx.setLineWidth(2.0)
-        ctx.strokeEllipse(in: CGRect(x: dialCenter.x - dialR - 12, y: dialCenter.y - dialR - 12, width: (dialR + 12) * 2, height: (dialR + 12) * 2))
+        ctx.strokeEllipse(in: CGRect(x: dialCenter.x - dialR - 10, y: dialCenter.y - dialR - 10, width: (dialR + 10) * 2, height: (dialR + 10) * 2))
         ctx.restoreGState()
 
         // 外圈车速弧 + 内圈细腻功率弧
-        drawPrecisionArcGauge(center: dialCenter, radius: dialR, startDeg: 135, sweepDeg: 270, fraction: speedFrac, trackWidth: 11.0, majorTicks: 12, redlineStart: 0.80, activeColor: palette.accentPrimary, palette: palette, drawNeedle: false, in: ctx)
-        drawPrecisionArcGauge(center: dialCenter, radius: dialR - 22, startDeg: 145, sweepDeg: 250, fraction: pInfo.fraction, trackWidth: 5.0, majorTicks: 0, redlineStart: 0.82, activeColor: pInfo.isRegen ? palette.accentRegen : palette.accentSecondary, palette: palette, drawNeedle: false, in: ctx)
+        drawPrecisionArcGauge(center: dialCenter, radius: dialR, startDeg: 135, sweepDeg: 270, fraction: speedFrac, trackWidth: 10.5, majorTicks: 12, redlineStart: 0.80, activeColor: palette.accentPrimary, palette: palette, drawNeedle: false, in: ctx)
+        drawPrecisionArcGauge(center: dialCenter, radius: dialR - 20, startDeg: 145, sweepDeg: 250, fraction: pInfo.fraction, trackWidth: 5.0, majorTicks: 0, redlineStart: 0.82, activeColor: pInfo.isRegen ? palette.accentRegen : palette.accentSecondary, palette: palette, drawNeedle: false, in: ctx)
 
-        drawText("APEX TITANIUM", at: CGPoint(x: dialCenter.x, y: dialCenter.y - 84), font: FighterHUDTheme.font(.semiboldUI, size: 11), color: palette.accentSecondary, alignment: .center, in: ctx)
-        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: dialCenter.x, y: dialCenter.y - 54), font: FighterHUDTheme.font(.boldDisplay, size: 108), color: palette.textPrimary, alignment: .center, in: ctx)
-        drawText("KM/H", at: CGPoint(x: dialCenter.x, y: dialCenter.y + 62), font: FighterHUDTheme.font(.semiboldUI, size: 12.5), color: palette.textMuted, alignment: .center, in: ctx)
-        drawText("\(pInfo.value) W", at: CGPoint(x: dialCenter.x, y: dialCenter.y + 84), font: FighterHUDTheme.font(.boldDisplay, size: 22), color: powerColor(isRegen: pInfo.isRegen, fraction: pInfo.fraction, hasPower: state.powerWatts != nil, palette: palette), alignment: .center, in: ctx)
+        drawText("APEX TITANIUM", at: CGPoint(x: dialCenter.x, y: dialCenter.y - 76), font: FighterHUDTheme.font(.semiboldUI, size: 10.5), color: palette.accentSecondary, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: dialCenter.x, y: dialCenter.y - 48), font: FighterHUDTheme.font(.boldDisplay, size: 98), color: palette.textPrimary, alignment: .center, in: ctx)
+        drawText("KM/H", at: CGPoint(x: dialCenter.x, y: dialCenter.y + 54), font: FighterHUDTheme.font(.semiboldUI, size: 12), color: palette.textMuted, alignment: .center, in: ctx)
+        drawText("\(pInfo.value) W", at: CGPoint(x: dialCenter.x, y: dialCenter.y + 74), font: FighterHUDTheme.font(.boldDisplay, size: 20), color: powerColor(isRegen: pInfo.isRegen, fraction: pInfo.fraction, hasPower: state.powerWatts != nil, palette: palette), alignment: .center, in: ctx)
 
-        drawCompactGForceStrip(state: state, centerX: dialCenter.x, y: 374, halfWidth: 88, palette: palette, in: ctx)
+        drawCompactGForceStrip(state: state, centerX: dialCenter.x, y: 376, halfWidth: 88, palette: palette, in: ctx)
         drawReactiveFooterBar(state: state, palette: palette, in: ctx)
     }
 
@@ -421,9 +421,9 @@ extension FighterHUDRenderer {
         drawPrecisionArcGauge(center: arcCenter, radius: 130, startDeg: 135, sweepDeg: 115, fraction: speedFrac, trackWidth: 11.0, majorTicks: 5, redlineStart: 0.80, activeColor: palette.accentSecondary, palette: palette, drawNeedle: false, in: ctx)
         drawPrecisionArcGauge(center: arcCenter, radius: 130, startDeg: 290, sweepDeg: 115, fraction: pInfo.fraction, trackWidth: 11.0, majorTicks: 5, redlineStart: 0.80, activeColor: pInfo.isRegen ? palette.accentRegen : palette.accentPrimary, palette: palette, drawNeedle: false, in: ctx)
 
-        drawText("CYBER NEON", at: CGPoint(x: heroX, y: 88), font: FighterHUDTheme.font(.boldItalicUI, size: 12), color: palette.accentSecondary, alignment: .center, in: ctx)
-        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: heroX, y: 114), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 116), color: palette.textPrimary, alignment: .center, in: ctx)
-        drawText("KM/H", at: CGPoint(x: heroX, y: 238), font: FighterHUDTheme.font(.boldDisplay, size: 12.5), color: palette.accentPrimary, alignment: .center, in: ctx)
+        drawText("CYBER NEON", at: CGPoint(x: heroX, y: 98), font: FighterHUDTheme.font(.boldItalicUI, size: 11), color: palette.accentSecondary, alignment: .center, in: ctx)
+        drawText("\(max(0, state.speedKmh.safeRoundedInt()))", at: CGPoint(x: heroX, y: 118), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 112), color: palette.textPrimary, alignment: .center, in: ctx)
+        drawText("KM/H", at: CGPoint(x: heroX, y: 236), font: FighterHUDTheme.font(.boldDisplay, size: 12.5), color: palette.accentPrimary, alignment: .center, in: ctx)
 
         drawSegmentedEnergyBar(rect: CGRect(x: 32, y: 318, width: state.showPowerWaveformCard ? 548 : 784, height: 14), segments: 24, fraction: pInfo.fraction, peakFraction: peakFrac, isRegen: pInfo.isRegen, slanted: true, palette: palette, in: ctx)
         drawCompactGForceStrip(state: state, centerX: heroX, y: 368, halfWidth: 90, palette: palette, in: ctx)
