@@ -32,6 +32,7 @@ public enum ManeuverType: String, Codable, Equatable, Sendable {
     case sharpRight
     case uTurn
     case roundabout
+    case exitRoundabout
     case destination
     case freeCruise
 
@@ -39,6 +40,7 @@ public enum ManeuverType: String, Codable, Equatable, Sendable {
         let text = action.isEmpty ? instruction : action
         if text.contains("到达") || text.contains("终点") { return .destination }
         if text.contains("掉头") || text.contains("调头") { return .uTurn }
+        if text.contains("驶出环岛") || text.contains("出环岛") { return .exitRoundabout }
         if text.contains("环岛") { return .roundabout }
         if text.contains("左后") { return .sharpLeft }
         if text.contains("右后") { return .sharpRight }
@@ -60,6 +62,7 @@ public enum ManeuverType: String, Codable, Equatable, Sendable {
         case .sharpRight: return "右后转"
         case .uTurn: return "掉头"
         case .roundabout: return "进环岛"
+        case .exitRoundabout: return "驶出环岛"
         case .destination: return "到达终点"
         case .freeCruise: return "自由巡航"
         }
@@ -167,6 +170,31 @@ public struct RecentDestination: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
+/// 拼接后的高德路网底图快照（携带真实地理中心与安全平移半径）
+public struct MapTileSnapshot: @unchecked Sendable {
+    public let image: CGImage
+    /// 该合成图像素中心对应的真实 GCJ-02 坐标（缓存命中时保持原图真实中心）
+    public let centerGCJ02: GeoCoordinate
+    public let zoom: Int
+    public let metersPerPixel: Double
+    /// 在旋转与前视偏移下，车标相对 `centerGCJ02` 仍能完整覆盖视窗而不露白边的安全半径（米）
+    public let safePanRadiusMeters: Double
+
+    public init(
+        image: CGImage,
+        centerGCJ02: GeoCoordinate,
+        zoom: Int,
+        metersPerPixel: Double,
+        safePanRadiusMeters: Double
+    ) {
+        self.image = image
+        self.centerGCJ02 = centerGCJ02
+        self.zoom = zoom
+        self.metersPerPixel = metersPerPixel
+        self.safePanRadiusMeters = safePanRadiusMeters
+    }
+}
+
 /// 供 HUD 渲染器消费的轻量导航快照
 public struct NavHUDState: Sendable {
     public var isNavigating: Bool
@@ -178,15 +206,21 @@ public struct NavHUDState: Sendable {
     public var remainingDurationSeconds: Double
     public var isOffRoute: Bool
     public var isWeakNetwork: Bool
-    /// 当前位置（GCJ-02）
+    /// 当前位置（GCJ-02 原始点）
     public var currentLocationGCJ02: GeoCoordinate?
-    /// 前方局部路线点（GCJ-02）
+    /// 吸附到匹配路段上的位置（定位可信时非空，用于车标贴路与平滑滚动）
+    public var matchedLocationGCJ02: GeoCoordinate?
+    /// 定位是否可信吸附在规划路线上
+    public var isLocationSnapped: Bool
+    /// 前方局部路线点（GCJ-02，起点为道路投影点而非飘移原始点）
     public var upcomingPolylineGCJ02: [GeoCoordinate]
     /// 缓存的暗黑街景底图（CGImage 不可变且线程安全）
     public var mapSnapshotImage: CGImage?
-    /// 底图中心与缩放元数据，用于将矢量青色电光路线与底图精准对齐
+    /// 底图真实中心与缩放元数据，用于将矢量青色电光路线与底图逐帧精准对齐
     public var mapCenterGCJ02: GeoCoordinate?
     public var mapMetersPerPixel: Double
+    /// 当前缓存底图可安全覆盖视窗的平移半径（米）
+    public var mapSafePanRadiusMeters: Double
 
     public init(
         isNavigating: Bool = false,
@@ -199,10 +233,13 @@ public struct NavHUDState: Sendable {
         isOffRoute: Bool = false,
         isWeakNetwork: Bool = false,
         currentLocationGCJ02: GeoCoordinate? = nil,
+        matchedLocationGCJ02: GeoCoordinate? = nil,
+        isLocationSnapped: Bool = false,
         upcomingPolylineGCJ02: [GeoCoordinate] = [],
         mapSnapshotImage: CGImage? = nil,
         mapCenterGCJ02: GeoCoordinate? = nil,
-        mapMetersPerPixel: Double = 1.2
+        mapMetersPerPixel: Double = 1.2,
+        mapSafePanRadiusMeters: Double = 0
     ) {
         self.isNavigating = isNavigating
         self.maneuver = maneuver
@@ -214,10 +251,13 @@ public struct NavHUDState: Sendable {
         self.isOffRoute = isOffRoute
         self.isWeakNetwork = isWeakNetwork
         self.currentLocationGCJ02 = currentLocationGCJ02
+        self.matchedLocationGCJ02 = matchedLocationGCJ02
+        self.isLocationSnapped = isLocationSnapped
         self.upcomingPolylineGCJ02 = upcomingPolylineGCJ02
         self.mapSnapshotImage = mapSnapshotImage
         self.mapCenterGCJ02 = mapCenterGCJ02
         self.mapMetersPerPixel = mapMetersPerPixel
+        self.mapSafePanRadiusMeters = mapSafePanRadiusMeters
     }
 
     public static func freeCruise() -> NavHUDState {

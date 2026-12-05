@@ -30,7 +30,7 @@ final class LiveTelemetryManager: NSObject, @unchecked Sendable {
         let fixAgeSeconds: TimeInterval
     }
 
-    var onGPSLocationUpdate: ((GeoCoordinate, Double) -> Void)?
+    var onGPSLocationUpdate: ((GeoCoordinate, Double, Double?, Double?) -> Void)?
     var onDiagnosticEvent: ((DiagnosticLevel, String, String, [String: String]) -> Void)?
 
     private let lock = NSLock()
@@ -340,8 +340,13 @@ extension LiveTelemetryManager: CLLocationManagerDelegate {
         lock.unlock()
 
         let speedKmh = updated.speedKmh
-        DispatchQueue.main.async { [weak self] in
-            self?.onGPSLocationUpdate?(coord, speedKmh)
+        let courseDeg: Double? = loc.course >= 0 ? loc.course : nil
+        let hAcc: Double? = loc.horizontalAccuracy >= 0 ? loc.horizontalAccuracy : nil
+        let acceptableForNav = loc.horizontalAccuracy >= 0 && loc.horizontalAccuracy <= 50.0 && fixAge <= 6.0
+        if acceptableForNav {
+            DispatchQueue.main.async { [weak self] in
+                self?.onGPSLocationUpdate?(coord, speedKmh, courseDeg, hAcc)
+            }
         }
     }
 

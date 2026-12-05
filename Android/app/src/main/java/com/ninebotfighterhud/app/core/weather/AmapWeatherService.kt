@@ -6,6 +6,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import android.content.Context
+import com.ninebotfighterhud.app.services.ValidatedNetworkRouter
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -46,7 +48,7 @@ data class WeatherHUDState(
     }
 }
 
-class AmapWeatherService {
+class AmapWeatherService(private val appContext: Context? = null) {
     data class LiveWeather(val weather: String, val temperatureC: Double?)
     data class TodayForecast(val date: String, val dayWeather: String, val nightWeather: String)
 
@@ -74,7 +76,7 @@ class AmapWeatherService {
     }
 
     private fun httpGet(urlStr: String): String? = runCatching {
-        val conn = URL(urlStr).openConnection() as HttpURLConnection
+        val conn = ValidatedNetworkRouter.openValidatedInternetConnection(appContext, URL(urlStr))
         conn.requestMethod = "GET"
         conn.connectTimeout = 6_000
         conn.readTimeout = 8_000

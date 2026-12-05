@@ -24,6 +24,9 @@ public final class NavigationEngine {
     private var offRouteSince: TimeInterval?
     private var lastRerouteTriggeredAt: TimeInterval = -.infinity
     private var arrivedSinceUptime: TimeInterval?
+    private var pendingAdvanceStep: Int?
+    private var pendingAdvanceHits: Int = 0
+    private var lastGoodLocationGCJ02: GeoCoordinate?
     /// 抵达终点持续 3 秒自动结束导航标志（供 AppCoordinator 同步收起状态）
     public private(set) var didAutoArrive: Bool = false
 
@@ -42,6 +45,9 @@ public final class NavigationEngine {
         currentStepIndex = 0
         offRouteSince = nil
         arrivedSinceUptime = nil
+        pendingAdvanceStep = nil
+        pendingAdvanceHits = 0
+        lastGoodLocationGCJ02 = nil
         didAutoArrive = false
         let firstStep = route.steps.first
         let nextStep = route.steps.count > 1 ? route.steps[1] : nil
@@ -66,7 +72,8 @@ public final class NavigationEngine {
             upcomingPolylineGCJ02: Array(route.fullPolyline.prefix(60)),
             mapSnapshotImage: hudState.mapSnapshotImage,
             mapCenterGCJ02: hudState.mapCenterGCJ02,
-            mapMetersPerPixel: hudState.mapMetersPerPixel
+            mapMetersPerPixel: hudState.mapMetersPerPixel,
+            mapSafePanRadiusMeters: hudState.mapSafePanRadiusMeters
         )
     }
 
@@ -74,13 +81,24 @@ public final class NavigationEngine {
         activeRoute = nil
         currentStepIndex = 0
         offRouteSince = nil
+        arrivedSinceUptime = nil
+        pendingAdvanceStep = nil
+        pendingAdvanceHits = 0
+        lastGoodLocationGCJ02 = nil
         hudState = .freeCruise()
     }
 
-    public func updateMapSnapshot(_ image: CGImage?, centerGCJ02: GeoCoordinate?, metersPerPixel: Double, isWeakNetwork: Bool) {
+    public func updateMapSnapshot(
+        _ image: CGImage?,
+        centerGCJ02: GeoCoordinate?,
+        metersPerPixel: Double,
+        safePanRadiusMeters: Double = 0,
+        isWeakNetwork: Bool
+    ) {
         hudState.mapSnapshotImage = image
         hudState.mapCenterGCJ02 = centerGCJ02
         hudState.mapMetersPerPixel = metersPerPixel
+        hudState.mapSafePanRadiusMeters = safePanRadiusMeters
         hudState.isWeakNetwork = isWeakNetwork
     }
 
@@ -90,9 +108,26 @@ public final class NavigationEngine {
         wgs84: GeoCoordinate,
         speedKmh: Double,
         uptime: TimeInterval,
-        alreadyGCJ02: Bool = false
+        alreadyGCJ02: Bool = false,
+        courseDegrees: Double? = nil,
+        horizontalAccuracy: Double? = nil
     ) -> RerouteTrigger? {
+        guard wgs84.isValid else { return nil }
+        if let acc = horizontalAccuracy, acc < 0 || acc > 50.0 {
+            return nil
+        }
+
         let gcj = alreadyGCJ02 ? wgs84 : CoordinateTransform.wgs84ToGCJ02(wgs84)
+        let inferredCourse: Double?
+        if let c = courseDegrees, c >= 0, c.isFinite {
+            inferredCourse = c
+        } else if let prev = lastGoodLocationGCJ02,
+                  CoordinateTransform.distanceMeters(from: prev, to: gcj) >= 3.0 {
+            inferredCourse = CoordinateTransform.bearingDegrees(from: prev, to: gcj)
+        } else {
+            inferredCourse = nil
+        }
+        lastGoodLocationGCJ02 = gcj
         hudState.currentLocationGCJ02 = gcj
 
         guard let route = activeRoute, !route.steps.isEmpty else {
@@ -101,9 +136,81 @@ public final class NavigationEngine {
             return nil
         }
 
-        // 检查是否到达终点（25 米以内）
+        let currentMatch = bestSegmentMatch(for: gcj, in: route.steps[currentStepIndex].polyline)
+        let currentRemainingBeforeAdvance = remainingDistance(in: route.steps[currentStepIndex], match: currentMatch)
+
+        let searchUpper = min(route.steps.count - 1, currentStepIndex + 5)
+        var bestStep = currentStepIndex
+        var bestMatch = currentMatch
+
+        if currentStepIndex < searchUpper {
+            for sIdx in (currentStepIndex + 1)...searchUpper {
+                let candidate = bestSegmentMatch(for: gcj, in: route.steps[sIdx].polyline)
+                if candidate.distance < bestMatch.distance {
+                    bestStep = sIdx
+                    bestMatch = candidate
+                }
+            }
+        }
+
+        var activeMatch = currentMatch
+        if bestStep > currentStepIndex {
+            let headingAligned: Bool
+            if let course = inferredCourse, let segBearing = bestMatch.segmentBearing {
+                headingAligned = Self.angularDeltaDegrees(course, segBearing) <= 65.0
+            } else {
+                headingAligned = true
+            }
+            let decisivelyCloser = (bestMatch.distance + 10.0) < currentMatch.distance
+            let passedOrNearTurn = currentRemainingBeforeAdvance <= 35.0
+            let immediateNextTurnPass = bestStep == currentStepIndex + 1
+                && currentRemainingBeforeAdvance <= 20.0
+                && bestMatch.distance <= 20.0
+                && headingAligned
+
+            if immediateNextTurnPass {
+                currentStepIndex = bestStep
+                activeMatch = bestMatch
+                pendingAdvanceStep = nil
+                pendingAdvanceHits = 0
+            } else if headingAligned && (passedOrNearTurn || decisivelyCloser || currentMatch.distance > 35.0) {
+                if pendingAdvanceStep == bestStep {
+                    pendingAdvanceHits += 1
+                } else {
+                    pendingAdvanceStep = bestStep
+                    pendingAdvanceHits = 1
+                }
+                if pendingAdvanceHits >= 2 {
+                    currentStepIndex = bestStep
+                    activeMatch = bestMatch
+                    pendingAdvanceStep = nil
+                    pendingAdvanceHits = 0
+                }
+            } else {
+                pendingAdvanceStep = nil
+                pendingAdvanceHits = 0
+            }
+        } else {
+            pendingAdvanceStep = nil
+            pendingAdvanceHits = 0
+        }
+
+        let step = route.steps[currentStepIndex]
+        let remainingInStep = remainingDistance(in: step, match: activeMatch)
+
+        var futureDistance = 0.0
+        var futureDuration = 0.0
+        if currentStepIndex + 1 < route.steps.count {
+            for idx in (currentStepIndex + 1)..<route.steps.count {
+                futureDistance += route.steps[idx].distanceMeters
+                futureDuration += route.steps[idx].durationSeconds
+            }
+        }
+        let totalRemaining = max(0, remainingInStep + futureDistance)
+
         let distToDest = CoordinateTransform.distanceMeters(from: gcj, to: route.destination)
-        if distToDest <= 25.0 {
+        let isNearFinalLeg = currentStepIndex >= max(0, route.steps.count - 2) || totalRemaining <= 100.0
+        if distToDest <= 25.0 && isNearFinalLeg {
             if let since = arrivedSinceUptime {
                 if (uptime - since) >= 3.0 {
                     didAutoArrive = true
@@ -117,7 +224,7 @@ public final class NavigationEngine {
             hudState.maneuver = .destination
             hudState.distanceToTurnMeters = distToDest
             hudState.roadName = route.destinationName
-            hudState.actionText = "到达终点"
+            hudState.actionText = "已到达"
             hudState.remainingDistanceMeters = distToDest
             hudState.remainingDurationSeconds = 0
             hudState.isOffRoute = false
@@ -126,65 +233,22 @@ public final class NavigationEngine {
             arrivedSinceUptime = nil
         }
 
-        // 在当前及后续 5 个 step 内寻找最近路段（兼容城市连续短路口与短暂定位漂移）
-        let searchUpper = min(route.steps.count - 1, currentStepIndex + 5)
-        var bestStep = currentStepIndex
-        var bestSegIndex = 0
-        var bestT = 0.0
-        var bestDistance = Double.greatestFiniteMagnitude
-
-        for sIdx in currentStepIndex...searchUpper {
-            let poly = route.steps[sIdx].polyline
-            guard poly.count >= 2 else { continue }
-            for i in 0..<(poly.count - 1) {
-                let (dist, t) = CoordinateTransform.distanceToSegment(point: gcj, start: poly[i], end: poly[i + 1])
-                if dist < bestDistance {
-                    bestDistance = dist
-                    bestStep = sIdx
-                    bestSegIndex = i
-                    bestT = t
-                }
-            }
-        }
-
-        // 推进 step
-        if bestStep > currentStepIndex {
-            currentStepIndex = bestStep
-        }
-
-        // 计算当前 step 剩余距离（到下一转向点）
-        let step = route.steps[currentStepIndex]
-        var remainingInStep = 0.0
-        if step.polyline.count >= 2 && bestSegIndex < step.polyline.count - 1 {
-            let segLen = CoordinateTransform.distanceMeters(from: step.polyline[bestSegIndex], to: step.polyline[bestSegIndex + 1])
-            remainingInStep += segLen * (1.0 - bestT)
-            if bestSegIndex + 1 < step.polyline.count - 1 {
-                for i in (bestSegIndex + 1)..<(step.polyline.count - 1) {
-                    remainingInStep += CoordinateTransform.distanceMeters(from: step.polyline[i], to: step.polyline[i + 1])
-                }
-            }
-        } else {
-            remainingInStep = step.distanceMeters
-        }
-
-        // 计算后续 step 剩余里程与时间
-        var futureDistance = 0.0
-        var futureDuration = 0.0
-        if currentStepIndex + 1 < route.steps.count {
-            for idx in (currentStepIndex + 1)..<route.steps.count {
-                futureDistance += route.steps[idx].distanceMeters
-                futureDuration += route.steps[idx].durationSeconds
-            }
-        }
-        let totalRemaining = max(0, remainingInStep + futureDistance)
-        let speedMetersPerSec = max(speedKmh / 3.6, 5.0) // 保底 18 km/h 电动自行车巡航均速
+        let speedMetersPerSec = max(speedKmh / 3.6, 5.0)
         let currentStepRemainingSec = remainingInStep / speedMetersPerSec
         let etaSec = max(30.0, currentStepRemainingSec + futureDuration)
 
-        // 构建前方局部轨迹供 HUD 渲染电光路线
-        var upcoming: [GeoCoordinate] = [gcj]
-        if bestSegIndex + 1 < step.polyline.count {
-            upcoming.append(contentsOf: step.polyline[(bestSegIndex + 1)...])
+        let isSnapped = activeMatch.distance <= 25.0 && activeMatch.projectedPoint != nil
+        hudState.isLocationSnapped = isSnapped
+        hudState.matchedLocationGCJ02 = isSnapped ? activeMatch.projectedPoint : nil
+
+        var upcoming: [GeoCoordinate] = []
+        if let snappedStart = activeMatch.projectedPoint {
+            upcoming.append(snappedStart)
+        } else if let firstPt = step.polyline.first {
+            upcoming.append(firstPt)
+        }
+        if activeMatch.segmentIndex + 1 < step.polyline.count {
+            upcoming.append(contentsOf: step.polyline[(activeMatch.segmentIndex + 1)...])
         }
         if currentStepIndex + 1 < route.steps.count {
             for idx in (currentStepIndex + 1)..<min(route.steps.count, currentStepIndex + 4) {
@@ -215,7 +279,8 @@ public final class NavigationEngine {
 
         // 偏航检测（若当前窗口所有 step 均缺少有效折线，不误判偏航死循环）
         var reroute: RerouteTrigger?
-        if bestDistance < Double.greatestFiniteMagnitude && bestDistance > offRouteThresholdMeters {
+        let effectiveMatchDistance = min(activeMatch.distance, bestMatch.distance)
+        if effectiveMatchDistance < Double.greatestFiniteMagnitude && effectiveMatchDistance > offRouteThresholdMeters {
             hudState.isOffRoute = true
             if offRouteSince == nil {
                 offRouteSince = uptime
@@ -246,5 +311,60 @@ public final class NavigationEngine {
         hudState.upcomingPolylineGCJ02 = Array(upcoming.prefix(80))
 
         return reroute
+    }
+
+    private struct SegmentMatch {
+        let segmentIndex: Int
+        let t: Double
+        let distance: Double
+        let projectedPoint: GeoCoordinate?
+        let segmentBearing: Double?
+    }
+
+    private func bestSegmentMatch(for point: GeoCoordinate, in poly: [GeoCoordinate]) -> SegmentMatch {
+        guard poly.count >= 2 else {
+            return SegmentMatch(segmentIndex: 0, t: 0, distance: Double.greatestFiniteMagnitude, projectedPoint: poly.first, segmentBearing: nil)
+        }
+        var bestIdx = 0
+        var bestT = 0.0
+        var bestDist = Double.greatestFiniteMagnitude
+        for i in 0..<(poly.count - 1) {
+            let (dist, t) = CoordinateTransform.distanceToSegment(point: point, start: poly[i], end: poly[i + 1])
+            if dist < bestDist {
+                bestDist = dist
+                bestIdx = i
+                bestT = t
+            }
+        }
+        let a = poly[bestIdx]
+        let b = poly[bestIdx + 1]
+        let proj = GeoCoordinate(
+            latitude: a.latitude + (b.latitude - a.latitude) * bestT,
+            longitude: a.longitude + (b.longitude - a.longitude) * bestT
+        )
+        let bearing = CoordinateTransform.distanceMeters(from: a, to: b) >= 1.0
+            ? CoordinateTransform.bearingDegrees(from: a, to: b)
+            : nil
+        return SegmentMatch(segmentIndex: bestIdx, t: bestT, distance: bestDist, projectedPoint: proj, segmentBearing: bearing)
+    }
+
+    private func remainingDistance(in step: NavStep, match: SegmentMatch) -> Double {
+        guard step.polyline.count >= 2, match.segmentIndex < step.polyline.count - 1 else {
+            return step.distanceMeters
+        }
+        var total = 0.0
+        let segLen = CoordinateTransform.distanceMeters(from: step.polyline[match.segmentIndex], to: step.polyline[match.segmentIndex + 1])
+        total += segLen * (1.0 - match.t)
+        if match.segmentIndex + 1 < step.polyline.count - 1 {
+            for i in (match.segmentIndex + 1)..<(step.polyline.count - 1) {
+                total += CoordinateTransform.distanceMeters(from: step.polyline[i], to: step.polyline[i + 1])
+            }
+        }
+        return total
+    }
+
+    private static func angularDeltaDegrees(_ a: Double, _ b: Double) -> Double {
+        let diff = abs((a - b).truncatingRemainder(dividingBy: 360.0))
+        return diff > 180.0 ? (360.0 - diff) : diff
     }
 }

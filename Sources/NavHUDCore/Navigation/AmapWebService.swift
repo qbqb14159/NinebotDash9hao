@@ -38,8 +38,7 @@ public enum AmapError: LocalizedError, Sendable {
 public final class AmapWebService: @unchecked Sendable {
     private struct SnapshotCacheEntry {
         let key: String
-        let image: CGImage
-        let metersPerPixel: Double
+        let snapshot: MapTileSnapshot
     }
 
     private let session: URLSession
@@ -218,17 +217,34 @@ public final class AmapWebService: @unchecked Sendable {
 
     // MARK: - Dark Street Map Snapshot (Web Tile Stitched & Styled to Deep Navy HUD)
 
-    /// 抓取当前位置附近的街景底图瓦片（暗黑模式自动深蓝着色，日光模式保留清晰原生浅色路网）。
+    /// 计算覆盖指定画布像素范围所需的全部瓦片坐标范围（避免 2x2 拼图边缘留白）
+    public static func requiredTileRange(
+        centerTileX: Double,
+        centerTileY: Double,
+        canvasSize: Int,
+        tileSize: Double = 256.0
+    ) -> (xRange: ClosedRange<Int>, yRange: ClosedRange<Int>) {
+        let halfCanvas = Double(canvasSize) * 0.5
+        let centerPxX = centerTileX * tileSize
+        let centerPxY = centerTileY * tileSize
+        let minTX = Int(floor((centerPxX - halfCanvas) / tileSize))
+        let maxTX = Int(floor((centerPxX + halfCanvas - 1e-6) / tileSize))
+        let minTY = Int(floor((centerPxY - halfCanvas) / tileSize))
+        let maxTY = Int(floor((centerPxY + halfCanvas - 1e-6) / tileSize))
+        return (minTX...maxTX, minTY...maxTY)
+    }
+
+    /// 抓取当前位置附近的街景底图瓦片（暗黑模式采用语义分层深蓝着色，日光模式保留清晰原生浅色路网）。
+    /// 返回的 `MapTileSnapshot` 始终携带该合成图像素中心对应的真实 `centerGCJ02` 与安全平移半径。
     public func fetchDarkStreetSnapshot(
         centerGCJ02: GeoCoordinate,
         zoom: Int = 17,
         lightMode: Bool = false
-    ) async -> (image: CGImage, metersPerPixel: Double)? {
+    ) async -> MapTileSnapshot? {
         let tilePos = CoordinateTransform.tileCoordinates(for: centerGCJ02, zoom: zoom)
         guard tilePos.x.isFinite, tilePos.y.isFinite else { return nil }
-        // 网格量化（每 128px 为一格）+ 24 张 LRU 合成图缓存 + 8 秒失败冷却，消除转弯闪烁并省配额
-        let qx = (tilePos.x * 2.0).safeRoundedInt()
-        let qy = (tilePos.y * 2.0).safeRoundedInt()
+        let qx = (tilePos.x * (256.0 / 96.0)).safeRoundedInt()
+        let qy = (tilePos.y * (256.0 / 96.0)).safeRoundedInt()
         let snapKey = "\(lightMode ? "L" : "D")_\(zoom)_\(qx)_\(qy)"
         let now = ProcessInfo.processInfo.systemUptime
 
@@ -239,40 +255,36 @@ public final class AmapWebService: @unchecked Sendable {
             return nil
         }
 
-        let baseX = Int(floor(tilePos.x))
-        let baseY = Int(floor(tilePos.y))
-        let fracX = tilePos.x - Double(baseX)
-        let fracY = tilePos.y - Double(baseY)
+        let canvasSize = 512
+        let tileSize = 256.0
+        let ranges = Self.requiredTileRange(
+            centerTileX: tilePos.x,
+            centerTileY: tilePos.y,
+            canvasSize: canvasSize,
+            tileSize: tileSize
+        )
+        let expectedTileCount = ranges.xRange.count * ranges.yRange.count
 
-        // 加载 3x3 邻域中靠近中心的 2x2 瓦片，覆盖旋转后的导航视口
-        let dxRange = fracX < 0.5 ? [-1, 0] : [0, 1]
-        let dyRange = fracY < 0.5 ? [-1, 0] : [0, 1]
-
-        var fetched: [(dx: Int, dy: Int, image: CGImage)] = []
+        var fetched: [(tx: Int, ty: Int, image: CGImage)] = []
         await withTaskGroup(of: (Int, Int, CGImage?).self) { group in
-            for dx in dxRange {
-                for dy in dyRange {
-                    let tx = baseX + dx
-                    let ty = baseY + dy
+            for tx in ranges.xRange {
+                for ty in ranges.yRange {
                     group.addTask { [self] in
                         let img = await self.fetchSingleTile(x: tx, y: ty, z: zoom, lightMode: lightMode)
-                        return (dx, dy, img)
+                        return (tx, ty, img)
                     }
                 }
             }
-            for await (dx, dy, img) in group {
-                if let img { fetched.append((dx, dy, img)) }
+            for await (tx, ty, img) in group {
+                if let img { fetched.append((tx, ty, img)) }
             }
         }
 
-        guard !fetched.isEmpty else {
+        guard !fetched.isEmpty, fetched.count * 2 >= expectedTileCount else {
             markCellFailed(key: snapKey, until: ProcessInfo.processInfo.systemUptime + 8.0)
             return nil
         }
 
-        // 合成为以 centerGCJ02 为中心的 360x360 正方形底图，方便 HUD 航向朝上旋转裁剪
-        let canvasSize = 360
-        let tileSize = 256.0
         guard let ctx = CGContext(
             data: nil,
             width: canvasSize,
@@ -285,34 +297,43 @@ public final class AmapWebService: @unchecked Sendable {
 
         ctx.setFillColor(lightMode
             ? CGColor(red: 0.94, green: 0.96, blue: 0.98, alpha: 1)
-            : CGColor(red: 0.02, green: 0.04, blue: 0.09, alpha: 1))
+            : CGColor(red: 0.03, green: 0.05, blue: 0.09, alpha: 1))
         ctx.fill(CGRect(x: 0, y: 0, width: canvasSize, height: canvasSize))
 
-        let centerTilePixelX = (Double(baseX) + fracX) * tileSize
-        let centerTilePixelY = (Double(baseY) + fracY) * tileSize
+        let centerTilePixelX = tilePos.x * tileSize
+        let centerTilePixelY = tilePos.y * tileSize
 
         for item in fetched {
-            let tx = Double(baseX + item.dx) * tileSize
-            let ty = Double(baseY + item.dy) * tileSize
-            let drawX = Double(canvasSize) * 0.5 + (tx - centerTilePixelX)
-            // CoreGraphics Y 轴向上，瓦片 Y 轴向下，需要翻转绘制坐标
-            let topOffset = Double(canvasSize) * 0.5 + (ty - centerTilePixelY)
+            let txPx = Double(item.tx) * tileSize
+            let tyPx = Double(item.ty) * tileSize
+            let drawX = Double(canvasSize) * 0.5 + (txPx - centerTilePixelX)
+            let topOffset = Double(canvasSize) * 0.5 + (tyPx - centerTilePixelY)
             let drawY = Double(canvasSize) - topOffset - tileSize
             ctx.draw(item.image, in: CGRect(x: drawX, y: drawY, width: tileSize, height: tileSize))
         }
 
         guard let stitched = ctx.makeImage() else { return nil }
         let mpp = CoordinateTransform.metersPerPixel(latitude: centerGCJ02.latitude, zoom: zoom)
-        storeSnapshotCache(key: snapKey, image: stitched, metersPerPixel: mpp)
-        return (stitched, mpp)
+        let safePanRadiusPx = max(32.0, Double(canvasSize) * 0.5 - 176.0)
+        let snapshot = MapTileSnapshot(
+            image: stitched,
+            centerGCJ02: centerGCJ02,
+            zoom: zoom,
+            metersPerPixel: mpp,
+            safePanRadiusMeters: safePanRadiusPx * mpp
+        )
+        if fetched.count == expectedTileCount {
+            storeSnapshotCache(key: snapKey, snapshot: snapshot)
+        }
+        return snapshot
     }
 
-    private func lookupSnapshotCache(key: String, now: TimeInterval) -> (image: CGImage, metersPerPixel: Double)? {
+    private func lookupSnapshotCache(key: String, now: TimeInterval) -> MapTileSnapshot? {
         cacheLock.withLock {
             guard let idx = snapshotLRU.firstIndex(where: { $0.key == key }) else { return nil }
             let hit = snapshotLRU.remove(at: idx)
             snapshotLRU.append(hit)
-            return (hit.image, hit.metersPerPixel)
+            return hit.snapshot
         }
     }
 
@@ -330,10 +351,10 @@ public final class AmapWebService: @unchecked Sendable {
         }
     }
 
-    private func storeSnapshotCache(key: String, image: CGImage, metersPerPixel: Double) {
+    private func storeSnapshotCache(key: String, snapshot: MapTileSnapshot) {
         cacheLock.withLock {
             snapshotLRU.removeAll { $0.key == key }
-            snapshotLRU.append(SnapshotCacheEntry(key: key, image: image, metersPerPixel: metersPerPixel))
+            snapshotLRU.append(SnapshotCacheEntry(key: key, snapshot: snapshot))
             if snapshotLRU.count > maxSnapshotCacheCount {
                 snapshotLRU.removeFirst(snapshotLRU.count - maxSnapshotCacheCount)
             }
@@ -367,23 +388,68 @@ public final class AmapWebService: @unchecked Sendable {
         }
     }
 
-    /// 将浅色标准路网瓦片转换为战机 HUD 深邃午夜蓝街景风格（低干扰高对比，衬托青色电光路线）
+    /// 语义级暗黑路网重着色（零 GPU 滤镜依赖，锁屏后台绝对安全）：
+    /// 水体深海蓝、绿地暗墨绿、主干道/高架亮蓝灰、次干道/支路中蓝灰、地块极暗底色，清晰区分道路层级
     private func stylizeToFighterDarkMap(_ image: CGImage) -> CGImage? {
-        let input = CIImage(cgImage: image)
-        guard let invert = CIFilter(name: "CIColorInvert") else { return image }
-        invert.setValue(input, forKey: kCIInputImageKey)
-        guard let inverted = invert.outputImage,
-              let colorMatrix = CIFilter(name: "CIColorMatrix") else {
-            return image
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0 else { return image }
+        let bytesPerRow = w * 4
+        var buf = [UInt8](repeating: 0, count: bytesPerRow * h)
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: &buf,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return image }
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+
+        let pixelCount = w * h
+        for i in 0..<pixelCount {
+            let off = i * 4
+            let r = Int(buf[off])
+            let g = Int(buf[off + 1])
+            let b = Int(buf[off + 2])
+            let maxC = max(r, max(g, b))
+            let minC = min(r, min(g, b))
+            let sat = maxC - minC
+            let lum = (r * 77 + g * 150 + b * 29) >> 8
+
+            let nr: UInt8
+            let ng: UInt8
+            let nb: UInt8
+            if b > r + 18 && b > 175 && sat > 18 {
+                // 水体 -> 深海午夜蓝
+                nr = 7; ng = 24; nb = 48
+            } else if g > r + 10 && g >= b + 4 && lum > 150 {
+                // 公园绿地 -> 暗墨绿
+                nr = 10; ng = 30; nb = 26
+            } else if r > b + 28 && g > b + 12 && r > 195 {
+                // 主干道 / 快速路 / 高架（浅橙黄） -> 高亮蓝灰，主路一目了然
+                nr = 58; ng = 92; nb = 128
+            } else if lum >= 246 && sat <= 8 {
+                // 次干道 / 辅路（纯白） -> 中亮蓝灰
+                nr = 36; ng = 54; nb = 80
+            } else if lum >= 218 && sat <= 14 {
+                // 支路 / 街巷边缘
+                nr = 22; ng = 34; nb = 52
+            } else if lum < 140 {
+                // 路名文字 / 轮廓线 -> 柔和灰蓝，不抢青色导航线
+                nr = 74; ng = 94; nb = 116
+            } else {
+                // 建筑与背景地块 -> 极暗黑曜蓝
+                nr = 10; ng = 15; nb = 24
+            }
+            buf[off] = nr
+            buf[off + 1] = ng
+            buf[off + 2] = nb
+            buf[off + 3] = 255
         }
-        colorMatrix.setValue(inverted, forKey: kCIInputImageKey)
-        // 将反转后的灰白路网压暗并染成深海蓝青色调（参考 navhud.jpg 暗黑街景质感）
-        colorMatrix.setValue(CIVector(x: 0.20, y: 0.04, z: 0.04, w: 0), forKey: "inputRVector")
-        colorMatrix.setValue(CIVector(x: 0.06, y: 0.28, z: 0.10, w: 0), forKey: "inputGVector")
-        colorMatrix.setValue(CIVector(x: 0.10, y: 0.16, z: 0.44, w: 0), forKey: "inputBVector")
-        colorMatrix.setValue(CIVector(x: 0.01, y: 0.03, z: 0.07, w: 0), forKey: "inputBiasVector")
-        guard let output = colorMatrix.outputImage else { return image }
-        return ciContext.createCGImage(output, from: input.extent)
+        return ctx.makeImage() ?? image
     }
 
     // MARK: - Private Helpers

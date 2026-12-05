@@ -28,6 +28,7 @@ enum class ManeuverType(val rawValue: String, val chineseVerb: String) {
     SHARP_RIGHT("sharpRight", "右后转"),
     U_TURN("uTurn", "掉头"),
     ROUNDABOUT("roundabout", "进环岛"),
+    EXIT_ROUNDABOUT("exitRoundabout", "驶出环岛"),
     DESTINATION("destination", "到达终点"),
     FREE_CRUISE("freeCruise", "自由巡航");
 
@@ -37,6 +38,7 @@ enum class ManeuverType(val rawValue: String, val chineseVerb: String) {
             return when {
                 text.contains("到达") || text.contains("终点") -> DESTINATION
                 text.contains("掉头") || text.contains("调头") -> U_TURN
+                text.contains("驶出环岛") || text.contains("出环岛") -> EXIT_ROUNDABOUT
                 text.contains("环岛") -> ROUNDABOUT
                 text.contains("左后") -> SHARP_LEFT
                 text.contains("右后") -> SHARP_RIGHT
@@ -104,10 +106,13 @@ data class NavHUDState(
     val isOffRoute: Boolean = false,
     val isWeakNetwork: Boolean = false,
     val currentLocationGCJ02: GeoCoordinate? = null,
+    val matchedLocationGCJ02: GeoCoordinate? = null,
+    val isLocationSnapped: Boolean = false,
     val upcomingPolylineGCJ02: List<GeoCoordinate> = emptyList(),
     val mapSnapshotBitmap: Bitmap? = null,
     val mapCenterGCJ02: GeoCoordinate? = null,
-    val mapMetersPerPixel: Double = 1.2
+    val mapMetersPerPixel: Double = 1.2,
+    val mapSafePanRadiusMeters: Double = 0.0
 ) {
     val formattedTurnDistance: String
         get() {

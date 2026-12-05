@@ -69,6 +69,7 @@ import com.ninebotfighterhud.app.core.models.GPSLagPreset
 import com.ninebotfighterhud.app.core.models.HUDSafeAreaMode
 import com.ninebotfighterhud.app.core.models.MaxSpeedScale
 import com.ninebotfighterhud.app.services.AppCoordinator
+import com.ninebotfighterhud.app.services.ValidatedNetworkRouter
 import com.ninebotfighterhud.app.services.NetworkInterfaceDiscovery
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -174,14 +175,43 @@ fun SettingsScreen(
                         }
                     }
 
-                    OutlinedTextField(
-                        value = s.targetIP,
-                        onValueChange = { ip -> coordinator.updateSettings { it.copy(targetIP = ip.trim()) } },
-                        label = { Text("仪表 IP 地址") },
-                        singleLine = true,
-                        shape = RoundedCornerShape(16.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    var draftTargetIP by remember(s.targetIP) { mutableStateOf(s.targetIP) }
+                    var ipError by remember { mutableStateOf<String?>(null) }
+                    val applyDraftIP = {
+                        val trimmed = draftTargetIP.trim()
+                        val parts = trimmed.split(".")
+                        val valid = parts.size == 4 && parts.all { p ->
+                            val n = p.toIntOrNull()
+                            n != null && n in 0..255 && (n.toString() == p || p == "0")
+                        }
+                        if (valid) {
+                            ipError = null
+                            coordinator.updateSettings { it.copy(targetIP = trimmed) }
+                        } else {
+                            ipError = "请输入有效 IPv4 地址（例如 192.168.1.1）"
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = draftTargetIP,
+                            onValueChange = { draftTargetIP = it; ipError = null },
+                            label = { Text("仪表 IP 地址") },
+                            isError = ipError != null,
+                            supportingText = ipError?.let { err -> { Text(err) } },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.weight(1f)
+                        )
+                        if (draftTargetIP.trim() != s.targetIP) {
+                            FilledTonalButton(onClick = applyDraftIP) {
+                                Text("应用")
+                            }
+                        }
+                    }
 
                     val wifiIP = cachedWifiIP
                     if (wifiIP != null) {
@@ -193,9 +223,56 @@ fun SettingsScreen(
                         ) {
                             Text("当前 Wi-Fi：$wifiIP", style = MaterialTheme.typography.bodySmall, fontFamily = FontFamily.Monospace)
                             if (gw != null) {
-                                FilledTonalButton(onClick = { coordinator.updateSettings { it.copy(targetIP = gw) } }) {
+                                FilledTonalButton(onClick = {
+                                    draftTargetIP = gw
+                                    ipError = null
+                                    coordinator.updateSettings { it.copy(targetIP = gw) }
+                                }) {
                                     Text("用 $gw")
                                 }
+                            }
+                        }
+                    }
+
+                    val p2pState by coordinator.p2pManager.state.collectAsState()
+                    val batteryUnrestricted = remember(context) { ValidatedNetworkRouter.isIgnoringBatteryOptimizations(context) }
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Wi-Fi Direct 免切热点直连", style = MaterialTheme.typography.bodyMedium)
+                            Text(p2pState.statusText, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        FilledTonalButton(onClick = {
+                            if (p2pState.isDiscovering || p2pState.isConnected) {
+                                coordinator.p2pManager.stop()
+                            } else {
+                                coordinator.p2pManager.startDiscovery()
+                            }
+                        }) {
+                            Text(if (p2pState.isDiscovering || p2pState.isConnected) "断开 P2P" else "扫描直连")
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(
+                            onClick = { ValidatedNetworkRouter.openBatteryOptimizationSettings(context) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(if (batteryUnrestricted) "省电策略：已无限制" else "开启无限制省电")
+                        }
+                        if (ValidatedNetworkRouter.isXiaomiOrHyperOS()) {
+                            FilledTonalButton(
+                                onClick = { ValidatedNetworkRouter.openXiaomiAutoStartSettings(context) },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Text("澎湃 OS 自启动")
                             }
                         }
                     }
@@ -313,19 +390,6 @@ fun SettingsScreen(
                             ) { Text(b.title) }
                         }
                     }
-
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("掠翼满载功率刻度", style = MaterialTheme.typography.bodyMedium)
-                        Text("${s.maxPowerWatts.roundToInt()} W", fontFamily = FontFamily.Monospace)
-                    }
-                    Slider(
-                        value = s.maxPowerWatts.toFloat(),
-                        onValueChange = { v ->
-                            val snapped = ((v / 200f).roundToInt() * 200.0).coerceIn(1500.0, 8000.0)
-                            coordinator.updateSettings { it.copy(maxPowerWatts = snapped) }
-                        },
-                        valueRange = 1500f..8000f
-                    )
                 }
             }
 

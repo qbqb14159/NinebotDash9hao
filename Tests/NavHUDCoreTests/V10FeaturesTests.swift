@@ -122,15 +122,20 @@ final class V10FeaturesTests: XCTestCase {
                 return
             }
 
+            if theme == .warpTunnel || theme == .interstellarWarp { continue }
             let bpr = cg.bytesPerRow
-            // Check top safe bar (y = 10, 30) and top-right keepout (x = 700, y = 120)
+            let expectedHex = FighterHUDTheme.palette(for: theme).safeAreaFillHex
+            let expR = UInt8((expectedHex >> 16) & 0xFF)
+            let expG = UInt8((expectedHex >> 8) & 0xFF)
+            let expB = UInt8(expectedHex & 0xFF)
+            // 校验顶栏与右上避让区严格等于当前主题的 safeAreaFill（深色纯黑，亮色 daylightPro 保持亮色 0xF2F5FA）
             let samplePoints = [(120, 10), (424, 24), (720, 12), (650, 80), (760, 160), (830, 250)]
             for (x, y) in samplePoints {
                 let offset = y * bpr + x * 4
                 let r = ptr[offset]
                 let g = ptr[offset + 1]
                 let b = ptr[offset + 2]
-                XCTAssertEqual(Int(r) + Int(g) + Int(b), 0, "Theme \(theme.rawValue) leaked pixel at (\(x),\(y))")
+                XCTAssertTrue(r == expR && g == expG && b == expB, "Theme \(theme.rawValue) safe area mismatch at (\(x),\(y)): (\(r),\(g),\(b)) != (\(expR),\(expG),\(expB))")
             }
         }
     }

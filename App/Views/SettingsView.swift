@@ -4,7 +4,9 @@ import SwiftUI
 /// 原汁原味 iOS 系统设置风格（支持跟随系统 / 浅色 / 深色外观切换）
 struct SettingsView: View {
     @EnvironmentObject private var coordinator: AppCoordinator
-    @State private var cachedWiFiIP: String? = nil
+    @State private var cachedWiFiIP: String?
+    @State private var draftTargetIP: String = ""
+    @State private var ipValidationError: String? = nil
 
     private var appVersionText: String {
         let info = Bundle.main.infoDictionary
@@ -124,14 +126,30 @@ struct SettingsView: View {
                     }
                     .padding(.vertical, 2)
 
-                    HStack {
-                        Text("仪表 IP 地址")
-                        Spacer()
-                        TextField("192.168.1.1", text: $coordinator.settings.targetIP)
-                            .keyboardType(.decimalPad)
-                            .multilineTextAlignment(.trailing)
-                            .font(.body.monospacedDigit())
-                            .frame(width: 150)
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 8) {
+                            Text("仪表 IP 地址")
+                            Spacer()
+                            TextField("192.168.1.1", text: $draftTargetIP)
+                                .keyboardType(.decimalPad)
+                                .multilineTextAlignment(.trailing)
+                                .font(.body.monospacedDigit())
+                                .frame(width: 136)
+                                .onSubmit { applyDraftTargetIP() }
+                            if draftTargetIP.trimmingCharacters(in: .whitespacesAndNewlines) != coordinator.settings.targetIP {
+                                Button("应用") {
+                                    applyDraftTargetIP()
+                                }
+                                .font(.caption.weight(.semibold))
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.mini)
+                            }
+                        }
+                        if let err = ipValidationError {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        }
                     }
 
                     if let wifiIP = cachedWiFiIP {
@@ -145,6 +163,8 @@ struct SettingsView: View {
                                 .foregroundStyle(.blue)
                             if let gateway = NetworkInterfaceDiscovery.inferredGatewayIP(from: wifiIP) {
                                 Button("用 \(gateway)") {
+                                    draftTargetIP = gateway
+                                    ipValidationError = nil
                                     coordinator.settings.targetIP = gateway
                                 }
                                 .font(.caption)
@@ -259,17 +279,6 @@ struct SettingsView: View {
                         .pickerStyle(.segmented)
                     }
                     .padding(.vertical, 2)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("掠翼满载功率刻度")
-                            Spacer()
-                            Text("\(Int(coordinator.settings.maxPowerWatts)) W")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
-                        }
-                        Slider(value: $coordinator.settings.maxPowerWatts, in: 1500...8000, step: 200)
-                    }
                 }
 
                 // 4. 电池与续航估算参数
@@ -340,7 +349,31 @@ struct SettingsView: View {
             .navigationBarTitleDisplayMode(.large)
             .onAppear {
                 cachedWiFiIP = NetworkInterfaceDiscovery.wifiIPv4Address()
+                draftTargetIP = coordinator.settings.targetIP
+                ipValidationError = nil
+            }
+            .onChange(of: coordinator.settings.targetIP) { newIP in
+                if draftTargetIP != newIP {
+                    draftTargetIP = newIP
+                    ipValidationError = nil
+                }
             }
         }
+    }
+
+    private func applyDraftTargetIP() {
+        let trimmed = draftTargetIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+        let valid = parts.count == 4 && parts.allSatisfy { part in
+            guard let num = Int(part), num >= 0 && num <= 255, !part.isEmpty else { return false }
+            return String(num) == part || part == "0"
+        }
+        guard valid else {
+            ipValidationError = "请输入有效 IPv4 地址（例如 192.168.1.1）"
+            return
+        }
+        ipValidationError = nil
+        draftTargetIP = trimmed
+        coordinator.settings.targetIP = trimmed
     }
 }

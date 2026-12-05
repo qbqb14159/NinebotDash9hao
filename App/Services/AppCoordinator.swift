@@ -87,7 +87,9 @@ final class AppCoordinator: ObservableObject {
                     maybeRefreshWeather(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
                 }
             }
-            if oldValue.themeStyle.prefersLightMap != settings.themeStyle.prefersLightMap,
+            let oldLight = oldValue.hudAppearanceMode == .light || oldValue.themeStyle.prefersLightMap
+            let newLight = settings.hudAppearanceMode == .light || settings.themeStyle.prefersLightMap
+            if oldLight != newLight,
                let coord = telemetryManager.currentSnapshot().lastCoordinateWGS84 {
                 maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
             }
@@ -101,6 +103,7 @@ final class AppCoordinator: ObservableObject {
                 )
             }
             if oldValue.themeStyle != settings.themeStyle
+                || oldValue.hudAppearanceMode != settings.hudAppearanceMode
                 || oldValue.safeAreaMode != settings.safeAreaMode
                 || oldValue.navWindowMode != settings.navWindowMode
                 || oldValue.navDisplayMode != settings.navDisplayMode
@@ -444,10 +447,16 @@ final class AppCoordinator: ObservableObject {
             )
         }
 
-        telemetryManager.onGPSLocationUpdate = { [weak self] coord, speedKmh in
+        telemetryManager.onGPSLocationUpdate = { [weak self] coord, speedKmh, courseDeg, hAcc in
             guard let self, !self.settings.mockModeEnabled else { return }
             let uptime = ProcessInfo.processInfo.systemUptime
-            if let reroute = self.navEngine.updateLocation(wgs84: coord, speedKmh: speedKmh, uptime: uptime) {
+            if let reroute = self.navEngine.updateLocation(
+                wgs84: coord,
+                speedKmh: speedKmh,
+                uptime: uptime,
+                courseDegrees: courseDeg,
+                horizontalAccuracy: hAcc
+            ) {
                 self.triggerAutoReroute(reroute)
             }
             if self.navEngine.didAutoArrive && self.isNavigating {
@@ -592,6 +601,7 @@ final class AppCoordinator: ObservableObject {
             )
             state = HUDRenderState(
                 themeStyle: settings.themeStyle,
+                appearanceMode: settings.hudAppearanceMode,
                 timestamp: now,
                 speedKmh: mock.speedKmh,
                 maxSpeedScale: settings.maxSpeedScale,
@@ -690,6 +700,7 @@ final class AppCoordinator: ObservableObject {
             )
             state = HUDRenderState(
                 themeStyle: settings.themeStyle,
+                appearanceMode: settings.hudAppearanceMode,
                 timestamp: now,
                 speedKmh: resolvedSpeedKmh,
                 maxSpeedScale: settings.maxSpeedScale,
@@ -1175,28 +1186,52 @@ final class AppCoordinator: ObservableObject {
               isNavigating,
               (!isFetchingMap || force) else { return }
         let gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
-        let movedEnough = lastMapFetchLocation.map { CoordinateTransform.distanceMeters(from: $0, to: gcj) >= 35.0 } ?? true
-        guard force || (movedEnough && uptime - lastMapFetchAt >= 2.5) else { return }
+        let existing = navEngine.hudState
+        let distFromMapCenter: Double
+        if let mapCenter = existing.mapCenterGCJ02, existing.mapSnapshotImage != nil {
+            distFromMapCenter = CoordinateTransform.distanceMeters(from: mapCenter, to: gcj)
+        } else {
+            distFromMapCenter = .greatestFiniteMagnitude
+        }
+        let prefetchThreshold = existing.mapSafePanRadiusMeters > 0
+            ? max(28.0, existing.mapSafePanRadiusMeters * 0.72)
+            : 35.0
+        let needPrefetch = existing.mapSnapshotImage == nil || distFromMapCenter >= prefetchThreshold
+        guard force || (needPrefetch && uptime - lastMapFetchAt >= 1.2) else { return }
 
         isFetchingMap = true
         lastMapFetchAt = uptime
         lastMapFetchLocation = gcj
-        let useLightMap = settings.themeStyle.prefersLightMap
+        let useLightMap = settings.hudAppearanceMode == .light || settings.themeStyle.prefersLightMap
         let sessionToken = navSessionID
 
         Task {
             defer { self.isFetchingMap = false }
             if let snap = await amapService.fetchDarkStreetSnapshot(centerGCJ02: gcj, zoom: 17, lightMode: useLightMap) {
                 guard self.navSessionID == sessionToken, self.isNavigating else { return }
-                self.navEngine.updateMapSnapshot(snap.image, centerGCJ02: gcj, metersPerPixel: snap.metersPerPixel, isWeakNetwork: false)
-            } else if self.navSessionID == sessionToken, self.isNavigating {
-                // 瞬时瓦片失败保留上一张有效底图，仅标记弱网状态
-                let existing = self.navEngine.hudState
                 self.navEngine.updateMapSnapshot(
-                    existing.mapSnapshotImage,
-                    centerGCJ02: existing.mapCenterGCJ02 ?? gcj,
-                    metersPerPixel: existing.mapMetersPerPixel,
-                    isWeakNetwork: true
+                    snap.image,
+                    centerGCJ02: snap.centerGCJ02,
+                    metersPerPixel: snap.metersPerPixel,
+                    safePanRadiusMeters: snap.safePanRadiusMeters,
+                    isWeakNetwork: false
+                )
+            } else if self.navSessionID == sessionToken, self.isNavigating {
+                let cur = self.navEngine.hudState
+                let stillCovered: Bool
+                if cur.mapSnapshotImage != nil,
+                   let mapCenter = cur.mapCenterGCJ02,
+                   cur.mapSafePanRadiusMeters > 0 {
+                    stillCovered = CoordinateTransform.distanceMeters(from: mapCenter, to: gcj) <= cur.mapSafePanRadiusMeters
+                } else {
+                    stillCovered = false
+                }
+                self.navEngine.updateMapSnapshot(
+                    cur.mapSnapshotImage,
+                    centerGCJ02: cur.mapCenterGCJ02 ?? gcj,
+                    metersPerPixel: cur.mapMetersPerPixel,
+                    safePanRadiusMeters: cur.mapSafePanRadiusMeters,
+                    isWeakNetwork: !stillCovered
                 )
             }
         }

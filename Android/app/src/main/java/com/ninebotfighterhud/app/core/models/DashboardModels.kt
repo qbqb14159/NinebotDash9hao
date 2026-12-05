@@ -139,6 +139,17 @@ enum class HUDNavWindowMode(val rawValue: String, val title: String, val shortTi
     }
 }
 
+/** 仪表盘整体底色外观（深色版 / 白色版：全 21 套主题均支持一键切换，白色版不显示时间，深色版保持时间位置） */
+enum class HUDAppearanceMode(val rawValue: String, val title: String, val shortTitle: String) {
+    DARK("dark", "深色版", "深色"),
+    LIGHT("light", "白色版", "白色");
+
+    companion object {
+        fun fromRaw(raw: String?): HUDAppearanceMode =
+            entries.firstOrNull { it.rawValue == raw } ?: DARK
+    }
+}
+
 /** 21 套内置旗舰 5 寸 / 7 寸仪表 UI 皮肤（与 iOS v1.2.0 100% 对齐） */
 enum class HUDThemeStyle(
     val rawValue: String,
@@ -227,6 +238,7 @@ enum class AppColorSchemePreference(val rawValue: String, val title: String) {
 /** 持久化应用设置（与 iOS v1.1.0 字段完全对齐） */
 data class AppSettings(
     val appColorScheme: AppColorSchemePreference = AppColorSchemePreference.SYSTEM,
+    val hudAppearanceMode: HUDAppearanceMode = HUDAppearanceMode.DARK,
     val themeStyle: HUDThemeStyle = HUDThemeStyle.FIGHTER_NAV,
     val screenSize: DashboardScreenSize = DashboardScreenSize.FIVE_INCH,
     val targetIP: String = "192.168.1.1",
@@ -284,6 +296,7 @@ enum class TelemetrySourceBadge(val label: String) {
 /** 单帧渲染所需的完整 HUD 状态快照（纯值对象，线程安全） */
 data class HUDRenderState(
     val themeStyle: HUDThemeStyle = HUDThemeStyle.FIGHTER_NAV,
+    val appearanceMode: HUDAppearanceMode = HUDAppearanceMode.DARK,
     val timestampMillis: Long = System.currentTimeMillis(),
     val speedKmh: Double = 0.0,
     val maxSpeedScale: MaxSpeedScale = MaxSpeedScale.KMH_80,
@@ -324,6 +337,10 @@ data class HUDRenderState(
     val showPowerWaveformCard: Boolean = false,
     val sweepProgress: Double = 1.0
 ) {
+    /** 当前帧是否为白色版外观（全局切白色版，或当前主题为极简高亮均生效；白色版不显示时间） */
+    val isLightAppearance: Boolean
+        get() = appearanceMode == HUDAppearanceMode.LIGHT || themeStyle.prefersLightMap
+
     val shouldShowNavWindow: Boolean
         get() = when (navWindowMode) {
             HUDNavWindowMode.OFF -> false

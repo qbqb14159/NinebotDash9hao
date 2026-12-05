@@ -11,46 +11,44 @@
 
 ## 简介
 
-适用于 **iOS 16.0+** 的原生 Swift / SwiftUI 骑行仪表投屏应用，专为**九号 5 寸全彩仪表（`848×480`）**深度适配（同时兼容 7 寸 `1024×600`），融合无线低延迟投屏、彦阳保护板（YYBMS）只读蓝牙遥测、高德电动自行车导航与 50Hz 六轴惯导速度融合。
+适用于 **iOS 16.0+** 与 **Android 8.0+（含小米澎湃 OS 4 专项优化）** 的原生骑行仪表投屏应用，专为**九号 5 寸全彩仪表（`848×480`）**深度适配（同时兼容 7 寸 `1024×600`），融合无线低延迟投屏、彦阳保护板（YYBMS）只读蓝牙遥测、高德电动自行车导航与 50Hz 六轴惯导速度融合。
 
 ### 核心特性
 
-1. **21 套 5 寸 / 7 寸像素级定制仪表皮肤 + 独立主题库 + 全系左上角统一导航窗与实时功率波形浮窗**
+1. **21 套 5 寸 / 7 寸像素级定制仪表皮肤 + 全系常驻时钟零遮挡 + 统一左上角导航窗与实时功率波形浮窗**
    - **15 套官方旗舰皮肤**：战机导航（Fighter NAV）、超跑导航（GT NAV）、宝马 M 导航（M-SPORT）、杜卡迪赛道（Track Evo）、动能竞速（Kinetik）、极简高亮（Daylight）、纯血超跑（Pure GT）、跃马黄表（Scuderia）、曲速穿梭（WarpTunnel）、锋线竞速（Blade Sport）、钛曜巨盘（Apex Dial）、运动霓虹（Cyber Sport）、超维引擎（Hyperdrive）、**星际光速（Starlight）**、**复古双盘（Twin Dial · 含 1.4s 满格扫表自检）**。
    - **6 套创意系列皮肤**：月球（Moon）、光点（Light Dots）、掌上街机（Pocket Arcade）、投币乐园（Coin-Op）、风线（Windline）、轨道哨站（Orbital Post）。
-   - **全系左上角统一高德导航窗 & 实时功率波形浮窗**：所有 21 套主题共用固定左上角统一分辨率导航视口（`216×204` @ 5"，7" 等比缩放），支持「导航自动 / 常驻显示 / 关闭」三档一键切换，并可选开启右上安全区下方的近 15 秒实时功率/回充波形浮窗，全系严格避让九号顶部与右上安全区。
-   - **高德天气数据源与下雨提醒横幅**：复用已配置高德 Web 服务 Key（15 分钟静默刷新、跨区 >3 km 自动逆地理），雨雪天顶部自动浮现 12 秒渐隐 / 10 分钟复现的无框提醒横幅（模拟骑行模式支持一键预览下雨横幅）。
+   - **全 21 套主题常驻 `HH:mm` 时钟零遮挡**：所有皮肤均配备常驻当前时间，并在 5 寸 / 7 寸 / 手机独立模式下自动避让九号顶栏与右上安全区、左上导航窗、雨天横幅、胎压副条与功率波形浮窗。
+   - **高德天气数据源与下雨提醒横幅**：复用已配置高德 Web 服务 Key（15 分钟静默刷新、跨区 >3 km 自动逆地理），雨雪天顶部自动浮现 12 秒渐隐 / 10 分钟复现的无框提醒横幅。
 
-2. **九号低延迟无线投屏 & 霍尔车速自校准**
-   - Wi-Fi `en0` 网卡绑定 + 蜂窝网络导航并存，连九号无网热点时手机流量不断网。
-   - 默认 `20 FPS` 硬编 H.264/UDP（5 寸 `5012/5013`）与 H.264/KCP（7 寸），内置 4 级 RTT 拥塞码率自适应、CVPixelBufferPool 渲染池化、等红灯低帧排空瞬时唤醒、车机主动退屏联动停流、锁屏静音音频保活与编解码会话自动重建。
-   - 原车蓝牙霍尔车速支持 **15–18Hz 单在途闭环采样** + 50Hz IMU 加速超前补偿，并内置**霍尔 vs GPS 稳态巡航自动标定**（3 位小数倍率，自动检测偏差并弹窗推荐）。
+2. **九号低延迟无线投屏、双网并发与小米澎湃 OS 4 专项优化**
+   - **双端无网热点 + 5G 蜂窝并发**：iOS 绑定 Wi-Fi `en0` 推流同时保持蜂窝联网；Android 新增 `ValidatedNetworkRouter`，投屏 UDP 绑定车机 Wi-Fi，高德地图/导航/天气显式走已验证 5G 蜂窝，彻底解决连九号热点后高德断网。
+   - **Android Wi-Fi Direct（P2P）免切热点直连 & 澎湃 OS 4 保活**：支持扫描直连九号仪表 P2P，设置页内置一键直达「无限制省电策略」与「澎湃 OS 自启动」入口，搭配 `WifiLock` 低延迟锁与前台服务稳住锁屏投屏。
+   - 默认 `20 FPS` 硬编 H.264/UDP（5 寸 `5012/5013`）与 H.264/KCP（7 寸），内置 4 级 RTT 拥塞码率自适应、CVPixelBufferPool / Direct Surface 零拷贝渲染、仪表 IP 校验确认提交防误重启、车机主动退屏联动停流。
+   - 原车蓝牙霍尔车速支持 **15–18Hz 单在途闭环采样** + 50Hz IMU 加速超前补偿，并内置**霍尔 vs GPS 稳态巡航自动标定**（3 位小数倍率）。
 
-3. **GPS + 50Hz 无磁力计六轴惯导速度融合**
-   - 采用 `.xArbitraryZVertical` 无磁力计水平面，彻底免疫电动车电机/大电流强磁干扰。
-   - 2D 水平速度矢量积分 + Smith Predictor 延迟补偿 + 垂直轴 `upG` 颠簸 RMS 动态降敏 + 显示层临界阻尼无过冲弹簧（30Hz 步进），兼顾起步跟手与颠簸路面稳速。
+3. **高德「Web服务」电动自行车导航与语义暗黑底图**
+   - **512×512 动态 3×3 瓦片拼接 + 语义级暗黑着色**：按视窗真实覆盖范围动态抓瓦片（彻底零缺边），按 RGB 语义区分水体、绿地、主干道/高架与次干道/支路层级；缓存严格携带真实地理中心，车标固定中下部、底图与青色路线共用单一坐标变换**逐帧平滑滚动、零像素错位**。
+   - **平行辅路防误跳与道路吸附**：结合航向角、转向点进度与连续定位确认防止平行道路吞掉转向；青色路线从匹配路段投影点出发不斜穿路口；区分「进环岛 / 驶出环岛」，终点到达校验尾段进度并清晰显示「已到达」。
 
-4. **彦阳保护板（YYBMS）严格只读蓝牙接入**
-   - 仅发送 Modbus FC03 白名单查询帧，绝不写参、不控车；支持 `FFE0/FFE2/FFE1` 主通道及 `FFE0/FFE1` / `FEE9` 自动回退。
-   - 实时读取功率（支持动能回收负功率与电流方向 3 档极性设置）、总压、电流、SOC、MOS/电芯温度、逐串电芯压差与保护告警；内置无车模拟演示模式。
+4. **GPS + 50Hz 无磁力计六轴惯导速度融合**
+   - 采用 `.xArbitraryZVertical` 无磁力计水平面，免疫电动车电机/大电流强磁干扰；内置 GPS 入口质量门控、GPS 断流锁定状态及时清除，以及隧道/大跳点后自动重建里程锚点（杜绝本次里程卡死）。
 
-5. **高德「Web服务」电动自行车导航**
-   - 纯 Web API 轻量实现，免重型地图 SDK；支持电动车/自行车模式、地点联想、最近目的地、偏航自动重算、路口大箭头与街景/战术雷达小窗。
-   - 高德 Key 使用 iOS Keychain 加密存储，支持脱敏展示与防密码弹窗录入。
+5. **彦阳保护板（YYBMS）严格只读蓝牙接入**
+   - 仅发送 Modbus FC03 白名单查询帧，绝不写参、不控车；实时读取功率（支持动能回收负功率与电流方向 3 档极性设置）、总压、电流、SOC、MOS/电芯温度、逐串电芯压差与保护告警；内置无车模拟演示模式。
 
-6. **Apple 原生 HIG 界面 & 智能诊断中心**
-   - 采用原生 iOS 分组界面与系统语义色系，支持 **跟随系统 / 浅色 / 深色** 外观切换，在 **iOS 26+** 自动启用原生液态玻璃（Liquid Glass）底栏与导航栏。
-   - 内置诊断中心：自动健康体检（端口占用 / 网段错配 / 高德错误码 / BMS CRC / 定位权限）、YYBMS 原始 HEX 抓包、JSONL 持久化日志与一键脱敏导出（Markdown / TXT / JSON）。
+6. **原生双端界面 & 智能诊断中心**
+   - iOS 采用原生 SwiftUI HIG 界面（iOS 26+ 自动启用液态玻璃），Android 采用原生 Jetpack Compose Material 3；内置自动健康体检、YYBMS 原始 HEX 抓包、JSONL 持久化日志与一键脱敏导出。
 
 ---
 
 ## 工程结构
 
-- `Package.swift` & `Sources/NavHUDCore/`：核心逻辑与渲染库（YYBMS 协议、高德导航、GPS+IMU 融合、九号推流封包、CoreGraphics 离屏仪表渲染）
+- `Package.swift` & `Sources/NavHUDCore/`：iOS 核心逻辑与渲染库（YYBMS 协议、高德导航与语义暗黑底图、GPS+IMU 融合、九号推流封包、CoreGraphics 离屏仪表渲染）
 - `Sources/CKCP/`：KCP 低延迟传输核心（MIT，用于九号 7 寸屏）
-- `App/`：iOS 16.0+ SwiftUI 应用与系统硬件服务层（CoreBluetooth / CoreLocation / CoreMotion / VideoToolbox / AVFoundation）
-- `Android/`：Android 8.0+ (API 26–36) 原生 Jetpack Compose Material 3 应用（100% 功能与 21 套仪表盘像素 UI 同步对齐）
-- `Tests/NavHUDCoreTests/`：覆盖 YYBMS 实车报文、九号协议、导航偏航、速度融合、坐标系防反相与 HUD 安全区的单元测试
+- `App/`：iOS 16.0+ SwiftUI 应用与系统硬件服务层
+- `Android/`：Android 8.0+ (API 26–36，兼容 Android 17 / 澎湃 OS 4) 原生 Jetpack Compose Material 3 应用（100% 功能与 21 套仪表盘像素 UI 同步对齐，含双网路由与 Wi-Fi Direct P2P）
+- `Tests/NavHUDCoreTests/` & `Android/app/src/test/`：覆盖 YYBMS 报文、九号协议、瓦片零缺边、平行路防误跳、GPS 跳点里程恢复与全 21 套主题时钟零遮挡的双端单元测试
 - `NinebotFighterHUD.xcodeproj`：Xcode 工程文件
 - `Scripts/build_unsigned_ipa.sh`：一键编译构建 iOS 未签名自签 IPA 脚本
 - `Scripts/build_android_apk.sh`：一键单元测试并编译打包 Android APK 脚本
@@ -63,17 +61,17 @@
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.2.1-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   产物输出至 `dist/NinebotFighterHUD-1.3.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
    - **SideStore / AltStore / Feather 订阅源（手机免电脑一键覆盖更新）**：
      ```
      https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/source.json
      ```
 
-2. **构建 Android APK**（需 JDK + Android SDK）：
+2. **构建 Android APK**（需 JDK + Android SDK，或直接用 Android Studio 打开 `Android/` 目录点 `Build → Generate App Bundles or APKs → Generate APKs`）：
    ```bash
    bash Scripts/build_android_apk.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.2.1-android.apk`。
+   产物输出至 `dist/NinebotFighterHUD-1.3.0-android.apk`。
 
 3. **使用 Xcode 编译运行 iOS**：
    打开 `NinebotFighterHUD.xcodeproj`，在 `Signing & Capabilities` 中选择你的 Apple ID / Team 后真机编译运行。
@@ -90,6 +88,7 @@
 
 完整变更记录亦见 [CHANGELOG.md](CHANGELOG.md)：
 
+- **v1.3.0（Build 21 · iOS & Android 底图几何重构 + 21 套主题时钟 + 小米澎湃 OS 4 专项优化）**：高德底图双端升级为 `512×512` 动态 3×3 瓦片拼接（彻底零缺边）+ 语义级暗黑着色（主路/辅路/支路/水体/绿地清晰分层）+ 缓存携带真实地理中心 + 全 21 套主题共用单一坐标变换逐帧平滑滚动与收敛青线光晕；导航新增平行辅路防误跳（航向角 + 连续确认）、道路投影吸附起点（青线不再斜穿路口）、区分「进环岛 / 驶出环岛」及尾段到达校验；全 21 套主题实现常驻 `HH:mm` 时钟零遮挡（补齐曲速穿梭、锋线竞速、星际光速时钟，修复宝马 M、战机导航、动能竞速浮层遮挡）；修复 GPS 大跳点后里程死锁、GPS 断流锁定误报与输入 IP 中间态反复重启投屏；Android 新增 `ValidatedNetworkRouter`（连九号无网热点时自动走 5G 蜂窝拉高德）、`NinebotP2pManager`（Wi-Fi Direct 免切热点直连）及小米澎湃 OS 4 一键直达无限制省电与自启动入口。
 - **v1.2.1（Build 20 · iOS & Android 最大稳定性重构版）**：收敛车机无线推流至 `15 / 20（推荐）/ 25 / 30 FPS` 稳态甜区并收紧码率（旧版 45/60 FPS 自动迁移）、25/30 FPS 自动切 60Hz 状态调度消拍频抖动、全 21 套皮肤清零 CPU/离屏高斯模糊并轻量化曲速/星际粒子、投屏期手机小窗预览自动降频 5Hz 且锁屏停绘；全量修复双端 20+ 项 P0/P1 稳定性隐患（编码器死循环/Surface 泄漏/回调箱竞态、UDP 瞬态断流/Socket 泄漏/动态 Wi-Fi 热重绑、Android 首装 GPS 不启动与 API 26–28 崩溃、BLE 分片与 GATT 冲突、全链路 `NaN/Inf` 崩溃免疫、`bladeSport` 安全区裁切、导航取消防复活）；新增 30 秒 `CAST_PERF` 周期性能落盘与停播汇总保留。
 - **v1.2.0（Build 19 · iOS & Android 双端同步）**：彻底修复 Android 未连车机 Wi-Fi 时停止投屏无响应及投屏低帧/画面撕裂（独立收包线程测真实 RTT、4 级渐进 Baseline+0 B-frames 编码回退、全帧排空不丢参考帧、拥塞隔帧前置到编码前、低延迟 Wi-Fi 锁、会话代际锁防回写）；解锁 5 寸 45/60 FPS 与 7 寸 45 FPS 档位及分档码率、Android 升至 `AVCLevel31/32`、推流调度高精度自适应与调帧率即时生效；新增 **星际光速（STARLIGHT）** 与 **复古双盘（TWIN DIAL · 含 1.4s 满格扫表自检）** 2 套皮肤（总计 21 套）及全皮肤通用 **实时功率波形浮窗**；诊断中心与 JSON 导出包新增实测推流帧率（`actualFPS`）与单帧编码耗时（`framePipelineMs`）。
 - **v1.1.2（Build 18 · iOS & Android 双端同步）**：修复 9 套扩展表盘彦阳正功率显示 `0`、负功率显示 `nan` 及动能回收绿色高亮；新增双端运行期 `NaN/Inf` 渲染文本拦截哨兵、精简会话 JSON 诊断快照导出与发版前自动化质量门禁。

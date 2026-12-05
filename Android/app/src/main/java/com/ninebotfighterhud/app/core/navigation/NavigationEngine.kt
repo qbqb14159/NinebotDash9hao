@@ -6,6 +6,8 @@ import com.ninebotfighterhud.app.core.models.GeoCoordinate
 import com.ninebotfighterhud.app.core.models.ManeuverType
 import com.ninebotfighterhud.app.core.models.NavHUDState
 import com.ninebotfighterhud.app.core.models.NavRoute
+import com.ninebotfighterhud.app.core.models.NavStep
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
@@ -33,12 +35,18 @@ class NavigationEngine(
     private var offRouteSince: Double? = null
     private var lastRerouteTriggeredAt: Double = Double.NEGATIVE_INFINITY
     private var arrivedSinceUptime: Double? = null
+    private var pendingAdvanceStep: Int? = null
+    private var pendingAdvanceHits: Int = 0
+    private var lastGoodLocationGCJ02: GeoCoordinate? = null
 
     fun startNavigation(route: NavRoute) {
         activeRoute = route
         currentStepIndex = 0
         offRouteSince = null
         arrivedSinceUptime = null
+        pendingAdvanceStep = null
+        pendingAdvanceHits = 0
+        lastGoodLocationGCJ02 = null
         didAutoArrive = false
         val firstStep = route.steps.firstOrNull()
         val nextStep = route.steps.getOrNull(1)
@@ -61,7 +69,8 @@ class NavigationEngine(
             upcomingPolylineGCJ02 = route.fullPolyline.take(60),
             mapSnapshotBitmap = hudState.mapSnapshotBitmap,
             mapCenterGCJ02 = hudState.mapCenterGCJ02,
-            mapMetersPerPixel = hudState.mapMetersPerPixel
+            mapMetersPerPixel = hudState.mapMetersPerPixel,
+            mapSafePanRadiusMeters = hudState.mapSafePanRadiusMeters
         )
     }
 
@@ -70,14 +79,24 @@ class NavigationEngine(
         currentStepIndex = 0
         offRouteSince = null
         arrivedSinceUptime = null
+        pendingAdvanceStep = null
+        pendingAdvanceHits = 0
+        lastGoodLocationGCJ02 = null
         hudState = NavHUDState.freeCruise()
     }
 
-    fun updateMapSnapshot(bitmap: Bitmap?, centerGCJ02: GeoCoordinate?, metersPerPixel: Double, isWeakNetwork: Boolean) {
+    fun updateMapSnapshot(
+        bitmap: Bitmap?,
+        centerGCJ02: GeoCoordinate?,
+        metersPerPixel: Double,
+        safePanRadiusMeters: Double = 0.0,
+        isWeakNetwork: Boolean
+    ) {
         hudState = hudState.copy(
             mapSnapshotBitmap = bitmap,
             mapCenterGCJ02 = centerGCJ02,
             mapMetersPerPixel = metersPerPixel,
+            mapSafePanRadiusMeters = safePanRadiusMeters,
             isWeakNetwork = isWeakNetwork
         )
     }
@@ -86,9 +105,24 @@ class NavigationEngine(
         wgs84: GeoCoordinate,
         speedKmh: Double,
         uptime: Double,
-        alreadyGCJ02: Boolean = false
+        alreadyGCJ02: Boolean = false,
+        courseDegrees: Double? = null,
+        horizontalAccuracy: Double? = null
     ): RerouteTrigger? {
+        if (!wgs84.isValid) return null
+        if (horizontalAccuracy != null && (horizontalAccuracy < 0.0 || horizontalAccuracy > 50.0)) {
+            return null
+        }
+
         val gcj = if (alreadyGCJ02) wgs84 else CoordinateTransform.wgs84ToGCJ02(wgs84)
+        val prevGood = lastGoodLocationGCJ02
+        val inferredCourse: Double? = when {
+            courseDegrees != null && courseDegrees >= 0.0 && courseDegrees.isFinite() -> courseDegrees
+            prevGood != null && CoordinateTransform.distanceMeters(prevGood, gcj) >= 3.0 ->
+                CoordinateTransform.bearingDegrees(prevGood, gcj)
+            else -> null
+        }
+        lastGoodLocationGCJ02 = gcj
         hudState = hudState.copy(currentLocationGCJ02 = gcj)
 
         val route = activeRoute
@@ -97,8 +131,75 @@ class NavigationEngine(
             return null
         }
 
+        val currentMatch = bestSegmentMatch(gcj, route.steps[currentStepIndex].polyline)
+        val currentRemainingBeforeAdvance = remainingDistance(route.steps[currentStepIndex], currentMatch)
+
+        val searchUpper = min(route.steps.lastIndex, currentStepIndex + 5)
+        var bestStep = currentStepIndex
+        var bestMatch = currentMatch
+        for (sIdx in (currentStepIndex + 1)..searchUpper) {
+            val candidate = bestSegmentMatch(gcj, route.steps[sIdx].polyline)
+            if (candidate.distance < bestMatch.distance) {
+                bestStep = sIdx
+                bestMatch = candidate
+            }
+        }
+
+        var activeMatch = currentMatch
+        if (bestStep > currentStepIndex) {
+            val headingAligned = if (inferredCourse != null && bestMatch.segmentBearing != null) {
+                angularDeltaDegrees(inferredCourse, bestMatch.segmentBearing) <= 65.0
+            } else {
+                true
+            }
+            val decisivelyCloser = (bestMatch.distance + 10.0) < currentMatch.distance
+            val passedOrNearTurn = currentRemainingBeforeAdvance <= 35.0
+            val immediateNextTurnPass = bestStep == currentStepIndex + 1 &&
+                currentRemainingBeforeAdvance <= 20.0 &&
+                bestMatch.distance <= 20.0 &&
+                headingAligned
+
+            if (immediateNextTurnPass) {
+                currentStepIndex = bestStep
+                activeMatch = bestMatch
+                pendingAdvanceStep = null
+                pendingAdvanceHits = 0
+            } else if (headingAligned && (passedOrNearTurn || decisivelyCloser || currentMatch.distance > 35.0)) {
+                if (pendingAdvanceStep == bestStep) {
+                    pendingAdvanceHits += 1
+                } else {
+                    pendingAdvanceStep = bestStep
+                    pendingAdvanceHits = 1
+                }
+                if (pendingAdvanceHits >= 2) {
+                    currentStepIndex = bestStep
+                    activeMatch = bestMatch
+                    pendingAdvanceStep = null
+                    pendingAdvanceHits = 0
+                }
+            } else {
+                pendingAdvanceStep = null
+                pendingAdvanceHits = 0
+            }
+        } else {
+            pendingAdvanceStep = null
+            pendingAdvanceHits = 0
+        }
+
+        val step = route.steps[currentStepIndex]
+        val remainingInStep = remainingDistance(step, activeMatch)
+
+        var futureDistance = 0.0
+        var futureDuration = 0.0
+        for (idx in (currentStepIndex + 1) until route.steps.size) {
+            futureDistance += route.steps[idx].distanceMeters
+            futureDuration += route.steps[idx].durationSeconds
+        }
+        val totalRemaining = max(0.0, remainingInStep + futureDistance)
+
         val distToDest = CoordinateTransform.distanceMeters(gcj, route.destination)
-        if (distToDest <= 25.0) {
+        val isNearFinalLeg = currentStepIndex >= max(0, route.steps.size - 2) || totalRemaining <= 100.0
+        if (distToDest <= 25.0 && isNearFinalLeg) {
             val since = arrivedSinceUptime
             if (since != null) {
                 if ((uptime - since) >= 3.0) {
@@ -114,7 +215,7 @@ class NavigationEngine(
                 maneuver = ManeuverType.DESTINATION,
                 distanceToTurnMeters = distToDest,
                 roadName = route.destinationName,
-                actionText = "到达终点",
+                actionText = "已到达",
                 remainingDistanceMeters = distToDest,
                 remainingDurationSeconds = 0.0,
                 isOffRoute = false
@@ -124,53 +225,14 @@ class NavigationEngine(
             arrivedSinceUptime = null
         }
 
-        val searchUpper = min(route.steps.lastIndex, currentStepIndex + 5)
-        var bestStep = currentStepIndex
-        var bestSegIndex = 0
-        var bestT = 0.0
-        var bestDistance = Double.MAX_VALUE
-
-        for (sIdx in currentStepIndex..searchUpper) {
-            val poly = route.steps[sIdx].polyline
-            if (poly.size < 2) continue
-            for (i in 0 until poly.lastIndex) {
-                val (dist, t) = CoordinateTransform.distanceToSegment(gcj, poly[i], poly[i + 1])
-                if (dist < bestDistance) {
-                    bestDistance = dist
-                    bestStep = sIdx
-                    bestSegIndex = i
-                    bestT = t
-                }
-            }
-        }
-
-        if (bestStep > currentStepIndex) currentStepIndex = bestStep
-
-        val step = route.steps[currentStepIndex]
-        var remainingInStep = 0.0
-        if (step.polyline.size >= 2 && bestSegIndex < step.polyline.lastIndex) {
-            val segLen = CoordinateTransform.distanceMeters(step.polyline[bestSegIndex], step.polyline[bestSegIndex + 1])
-            remainingInStep += segLen * (1.0 - bestT)
-            for (i in (bestSegIndex + 1) until step.polyline.lastIndex) {
-                remainingInStep += CoordinateTransform.distanceMeters(step.polyline[i], step.polyline[i + 1])
-            }
-        } else {
-            remainingInStep = step.distanceMeters
-        }
-
-        var futureDistance = 0.0
-        var futureDuration = 0.0
-        for (idx in (currentStepIndex + 1) until route.steps.size) {
-            futureDistance += route.steps[idx].distanceMeters
-            futureDuration += route.steps[idx].durationSeconds
-        }
-        val totalRemaining = max(0.0, remainingInStep + futureDistance)
         val speedMps = max(speedKmh / 3.6, 5.0)
         val etaSec = max(30.0, (remainingInStep / speedMps) + futureDuration)
 
-        val upcoming = mutableListOf(gcj)
-        if (bestSegIndex + 1 < step.polyline.size) {
-            upcoming.addAll(step.polyline.subList(bestSegIndex + 1, step.polyline.size))
+        val isSnapped = activeMatch.distance <= 25.0 && activeMatch.projectedPoint != null
+        val upcoming = mutableListOf<GeoCoordinate>()
+        activeMatch.projectedPoint?.let { upcoming.add(it) } ?: step.polyline.firstOrNull()?.let { upcoming.add(it) }
+        if (activeMatch.segmentIndex + 1 < step.polyline.size) {
+            upcoming.addAll(step.polyline.subList(activeMatch.segmentIndex + 1, step.polyline.size))
         }
         for (idx in (currentStepIndex + 1) until min(route.steps.size, currentStepIndex + 4)) {
             upcoming.addAll(route.steps[idx].polyline)
@@ -192,7 +254,8 @@ class NavigationEngine(
 
         var reroute: RerouteTrigger? = null
         val isOffRoute: Boolean
-        if (bestDistance < Double.MAX_VALUE && bestDistance > offRouteThresholdMeters) {
+        val effectiveDist = min(activeMatch.distance, bestMatch.distance)
+        if (effectiveDist < Double.MAX_VALUE && effectiveDist > offRouteThresholdMeters) {
             isOffRoute = true
             val since = offRouteSince
             if (since == null) {
@@ -218,8 +281,63 @@ class NavigationEngine(
             remainingDistanceMeters = totalRemaining,
             remainingDurationSeconds = etaSec,
             isOffRoute = isOffRoute,
+            matchedLocationGCJ02 = if (isSnapped) activeMatch.projectedPoint else null,
+            isLocationSnapped = isSnapped,
             upcomingPolylineGCJ02 = upcoming.take(80)
         )
         return reroute
+    }
+
+    private data class SegmentMatch(
+        val segmentIndex: Int,
+        val t: Double,
+        val distance: Double,
+        val projectedPoint: GeoCoordinate?,
+        val segmentBearing: Double?
+    )
+
+    private fun bestSegmentMatch(point: GeoCoordinate, poly: List<GeoCoordinate>): SegmentMatch {
+        if (poly.size < 2) {
+            return SegmentMatch(0, 0.0, Double.MAX_VALUE, poly.firstOrNull(), null)
+        }
+        var bestIdx = 0
+        var bestT = 0.0
+        var bestDist = Double.MAX_VALUE
+        for (i in 0 until poly.lastIndex) {
+            val (dist, t) = CoordinateTransform.distanceToSegment(point, poly[i], poly[i + 1])
+            if (dist < bestDist) {
+                bestDist = dist
+                bestIdx = i
+                bestT = t
+            }
+        }
+        val a = poly[bestIdx]
+        val b = poly[bestIdx + 1]
+        val proj = GeoCoordinate(
+            latitude = a.latitude + (b.latitude - a.latitude) * bestT,
+            longitude = a.longitude + (b.longitude - a.longitude) * bestT
+        )
+        val bearing = if (CoordinateTransform.distanceMeters(a, b) >= 1.0) {
+            CoordinateTransform.bearingDegrees(a, b)
+        } else null
+        return SegmentMatch(bestIdx, bestT, bestDist, proj, bearing)
+    }
+
+    private fun remainingDistance(step: NavStep, match: SegmentMatch): Double {
+        if (step.polyline.size < 2 || match.segmentIndex >= step.polyline.lastIndex) {
+            return step.distanceMeters
+        }
+        var total = 0.0
+        val segLen = CoordinateTransform.distanceMeters(step.polyline[match.segmentIndex], step.polyline[match.segmentIndex + 1])
+        total += segLen * (1.0 - match.t)
+        for (i in (match.segmentIndex + 1) until step.polyline.lastIndex) {
+            total += CoordinateTransform.distanceMeters(step.polyline[i], step.polyline[i + 1])
+        }
+        return total
+    }
+
+    private fun angularDeltaDegrees(a: Double, b: Double): Double {
+        val diff = abs((a - b) % 360.0)
+        return if (diff > 180.0) 360.0 - diff else diff
     }
 }

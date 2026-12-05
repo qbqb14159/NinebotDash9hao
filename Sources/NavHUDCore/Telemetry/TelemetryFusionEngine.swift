@@ -171,6 +171,8 @@ public final class TelemetryFusionEngine {
     private var prevGPSSpeedMps: Double = 0
     private var hasValidGPS: Bool = false
     private var lastValidGPSCoord: GeoCoordinate?
+    private var pendingJumpAnchorCoord: GeoCoordinate?
+    private var pendingJumpConfirmCount: Int = 0
     private var activeMovingSeconds: TimeInterval = 0
     private var lastTickTimestamp: TimeInterval?
 
@@ -186,6 +188,8 @@ public final class TelemetryFusionEngine {
         snapshot.rideDurationSeconds = 0
         activeMovingSeconds = 0
         lastValidGPSCoord = snapshot.lastCoordinateWGS84
+        pendingJumpAnchorCoord = nil
+        pendingJumpConfirmCount = 0
     }
 
     public func resetAll() {
@@ -220,6 +224,8 @@ public final class TelemetryFusionEngine {
         lastValidGPSCoord = nil
         activeMovingSeconds = 0
         lastTickTimestamp = nil
+        pendingJumpAnchorCoord = nil
+        pendingJumpConfirmCount = 0
     }
 
     // MARK: - 50Hz IMU Prediction Step
@@ -722,9 +728,32 @@ public final class TelemetryFusionEngine {
             if stepMeters >= 1.5 && stepMeters <= maxPlausibleMeters && (measuredSpeed >= 0.6 || stepMeters >= 6.0) {
                 snapshot.tripDistanceKm += stepMeters / 1000.0
                 lastValidGPSCoord = sample.coordinateWGS84
+                pendingJumpAnchorCoord = nil
+                pendingJumpConfirmCount = 0
+            } else if stepMeters > maxPlausibleMeters {
+                if let candidate = pendingJumpAnchorCoord {
+                    let deltaFromCandidate = CoordinateTransform.distanceMeters(from: candidate, to: sample.coordinateWGS84)
+                    if deltaFromCandidate <= maxPlausibleMeters {
+                        pendingJumpConfirmCount += 1
+                        pendingJumpAnchorCoord = sample.coordinateWGS84
+                        if pendingJumpConfirmCount >= 2 {
+                            lastValidGPSCoord = sample.coordinateWGS84
+                            pendingJumpAnchorCoord = nil
+                            pendingJumpConfirmCount = 0
+                        }
+                    } else {
+                        pendingJumpAnchorCoord = sample.coordinateWGS84
+                        pendingJumpConfirmCount = 1
+                    }
+                } else {
+                    pendingJumpAnchorCoord = sample.coordinateWGS84
+                    pendingJumpConfirmCount = 1
+                }
             }
         } else if sample.horizontalAccuracy <= 35.0 {
             lastValidGPSCoord = sample.coordinateWGS84
+            pendingJumpAnchorCoord = nil
+            pendingJumpConfirmCount = 0
         }
 
         snapshot.gpsLocked = true
@@ -732,6 +761,9 @@ public final class TelemetryFusionEngine {
     }
 
     private func updateDerivedStats(now: TimeInterval) {
+        if let lastGPS = lastGPSTimestamp, (now - lastGPS) > 8.0 {
+            snapshot.gpsLocked = false
+        }
         let rawKmh = max(0, hypot(vx, vy) * 3.6)
         snapshot.speedKmh = rawKmh < 0.65 ? 0 : rawKmh
         snapshot.displaySpeedKmh = snapshot.speedKmh

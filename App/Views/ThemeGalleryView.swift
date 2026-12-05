@@ -47,6 +47,18 @@ struct ThemeGalleryView: View {
                         )
 
                     HStack(spacing: 8) {
+                        Text("仪表底色")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Picker("仪表底色", selection: $coordinator.settings.hudAppearanceMode) {
+                            ForEach(HUDAppearanceMode.allCases) { mode in
+                                Text(mode.title).tag(mode)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                    }
+
+                    HStack(spacing: 8) {
                         Text("左上导航窗")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)

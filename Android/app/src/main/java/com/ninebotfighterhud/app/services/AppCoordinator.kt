@@ -109,8 +109,9 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     val vehicleBLEManager = NinebotVehicleBLEManager(application, storage)
     val telemetryManager = LiveTelemetryManager(application)
 
-    private val amapService = AmapWebService()
-    private val weatherService = AmapWeatherService()
+    private val amapService = AmapWebService(application)
+    private val weatherService = AmapWeatherService(application)
+    val p2pManager = NinebotP2pManager(application)
     private val navEngine = NavigationEngine()
     private val castEngine = NinebotCastEngine(application)
     private val previewRenderer = FighterHUDRenderer()
@@ -334,10 +335,22 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                 recordDiagnostic(DiagnosticLevel.INFO, DiagnosticCategory.CAST, "CAST_STOP_BY_DASH", "车机主动退屏（0x71/0xFF），已联动停止 UDP 推流与后台保活")
             }
         }
-        telemetryManager.onGPSLocationUpdate = { coord, speedKmh ->
+        p2pManager.onGroupOwnerConnected = { goIp ->
+            mainHandler.post {
+                updateSettings { it.copy(targetIP = goIp) }
+                appendLog("Wi-Fi Direct 已直连车机：$goIp")
+            }
+        }
+        telemetryManager.onGPSLocationUpdate = { coord, speedKmh, courseDeg, hAcc ->
             if (!_uiState.value.settings.mockModeEnabled) {
                 val uptime = uptimeSec()
-                navEngine.updateLocation(coord, speedKmh, uptime)?.let { triggerAutoReroute(it) }
+                navEngine.updateLocation(
+                    wgs84 = coord,
+                    speedKmh = speedKmh,
+                    uptime = uptime,
+                    courseDegrees = courseDeg,
+                    horizontalAccuracy = hAcc
+                )?.let { triggerAutoReroute(it) }
                 if (navEngine.didAutoArrive && _uiState.value.isNavigating) {
                     _uiState.value = _uiState.value.copy(
                         isNavigating = false,
@@ -434,7 +447,9 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                 }
             }
         }
-        if (old.themeStyle.prefersLightMap != next.themeStyle.prefersLightMap) {
+        val oldLight = old.hudAppearanceMode == com.ninebotfighterhud.app.core.models.HUDAppearanceMode.LIGHT || old.themeStyle.prefersLightMap
+        val newLight = next.hudAppearanceMode == com.ninebotfighterhud.app.core.models.HUDAppearanceMode.LIGHT || next.themeStyle.prefersLightMap
+        if (oldLight != newLight) {
             telemetryManager.currentSnapshot().lastCoordinateWGS84?.let {
                 maybeRefreshDarkMapSnapshot(it, uptimeSec(), force = true)
             }
@@ -449,6 +464,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             )
         }
         if (old.themeStyle != next.themeStyle ||
+            old.hudAppearanceMode != next.hudAppearanceMode ||
             old.safeAreaMode != next.safeAreaMode ||
             old.navWindowMode != next.navWindowMode ||
             old.navDisplayMode != next.navDisplayMode ||
@@ -518,6 +534,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             val animated = displayAnimator.step(mock.speedKmh, mock.longitudinalG, mock.bmsReading.power, tickDt)
             state = HUDRenderState(
                 themeStyle = settings.themeStyle,
+                appearanceMode = settings.hudAppearanceMode,
                 timestampMillis = nowMillis,
                 speedKmh = animated.speedKmh,
                 maxSpeedScale = settings.maxSpeedScale,
@@ -604,6 +621,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
 
             state = HUDRenderState(
                 themeStyle = settings.themeStyle,
+                appearanceMode = settings.hudAppearanceMode,
                 timestampMillis = nowMillis,
                 speedKmh = animated.speedKmh,
                 maxSpeedScale = settings.maxSpeedScale,
@@ -1107,12 +1125,21 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             (isFetchingMap && !force)
         ) return
         val gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
-        val moved = lastMapFetchLocation?.let { CoordinateTransform.distanceMeters(it, gcj) >= 35.0 } ?: true
-        if (!force && (!moved || uptime - lastMapFetchAt < 2.5)) return
+        val existing = navEngine.hudState
+        val distFromCenter = if (existing.mapSnapshotBitmap != null && existing.mapCenterGCJ02 != null) {
+            CoordinateTransform.distanceMeters(existing.mapCenterGCJ02, gcj)
+        } else {
+            Double.MAX_VALUE
+        }
+        val prefetchThreshold = if (existing.mapSafePanRadiusMeters > 0.0) {
+            kotlin.math.max(28.0, existing.mapSafePanRadiusMeters * 0.72)
+        } else 35.0
+        val needPrefetch = existing.mapSnapshotBitmap == null || distFromCenter >= prefetchThreshold
+        if (!force && (!needPrefetch || uptime - lastMapFetchAt < 1.2)) return
         isFetchingMap = true
         lastMapFetchAt = uptime
         lastMapFetchLocation = gcj
-        val lightMode = s.themeStyle.prefersLightMap
+        val lightMode = s.hudAppearanceMode == com.ninebotfighterhud.app.core.models.HUDAppearanceMode.LIGHT || s.themeStyle.prefersLightMap
         mapFetchJob?.cancel()
         mapFetchJob = viewModelScope.launch(Dispatchers.IO) {
             try {
@@ -1120,14 +1147,25 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                 mainHandler.post {
                     if (!_uiState.value.isNavigating) return@post
                     if (snap != null) {
-                        navEngine.updateMapSnapshot(snap.bitmap, gcj, snap.metersPerPixel, isWeakNetwork = false)
-                    } else {
-                        val existing = navEngine.hudState
                         navEngine.updateMapSnapshot(
-                            existing.mapSnapshotBitmap,
-                            existing.mapCenterGCJ02 ?: gcj,
-                            existing.mapMetersPerPixel,
-                            isWeakNetwork = true
+                            bitmap = snap.bitmap,
+                            centerGCJ02 = snap.centerGCJ02,
+                            metersPerPixel = snap.metersPerPixel,
+                            safePanRadiusMeters = snap.safePanRadiusMeters,
+                            isWeakNetwork = false
+                        )
+                    } else {
+                        val cur = navEngine.hudState
+                        val stillCovered = cur.mapSnapshotBitmap != null &&
+                            cur.mapCenterGCJ02 != null &&
+                            cur.mapSafePanRadiusMeters > 0.0 &&
+                            CoordinateTransform.distanceMeters(cur.mapCenterGCJ02, gcj) <= cur.mapSafePanRadiusMeters
+                        navEngine.updateMapSnapshot(
+                            bitmap = cur.mapSnapshotBitmap,
+                            centerGCJ02 = cur.mapCenterGCJ02 ?: gcj,
+                            metersPerPixel = cur.mapMetersPerPixel,
+                            safePanRadiusMeters = cur.mapSafePanRadiusMeters,
+                            isWeakNetwork = !stillCovered
                         )
                     }
                 }

@@ -188,12 +188,32 @@ struct CockpitHomeView: View {
 
     private var themeSelectorCard: some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
+            HStack(spacing: 8) {
                 NativeCardHeader(
                     title: "仪表皮肤（\(HUDThemeStyle.allCases.count) 套）",
                     systemImage: "paintpalette.fill",
                     tint: .indigo
                 )
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        coordinator.settings.hudAppearanceMode = coordinator.settings.hudAppearanceMode == .dark ? .light : .dark
+                    }
+                } label: {
+                    Label(
+                        coordinator.settings.hudAppearanceMode.title,
+                        systemImage: coordinator.settings.hudAppearanceMode == .light ? "sun.max.fill" : "moon.fill"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        (coordinator.settings.hudAppearanceMode == .light ? Color.orange : Color.indigo).opacity(0.14),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(coordinator.settings.hudAppearanceMode == .light ? .orange : .indigo)
+                }
+                .buttonStyle(.plain)
+
                 Button {
                     showThemeGallery = true
                 } label: {

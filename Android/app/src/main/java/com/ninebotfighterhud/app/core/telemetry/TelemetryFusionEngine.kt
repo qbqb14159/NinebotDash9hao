@@ -113,6 +113,8 @@ class TelemetryFusionEngine {
     private var prevGPSSpeedMps: Double = 0.0
     private var hasValidGPS: Boolean = false
     private var lastValidGPSCoord: GeoCoordinate? = null
+    private var pendingJumpAnchorCoord: GeoCoordinate? = null
+    private var pendingJumpConfirmCount: Int = 0
     private var activeMovingSeconds: Double = 0.0
     private var lastTickTimestamp: Double? = null
 
@@ -125,6 +127,8 @@ class TelemetryFusionEngine {
         )
         activeMovingSeconds = 0.0
         lastValidGPSCoord = snapshot.lastCoordinateWGS84
+        pendingJumpAnchorCoord = null
+        pendingJumpConfirmCount = 0
     }
 
     fun resetAll() {
@@ -590,9 +594,33 @@ class TelemetryFusionEngine {
             if (stepMeters >= 1.5 && stepMeters <= maxPlausible && (measuredSpeed >= 0.6 || stepMeters >= 6.0)) {
                 tripKm += stepMeters / 1000.0
                 lastValidGPSCoord = sample.coordinateWGS84
+                pendingJumpAnchorCoord = null
+                pendingJumpConfirmCount = 0
+            } else if (stepMeters > maxPlausible) {
+                val candidate = pendingJumpAnchorCoord
+                if (candidate != null) {
+                    val deltaFromCandidate = CoordinateTransform.distanceMeters(candidate, sample.coordinateWGS84)
+                    if (deltaFromCandidate <= maxPlausible) {
+                        pendingJumpConfirmCount += 1
+                        pendingJumpAnchorCoord = sample.coordinateWGS84
+                        if (pendingJumpConfirmCount >= 2) {
+                            lastValidGPSCoord = sample.coordinateWGS84
+                            pendingJumpAnchorCoord = null
+                            pendingJumpConfirmCount = 0
+                        }
+                    } else {
+                        pendingJumpAnchorCoord = sample.coordinateWGS84
+                        pendingJumpConfirmCount = 1
+                    }
+                } else {
+                    pendingJumpAnchorCoord = sample.coordinateWGS84
+                    pendingJumpConfirmCount = 1
+                }
             }
         } else if (sample.horizontalAccuracy <= 35.0) {
             lastValidGPSCoord = sample.coordinateWGS84
+            pendingJumpAnchorCoord = null
+            pendingJumpConfirmCount = 0
         }
 
         snapshot = snapshot.copy(
@@ -604,6 +632,10 @@ class TelemetryFusionEngine {
     }
 
     private fun updateDerivedStats(now: Double, zuptActive: Boolean) {
+        val lastGPS = lastGPSTimestamp
+        if (lastGPS != null && (now - lastGPS) > 8.0 && snapshot.gpsLocked) {
+            snapshot = snapshot.copy(gpsLocked = false)
+        }
         val rawKmh = max(0.0, hypot(vx, vy) * 3.6)
         val spd = if (rawKmh < 0.65) 0.0 else rawKmh
         val fwdG = if (abs(smoothedForwardG) < 0.01) 0.0 else smoothedForwardG

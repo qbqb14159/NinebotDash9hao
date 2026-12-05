@@ -50,6 +50,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.ninebotfighterhud.app.core.models.HUDAppearanceMode
 import com.ninebotfighterhud.app.core.models.HUDNavWindowMode
 import com.ninebotfighterhud.app.core.models.HUDThemeStyle
 import com.ninebotfighterhud.app.services.AppCoordinator
@@ -121,6 +122,18 @@ fun ThemeGalleryScreen(
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Fit
                             )
+                        }
+                    }
+
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        HUDAppearanceMode.entries.forEachIndexed { idx, mode ->
+                            SegmentedButton(
+                                selected = ui.settings.hudAppearanceMode == mode,
+                                onClick = { coordinator.updateSettings { it.copy(hudAppearanceMode = mode) } },
+                                shape = SegmentedButtonDefaults.itemShape(idx, HUDAppearanceMode.entries.size)
+                            ) {
+                                Text(mode.title, style = MaterialTheme.typography.labelMedium)
+                            }
                         }
                     }
 

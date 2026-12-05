@@ -55,7 +55,7 @@ class LiveTelemetryManager(context: Context) : LocationListenerCompat, SensorEve
         val imuDeltaKmhOverTau: Double
     )
 
-    var onGPSLocationUpdate: ((GeoCoordinate, Double) -> Unit)? = null
+    var onGPSLocationUpdate: ((GeoCoordinate, Double, Double?, Double?) -> Unit)? = null
     var onDiagnosticEvent: ((DiagnosticLevel, String, String, Map<String, String>) -> Unit)? = null
 
     private val appContext = context.applicationContext
@@ -292,10 +292,11 @@ class LiveTelemetryManager(context: Context) : LocationListenerCompat, SensorEve
         val fixAge = max(0.0, (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000_000.0)
         val coord = GeoCoordinate(loc.latitude, loc.longitude)
 
+        val hAcc = if (loc.hasAccuracy()) loc.accuracy.toDouble() else -1.0
+        val course = if (loc.hasBearing()) loc.bearing.toDouble() else -1.0
         val updated: TelemetrySnapshot
         synchronized(lock) {
             if (!isRunning) return
-            val hAcc = if (loc.hasAccuracy()) loc.accuracy.toDouble() else -1.0
             var effectiveSpeed = if (loc.hasSpeed()) loc.speed.toDouble() else -1.0
             var effectiveSpeedAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
                 loc.speedAccuracyMetersPerSecond.toDouble()
@@ -318,7 +319,6 @@ class LiveTelemetryManager(context: Context) : LocationListenerCompat, SensorEve
 
             if (hAcc in 0.0..65.0) lastValidLocation = loc
 
-            val course = if (loc.hasBearing()) loc.bearing.toDouble() else -1.0
             val courseAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasBearingAccuracy()) {
                 loc.bearingAccuracyDegrees.toDouble()
             } else -1.0
@@ -349,8 +349,13 @@ class LiveTelemetryManager(context: Context) : LocationListenerCompat, SensorEve
             latestSnapshot = updated
         }
 
-        mainHandler.post {
-            onGPSLocationUpdate?.invoke(coord, updated.speedKmh)
+        val courseDeg: Double? = if (course >= 0.0) course else null
+        val hAccOpt: Double? = if (hAcc >= 0.0) hAcc else null
+        val acceptableForNav = hAcc >= 0.0 && hAcc <= 50.0 && fixAge <= 6.0
+        if (acceptableForNav) {
+            mainHandler.post {
+                onGPSLocationUpdate?.invoke(coord, updated.speedKmh, courseDeg, hAccOpt)
+            }
         }
     }
 }

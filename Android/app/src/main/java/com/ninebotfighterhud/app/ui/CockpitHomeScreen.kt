@@ -29,8 +29,10 @@ import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Cast
 import androidx.compose.material.icons.rounded.CastConnected
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Map
 import androidx.compose.material.icons.rounded.MedicalServices
 import androidx.compose.material.icons.rounded.Palette
@@ -71,6 +73,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.ninebotfighterhud.app.core.models.AccelerationUnit
+import com.ninebotfighterhud.app.core.models.HUDAppearanceMode
 import com.ninebotfighterhud.app.core.models.HUDThemeStyle
 import com.ninebotfighterhud.app.services.AppCoordinator
 import java.util.Locale
@@ -303,8 +306,38 @@ fun CockpitHomeScreen(
                                 Icon(Icons.Rounded.Palette, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                                 Text("仪表皮肤（${HUDThemeStyle.entries.size} 套）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                             }
-                            TextButton(onClick = onOpenThemeGallery) {
-                                Text("全部主题")
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val isLightMode = ui.settings.hudAppearanceMode == HUDAppearanceMode.LIGHT
+                                Surface(
+                                    onClick = {
+                                        val next = if (isLightMode) HUDAppearanceMode.DARK else HUDAppearanceMode.LIGHT
+                                        coordinator.updateSettings { it.copy(hudAppearanceMode = next) }
+                                    },
+                                    shape = CircleShape,
+                                    color = if (isLightMode) Color(0xFFFFF7ED) else MaterialTheme.colorScheme.secondaryContainer
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isLightMode) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(14.dp),
+                                            tint = if (isLightMode) Color(0xFFEA580C) else MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                        Text(
+                                            ui.settings.hudAppearanceMode.title,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = if (isLightMode) Color(0xFFEA580C) else MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
+                                }
+                                TextButton(onClick = onOpenThemeGallery) {
+                                    Text("全部主题")
+                                }
                             }
                         }
 

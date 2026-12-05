@@ -206,6 +206,28 @@ public enum HUDNavWindowMode: String, CaseIterable, Codable, Sendable, Identifia
 /// 21 套内置旗舰 5 寸 / 7 寸仪表 UI 皮肤（全系支持统一左上角导航窗开关 + 胎压 + 下雨横幅 + 实时功率波形）：
 /// - 官方经典（15 套）：战机导航、超跑导航、宝马 M、杜卡迪赛道、动能竞速、极简高亮、纯血超跑、跃马黄表、曲速穿梭、锋线竞速、钛曜巨盘、运动霓虹、超维引擎、星际光速、复古双盘
 /// - 创意精选（6 套）：月球、光点、掌上街机、投币乐园、风线、轨道哨站
+/// 仪表盘整体底色外观（深色版 / 白色版：全 21 套主题均支持一键切换，白色版不显示时间，深色版保持时间位置）
+public enum HUDAppearanceMode: String, CaseIterable, Codable, Sendable, Identifiable {
+    case dark = "dark"
+    case light = "light"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .dark: return "深色版"
+        case .light: return "白色版"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .dark: return "深色"
+        case .light: return "白色"
+        }
+    }
+}
+
 public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable {
     case fighterNav = "fighterNav"
     case gtCockpit = "gtCockpit"
@@ -441,6 +463,7 @@ public enum AppColorSchemePreference: String, CaseIterable, Codable, Sendable, I
 /// 持久化应用设置
 public struct AppSettings: Codable, Equatable, Sendable {
     public var appColorScheme: AppColorSchemePreference = .system
+    public var hudAppearanceMode: HUDAppearanceMode = .dark
     public var themeStyle: HUDThemeStyle = .fighterNav
     public var screenSize: DashboardScreenSize = .fiveInch
     public var targetIP: String = "192.168.1.1"
@@ -479,6 +502,7 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         appColorScheme = try c.decodeIfPresent(AppColorSchemePreference.self, forKey: .appColorScheme) ?? .system
+        hudAppearanceMode = try c.decodeIfPresent(HUDAppearanceMode.self, forKey: .hudAppearanceMode) ?? .dark
         themeStyle = try c.decodeIfPresent(HUDThemeStyle.self, forKey: .themeStyle) ?? .fighterNav
         screenSize = try c.decodeIfPresent(DashboardScreenSize.self, forKey: .screenSize) ?? .fiveInch
         targetIP = try c.decodeIfPresent(String.self, forKey: .targetIP) ?? "192.168.1.1"
@@ -536,6 +560,7 @@ public enum TelemetrySourceBadge: String, Sendable {
 /// 单帧渲染所需的完整 HUD 状态快照（纯值类型，线程安全）
 public struct HUDRenderState: Sendable {
     public var themeStyle: HUDThemeStyle
+    public var appearanceMode: HUDAppearanceMode
     public var timestamp: Date
     public var speedKmh: Double
     public var maxSpeedScale: MaxSpeedScale
@@ -593,6 +618,11 @@ public struct HUDRenderState: Sendable {
     public var sweepProgress: Double
 
     /// 统一判定当前帧是否需要在左上角显示高德导航窗（全 21 套主题统一受 `navWindowMode` 控制）
+    /// 当前帧是否为白色版外观（全局切白色版，或当前主题为极简高亮均生效；白色版不显示时间）
+    public var isLightAppearance: Bool {
+        appearanceMode == .light || themeStyle.prefersLightMap
+    }
+
     public var shouldShowNavWindow: Bool {
         switch navWindowMode {
         case .off: return false
@@ -603,6 +633,7 @@ public struct HUDRenderState: Sendable {
 
     public init(
         themeStyle: HUDThemeStyle = .fighterNav,
+        appearanceMode: HUDAppearanceMode = .dark,
         timestamp: Date = Date(),
         speedKmh: Double = 0,
         maxSpeedScale: MaxSpeedScale = .kmh80,
@@ -644,6 +675,7 @@ public struct HUDRenderState: Sendable {
         sweepProgress: Double = 1.0
     ) {
         self.themeStyle = themeStyle
+        self.appearanceMode = appearanceMode
         self.timestamp = timestamp
         self.speedKmh = speedKmh
         self.maxSpeedScale = maxSpeedScale

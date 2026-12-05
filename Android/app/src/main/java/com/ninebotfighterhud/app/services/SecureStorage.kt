@@ -96,6 +96,7 @@ class SecureStorage(context: Context) {
             val j = JSONObject(raw)
             AppSettings(
                 appColorScheme = AppColorSchemePreference.fromRaw(j.optString("appColorScheme")),
+                hudAppearanceMode = com.ninebotfighterhud.app.core.models.HUDAppearanceMode.fromRaw(j.optString("hudAppearanceMode")),
                 themeStyle = HUDThemeStyle.fromRaw(j.optString("themeStyle")),
                 screenSize = DashboardScreenSize.fromRaw(j.optString("screenSize")),
                 targetIP = j.optString("targetIP", "192.168.1.1"),
@@ -135,6 +136,7 @@ class SecureStorage(context: Context) {
     fun saveSettings(s: AppSettings) {
         val j = JSONObject().apply {
             put("appColorScheme", s.appColorScheme.rawValue)
+            put("hudAppearanceMode", s.hudAppearanceMode.rawValue)
             put("themeStyle", s.themeStyle.rawValue)
             put("screenSize", s.screenSize.rawValue)
             put("targetIP", s.targetIP)

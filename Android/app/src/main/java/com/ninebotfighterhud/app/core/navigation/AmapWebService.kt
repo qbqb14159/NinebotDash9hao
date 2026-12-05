@@ -1,7 +1,9 @@
 package com.ninebotfighterhud.app.core.navigation
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import com.ninebotfighterhud.app.services.ValidatedNetworkRouter
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorMatrix
@@ -43,8 +45,14 @@ sealed class AmapException(message: String) : Exception(message) {
     class NetworkUnavailable(detail: String) : AmapException("网络暂不可用（已自动回退雷达视图）：$detail")
 }
 
-class AmapWebService {
-    data class MapSnapshotResult(val bitmap: Bitmap, val metersPerPixel: Double)
+class AmapWebService(private val appContext: Context? = null) {
+    data class MapSnapshotResult(
+        val bitmap: Bitmap,
+        val centerGCJ02: GeoCoordinate,
+        val zoom: Int,
+        val metersPerPixel: Double,
+        val safePanRadiusMeters: Double
+    )
 
     private val tileCache = LruCache<String, Bitmap>(64)
     private val snapshotCache = LruCache<String, MapSnapshotResult>(24)
@@ -103,8 +111,8 @@ class AmapWebService {
         lightMode: Boolean = false
     ): MapSnapshotResult? = coroutineScope {
         val (txDouble, tyDouble) = CoordinateTransform.tileCoordinates(centerGCJ02, zoom)
-        val qx = (txDouble * 2.0).roundToInt()
-        val qy = (tyDouble * 2.0).roundToInt()
+        val qx = (txDouble * (256.0 / 96.0)).roundToInt()
+        val qy = (tyDouble * (256.0 / 96.0)).roundToInt()
         val snapKey = "${if (lightMode) "L" else "D"}_${zoom}_${qx}_${qy}"
         val now = SystemClock.elapsedRealtime() / 1000.0
 
@@ -114,23 +122,21 @@ class AmapWebService {
             if (until != null && now < until) return@coroutineScope null
         }
 
-        val baseX = floor(txDouble).toInt()
-        val baseY = floor(tyDouble).toInt()
-        val fracX = txDouble - baseX
-        val fracY = tyDouble - baseY
-        val dxRange = if (fracX < 0.5) listOf(-1, 0) else listOf(0, 1)
-        val dyRange = if (fracY < 0.5) listOf(-1, 0) else listOf(0, 1)
+        val canvasSize = 512
+        val tileSize = 256.0
+        val (xRange, yRange) = requiredTileRange(txDouble, tyDouble, canvasSize, tileSize)
+        val expectedCount = (xRange.last - xRange.first + 1) * (yRange.last - yRange.first + 1)
 
-        val tasks = dxRange.flatMap { dx ->
-            dyRange.map { dy ->
+        val tasks = xRange.flatMap { tx ->
+            yRange.map { ty ->
                 async(Dispatchers.IO) {
-                    val bmp = fetchSingleTile(baseX + dx, baseY + dy, zoom, lightMode)
-                    Triple(dx, dy, bmp)
+                    val bmp = fetchSingleTile(tx, ty, zoom, lightMode)
+                    Triple(tx, ty, bmp)
                 }
             }
         }
         val fetched = tasks.awaitAll().filter { it.third != null }
-        if (fetched.isEmpty()) {
+        if (fetched.isEmpty() || fetched.size * 2 < expectedCount) {
             synchronized(cooldownLock) {
                 failedCooldown[snapKey] = (SystemClock.elapsedRealtime() / 1000.0) + 8.0
                 if (failedCooldown.size > 64) failedCooldown.clear()
@@ -138,28 +144,35 @@ class AmapWebService {
             return@coroutineScope null
         }
 
-        val canvasSize = 360
-        val tileSize = 256f
         val stitched = Bitmap.createBitmap(canvasSize, canvasSize, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(stitched)
-        canvas.drawColor(if (lightMode) Color.rgb(240, 245, 250) else Color.rgb(5, 10, 23))
+        canvas.drawColor(if (lightMode) Color.rgb(240, 245, 250) else Color.rgb(10, 15, 24))
 
-        val centerPxX = (baseX + fracX) * tileSize
-        val centerPxY = (baseY + fracY) * tileSize
+        val centerPxX = txDouble * tileSize
+        val centerPxY = tyDouble * tileSize
         val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
 
-        for ((dx, dy, bmp) in fetched) {
+        for ((tx, ty, bmp) in fetched) {
             if (bmp == null) continue
-            val tilePxX = (baseX + dx) * tileSize
-            val tilePxY = (baseY + dy) * tileSize
+            val tilePxX = tx * tileSize
+            val tilePxY = ty * tileSize
             val drawX = (canvasSize * 0.5 + (tilePxX - centerPxX)).toFloat()
             val drawY = (canvasSize * 0.5 + (tilePxY - centerPxY)).toFloat()
-            canvas.drawBitmap(bmp, null, RectF(drawX, drawY, drawX + tileSize, drawY + tileSize), paint)
+            canvas.drawBitmap(bmp, null, RectF(drawX, drawY, drawX + tileSize.toFloat(), drawY + tileSize.toFloat()), paint)
         }
 
         val mpp = CoordinateTransform.metersPerPixel(centerGCJ02.latitude, zoom)
-        val result = MapSnapshotResult(stitched, mpp)
-        snapshotCache.put(snapKey, result)
+        val safePanRadiusMeters = kotlin.math.max(32.0, canvasSize * 0.5 - 176.0) * mpp
+        val result = MapSnapshotResult(
+            bitmap = stitched,
+            centerGCJ02 = centerGCJ02,
+            zoom = zoom,
+            metersPerPixel = mpp,
+            safePanRadiusMeters = safePanRadiusMeters
+        )
+        if (fetched.size == expectedCount) {
+            snapshotCache.put(snapKey, result)
+        }
         synchronized(cooldownLock) { failedCooldown.remove(snapKey) }
         result
     }
@@ -170,7 +183,7 @@ class AmapWebService {
         val shard = ((abs(x) + abs(y)) % 4) + 1
         val urlStr = "https://webrd0$shard.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=1&style=8&x=$x&y=$y&z=$z"
         return runCatching {
-            val conn = URL(urlStr).openConnection() as HttpURLConnection
+            val conn = ValidatedNetworkRouter.openValidatedInternetConnection(appContext, URL(urlStr))
             conn.requestMethod = "GET"
             conn.setRequestProperty("User-Agent", "Mozilla/5.0")
             conn.connectTimeout = 6_000
@@ -193,37 +206,38 @@ class AmapWebService {
         }.getOrNull()
     }
 
-    /** 将浅色路网反相并染成深海蓝青色暗黑街景（对齐 iOS CoreImage CIColorInvert + CIColorMatrix） */
+    /** 语义级暗黑路网着色（对齐 iOS v1.3.0 与 NinebotDash）：水体深海蓝、绿地暗墨绿、主干道亮蓝灰、次干道中蓝灰 */
     private fun stylizeToFighterDarkMap(src: Bitmap): Bitmap {
-        val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(out)
-        val invert = ColorMatrix(
-            floatArrayOf(
-                -1f, 0f, 0f, 0f, 255f,
-                0f, -1f, 0f, 0f, 255f,
-                0f, 0f, -1f, 0f, 255f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        val tint = ColorMatrix(
-            floatArrayOf(
-                0.20f, 0.04f, 0.04f, 0f, 2.55f,
-                0.06f, 0.28f, 0.10f, 0f, 7.65f,
-                0.10f, 0.16f, 0.44f, 0f, 17.85f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        tint.preConcat(invert)
-        val paint = Paint(Paint.FILTER_BITMAP_FLAG).apply {
-            colorFilter = ColorMatrixColorFilter(tint)
+        val w = src.width
+        val h = src.height
+        if (w <= 0 || h <= 0) return src.copy(Bitmap.Config.ARGB_8888, false)
+        val pixels = IntArray(w * h)
+        src.getPixels(pixels, 0, w, 0, 0, w, h)
+        for (i in pixels.indices) {
+            val px = pixels[i]
+            val r = (px ushr 16) and 0xFF
+            val g = (px ushr 8) and 0xFF
+            val b = px and 0xFF
+            val maxC = kotlin.math.max(r, kotlin.math.max(g, b))
+            val minC = kotlin.math.min(r, kotlin.math.min(g, b))
+            val sat = maxC - minC
+            val lum = (r * 77 + g * 150 + b * 29) ushr 8
+            pixels[i] = when {
+                b > r + 18 && b > 175 && sat > 18 -> Color.argb(255, 7, 24, 48)
+                g > r + 10 && g >= b + 4 && lum > 150 -> Color.argb(255, 10, 30, 26)
+                r > b + 28 && g > b + 12 && r > 195 -> Color.argb(255, 58, 92, 128)
+                lum >= 246 && sat <= 8 -> Color.argb(255, 36, 54, 80)
+                lum >= 218 && sat <= 14 -> Color.argb(255, 22, 34, 52)
+                lum < 140 -> Color.argb(255, 74, 94, 116)
+                else -> Color.argb(255, 10, 15, 24)
+            }
         }
-        canvas.drawBitmap(src, 0f, 0f, paint)
-        return out
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
     }
 
     private fun fetchText(urlStr: String): String {
         try {
-            val conn = URL(urlStr).openConnection() as HttpURLConnection
+            val conn = ValidatedNetworkRouter.openValidatedInternetConnection(appContext, URL(urlStr))
             conn.requestMethod = "GET"
             conn.connectTimeout = 8_000
             conn.readTimeout = 10_000
@@ -244,6 +258,22 @@ class AmapWebService {
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 
     companion object {
+        fun requiredTileRange(
+            centerTileX: Double,
+            centerTileY: Double,
+            canvasSize: Int,
+            tileSize: Double = 256.0
+        ): Pair<IntRange, IntRange> {
+            val half = canvasSize * 0.5
+            val cx = centerTileX * tileSize
+            val cy = centerTileY * tileSize
+            val minTX = floor((cx - half) / tileSize).toInt()
+            val maxTX = floor((cx + half - 1e-6) / tileSize).toInt()
+            val minTY = floor((cy - half) / tileSize).toInt()
+            val maxTY = floor((cy + half - 1e-6) / tileSize).toInt()
+            return (minTX..maxTX) to (minTY..maxTY)
+        }
+
         fun parseInputTipsJSON(jsonText: String): List<POITip> {
             val root = JSONObject(jsonText)
             validateStatus(root)

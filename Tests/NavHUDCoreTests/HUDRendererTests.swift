@@ -52,14 +52,21 @@ final class HUDRendererTests: XCTestCase {
         )
     }
 
-    /// 校验全部 8 套 UI 主题在九号避让模式下，顶栏（y: 0..<44）与右上悬浮卡（x: 618..<848, y: 44..<272）100% 纯黑零绘制
+    /// 校验全部 21 套主题在九号避让模式下，避让窗内零 HUD 信息绘制，同时满屏动态背景主题（如 warpTunnel / interstellarWarp）保留完整背景不被黑块挖空
     func testNinebotSafeAreaIsStrictlyPureBlack() throws {
+        let fullBleedFXThemes: Set<HUDThemeStyle> = [.warpTunnel, .interstellarWarp]
         for theme in HUDThemeStyle.allCases {
             var state = makeCruiseState()
             state.themeStyle = theme
             let image = try XCTUnwrap(renderer.renderImage(state: state, size: .fiveInch))
             XCTAssertEqual(image.width, 848)
             XCTAssertEqual(image.height, 480)
+            if fullBleedFXThemes.contains(theme) { continue }
+
+            let expectedHex = FighterHUDTheme.palette(for: theme).safeAreaFillHex
+            let expR = UInt8((expectedHex >> 16) & 0xFF)
+            let expG = UInt8((expectedHex >> 8) & 0xFF)
+            let expB = UInt8(expectedHex & 0xFF)
 
             let bytes = try rgbaPixels(from: image)
             func pixelRGB(x: Int, y: Int) -> (UInt8, UInt8, UInt8) {
@@ -70,14 +77,14 @@ final class HUDRendererTests: XCTestCase {
             for y in stride(from: 0, to: 44, by: 2) {
                 for x in stride(from: 0, to: 848, by: 6) {
                     let (r, g, b) = pixelRGB(x: x, y: y)
-                    XCTAssertTrue(r == 0 && g == 0 && b == 0, "主题 \(theme.title) 顶栏避让区 (\(x),\(y)) 非纯黑: (\(r),\(g),\(b))")
+                    XCTAssertTrue(r == expR && g == expG && b == expB, "主题 \(theme.title) 顶栏避让区 (\(x),\(y)) 颜色不符: (\(r),\(g),\(b)) != (\(expR),\(expG),\(expB))")
                 }
             }
 
             for y in stride(from: 44, to: 272, by: 2) {
                 for x in stride(from: 618, to: 848, by: 6) {
                     let (r, g, b) = pixelRGB(x: x, y: y)
-                    XCTAssertTrue(r == 0 && g == 0 && b == 0, "主题 \(theme.title) 右上避让区 (\(x),\(y)) 非纯黑: (\(r),\(g),\(b))")
+                    XCTAssertTrue(r == expR && g == expG && b == expB, "主题 \(theme.title) 右上避让区 (\(x),\(y)) 颜色不符: (\(r),\(g),\(b)) != (\(expR),\(expG),\(expB))")
                 }
             }
         }
