@@ -128,7 +128,21 @@ class SecureStorage(context: Context) {
                 navWindowMode = HUDNavWindowMode.fromRaw(j.optString("navWindowMode")),
                 weatherAlertEnabled = j.optBoolean("weatherAlertEnabled", true),
                 mockRainPreviewEnabled = j.optBoolean("mockRainPreviewEnabled", false),
-                powerWaveformOverlayEnabled = j.optBoolean("powerWaveformOverlayEnabled", false)
+                powerWaveformOverlayEnabled = j.optBoolean("powerWaveformOverlayEnabled", false),
+                favoriteThemeIDs = j.optJSONArray("favoriteThemeIDs")?.let { arr ->
+                    buildList { for (i in 0 until arr.length()) add(arr.optString(i)) }
+                } ?: emptyList(),
+                nitroConfig = j.optJSONObject("nitroConfig")?.let { nc ->
+                    com.ninebotfighterhud.app.core.telemetry.NitroBoostConfig(
+                        enabled = nc.optBoolean("enabled", false),
+                        mode = com.ninebotfighterhud.app.core.telemetry.NitroTriggerMode.fromRaw(nc.optString("mode")),
+                        sensitivity = com.ninebotfighterhud.app.core.telemetry.NitroSensitivity.fromRaw(nc.optString("sensitivity")),
+                        algorithmCooldownEnabled = nc.optBoolean("algorithmCooldownEnabled", true),
+                        colorPreset = com.ninebotfighterhud.app.core.telemetry.NitroColorPreset.fromRaw(nc.optString("colorPreset"))
+                    )
+                } ?: com.ninebotfighterhud.app.core.telemetry.NitroBoostConfig(),
+                mockNitroPreviewEnabled = j.optBoolean("mockNitroPreviewEnabled", false),
+                lastSeenWhatsNewVersion = j.optString("lastSeenWhatsNewVersion", "")
             ).normalized()
         }.getOrDefault(AppSettings())
     }
@@ -169,6 +183,16 @@ class SecureStorage(context: Context) {
             put("weatherAlertEnabled", s.weatherAlertEnabled)
             put("mockRainPreviewEnabled", s.mockRainPreviewEnabled)
             put("powerWaveformOverlayEnabled", s.powerWaveformOverlayEnabled)
+            put("favoriteThemeIDs", JSONArray(s.favoriteThemeIDs))
+            put("nitroConfig", JSONObject().apply {
+                put("enabled", s.nitroConfig.enabled)
+                put("mode", s.nitroConfig.mode.rawValue)
+                put("sensitivity", s.nitroConfig.sensitivity.rawValue)
+                put("algorithmCooldownEnabled", s.nitroConfig.algorithmCooldownEnabled)
+                put("colorPreset", s.nitroConfig.colorPreset.rawValue)
+            })
+            put("mockNitroPreviewEnabled", s.mockNitroPreviewEnabled)
+            put("lastSeenWhatsNewVersion", s.lastSeenWhatsNewVersion)
         }
         normalPrefs.edit().putString(KEY_SETTINGS, j.toString()).apply()
     }

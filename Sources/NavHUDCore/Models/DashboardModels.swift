@@ -251,13 +251,16 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
     case windline = "windline"
     case orbitalPost = "orbitalPost"
     case pureMap = "pureMap"
+    case auroraChord = "auroraChord"
+    case firefly = "firefly"
+    case powerFX = "powerFX"
 
     public var id: String { rawValue }
 
     /// 是否属于社区创意系列（供主题画廊分组浏览）
     public var isCreativeSeries: Bool {
         switch self {
-        case .moon, .lightDots, .pocketArcade, .coinOp, .windline, .orbitalPost:
+        case .moon, .lightDots, .pocketArcade, .coinOp, .windline, .orbitalPost, .auroraChord, .firefly, .powerFX:
             return true
         default:
             return false
@@ -306,6 +309,9 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .windline: return "风线"
         case .orbitalPost: return "轨道哨站"
         case .pureMap: return "全屏地图"
+        case .auroraChord: return "极光弦澜"
+        case .firefly: return "萤火微光"
+        case .powerFX: return "功率动效"
         }
     }
 
@@ -333,6 +339,9 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .windline: return "WINDLINE"
         case .orbitalPost: return "ORBITAL"
         case .pureMap: return "PURE MAP"
+        case .auroraChord: return "AURORA"
+        case .firefly: return "FIREFLY"
+        case .powerFX: return "POWER FX"
         }
     }
 
@@ -360,6 +369,9 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .windline: return "风线 · 极简空气动力流线随速飘带"
         case .orbitalPost: return "轨道哨站 · 航天器遥测轨道标尺与雷达弧"
         case .pureMap: return "全屏地图 · 高德全屏街景基底 + 左栏常驻车速与路线导航"
+        case .auroraChord: return "极光弦澜 · 双层流动丝绸极光幕 + 随速天际光翼"
+        case .firefly: return "萤火微光 · 浮游生物萤火粒子 + 呼吸等离子光环"
+        case .powerFX: return "功率动效 · 肾上腺素负荷等级 + 动态等离功率波"
         }
     }
 
@@ -387,6 +399,9 @@ public enum HUDThemeStyle: String, CaseIterable, Codable, Sendable, Identifiable
         case .windline: return (0.36, 0.84, 1.0)
         case .orbitalPost: return (0.98, 0.62, 0.18)
         case .pureMap: return (0.09, 0.47, 1.0)
+        case .auroraChord: return (0.18, 0.92, 0.76)
+        case .firefly: return (0.56, 0.98, 0.42)
+        case .powerFX: return (1.0, 0.34, 0.56)
         }
     }
 }
@@ -501,6 +516,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
     public var weatherAlertEnabled: Bool = true
     public var mockRainPreviewEnabled: Bool = false
     public var powerWaveformOverlayEnabled: Bool = false
+    public var favoriteThemeIDs: [String] = []
+    public var nitroConfig: NitroBoostConfig = NitroBoostConfig()
+    public var mockNitroPreviewEnabled: Bool = false
+    public var lastSeenWhatsNewVersion: String = ""
 
     public init() {}
 
@@ -548,6 +567,10 @@ public struct AppSettings: Codable, Equatable, Sendable {
         weatherAlertEnabled = try c.decodeIfPresent(Bool.self, forKey: .weatherAlertEnabled) ?? true
         mockRainPreviewEnabled = try c.decodeIfPresent(Bool.self, forKey: .mockRainPreviewEnabled) ?? false
         powerWaveformOverlayEnabled = try c.decodeIfPresent(Bool.self, forKey: .powerWaveformOverlayEnabled) ?? false
+        favoriteThemeIDs = try c.decodeIfPresent([String].self, forKey: .favoriteThemeIDs) ?? []
+        nitroConfig = try c.decodeIfPresent(NitroBoostConfig.self, forKey: .nitroConfig) ?? NitroBoostConfig()
+        mockNitroPreviewEnabled = try c.decodeIfPresent(Bool.self, forKey: .mockNitroPreviewEnabled) ?? false
+        lastSeenWhatsNewVersion = try c.decodeIfPresent(String.self, forKey: .lastSeenWhatsNewVersion) ?? ""
     }
 
     public var effectiveFPS: Int {
@@ -621,6 +644,7 @@ public struct HUDRenderState: Sendable {
     public var powerHistoryWatts: [Int]
     public var showPowerWaveformCard: Bool
     public var sweepProgress: Double
+    public var nitroState: NitroRenderState
 
     /// 统一判定当前帧是否需要在左上角显示高德导航窗（全 21 套主题统一受 `navWindowMode` 控制）
     /// 当前帧是否为白色版外观（全局切白色版，或当前主题为极简高亮均生效；白色版不显示时间）
@@ -677,7 +701,8 @@ public struct HUDRenderState: Sendable {
         animationTime: TimeInterval = 0,
         powerHistoryWatts: [Int] = [],
         showPowerWaveformCard: Bool = false,
-        sweepProgress: Double = 1.0
+        sweepProgress: Double = 1.0,
+        nitroState: NitroRenderState = NitroRenderState()
     ) {
         self.themeStyle = themeStyle
         self.appearanceMode = appearanceMode
@@ -720,6 +745,7 @@ public struct HUDRenderState: Sendable {
         self.powerHistoryWatts = powerHistoryWatts
         self.showPowerWaveformCard = showPowerWaveformCard
         self.sweepProgress = sweepProgress
+        self.nitroState = nitroState
     }
 
     public var isRedline: Bool {

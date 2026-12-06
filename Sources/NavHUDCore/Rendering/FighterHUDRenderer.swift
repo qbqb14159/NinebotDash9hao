@@ -179,51 +179,66 @@ public final class FighterHUDRenderer: @unchecked Sendable {
         Thread.current.threadDictionary["nhud.activeThemeTag"] = state.themeStyle.rawValue
         defer { Thread.current.threadDictionary.removeObject(forKey: "nhud.activeThemeTag") }
 
-        switch state.themeStyle {
-        case .fighterNav:
-            drawFighterNavTheme(state: state, in: ctx)
-        case .gtCockpit:
-            drawGTCockpitNavTheme(state: state, in: ctx)
-        case .bmwMSport:
-            drawBMWMSportTheme(state: state, in: ctx)
-        case .ducatiTrack:
-            drawDucatiTrackTheme(state: state, in: ctx)
-        case .kinetikRed:
-            drawKinetikRedTheme(state: state, in: ctx)
-        case .daylightPro:
-            drawDaylightProTheme(state: state, in: ctx)
-        case .pureGT:
-            drawPureGTTheme(state: state, in: ctx)
-        case .scuderiaYellow:
-            drawScuderiaYellowTheme(state: state, in: ctx)
-        case .warpTunnel:
-            drawWarpTunnelTheme(state: state, in: ctx)
-        case .bladeSport:
-            drawBladeSportTheme(state: state, in: ctx)
-        case .apexDial:
-            drawApexDialTheme(state: state, in: ctx)
-        case .cyberSport:
-            drawCyberSportTheme(state: state, in: ctx)
-        case .hyperdrive:
-            drawHyperdriveTheme(state: state, in: ctx)
-        case .interstellarWarp:
-            drawInterstellarWarpTheme(state: state, in: ctx)
-        case .classicTwinDial:
-            drawClassicTwinDialTheme(state: state, in: ctx)
-        case .moon:
-            drawMoonTheme(state: state, in: ctx)
-        case .lightDots:
-            drawLightDotsTheme(state: state, in: ctx)
-        case .pocketArcade:
-            drawPocketArcadeTheme(state: state, in: ctx)
-        case .coinOp:
-            drawCoinOpTheme(state: state, in: ctx)
-        case .windline:
-            drawWindlineTheme(state: state, in: ctx)
-        case .orbitalPost:
-            drawOrbitalPostTheme(state: state, in: ctx)
-        case .pureMap:
-            drawPureMapTheme(state: state, in: ctx)
+        if state.nitroState.stage == .pureNitro {
+            // 纯氮气阶段 100% 接管屏幕，跳过底层原皮肤绘制以节省车机推流 CPU
+            drawNitroWarpOverlay(state: state, in: ctx)
+        } else {
+            switch state.themeStyle {
+            case .fighterNav:
+                drawFighterNavTheme(state: state, in: ctx)
+            case .gtCockpit:
+                drawGTCockpitNavTheme(state: state, in: ctx)
+            case .bmwMSport:
+                drawBMWMSportTheme(state: state, in: ctx)
+            case .ducatiTrack:
+                drawDucatiTrackTheme(state: state, in: ctx)
+            case .kinetikRed:
+                drawKinetikRedTheme(state: state, in: ctx)
+            case .daylightPro:
+                drawDaylightProTheme(state: state, in: ctx)
+            case .pureGT:
+                drawPureGTTheme(state: state, in: ctx)
+            case .scuderiaYellow:
+                drawScuderiaYellowTheme(state: state, in: ctx)
+            case .warpTunnel:
+                drawWarpTunnelTheme(state: state, in: ctx)
+            case .bladeSport:
+                drawBladeSportTheme(state: state, in: ctx)
+            case .apexDial:
+                drawApexDialTheme(state: state, in: ctx)
+            case .cyberSport:
+                drawCyberSportTheme(state: state, in: ctx)
+            case .hyperdrive:
+                drawHyperdriveTheme(state: state, in: ctx)
+            case .interstellarWarp:
+                drawInterstellarWarpTheme(state: state, in: ctx)
+            case .classicTwinDial:
+                drawClassicTwinDialTheme(state: state, in: ctx)
+            case .moon:
+                drawMoonTheme(state: state, in: ctx)
+            case .lightDots:
+                drawLightDotsTheme(state: state, in: ctx)
+            case .pocketArcade:
+                drawPocketArcadeTheme(state: state, in: ctx)
+            case .coinOp:
+                drawCoinOpTheme(state: state, in: ctx)
+            case .windline:
+                drawWindlineTheme(state: state, in: ctx)
+            case .orbitalPost:
+                drawOrbitalPostTheme(state: state, in: ctx)
+            case .pureMap:
+                drawPureMapTheme(state: state, in: ctx)
+            case .auroraChord:
+                drawAuroraChordTheme(state: state, in: ctx)
+            case .firefly:
+                drawFireflyTheme(state: state, in: ctx)
+            case .powerFX:
+                drawPowerFXTheme(state: state, in: ctx)
+            }
+
+            if state.nitroState.isActive {
+                drawNitroWarpOverlay(state: state, in: ctx)
+            }
         }
 
         // 3.3 ~ 3.7 全局 HUD 浮层（九号避让模式下通过 clipOutNinebotKeepouts 裁出避让窗，绝不覆盖主题满屏动态背景）

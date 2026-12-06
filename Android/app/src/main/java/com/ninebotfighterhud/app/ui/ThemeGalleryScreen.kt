@@ -21,6 +21,9 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.LocalFireDepartment
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.StarBorder
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -63,18 +66,21 @@ fun ThemeGalleryScreen(
 ) {
     val ui by coordinator.uiState.collectAsState()
     val previewBmp by coordinator.previewBitmap.collectAsState()
-    var filterIndex by remember { mutableIntStateOf(0) } // 0=全部 1=官方旗舰 2=创意系列
+    var filterIndex by remember { mutableIntStateOf(0) } // 0=全部 1=收藏 2=官方旗舰 3=创意系列
 
     DisposableEffect(Unit) {
         coordinator.isThemeGalleryPresented = true
         onDispose { coordinator.isThemeGalleryPresented = false }
     }
 
-    val themes = remember(filterIndex) {
+    val favSet = remember(ui.settings.favoriteThemeIDs) { ui.settings.favoriteThemeIDs.toSet() }
+    val themes = remember(filterIndex, ui.settings.favoriteThemeIDs) {
+        val ordered = coordinator.orderedThemes(ui.settings)
         when (filterIndex) {
-            1 -> HUDThemeStyle.entries.filter { !it.isCreativeSeries }
-            2 -> HUDThemeStyle.entries.filter { it.isCreativeSeries }
-            else -> HUDThemeStyle.entries
+            1 -> ordered.filter { it.rawValue in favSet }
+            2 -> ordered.filter { !it.isCreativeSeries }
+            3 -> ordered.filter { it.isCreativeSeries }
+            else -> ordered
         }
     }
 
@@ -149,10 +155,14 @@ fun ThemeGalleryScreen(
                         }
                     }
 
-                    val officialCount = HUDThemeStyle.entries.count { !it.isCreativeSeries }
-                    val creativeCount = HUDThemeStyle.entries.count { it.isCreativeSeries }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf("全部 (${HUDThemeStyle.entries.size})", "官方旗舰 ($officialCount)", "创意系列 ($creativeCount)").forEachIndexed { idx, label ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = ui.settings.mockNitroPreviewEnabled,
+                            onClick = { coordinator.updateSettings { it.copy(mockNitroPreviewEnabled = !it.mockNitroPreviewEnabled) } },
+                            leadingIcon = { Icon(Icons.Rounded.LocalFireDepartment, null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("氮气演示") }
+                        )
+                        listOf("全部", "收藏(${favSet.size})", "官方", "创意").forEachIndexed { idx, label ->
                             FilterChip(
                                 selected = filterIndex == idx,
                                 onClick = { filterIndex = idx },
@@ -172,6 +182,7 @@ fun ThemeGalleryScreen(
             ) {
                 items(themes, key = { it.rawValue }) { theme ->
                     val selected = ui.settings.themeStyle == theme
+                    val isFav = theme.rawValue in favSet
                     val accent = Color(theme.accentHex)
                     Surface(
                         onClick = { coordinator.updateSettings { it.copy(themeStyle = theme) } },
@@ -194,15 +205,21 @@ fun ThemeGalleryScreen(
                                         .clip(CircleShape)
                                         .background(accent)
                                 )
-                                if (selected) {
-                                    Icon(Icons.Rounded.CheckCircle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                                } else {
-                                    Text(
-                                        theme.englishTag,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                    IconButton(
+                                        onClick = { coordinator.toggleFavoriteTheme(theme) },
+                                        modifier = Modifier.size(24.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = if (isFav) Icons.Rounded.Star else Icons.Rounded.StarBorder,
+                                            contentDescription = "收藏",
+                                            tint = if (isFav) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    if (selected) {
+                                        Icon(Icons.Rounded.CheckCircle, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                                    }
                                 }
                             }
                             Text(theme.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)

@@ -133,29 +133,39 @@ class FighterHUDRenderer {
 
             // 3. 渲染 21 套主题主画面
             s.currentThemeTag = state.themeStyle.id
-            when (state.themeStyle) {
-                HUDThemeStyle.FIGHTER_NAV -> drawFighterNavTheme(state, canvas)
-                HUDThemeStyle.GT_COCKPIT -> drawGTCockpitNavTheme(state, canvas)
-                HUDThemeStyle.BMW_M_SPORT -> drawBMWMSportTheme(state, canvas)
-                HUDThemeStyle.DUCATI_TRACK -> drawDucatiTrackTheme(state, canvas)
-                HUDThemeStyle.KINETIK_RED -> drawKinetikRedTheme(state, canvas)
-                HUDThemeStyle.DAYLIGHT_PRO -> drawDaylightProTheme(state, canvas)
-                HUDThemeStyle.PURE_GT -> drawPureGTTheme(state, canvas)
-                HUDThemeStyle.SCUDERIA_YELLOW -> drawScuderiaYellowTheme(state, canvas)
-                HUDThemeStyle.WARP_TUNNEL -> drawWarpTunnelTheme(state, canvas)
-                HUDThemeStyle.BLADE_SPORT -> drawBladeSportTheme(state, canvas)
-                HUDThemeStyle.APEX_DIAL -> drawApexDialTheme(state, canvas)
-                HUDThemeStyle.CYBER_SPORT -> drawCyberSportTheme(state, canvas)
-                HUDThemeStyle.HYPERDRIVE -> drawHyperdriveTheme(state, canvas)
-                HUDThemeStyle.INTERSTELLAR_WARP -> drawInterstellarWarpTheme(state, canvas)
-                HUDThemeStyle.CLASSIC_TWIN_DIAL -> drawClassicTwinDialTheme(state, canvas)
-                HUDThemeStyle.MOON -> drawMoonTheme(state, canvas)
-                HUDThemeStyle.LIGHT_DOTS -> drawLightDotsTheme(state, canvas)
-                HUDThemeStyle.POCKET_ARCADE -> drawPocketArcadeTheme(state, canvas)
-                HUDThemeStyle.COIN_OP -> drawCoinOpTheme(state, canvas)
-                HUDThemeStyle.WINDLINE -> drawWindlineTheme(state, canvas)
-                HUDThemeStyle.ORBITAL_POST -> drawOrbitalPostTheme(state, canvas)
-                HUDThemeStyle.PURE_MAP -> drawPureMapTheme(state, canvas)
+            if (state.nitroState.stage == com.ninebotfighterhud.app.core.telemetry.NitroStage.PURE_NITRO) {
+                drawNitroWarpOverlay(state, canvas)
+            } else {
+                when (state.themeStyle) {
+                    HUDThemeStyle.FIGHTER_NAV -> drawFighterNavTheme(state, canvas)
+                    HUDThemeStyle.GT_COCKPIT -> drawGTCockpitNavTheme(state, canvas)
+                    HUDThemeStyle.BMW_M_SPORT -> drawBMWMSportTheme(state, canvas)
+                    HUDThemeStyle.DUCATI_TRACK -> drawDucatiTrackTheme(state, canvas)
+                    HUDThemeStyle.KINETIK_RED -> drawKinetikRedTheme(state, canvas)
+                    HUDThemeStyle.DAYLIGHT_PRO -> drawDaylightProTheme(state, canvas)
+                    HUDThemeStyle.PURE_GT -> drawPureGTTheme(state, canvas)
+                    HUDThemeStyle.SCUDERIA_YELLOW -> drawScuderiaYellowTheme(state, canvas)
+                    HUDThemeStyle.WARP_TUNNEL -> drawWarpTunnelTheme(state, canvas)
+                    HUDThemeStyle.BLADE_SPORT -> drawBladeSportTheme(state, canvas)
+                    HUDThemeStyle.APEX_DIAL -> drawApexDialTheme(state, canvas)
+                    HUDThemeStyle.CYBER_SPORT -> drawCyberSportTheme(state, canvas)
+                    HUDThemeStyle.HYPERDRIVE -> drawHyperdriveTheme(state, canvas)
+                    HUDThemeStyle.INTERSTELLAR_WARP -> drawInterstellarWarpTheme(state, canvas)
+                    HUDThemeStyle.CLASSIC_TWIN_DIAL -> drawClassicTwinDialTheme(state, canvas)
+                    HUDThemeStyle.MOON -> drawMoonTheme(state, canvas)
+                    HUDThemeStyle.LIGHT_DOTS -> drawLightDotsTheme(state, canvas)
+                    HUDThemeStyle.POCKET_ARCADE -> drawPocketArcadeTheme(state, canvas)
+                    HUDThemeStyle.COIN_OP -> drawCoinOpTheme(state, canvas)
+                    HUDThemeStyle.WINDLINE -> drawWindlineTheme(state, canvas)
+                    HUDThemeStyle.ORBITAL_POST -> drawOrbitalPostTheme(state, canvas)
+                    HUDThemeStyle.PURE_MAP -> drawPureMapTheme(state, canvas)
+                    HUDThemeStyle.AURORA_CHORD -> drawAuroraChordTheme(state, canvas)
+                    HUDThemeStyle.FIREFLY -> drawFireflyTheme(state, canvas)
+                    HUDThemeStyle.POWER_FX -> drawPowerFXTheme(state, canvas)
+                }
+                if (state.nitroState.isActive) {
+                    drawNitroWarpOverlay(state, canvas)
+                }
             }
 
             // 3.3 ~ 3.7 全局 HUD 浮层（九号避让模式下仅裁出信息层，绝不覆盖主题满屏动态背景）

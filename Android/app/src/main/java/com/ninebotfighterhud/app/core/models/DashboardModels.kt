@@ -4,6 +4,8 @@ import android.graphics.Bitmap
 import com.ninebotfighterhud.app.core.ble.NinebotTFTProjectionMode
 import com.ninebotfighterhud.app.core.ble.TirePressureReading
 import com.ninebotfighterhud.app.core.telemetry.HallGPSSpeedCalibrator
+import com.ninebotfighterhud.app.core.telemetry.NitroBoostConfig
+import com.ninebotfighterhud.app.core.telemetry.NitroRenderState
 import com.ninebotfighterhud.app.core.weather.WeatherHUDState
 import kotlin.math.floor
 
@@ -182,7 +184,10 @@ enum class HUDThemeStyle(
     COIN_OP("coinOp", "投币乐园", "COIN-OP", "投币乐园 · 紫晶霓虹棋盘复古街机台", 0xFFD15CFF, true, false),
     WINDLINE("windline", "风线", "WINDLINE", "风线 · 极简空气动力流线随速飘带", 0xFF5CD6FF, true, false),
     ORBITAL_POST("orbitalPost", "轨道哨站", "ORBITAL", "轨道哨站 · 航天器遥测轨道标尺与雷达弧", 0xFFFA9E2E, true, false),
-    PURE_MAP("pureMap", "全屏地图", "PURE MAP", "全屏地图 · 高德全屏街景基底 + 左栏常驻车速与路线导航", 0xFF1677FF, false, true);
+    PURE_MAP("pureMap", "全屏地图", "PURE MAP", "全屏地图 · 高德全屏街景基底 + 左栏常驻车速与路线导航", 0xFF1677FF, false, true),
+    AURORA_CHORD("auroraChord", "极光弦澜", "AURORA", "极光弦澜 · 双层流动丝绸极光幕 + 随速天际光翼", 0xFF2EEBC2, true, false),
+    FIREFLY("firefly", "萤火微光", "FIREFLY", "萤火微光 · 浮游生物萤火粒子 + 呼吸等离子光环", 0xFF8FFA6B, true, false),
+    POWER_FX("powerFX", "功率动效", "POWER FX", "功率动效 · 肾上腺素负荷等级 + 动态等离功率波", 0xFFFF578F, true, false);
 
     val id: String get() = rawValue
     val hasMiniMap: Boolean get() = hasBuiltInStyledMiniMap
@@ -271,7 +276,11 @@ data class AppSettings(
     val navWindowMode: HUDNavWindowMode = HUDNavWindowMode.AUTO_ON_NAV,
     val weatherAlertEnabled: Boolean = true,
     val mockRainPreviewEnabled: Boolean = false,
-    val powerWaveformOverlayEnabled: Boolean = false
+    val powerWaveformOverlayEnabled: Boolean = false,
+    val favoriteThemeIDs: List<String> = emptyList(),
+    val nitroConfig: NitroBoostConfig = NitroBoostConfig(),
+    val mockNitroPreviewEnabled: Boolean = false,
+    val lastSeenWhatsNewVersion: String = ""
 ) {
     val effectiveFPS: Int
         get() = targetFPS.coerceIn(5, screenSize.maxFPS)
@@ -336,7 +345,8 @@ data class HUDRenderState(
     val animationTime: Double = 0.0,
     val powerHistoryWatts: List<Int> = emptyList(),
     val showPowerWaveformCard: Boolean = false,
-    val sweepProgress: Double = 1.0
+    val sweepProgress: Double = 1.0,
+    val nitroState: NitroRenderState = NitroRenderState()
 ) {
     /** 当前帧是否为白色版外观（全局切白色版，或当前主题为极简高亮均生效；白色版不显示时间） */
     val isLightAppearance: Boolean

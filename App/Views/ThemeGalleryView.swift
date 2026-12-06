@@ -11,6 +11,7 @@ struct ThemeGalleryView: View {
 
     enum CategoryFilter: String, CaseIterable, Identifiable {
         case all = "全部"
+        case favorites = "收藏"
         case official = "官方旗舰"
         case creative = "创意系列"
 
@@ -20,13 +21,16 @@ struct ThemeGalleryView: View {
     @State private var filter: CategoryFilter = .all
 
     private var filteredThemes: [HUDThemeStyle] {
+        let ordered = coordinator.orderedThemes
         switch filter {
         case .all:
-            return HUDThemeStyle.allCases
+            return ordered
+        case .favorites:
+            return ordered.filter { coordinator.isFavoriteTheme($0) }
         case .official:
-            return HUDThemeStyle.allCases.filter { !$0.isCreativeSeries }
+            return ordered.filter { !$0.isCreativeSeries }
         case .creative:
-            return HUDThemeStyle.allCases.filter { $0.isCreativeSeries }
+            return ordered.filter { $0.isCreativeSeries }
         }
     }
 
@@ -70,7 +74,7 @@ struct ThemeGalleryView: View {
                         .pickerStyle(.segmented)
                     }
 
-                    HStack(spacing: 12) {
+                    HStack(spacing: 8) {
                         Toggle(isOn: $coordinator.settings.mockModeEnabled) {
                             Text("模拟骑行")
                                 .font(.caption.weight(.medium))
@@ -78,9 +82,17 @@ struct ThemeGalleryView: View {
                         .toggleStyle(.button)
                         .controlSize(.small)
 
+                        Toggle(isOn: $coordinator.settings.mockNitroPreviewEnabled) {
+                            Label("氮气演示", systemImage: "flame.fill")
+                                .font(.caption.weight(.medium))
+                        }
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                        .tint(.purple)
+
                         if coordinator.settings.mockModeEnabled {
                             Toggle(isOn: $coordinator.settings.mockRainPreviewEnabled) {
-                                Label("下雨横幅", systemImage: "cloud.rain.fill")
+                                Label("下雨", systemImage: "cloud.rain.fill")
                                     .font(.caption.weight(.medium))
                             }
                             .toggleStyle(.button)
@@ -146,6 +158,7 @@ struct ThemeGalleryView: View {
 
     private func themeCard(_ theme: HUDThemeStyle) -> some View {
         let isSelected = coordinator.settings.themeStyle == theme
+        let isFav = coordinator.isFavoriteTheme(theme)
         let rgb = theme.accentRGB
         let accent = Color(red: rgb.0, green: rgb.1, blue: rgb.2)
 
@@ -164,17 +177,20 @@ struct ThemeGalleryView: View {
                         .foregroundStyle(isSelected ? .white : .primary)
                         .lineLimit(1)
                     Spacer(minLength: 2)
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            coordinator.toggleFavoriteTheme(theme)
+                        }
+                    } label: {
+                        Image(systemName: isFav ? "star.fill" : "star")
+                            .font(.caption)
+                            .foregroundStyle(isFav ? (isSelected ? .yellow : .orange) : (isSelected ? .white.opacity(0.75) : .secondary))
+                    }
+                    .buttonStyle(.plain)
                     if isSelected {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.subheadline)
                             .foregroundStyle(.white)
-                    } else if theme.isCreativeSeries {
-                        Text("创意")
-                            .font(.caption2.weight(.semibold))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 2)
-                            .background(accent.opacity(0.16), in: Capsule())
-                            .foregroundStyle(accent)
                     }
                 }
 

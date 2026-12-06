@@ -37,6 +37,7 @@ import com.ninebotfighterhud.app.core.rendering.FighterHUDRenderer
 import com.ninebotfighterhud.app.core.telemetry.DisplayTelemetryAnimator
 import com.ninebotfighterhud.app.core.telemetry.HallGPSSpeedCalibrator
 import com.ninebotfighterhud.app.core.telemetry.MockRideSimulator
+import com.ninebotfighterhud.app.core.telemetry.NitroBoostEngine
 import com.ninebotfighterhud.app.core.weather.AmapWeatherService
 import com.ninebotfighterhud.app.core.weather.WeatherHUDState
 import kotlinx.coroutines.Dispatchers
@@ -92,7 +93,8 @@ data class AppCoordinatorUiState(
     val isCheckingUpdate: Boolean = false,
     val updateCheckStatusText: String = "尚未检查",
     val weatherState: WeatherHUDState = WeatherHUDState(),
-    val pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = null
+    val pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = null,
+    val showWhatsNewSheet: Boolean = false
 ) {
     val shouldShowUpdateBanner: Boolean
         get() = availableUpdate != null && dismissedUpdateVersion != availableUpdate.latestVersion
@@ -119,6 +121,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     private val displayAnimator = DisplayTelemetryAnimator()
     private val hallCalibrator = HallGPSSpeedCalibrator()
     private val peakTracker = YYBMSPeakTracker()
+    private val nitroEngine = NitroBoostEngine()
 
     private val _uiState = MutableStateFlow(AppCoordinatorUiState())
     val uiState: StateFlow<AppCoordinatorUiState> = _uiState.asStateFlow()
@@ -212,7 +215,8 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         _uiState.value = _uiState.value.copy(
             settings = loadedSettings,
             recentDestinations = loadedRecents,
-            amapKeyStatus = if (cachedAmapKey.isNotEmpty()) "已安全保存高德 Web 服务 Key（加密存储）" else "未配置高德 Web 服务 Key"
+            amapKeyStatus = if (cachedAmapKey.isNotEmpty()) "已安全保存高德 Web 服务 Key（加密存储）" else "未配置高德 Web 服务 Key",
+            showWhatsNewSheet = loadedSettings.lastSeenWhatsNewVersion != BuildConfig.VERSION_NAME
         )
 
         setupCallbacks()
@@ -449,7 +453,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         }
         val oldLight = old.hudAppearanceMode == com.ninebotfighterhud.app.core.models.HUDAppearanceMode.LIGHT || old.themeStyle.prefersLightMap
         val newLight = next.hudAppearanceMode == com.ninebotfighterhud.app.core.models.HUDAppearanceMode.LIGHT || next.themeStyle.prefersLightMap
-        if (oldLight != newLight) {
+        if (oldLight != newLight || (old.themeStyle != next.themeStyle && next.themeStyle == HUDThemeStyle.PURE_MAP)) {
             telemetryManager.currentSnapshot().lastCoordinateWGS84?.let {
                 maybeRefreshDarkMapSnapshot(it, uptimeSec(), force = true)
             }
@@ -468,7 +472,9 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             old.safeAreaMode != next.safeAreaMode ||
             old.navWindowMode != next.navWindowMode ||
             old.navDisplayMode != next.navDisplayMode ||
-            old.powerWaveformOverlayEnabled != next.powerWaveformOverlayEnabled
+            old.powerWaveformOverlayEnabled != next.powerWaveformOverlayEnabled ||
+            old.nitroConfig != next.nitroConfig ||
+            old.mockNitroPreviewEnabled != next.mockNitroPreviewEnabled
         ) {
             if (old.themeStyle != next.themeStyle && next.themeStyle == HUDThemeStyle.CLASSIC_TWIN_DIAL) {
                 triggerGaugeSweep()
@@ -489,6 +495,35 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
 
     fun triggerGaugeSweep() {
         gaugeSweepStartUptime = uptimeSec()
+    }
+
+    fun dismissWhatsNew() {
+        _uiState.value = _uiState.value.copy(showWhatsNewSheet = false)
+        if (_uiState.value.settings.lastSeenWhatsNewVersion != BuildConfig.VERSION_NAME) {
+            updateSettings { it.copy(lastSeenWhatsNewVersion = BuildConfig.VERSION_NAME) }
+        }
+    }
+
+    fun openWhatsNew() {
+        _uiState.value = _uiState.value.copy(showWhatsNewSheet = true)
+    }
+
+    fun toggleFavoriteTheme(style: HUDThemeStyle) {
+        updateSettings { s ->
+            val nextFavs = if (style.rawValue in s.favoriteThemeIDs) {
+                s.favoriteThemeIDs.filterNot { it == style.rawValue }
+            } else {
+                listOf(style.rawValue) + s.favoriteThemeIDs
+            }
+            s.copy(favoriteThemeIDs = nextFavs)
+        }
+    }
+
+    fun orderedThemes(settings: AppSettings = _uiState.value.settings): List<HUDThemeStyle> {
+        val favSet = settings.favoriteThemeIDs.toSet()
+        val favs = HUDThemeStyle.entries.filter { it.rawValue in favSet }
+        val rest = HUDThemeStyle.entries.filter { it.rawValue !in favSet }
+        return favs + rest
     }
 
     private fun startFrameScheduler() {
@@ -677,10 +712,21 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                 1.0
             }
         } else 1.0
+        val nitroState = nitroEngine.step(
+            uptime = uptime,
+            config = settings.nitroConfig,
+            speedKmh = state.speedKmh,
+            powerWatts = state.powerWatts,
+            voltageVolts = state.voltageVolts,
+            longitudinalG = state.longitudinalG,
+            factoryNosPercent = null,
+            demoForceActive = settings.mockNitroPreviewEnabled
+        )
         state = state.copy(
             powerHistoryWatts = powerHistoryWatts.toList(),
             showPowerWaveformCard = settings.powerWaveformOverlayEnabled,
-            sweepProgress = sweepProg
+            sweepProgress = sweepProg,
+            nitroState = nitroState
         )
 
         // 1. 推给后台投屏引擎
@@ -1120,7 +1166,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     private fun maybeRefreshDarkMapSnapshot(wgs84: GeoCoordinate, uptime: Double, force: Boolean = false) {
         val s = _uiState.value.settings
         if (s.navDisplayMode != NavDisplayMode.DARK_STREET_MAP ||
-            s.navWindowMode == HUDNavWindowMode.OFF ||
+            (s.navWindowMode == HUDNavWindowMode.OFF && s.themeStyle != HUDThemeStyle.PURE_MAP) ||
             !_uiState.value.isNavigating ||
             (isFetchingMap && !force)
         ) return

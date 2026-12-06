@@ -38,7 +38,9 @@ import androidx.compose.material.icons.rounded.MedicalServices
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.Warning
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
@@ -343,12 +345,14 @@ fun CockpitHomeScreen(
                             }
                         }
 
+                        val favSet = ui.settings.favoriteThemeIDs.toSet()
                         LazyRow(
                             contentPadding = PaddingValues(horizontal = 14.dp),
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
-                            items(HUDThemeStyle.entries, key = { it.rawValue }) { theme ->
+                            items(coordinator.orderedThemes(ui.settings), key = { it.rawValue }) { theme ->
                                 val selected = ui.settings.themeStyle == theme
+                                val isFav = theme.rawValue in favSet
                                 val accent = Color(theme.accentHex)
                                 Surface(
                                     onClick = { coordinator.updateSettings { it.copy(themeStyle = theme) } },
@@ -359,10 +363,10 @@ fun CockpitHomeScreen(
                                     Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
                                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                             Icon(
-                                                imageVector = if (theme.hasMiniMap) Icons.Rounded.Map else Icons.Rounded.Speed,
+                                                imageVector = if (isFav) Icons.Rounded.Star else (if (theme.hasMiniMap) Icons.Rounded.Map else Icons.Rounded.Speed),
                                                 contentDescription = null,
                                                 modifier = Modifier.size(14.dp),
-                                                tint = if (selected) MaterialTheme.colorScheme.onPrimary else accent
+                                                tint = if (isFav) (if (selected) Color(0xFFFDE047) else Color(0xFFF59E0B)) else (if (selected) MaterialTheme.colorScheme.onPrimary else accent)
                                             )
                                             Text(
                                                 theme.title,
@@ -496,6 +500,21 @@ fun CockpitHomeScreen(
                             )
                         }
 
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Text("氮气加速三阶段特效演示", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
+                                Text("无需实车满把，一键预览爆闪 -> 穿梭 -> 纯氮气", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                            Switch(
+                                checked = ui.settings.mockNitroPreviewEnabled,
+                                onCheckedChange = { checked -> coordinator.updateSettings { it.copy(mockNitroPreviewEnabled = checked) } }
+                            )
+                        }
+
                         if (ui.settings.mockModeEnabled) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -532,6 +551,24 @@ fun CockpitHomeScreen(
                 }
             }
         }
+    }
+
+    if (ui.showWhatsNewSheet) {
+        AlertDialog(
+            onDismissRequest = { coordinator.dismissWhatsNew() },
+            title = { Text("九号骑行仪表g v1.5.0 新版特性", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("• 全局三阶段氮气加速特效：原厂 0x5E / 功率算法双触发、虚拟气罐冷却与 8 套配色（含幻彩光）", style = MaterialTheme.typography.bodySmall)
+                    Text("• 新增 3 套创意皮肤（共 25 套）：极光弦澜、萤火微光、功率动效，全系支持深色/白色双版", style = MaterialTheme.typography.bodySmall)
+                    Text("• 主题星标收藏与首页置顶：常用皮肤在首页快捷栏自动排最前", style = MaterialTheme.typography.bodySmall)
+                    Text("• 全屏地图暗色瓦片联动：切换深色/白色版实时刷新暗黑/亮色街景底图", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                Button(onClick = { coordinator.dismissWhatsNew() }) { Text("开始体验") }
+            }
+        )
     }
 }
 

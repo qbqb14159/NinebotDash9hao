@@ -15,10 +15,11 @@
 
 ### 核心特性
 
-1. **22 套 5 寸 / 7 寸像素级定制仪表皮肤（含全屏地图 + 全系深色/白色双版一键切换 + 独立自动功率量程）**
+1. **25 套 5 寸 / 7 寸像素级定制仪表皮肤 + 全局三阶段氮气特效 + 主题收藏置顶**
    - **16 套官方旗舰皮肤**：**全屏地图（Pure Map · 全屏高德街景基底、左上角常驻车速无小窗遮挡）**、战机导航（Fighter NAV）、超跑导航（GT NAV）、宝马 M 导航（M-SPORT）、杜卡迪赛道（Track Evo）、动能竞速（Kinetik）、极简高亮（Daylight）、纯血超跑（Pure GT）、跃马黄表（Scuderia）、曲速穿梭（WarpTunnel · 3D 八角星门与 48 道星流）、锋线竞速（Blade Sport）、钛曜巨盘（Apex Dial）、运动霓虹（Cyber Sport）、超维引擎（Hyperdrive）、星际光速（Starlight）、复古双盘（Twin Dial · 含 1.4s 满格扫表自检）。
-   - **6 套创意系列皮肤**：月球（Moon）、光点（Light Dots）、掌上街机（Pocket Arcade）、投币乐园（Coin-Op）、风线（Windline）、轨道哨站（Orbital Post）。
-   - **全 22 套主题支持「深色版 / 白色版」一键切换与响应式居中**：主题库顶部与首页皮肤栏均可一键切换昼夜底色并同步高德亮/暗色底图；深色版保留原时钟位置，白色版隐藏时间仅保留航向；避让区采用软裁切，满屏动态背景完整连贯不挖黑块；加速输出与动能回收采用独立自适应自动量程。
+   - **9 套创意系列皮肤**：月球（Moon）、光点（Light Dots）、掌上街机（Pocket Arcade）、投币乐园（Coin-Op）、风线（Windline）、轨道哨站（Orbital Post）、**极光弦澜（Aurora Chord）**、**萤火微光（Firefly）**、**功率动效（Power FX）**。
+   - **全局三阶段氮气加速特效（Nitro Boost）**：支持自动综合 / 仅算法 / 仅原厂触发、三档灵敏度、0–100% 虚拟氮气罐冷却与 8 种配色预设（幻影紫 / 液氮蓝 / 赤焰红 / 流金焰 / 量子绿 / 霓虹粉 / 极光银 / 幻彩光），提供 `0–2.0s` 频闪 -> `2.0–2.72s` 72 道 3D 曲速星流 -> `>=2.72s` 纯粹氮气稳态三阶段演进及一键演示模式。
+   - **全 25 套主题支持「深色版 / 白色版」一键切换、星标收藏置顶与响应式居中**：主题库支持收藏与「仅看收藏」筛选，首页皮肤条自动置顶收藏主题；切昼夜模式同步刷新高德亮/暗色底图（全屏地图关小窗也能拉实时街景瓦片）；深色版保留原时钟位置，白色版隐藏时间仅保留航向；避让区采用软裁切，加速输出与动能回收采用独立自适应自动量程。
    - **高德天气数据源与下雨提醒横幅**：复用已配置高德 Web 服务 Key（15 分钟静默刷新、跨区 >3 km 自动逆地理），雨雪天顶部自动浮现 12 秒渐隐 / 10 分钟复现的无框提醒横幅。
 
 2. **九号低延迟无线投屏、双网并发与小米澎湃 OS 4 专项优化**
@@ -47,8 +48,8 @@
 - `Package.swift` & `Sources/NavHUDCore/`：iOS 核心逻辑与渲染库（YYBMS 协议、高德导航与语义暗黑底图、GPS+IMU 融合、九号推流封包、CoreGraphics 离屏仪表渲染）
 - `Sources/CKCP/`：KCP 低延迟传输核心（MIT，用于九号 7 寸屏）
 - `App/`：iOS 16.0+ SwiftUI 应用与系统硬件服务层
-- `Android/`：Android 8.0+ (API 26–36，兼容 Android 17 / 澎湃 OS 4) 原生 Jetpack Compose Material 3 应用（100% 功能与 22 套仪表盘像素 UI 同步对齐，含双网路由与 Wi-Fi Direct P2P）
-- `Tests/NavHUDCoreTests/` & `Android/app/src/test/`：覆盖 YYBMS 报文、九号协议、瓦片零缺边、平行路防误跳、GPS 跳点里程恢复与全 22 套主题安全区校验的双端单元测试
+- `Android/`：Android 8.0+ (API 26–36，兼容 Android 17 / 澎湃 OS 4) 原生 Jetpack Compose Material 3 应用（100% 功能与 25 套仪表盘像素 UI 同步对齐，含双网路由与 Wi-Fi Direct P2P）
+- `Tests/NavHUDCoreTests/` & `Android/app/src/test/`：覆盖 YYBMS 报文、九号协议、瓦片零缺边、平行路防误跳、GPS 跳点里程恢复与全 25 套主题安全区校验的双端单元测试
 - `NinebotFighterHUD.xcodeproj`：Xcode 工程文件
 - `Scripts/build_unsigned_ipa.sh`：一键编译构建 iOS 未签名自签 IPA 脚本
 - `Scripts/build_android_apk.sh`：一键单元测试并编译打包 Android APK 脚本
@@ -61,7 +62,7 @@
    ```bash
    bash Scripts/build_unsigned_ipa.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.4.1-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
+   产物输出至 `dist/NinebotFighterHUD-1.5.0-unsigned.ipa`（亦可在 GitHub Releases 下载预构建未签名包，使用 Sideloadly / AltStore / SideStore / 爱思助手 / TrollStore 自签安装）。
    - **SideStore / AltStore / Feather 订阅源（手机免电脑一键覆盖更新）**：
      ```
      https://raw.githubusercontent.com/qbqb14159/NinebotFighterHUD/main/source.json
@@ -71,7 +72,7 @@
    ```bash
    bash Scripts/build_android_apk.sh
    ```
-   产物输出至 `dist/NinebotFighterHUD-1.4.1-android.apk`。
+   产物输出至 `dist/NinebotFighterHUD-1.5.0-android.apk`。
 
 3. **使用 Xcode 编译运行 iOS**：
    打开 `NinebotFighterHUD.xcodeproj`，在 `Signing & Capabilities` 中选择你的 Apple ID / Team 后真机编译运行。
@@ -88,7 +89,8 @@
 
 完整变更记录亦见 [CHANGELOG.md](CHANGELOG.md)：
 
-- **v1.4.1（Build 23 · 第 22 套「全屏地图」皮肤 + Android 浅色模式配色重做）**：新增第 22 套官方皮肤「全屏地图」（`pureMap` / `PURE_MAP`），全屏高德街景基底（联网用实时瓦片、巡航/模拟用高德风格程序化街道），左上角不叠加/不避让小地图、无框羽化左栏常驻大号车速/转向指引/自动量程功率/G值/车电续航、右侧大视野配呼吸光环/动态路线箭头/旋转指北针，并支持深色版与白色版一键切换；Android 浅色模式关闭壁纸动态染色，重做为珍珠冷灰底（`#F4F6F9`）+ 纯白卡片（`#FFFFFF`）+ 电光蓝（`#0066FF`）高对比界面。
+- **v1.5.0（Build 25 · 全局三阶段氮气特效 + 3 套创意皮肤共 25 套 + 主题收藏置顶 + 新版特性弹窗）**：新增全局三阶段「氮气加速特效」（双路径触发、3 档灵敏度、虚拟氮气罐冷却、8 种配色预设、频闪->72道3D曲速->纯粹稳态三阶段演进与一键演示）；新增「极光弦澜」「萤火微光」「功率动效」3 套创意皮肤（总计 25 套，全系支持深色/白色双版）；新增主题星标收藏、「仅看收藏」筛选与首页皮肤栏自动置顶；全屏地图关闭小窗也能实时拉取对应昼夜高德街景瓦片；新增首次升级自动展示且设置页可重看的「新版特性弹窗」。
+- **v1.4.1（Build 24 · 7 项仪表 UI 细节精修 + 第 22 套「全屏地图」皮肤 + Android 浅色模式配色重做）**：新增第 22 套官方皮肤「全屏地图」（`pureMap` / `PURE_MAP`），全屏高德街景基底（联网用实时瓦片、巡航/模拟用高德风格程序化街道），左上角不叠加/不避让小地图、无框羽化左栏常驻大号车速/转向指引/自动量程功率/G值/车电续航、右侧大视野配呼吸光环/动态路线箭头/旋转指北针，并支持深色版与白色版一键切换；Android 浅色模式关闭壁纸动态染色，重做为珍珠冷灰底（`#F4F6F9`）+ 纯白卡片（`#FFFFFF`）+ 电光蓝（`#0066FF`）高对比界面。
 - **v1.4.0（Build 22 · 全 21 套主题响应式重构 + 双端白色版 + 独立自动功率量程）**：借鉴 NinebotDash 规范重写全部 21 套主题、3D 升级「曲速穿梭」八角星门与 48 道星流；全主题新增日间防反光白色版（主题库与首页一键切换，白色版隐藏时间、深色版保留原时钟位置）；加速输出与动能回收改用独立自适应自动量程并移除手动滑块；九号避让区升级软裁切，满屏背景完整连贯不挖黑块。
 - **v1.3.0（Build 21 · iOS & Android 底图几何重构 + 21 套主题时钟 + 小米澎湃 OS 4 专项优化）**：高德底图双端升级为 `512×512` 动态 3×3 瓦片拼接（彻底零缺边）+ 语义级暗黑着色（主路/辅路/支路/水体/绿地清晰分层）+ 缓存携带真实地理中心 + 全 21 套主题共用单一坐标变换逐帧平滑滚动与收敛青线光晕；导航新增平行辅路防误跳（航向角 + 连续确认）、道路投影吸附起点（青线不再斜穿路口）、区分「进环岛 / 驶出环岛」及尾段到达校验；全 21 套主题实现常驻 `HH:mm` 时钟零遮挡（补齐曲速穿梭、锋线竞速、星际光速时钟，修复宝马 M、战机导航、动能竞速浮层遮挡）；修复 GPS 大跳点后里程死锁、GPS 断流锁定误报与输入 IP 中间态反复重启投屏；Android 新增 `ValidatedNetworkRouter`（连九号无网热点时自动走 5G 蜂窝拉高德）、`NinebotP2pManager`（Wi-Fi Direct 免切热点直连）及小米澎湃 OS 4 一键直达无限制省电与自启动入口。
 - **v1.2.1（Build 20 · iOS & Android 最大稳定性重构版）**：收敛车机无线推流至 `15 / 20（推荐）/ 25 / 30 FPS` 稳态甜区并收紧码率（旧版 45/60 FPS 自动迁移）、25/30 FPS 自动切 60Hz 状态调度消拍频抖动、全 21 套皮肤清零 CPU/离屏高斯模糊并轻量化曲速/星际粒子、投屏期手机小窗预览自动降频 5Hz 且锁屏停绘；全量修复双端 20+ 项 P0/P1 稳定性隐患（编码器死循环/Surface 泄漏/回调箱竞态、UDP 瞬态断流/Socket 泄漏/动态 Wi-Fi 热重绑、Android 首装 GPS 不启动与 API 26–28 崩溃、BLE 分片与 GATT 冲突、全链路 `NaN/Inf` 崩溃免疫、`bladeSport` 安全区裁切、导航取消防复活）；新增 30 秒 `CAST_PERF` 周期性能落盘与停播汇总保留。

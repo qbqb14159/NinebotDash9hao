@@ -393,6 +393,71 @@ fun SettingsScreen(
                 }
             }
 
+            // 3.5 氮气加速特效（N₂O）
+            item("nitro_boost") {
+                SectionCard("氮气加速特效（N₂O）") {
+                    SwitchSettingRow(
+                        title = "开启氮气加速特效",
+                        checked = s.nitroConfig.enabled,
+                        subtitle = "支持三阶段全屏特效（左右爆闪 -> 曲速穿梭 -> 纯氮气）"
+                    ) { checked ->
+                        coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(enabled = checked)) }
+                    }
+                    if (s.nitroConfig.enabled) {
+                        Text("触发方式", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            com.ninebotfighterhud.app.core.telemetry.NitroTriggerMode.entries.forEachIndexed { idx, m ->
+                                SegmentedButton(
+                                    selected = s.nitroConfig.mode == m,
+                                    onClick = { coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(mode = m)) } },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, com.ninebotfighterhud.app.core.telemetry.NitroTriggerMode.entries.size)
+                                ) { Text(m.shortTitle) }
+                            }
+                        }
+                        Text("算法触发灵敏度", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            com.ninebotfighterhud.app.core.telemetry.NitroSensitivity.entries.forEachIndexed { idx, sens ->
+                                SegmentedButton(
+                                    selected = s.nitroConfig.sensitivity == sens,
+                                    onClick = { coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(sensitivity = sens)) } },
+                                    shape = SegmentedButtonDefaults.itemShape(idx, com.ninebotfighterhud.app.core.telemetry.NitroSensitivity.entries.size)
+                                ) { Text(sens.shortTitle) }
+                            }
+                        }
+                        SwitchSettingRow(
+                            title = "虚拟气罐冷却机制",
+                            checked = s.nitroConfig.algorithmCooldownEnabled,
+                            subtitle = "满罐约 12.8 秒，巡航慢充、动能回收快充"
+                        ) { checked ->
+                            coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(algorithmCooldownEnabled = checked)) }
+                        }
+                        Text("特效配色（8 选 1）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        val presets = com.ninebotfighterhud.app.core.telemetry.NitroColorPreset.entries
+                        for (row in 0..1) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                for (colIdx in 0..3) {
+                                    val p = presets[row * 4 + colIdx]
+                                    val sel = s.nitroConfig.colorPreset == p
+                                    if (sel) {
+                                        FilledTonalButton(
+                                            onClick = { coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(colorPreset = p)) } },
+                                            modifier = Modifier.weight(1f),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                                        ) { Text(p.title, style = MaterialTheme.typography.labelSmall) }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(colorPreset = p)) } },
+                                            modifier = Modifier.weight(1f),
+                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 6.dp)
+                                        ) { Text(p.title, style = MaterialTheme.typography.labelSmall) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 4. 电池与续航估算参数
             item("battery_params") {
                 SectionCard("电池与续航估算参数") {
@@ -436,6 +501,11 @@ fun SettingsScreen(
             // 5. 版本更新与关于
             item("about_update") {
                 SectionCard("版本更新与关于") {
+                    OutlinedButton(
+                        onClick = { coordinator.openWhatsNew() },
+                        modifier = Modifier.fillMaxWidth()
+                    ) { Text("查看 v1.5.0 新版特性") }
+                    HorizontalDivider()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()

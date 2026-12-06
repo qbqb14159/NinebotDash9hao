@@ -171,6 +171,9 @@ object FighterHUDTheme {
                 HUDThemeStyle.WINDLINE -> lightPalette(0x0284C7, 0x0891B2)
                 HUDThemeStyle.ORBITAL_POST -> lightPalette(0xD97706, 0x0284C7)
                 HUDThemeStyle.PURE_MAP -> lightPalette(0x1677FF, 0x00B274)
+                HUDThemeStyle.AURORA_CHORD -> lightPalette(0x0D9488, 0x7C3AED)
+                HUDThemeStyle.FIREFLY -> lightPalette(0x16A34A, 0xD97706)
+                HUDThemeStyle.POWER_FX -> lightPalette(0xE11D48, 0x2563EB)
             }
         }
         return when (style) {
@@ -196,6 +199,9 @@ object FighterHUDTheme {
             HUDThemeStyle.WINDLINE -> darkPalette(0x5CD6FF, 0xA5F3FC, 0x060E16, 0x1B394D)
             HUDThemeStyle.ORBITAL_POST -> darkPalette(0xFA9E2E, 0x67E8F9, 0x0A0E14, 0x333F52)
             HUDThemeStyle.PURE_MAP -> darkPalette(0x3B82F6, 0x10B981, 0x09111E, 0x1E3A5F)
+            HUDThemeStyle.AURORA_CHORD -> darkPalette(0x2EEBC2, 0x8B5CF6, 0x061019, 0x1A3D4C)
+            HUDThemeStyle.FIREFLY -> darkPalette(0x8FFA6B, 0xFBBF24, 0x07120D, 0x1E4229)
+            HUDThemeStyle.POWER_FX -> darkPalette(0xFF3B7F, 0x00E5FF, 0x110713, 0x451A3E)
         }
     }
 

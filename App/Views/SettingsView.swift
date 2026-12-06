@@ -281,6 +281,62 @@ struct SettingsView: View {
                     .padding(.vertical, 2)
                 }
 
+                // 3.5 氮气加速特效（N₂O）
+                Section("氮气加速特效（N₂O）") {
+                    Toggle("开启氮气加速特效", isOn: $coordinator.settings.nitroConfig.enabled)
+                        .tint(.purple)
+                    if coordinator.settings.nitroConfig.enabled {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("触发方式")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("触发方式", selection: $coordinator.settings.nitroConfig.mode) {
+                                ForEach(NitroTriggerMode.allCases) { mode in
+                                    Text(mode.shortTitle).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("算法触发灵敏度")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Picker("算法触发灵敏度", selection: $coordinator.settings.nitroConfig.sensitivity) {
+                                ForEach(NitroSensitivity.allCases) { sens in
+                                    Text(sens.shortTitle).tag(sens)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                        }
+                        Toggle("虚拟气罐冷却机制（满罐约 12.8 秒）", isOn: $coordinator.settings.nitroConfig.algorithmCooldownEnabled)
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("特效配色（8 选 1）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 4), spacing: 8) {
+                                ForEach(NitroColorPreset.allCases) { preset in
+                                    let sel = coordinator.settings.nitroConfig.colorPreset == preset
+                                    let rgb = preset.swatchRGB
+                                    let col = Color(red: rgb.0, green: rgb.1, blue: rgb.2)
+                                    Button {
+                                        coordinator.settings.nitroConfig.colorPreset = preset
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Circle().fill(col).frame(width: 8, height: 8)
+                                            Text(preset.title).font(.caption2.weight(.semibold))
+                                        }
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 6)
+                                        .background(sel ? col.opacity(0.24) : Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                                        .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(sel ? col : Color.clear, lineWidth: 1.5))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 // 4. 电池与续航估算参数
                 Section("电池与续航估算参数") {
                     Stepper(value: $coordinator.settings.batteryNominalVoltage, in: 36...108, step: 1) {
@@ -311,6 +367,12 @@ struct SettingsView: View {
 
                 // 5. 版本更新与关于（行程清零与模拟骑行已归属首页「仪表」，此处不再重复）
                 Section {
+                    Button {
+                        coordinator.openWhatsNew()
+                    } label: {
+                        Label("查看 v1.5.0 新版特性", systemImage: "sparkles")
+                    }
+
                     Button {
                         Task { await coordinator.checkForUpdates(manual: true) }
                     } label: {

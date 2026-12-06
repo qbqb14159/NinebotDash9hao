@@ -174,6 +174,9 @@ public enum FighterHUDTheme {
             case .windline: return lightPalette(accent: 0x0284C7, secondary: 0x0891B2)
             case .orbitalPost: return lightPalette(accent: 0xD97706, secondary: 0x0284C7)
             case .pureMap: return lightPalette(accent: 0x1677FF, secondary: 0x00B274)
+            case .auroraChord: return lightPalette(accent: 0x0D9488, secondary: 0x7C3AED)
+            case .firefly: return lightPalette(accent: 0x16A34A, secondary: 0xD97706)
+            case .powerFX: return lightPalette(accent: 0xE11D48, secondary: 0x2563EB)
             }
         }
         switch style {
@@ -221,6 +224,12 @@ public enum FighterHUDTheme {
             return darkPalette(accent: 0xFA9E2E, secondary: 0x67E8F9, surface: 0x0A0E14, stroke: 0x333F52)
         case .pureMap:
             return darkPalette(accent: 0x3B82F6, secondary: 0x10B981, surface: 0x09111E, stroke: 0x1E3A5F)
+        case .auroraChord:
+            return darkPalette(accent: 0x2EEBC2, secondary: 0x8B5CF6, surface: 0x061019, stroke: 0x1A3D4C)
+        case .firefly:
+            return darkPalette(accent: 0x8FFA6B, secondary: 0xFBBF24, surface: 0x07120D, stroke: 0x1E4229)
+        case .powerFX:
+            return darkPalette(accent: 0xFF3B7F, secondary: 0x00E5FF, surface: 0x110713, stroke: 0x451A3E)
         }
     }
 

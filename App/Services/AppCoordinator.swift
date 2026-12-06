@@ -89,7 +89,7 @@ final class AppCoordinator: ObservableObject {
             }
             let oldLight = oldValue.hudAppearanceMode == .light || oldValue.themeStyle.prefersLightMap
             let newLight = settings.hudAppearanceMode == .light || settings.themeStyle.prefersLightMap
-            if oldLight != newLight,
+            if (oldLight != newLight || (oldValue.themeStyle != settings.themeStyle && settings.themeStyle == .pureMap)),
                let coord = telemetryManager.currentSnapshot().lastCoordinateWGS84 {
                 maybeRefreshDarkMapSnapshot(wgs84: coord, uptime: ProcessInfo.processInfo.systemUptime, force: true)
             }
@@ -107,7 +107,9 @@ final class AppCoordinator: ObservableObject {
                 || oldValue.safeAreaMode != settings.safeAreaMode
                 || oldValue.navWindowMode != settings.navWindowMode
                 || oldValue.navDisplayMode != settings.navDisplayMode
-                || oldValue.powerWaveformOverlayEnabled != settings.powerWaveformOverlayEnabled {
+                || oldValue.powerWaveformOverlayEnabled != settings.powerWaveformOverlayEnabled
+                || oldValue.nitroConfig != settings.nitroConfig
+                || oldValue.mockNitroPreviewEnabled != settings.mockNitroPreviewEnabled {
                 if oldValue.themeStyle != settings.themeStyle && settings.themeStyle == .classicTwinDial {
                     triggerGaugeSweep()
                 }
@@ -148,6 +150,7 @@ final class AppCoordinator: ObservableObject {
     @Published private(set) var updateCheckStatusText: String = "尚未检查"
     @Published private(set) var weatherState = WeatherHUDState()
     @Published var pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = nil
+    @Published var showWhatsNewSheet: Bool = false
 
     // MARK: - Isolated High-Frequency Stores & Subsystems
     let previewHub = HUDPreviewSurfaceHub()
@@ -189,6 +192,7 @@ final class AppCoordinator: ObservableObject {
     private let mockSimulator = MockRideSimulator()
     private let displayAnimator = DisplayTelemetryAnimator()
     private let hallCalibrator = HallGPSSpeedCalibrator()
+    private let nitroEngine = NitroBoostEngine()
     private var lastFrameTickUptime: TimeInterval = 0
     private var cachedAmapKey: String = ""
     private var tripMaxSpeedKmh: Double = 0
@@ -317,6 +321,13 @@ final class AppCoordinator: ObservableObject {
             self.applyWindowAppearance(self.settings.appColorScheme)
         }
 
+        let currentAppVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
+        if settings.lastSeenWhatsNewVersion != currentAppVer {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.showWhatsNewSheet = true
+            }
+        }
+
         // 启动后延迟 2.5 秒静默检查 GitHub Releases 新版本（无网/连车机热点时静默跳过，绝不打扰）
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: 2_500_000_000)
@@ -333,6 +344,37 @@ final class AppCoordinator: ObservableObject {
         if let ver = availableUpdate?.latestVersion {
             dismissedUpdateVersion = ver
         }
+    }
+
+    func dismissWhatsNew() {
+        showWhatsNewSheet = false
+        let currentAppVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.5.0"
+        if settings.lastSeenWhatsNewVersion != currentAppVer {
+            settings.lastSeenWhatsNewVersion = currentAppVer
+        }
+    }
+
+    func openWhatsNew() {
+        showWhatsNewSheet = true
+    }
+
+    func isFavoriteTheme(_ style: HUDThemeStyle) -> Bool {
+        settings.favoriteThemeIDs.contains(style.rawValue)
+    }
+
+    func toggleFavoriteTheme(_ style: HUDThemeStyle) {
+        if let idx = settings.favoriteThemeIDs.firstIndex(of: style.rawValue) {
+            settings.favoriteThemeIDs.remove(at: idx)
+        } else {
+            settings.favoriteThemeIDs.insert(style.rawValue, at: 0)
+        }
+    }
+
+    var orderedThemes: [HUDThemeStyle] {
+        let favSet = Set(settings.favoriteThemeIDs)
+        let favs = HUDThemeStyle.allCases.filter { favSet.contains($0.rawValue) }
+        let rest = HUDThemeStyle.allCases.filter { !favSet.contains($0.rawValue) }
+        return favs + rest
     }
 
     func checkForUpdates(manual: Bool) async {
@@ -783,6 +825,16 @@ final class AppCoordinator: ObservableObject {
                 state.sweepProgress = 1.0
             }
         }
+        state.nitroState = nitroEngine.step(
+            uptime: uptime,
+            config: settings.nitroConfig,
+            speedKmh: state.speedKmh,
+            powerWatts: state.powerWatts,
+            voltageVolts: state.voltageVolts,
+            longitudinalG: state.longitudinalG,
+            factoryNosPercent: nil,
+            demoForceActive: settings.mockNitroPreviewEnabled
+        )
 
         // 1. 始终把最新纯值状态交给后台投屏引擎（零主线程渲染开销）
         castEngine.updateHUDState(state)
@@ -1182,7 +1234,7 @@ final class AppCoordinator: ObservableObject {
 
     private func maybeRefreshDarkMapSnapshot(wgs84: GeoCoordinate, uptime: TimeInterval, force: Bool = false) {
         guard settings.navDisplayMode == .darkStreetMap,
-              settings.navWindowMode != .off,
+              (settings.navWindowMode != .off || settings.themeStyle == .pureMap),
               isNavigating,
               (!isFetchingMap || force) else { return }
         let gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
