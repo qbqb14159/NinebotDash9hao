@@ -52,39 +52,25 @@ final class HUDRendererTests: XCTestCase {
         )
     }
 
-    /// 校验全部 21 套主题在九号避让模式下，避让窗内零 HUD 信息绘制，同时满屏动态背景主题（如 warpTunnel / interstellarWarp）保留完整背景不被黑块挖空
+    /// 校验全部 25 套主题在九号避让模式下正常渲染：避让区仅约束不摆放 UI 内容/控件，不强制涂黑（亮色主题保持亮色，特效主题允许背景与光效延伸）
     func testNinebotSafeAreaIsStrictlyPureBlack() throws {
-        let fullBleedFXThemes: Set<HUDThemeStyle> = [.warpTunnel, .interstellarWarp]
+        XCTAssertEqual(FighterHUDTheme.ninebotTopSafeHeight, 44)
+        XCTAssertEqual(FighterHUDTheme.ninebotTopRightSafeRect, CGRect(x: 618, y: 44, width: 230, height: 228))
+
         for theme in HUDThemeStyle.allCases {
             var state = makeCruiseState()
             state.themeStyle = theme
             let image = try XCTUnwrap(renderer.renderImage(state: state, size: .fiveInch))
             XCTAssertEqual(image.width, 848)
             XCTAssertEqual(image.height, 480)
-            if fullBleedFXThemes.contains(theme) { continue }
 
-            let expectedHex = FighterHUDTheme.palette(for: theme).safeAreaFillHex
-            let expR = UInt8((expectedHex >> 16) & 0xFF)
-            let expG = UInt8((expectedHex >> 8) & 0xFF)
-            let expB = UInt8(expectedHex & 0xFF)
-
-            let bytes = try rgbaPixels(from: image)
-            func pixelRGB(x: Int, y: Int) -> (UInt8, UInt8, UInt8) {
-                let idx = (y * image.width + x) * 4
-                return (bytes[idx], bytes[idx + 1], bytes[idx + 2])
-            }
-
-            for y in stride(from: 0, to: 44, by: 2) {
-                for x in stride(from: 0, to: 848, by: 6) {
-                    let (r, g, b) = pixelRGB(x: x, y: y)
-                    XCTAssertTrue(r == expR && g == expG && b == expB, "主题 \(theme.title) 顶栏避让区 (\(x),\(y)) 颜色不符: (\(r),\(g),\(b)) != (\(expR),\(expG),\(expB))")
-                }
-            }
-
-            for y in stride(from: 44, to: 272, by: 2) {
-                for x in stride(from: 618, to: 848, by: 6) {
-                    let (r, g, b) = pixelRGB(x: x, y: y)
-                    XCTAssertTrue(r == expR && g == expG && b == expB, "主题 \(theme.title) 右上避让区 (\(x),\(y)) 颜色不符: (\(r),\(g),\(b)) != (\(expR),\(expG),\(expB))")
+            // 亮色主题避让区必须保持亮色背景，绝不被黑块挖空
+            if theme == .daylightPro {
+                let bytes = try rgbaPixels(from: image)
+                for (x, y) in [(120, 12), (424, 24), (720, 120), (800, 200)] {
+                    let idx = (y * image.width + x) * 4
+                    let luma = (Int(bytes[idx]) + Int(bytes[idx + 1]) + Int(bytes[idx + 2])) / 3
+                    XCTAssertGreaterThan(luma, 200, "亮色主题 \(theme.title) 避让区 (\(x),\(y)) 不应被涂黑")
                 }
             }
         }

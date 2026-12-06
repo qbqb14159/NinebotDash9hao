@@ -109,4 +109,123 @@ final class NavigationTests: XCTestCase {
         XCTAssertNotNil(reroute)
         XCTAssertEqual(reroute?.destinationName, "测试终点")
     }
+
+    func testBuildDirectionURLAlternativeRouteParam() throws {
+        let origin = GeoCoordinate(latitude: 39.9985, longitude: 116.4720)
+        let dest = GeoCoordinate(latitude: 40.0100, longitude: 116.4500)
+
+        let singleURL = try AmapWebService.buildDirectionURL(
+            from: origin,
+            to: dest,
+            mode: .electrobike,
+            apiKey: "test-key",
+            alternativeRouteCount: 1
+        )
+        XCTAssertFalse(singleURL.absoluteString.contains("alternative_route="))
+
+        let tripleURL = try AmapWebService.buildDirectionURL(
+            from: origin,
+            to: dest,
+            mode: .electrobike,
+            apiKey: "test-key",
+            alternativeRouteCount: 3
+        )
+        XCTAssertTrue(tripleURL.absoluteString.contains("alternative_route=3"))
+
+        let clampedURL = try AmapWebService.buildDirectionURL(
+            from: origin,
+            to: dest,
+            mode: .bicycling,
+            apiKey: "test-key",
+            alternativeRouteCount: 9
+        )
+        XCTAssertTrue(clampedURL.absoluteString.contains("/v5/direction/bicycling"))
+        XCTAssertTrue(clampedURL.absoluteString.contains("alternative_route=3"))
+    }
+
+    func testParseMultipleCandidateRoutesDeduplicationAndLabels() throws {
+        let multiJSON = """
+        {
+          "status": "1",
+          "info": "OK",
+          "infocode": "10000",
+          "route": {
+            "paths": [
+              {
+                "distance": "2400",
+                "duration": "540",
+                "strategy": "",
+                "cost": { "duration": "540", "traffic_lights": "6" },
+                "steps": [
+                  {
+                    "instruction": "沿望京街骑行",
+                    "road_name": "望京街",
+                    "step_distance": "1500",
+                    "polyline": "116.4720,39.9985;116.4680,40.0010"
+                  },
+                  {
+                    "instruction": "沿无名道路骑行",
+                    "road_name": "无名道路",
+                    "step_distance": "200",
+                    "polyline": "116.4680,40.0010;116.4660,40.0015"
+                  },
+                  {
+                    "instruction": "沿阜荣街骑行",
+                    "road_name": "阜荣街",
+                    "step_distance": "700",
+                    "polyline": "116.4660,40.0015;116.4620,40.0020"
+                  }
+                ]
+              },
+              {
+                "distance": "2402",
+                "duration": "542",
+                "cost": { "duration": "542", "traffic_lights": "6" },
+                "steps": [
+                  { "instruction": "沿望京街骑行", "road_name": "望京街", "step_distance": "1500", "polyline": "116.4720,39.9985;116.4680,40.0010" },
+                  { "instruction": "沿无名道路骑行", "road_name": "无名道路", "step_distance": "200", "polyline": "116.4680,40.0010;116.4660,40.0015" },
+                  { "instruction": "沿阜荣街骑行", "road_name": "阜荣街", "step_distance": "702", "polyline": "116.4660,40.0015;116.4620,40.0020" }
+                ]
+              },
+              {
+                "distance": "2100",
+                "duration": "600",
+                "cost": { "duration": "600", "traffic_lights": "5" },
+                "steps": [
+                  { "instruction": "沿广顺南大街骑行", "road_name": "广顺南大街", "step_distance": "2100", "polyline": "116.4720,39.9985;116.4620,40.0020" }
+                ]
+              },
+              {
+                "distance": "2650",
+                "duration": "580",
+                "steps": [
+                  { "instruction": "沿花家地北街骑行", "road_name": "花家地北街", "step_distance": "2650", "cost": { "traffic_lights": "2" }, "polyline": "116.4720,39.9985;116.4620,40.0020" }
+                ]
+              }
+            ]
+          }
+        }
+        """.data(using: .utf8)!
+
+        let routes = try AmapWebService.parseRoutesV5JSON(
+            multiJSON,
+            destinationName: "望京SOHO",
+            destination: GeoCoordinate(latitude: 40.0020, longitude: 116.4620),
+            mode: .electrobike,
+            maxRoutes: 3
+        )
+        // 第 2 条与第 1 条重复（距离差 < 5m、耗时差 < 5s、viaRoads & steps.count 相同），应被去重后保留 3 条
+        XCTAssertEqual(routes.count, 3)
+        XCTAssertEqual(routes[0].viaRoads, ["望京街", "阜荣街"])
+        XCTAssertEqual(routes[0].trafficLightsCount, 6)
+        XCTAssertEqual(routes[1].totalDistanceMeters, 2100, accuracy: 0.1)
+        XCTAssertEqual(routes[2].trafficLightsCount, 2)
+
+        let labels = NavRoute.assignCandidateLabels(for: routes)
+        XCTAssertEqual(labels, ["推荐路线", "距离最短", "红绿灯最少"])
+
+        let sampled = routes[0].sampledOverviewPoints(maxPoints: 10)
+        XCTAssertEqual(sampled.first, routes[0].fullPolyline.first)
+        XCTAssertEqual(sampled.last, routes[0].fullPolyline.last)
+    }
 }

@@ -3,7 +3,9 @@ package com.ninebotfighterhud.app.core.models
 import android.graphics.Bitmap
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /** 经纬度坐标（明确区分 WGS-84 与 GCJ-02） */
@@ -68,13 +70,98 @@ data class NavRoute(
     val mode: CyclingRouteMode,
     val totalDistanceMeters: Double,
     val totalDurationSeconds: Double,
-    val steps: List<NavStep>
+    val steps: List<NavStep>,
+    val strategyLabel: String = "",
+    val trafficLightsCount: Int? = null,
+    val viaRoads: List<String> = extractMajorViaRoads(steps)
 ) {
+    val viaRoadsSummary: String
+        get() = viaRoads.joinToString(" → ")
+
     val fullPolyline: List<GeoCoordinate> = buildList {
         for (step in steps) {
             for (pt in step.polyline) {
                 if (lastOrNull() != pt) add(pt)
             }
+        }
+    }
+
+    /** 将整条路线降采样为不超过 `maxPoints` 个点（保留首尾），用于出发前矢量路线对比图 */
+    fun sampledOverviewPoints(maxPoints: Int = 140): List<GeoCoordinate> {
+        val cap = max(8, maxPoints)
+        if (fullPolyline.size <= cap) return fullPolyline
+        val out = ArrayList<GeoCoordinate>(cap)
+        val denom = (cap - 1).toDouble()
+        val maxIdx = (fullPolyline.size - 1).toDouble()
+        for (i in 0 until cap) {
+            val idx = min(fullPolyline.size - 1, ((i.toDouble() / denom) * maxIdx).roundToInt())
+            out.add(fullPolyline[idx])
+        }
+        return out
+    }
+
+    companion object {
+        /** 提取路线中累计距离最长的最多 `limit` 条有名道路，并按首次出现顺序返回 */
+        fun extractMajorViaRoads(steps: List<NavStep>, limit: Int = 3): List<String> {
+            if (limit <= 0 || steps.isEmpty()) return emptyList()
+            val totals = HashMap<String, Double>()
+            val firstOrder = HashMap<String, Int>()
+            steps.forEachIndexed { idx, step ->
+                val name = step.roadName.trim()
+                if (name.isEmpty() || name == "无名道路" || name == "内部道路" || name == "无名路") {
+                    return@forEachIndexed
+                }
+                totals[name] = (totals[name] ?: 0.0) + max(0.0, step.distanceMeters)
+                if (!firstOrder.containsKey(name)) {
+                    firstOrder[name] = idx
+                }
+            }
+            val ranked = totals.entries.sortedWith { lhs, rhs ->
+                if (abs(lhs.value - rhs.value) > 1.0) {
+                    rhs.value.compareTo(lhs.value)
+                } else {
+                    (firstOrder[lhs.key] ?: 0).compareTo(firstOrder[rhs.key] ?: 0)
+                }
+            }
+            return ranked.take(limit)
+                .sortedBy { firstOrder[it.key] ?: 0 }
+                .map { it.key }
+        }
+
+        /** 为 1~3 条候选路线分配简洁、不重复的中文对比标签 */
+        fun assignCandidateLabels(routes: List<NavRoute>): List<String> {
+            if (routes.isEmpty()) return emptyList()
+            val minDuration = routes.minOf { it.totalDurationSeconds }
+            val minDistance = routes.minOf { it.totalDistanceMeters }
+            val lightValues = routes.mapNotNull { it.trafficLightsCount }
+            val minLights = if (lightValues.size >= 2) lightValues.minOrNull() else null
+
+            val labels = ArrayList<String>(routes.size)
+            val usedTags = HashSet<String>()
+
+            routes.forEachIndexed { idx, route ->
+                val rawStrat = route.strategyLabel.trim()
+                val candidate = when {
+                    idx == 0 -> rawStrat.ifEmpty { "推荐路线" }
+                    rawStrat.isNotEmpty() && !usedTags.contains(rawStrat) -> rawStrat
+                    routes.size > 1 &&
+                        route.totalDistanceMeters <= minDistance + 5.0 &&
+                        routes.any { it.totalDistanceMeters > minDistance + 80.0 } &&
+                        !usedTags.contains("距离最短") -> "距离最短"
+                    minLights != null &&
+                        route.trafficLightsCount == minLights &&
+                        routes.any { (it.trafficLightsCount ?: minLights) > minLights } &&
+                        !usedTags.contains("红绿灯最少") -> "红绿灯最少"
+                    routes.size > 1 &&
+                        route.totalDurationSeconds <= minDuration + 5.0 &&
+                        routes.any { it.totalDurationSeconds > minDuration + 30.0 } &&
+                        !usedTags.contains("耗时最短") -> "耗时最短"
+                    else -> "备选方案 ${idx + 1}"
+                }
+                usedTags.add(candidate)
+                labels.add(candidate)
+            }
+            return labels
         }
     }
 }

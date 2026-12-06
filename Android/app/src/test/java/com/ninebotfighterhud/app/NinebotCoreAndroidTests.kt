@@ -1,5 +1,6 @@
 package com.ninebotfighterhud.app
 
+import com.ninebotfighterhud.app.core.ble.FactoryNosReading
 import com.ninebotfighterhud.app.core.ble.NinebotFrameAccumulator
 import com.ninebotfighterhud.app.core.ble.NinebotHexUtils
 import com.ninebotfighterhud.app.core.ble.NinebotRegisterResponse
@@ -32,6 +33,12 @@ import com.ninebotfighterhud.app.core.streaming.NinebotH264Packetizer
 import com.ninebotfighterhud.app.core.streaming.StreamCadenceController
 import com.ninebotfighterhud.app.core.telemetry.DisplayTelemetryAnimator
 import com.ninebotfighterhud.app.core.telemetry.HallGPSSpeedCalibrator
+import com.ninebotfighterhud.app.core.telemetry.NitroBoostConfig
+import com.ninebotfighterhud.app.core.telemetry.NitroBoostEngine
+import com.ninebotfighterhud.app.core.telemetry.NitroRenderState
+import com.ninebotfighterhud.app.core.telemetry.NitroSensitivity
+import com.ninebotfighterhud.app.core.telemetry.NitroStage
+import com.ninebotfighterhud.app.core.telemetry.NitroTriggerMode
 import com.ninebotfighterhud.app.core.weather.AmapWeatherService
 import com.ninebotfighterhud.app.core.weather.WeatherHUDState
 import org.junit.Assert.assertEquals
@@ -429,5 +436,105 @@ class NinebotCoreAndroidTests {
         } finally {
             tmpDir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun factoryNosRegisterDecoding() {
+        val active = NinebotRegisterResponse.decodeFactoryNos(byteArrayOf(96, 1))
+        assertEquals(FactoryNosReading(percent = 96, isOpen = true), active)
+
+        val closed = NinebotRegisterResponse.decodeFactoryNos(byteArrayOf(100, 0))
+        assertEquals(FactoryNosReading(percent = 100, isOpen = false), closed)
+
+        assertNull(NinebotRegisterResponse.decodeFactoryNos(byteArrayOf(0xFF.toByte(), 0xFF.toByte())))
+        assertNull(NinebotRegisterResponse.decodeFactoryNos(byteArrayOf(101, 1)))
+        assertNull(NinebotRegisterResponse.decodeFactoryNos(byteArrayOf(80, 2)))
+        assertNull(NinebotRegisterResponse.decodeFactoryNos(byteArrayOf(80)))
+    }
+
+    @Test
+    fun nitroEngineFactoryNosSyncAndFlatTailCutoff() {
+        val engine = NitroBoostEngine()
+        val config = NitroBoostConfig(enabled = true, mode = NitroTriggerMode.AUTO, sensitivity = NitroSensitivity.STANDARD)
+
+        // 首帧种子：100% 且开启，尚未消耗，不触发
+        val s0 = engine.step(
+            uptime = 1.0, config = config, speedKmh = 35.0, powerWatts = 1200, voltageVolts = 62.0,
+            longitudinalG = 0.1, bleConnected = true, factoryNosPercent = 100, factoryNosOpen = true,
+            factoryNosUpdatedUptime = 1.0
+        )
+        assertTrue(s0.isFactorySource)
+        assertEquals(NitroStage.INACTIVE, s0.stage)
+
+        // 实车氮气消耗 100 -> 96：立即激活原厂路径
+        val s1 = engine.step(
+            uptime = 1.42, config = config, speedKmh = 40.0, powerWatts = 1800, voltageVolts = 62.0,
+            longitudinalG = 0.2, bleConnected = true, factoryNosPercent = 96, factoryNosOpen = true,
+            factoryNosUpdatedUptime = 1.42
+        )
+        assertTrue(s1.isFactorySource)
+        assertTrue(s1.isActive)
+        assertEquals(96.0, s1.tankPercent, 0.01)
+
+        // 连续 2 次新包停在 96%（不再消耗）：防 EMA 平尾粘连，退出激发
+        engine.step(
+            uptime = 1.84, config = config, speedKmh = 40.0, powerWatts = 800, voltageVolts = 62.0,
+            longitudinalG = 0.0, bleConnected = true, factoryNosPercent = 96, factoryNosOpen = true,
+            factoryNosUpdatedUptime = 1.84
+        )
+        val s3 = engine.step(
+            uptime = 2.26, config = config, speedKmh = 40.0, powerWatts = 800, voltageVolts = 62.0,
+            longitudinalG = 0.0, bleConnected = true, factoryNosPercent = 96, factoryNosOpen = true,
+            factoryNosUpdatedUptime = 2.26
+        )
+        assertTrue(s3.isFactorySource)
+        assertEquals(0.0, s3.elapsedSec, 0.001)
+    }
+
+    @Test
+    fun nitroEngineAlgorithmicThresholdRejectsSteadyCruiseAndTriggersOnHardPull() {
+        val engine = NitroBoostEngine()
+        val config = NitroBoostConfig(enabled = true, mode = NitroTriggerMode.ALGORITHM_ONLY, sensitivity = NitroSensitivity.STANDARD)
+
+        // 1. 60V 车匀速 28 km/h + 1400W 巡航 2 秒（无加速爬升）：不应误触发
+        var t = 1.0
+        var last = NitroRenderState()
+        repeat(40) {
+            last = engine.step(
+                uptime = t, config = config, speedKmh = 28.0, powerWatts = 1400, voltageVolts = 62.0,
+                nominalVoltage = 60, longitudinalG = 0.02
+            )
+            t += 0.05
+        }
+        assertFalse("匀速高功率巡航不应误触发氮气", last.isActive)
+
+        // 2. 真实全油门持续拉速（每秒 +9 km/h，1800W）：0.35s 时仍在防抖期未触发，超过 0.70s 后触发
+        var speed = 16.0
+        var activatedAt: Double? = null
+        val pullStart = t
+        repeat(30) {
+            speed += 0.45
+            last = engine.step(
+                uptime = t, config = config, speedKmh = speed, powerWatts = 1800, voltageVolts = 62.0,
+                nominalVoltage = 60, longitudinalG = 0.24
+            )
+            if (last.isActive && activatedAt == null) {
+                activatedAt = t - pullStart
+            }
+            t += 0.05
+        }
+        assertNotNull("持续全油门加速应触发氮气", activatedAt)
+        assertTrue("标准档应经过 ~0.70s 防抖才触发，实际=${activatedAt}", activatedAt!! >= 0.65)
+    }
+
+    @Test
+    fun nitroTriggerModeLegacyDecodingCompatibility() {
+        assertEquals(NitroTriggerMode.ALGORITHM_ONLY, NitroTriggerMode.fromRaw("powerOnly"))
+        assertEquals(NitroTriggerMode.ALGORITHM_ONLY, NitroTriggerMode.fromRaw("gForceOnly"))
+        assertEquals(NitroTriggerMode.ALGORITHM_ONLY, NitroTriggerMode.fromRaw("algorithm"))
+        assertEquals(NitroTriggerMode.FACTORY_ONLY, NitroTriggerMode.fromRaw("factoryOnly"))
+        assertEquals(NitroTriggerMode.FACTORY_ONLY, NitroTriggerMode.fromRaw("factory"))
+        assertEquals(NitroTriggerMode.AUTO, NitroTriggerMode.fromRaw("auto"))
+        assertEquals(NitroTriggerMode.AUTO, NitroTriggerMode.fromRaw("unknown"))
     }
 }

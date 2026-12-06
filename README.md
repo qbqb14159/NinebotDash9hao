@@ -53,6 +53,7 @@
 - `NinebotFighterHUD.xcodeproj`：Xcode 工程文件
 - `Scripts/build_unsigned_ipa.sh`：一键编译构建 iOS 未签名自签 IPA 脚本
 - `Scripts/build_android_apk.sh`：一键单元测试并编译打包 Android APK 脚本
+- `Scripts/verify_release.sh`：双端单测与发版构建全量门禁脚本（加 `--release` 执行完整打包验证）
 
 ---
 

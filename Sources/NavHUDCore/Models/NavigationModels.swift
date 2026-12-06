@@ -109,6 +109,16 @@ public struct NavRoute: Codable, Equatable, Sendable {
     public let steps: [NavStep]
     /// 展平后的完整 GCJ-02 路线点列
     public let fullPolyline: [GeoCoordinate]
+    /// 高德策略标签（如「速度最快」「距离最短」，可能为空）
+    public let strategyLabel: String
+    /// 途经红绿灯数量（高德未返回时为 nil）
+    public let trafficLightsCount: Int?
+    /// 按累计距离提取的最多 3 条主要途经道路（按首次出现顺序）
+    public let viaRoads: [String]
+
+    public var viaRoadsSummary: String {
+        viaRoads.joined(separator: " → ")
+    }
 
     public init(
         destinationName: String,
@@ -116,7 +126,10 @@ public struct NavRoute: Codable, Equatable, Sendable {
         mode: CyclingRouteMode,
         totalDistanceMeters: Double,
         totalDurationSeconds: Double,
-        steps: [NavStep]
+        steps: [NavStep],
+        strategyLabel: String = "",
+        trafficLightsCount: Int? = nil,
+        viaRoads: [String]? = nil
     ) {
         self.destinationName = destinationName
         self.destination = destination
@@ -124,6 +137,9 @@ public struct NavRoute: Codable, Equatable, Sendable {
         self.totalDistanceMeters = totalDistanceMeters
         self.totalDurationSeconds = totalDurationSeconds
         self.steps = steps
+        self.strategyLabel = strategyLabel
+        self.trafficLightsCount = trafficLightsCount
+        self.viaRoads = viaRoads ?? Self.extractMajorViaRoads(from: steps)
         var merged: [GeoCoordinate] = []
         for step in steps {
             for pt in step.polyline {
@@ -133,6 +149,94 @@ public struct NavRoute: Codable, Equatable, Sendable {
             }
         }
         self.fullPolyline = merged
+    }
+
+    /// 将整条路线降采样为不超过 `maxPoints` 个点（保留首尾），用于出发前矢量路线对比图
+    public func sampledOverviewPoints(maxPoints: Int = 140) -> [GeoCoordinate] {
+        let cap = max(8, maxPoints)
+        guard fullPolyline.count > cap else { return fullPolyline }
+        var out: [GeoCoordinate] = []
+        out.reserveCapacity(cap)
+        let denom = Double(cap - 1)
+        let maxIdx = Double(fullPolyline.count - 1)
+        for i in 0..<cap {
+            let idx = min(fullPolyline.count - 1, Int((Double(i) / denom * maxIdx).rounded()))
+            out.append(fullPolyline[idx])
+        }
+        return out
+    }
+
+    /// 提取路线中累计距离最长的最多 `limit` 条有名道路，并按首次出现顺序返回
+    public static func extractMajorViaRoads(from steps: [NavStep], limit: Int = 3) -> [String] {
+        guard limit > 0, !steps.isEmpty else { return [] }
+        var totals: [String: Double] = [:]
+        var firstOrder: [String: Int] = [:]
+        for (idx, step) in steps.enumerated() {
+            let name = step.roadName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty,
+                  name != "无名道路",
+                  name != "内部道路",
+                  name != "无名路" else {
+                continue
+            }
+            totals[name, default: 0.0] += max(0.0, step.distanceMeters)
+            if firstOrder[name] == nil {
+                firstOrder[name] = idx
+            }
+        }
+        let ranked = totals.sorted { lhs, rhs in
+            if abs(lhs.value - rhs.value) > 1.0 {
+                return lhs.value > rhs.value
+            }
+            return (firstOrder[lhs.key] ?? 0) < (firstOrder[rhs.key] ?? 0)
+        }
+        return ranked.prefix(limit)
+            .sorted { (firstOrder[$0.key] ?? 0) < (firstOrder[$1.key] ?? 0) }
+            .map(\.key)
+    }
+
+    /// 为 1~3 条候选路线分配简洁、不重复的中文对比标签
+    public static func assignCandidateLabels(for routes: [NavRoute]) -> [String] {
+        guard !routes.isEmpty else { return [] }
+        let minDuration = routes.map(\.totalDurationSeconds).min() ?? 0.0
+        let minDistance = routes.map(\.totalDistanceMeters).min() ?? 0.0
+        let lightValues = routes.compactMap(\.trafficLightsCount)
+        let minLights = lightValues.count >= 2 ? lightValues.min() : nil
+
+        var labels: [String] = []
+        labels.reserveCapacity(routes.count)
+        var usedTags: Set<String> = []
+
+        for (idx, route) in routes.enumerated() {
+            let rawStrat = route.strategyLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let candidate: String
+            if idx == 0 {
+                candidate = rawStrat.isEmpty ? "推荐路线" : rawStrat
+            } else if !rawStrat.isEmpty && !usedTags.contains(rawStrat) {
+                candidate = rawStrat
+            } else if routes.count > 1,
+                      route.totalDistanceMeters <= minDistance + 5.0,
+                      routes.contains(where: { $0.totalDistanceMeters > minDistance + 80.0 }),
+                      !usedTags.contains("距离最短") {
+                candidate = "距离最短"
+            } else if let ml = minLights,
+                      let lights = route.trafficLightsCount,
+                      lights == ml,
+                      routes.contains(where: { ($0.trafficLightsCount ?? ml) > ml }),
+                      !usedTags.contains("红绿灯最少") {
+                candidate = "红绿灯最少"
+            } else if routes.count > 1,
+                      route.totalDurationSeconds <= minDuration + 5.0,
+                      routes.contains(where: { $0.totalDurationSeconds > minDuration + 30.0 }),
+                      !usedTags.contains("耗时最短") {
+                candidate = "耗时最短"
+            } else {
+                candidate = "备选方案 \(idx + 1)"
+            }
+            usedTags.insert(candidate)
+            labels.append(candidate)
+        }
+        return labels
     }
 }
 

@@ -24,6 +24,7 @@ import com.ninebotfighterhud.app.core.models.GeoCoordinate
 import com.ninebotfighterhud.app.core.models.HUDRenderState
 import com.ninebotfighterhud.app.core.models.HUDThemeStyle
 import com.ninebotfighterhud.app.core.models.NavDisplayMode
+import com.ninebotfighterhud.app.core.models.NavRoute
 import com.ninebotfighterhud.app.core.models.HUDNavWindowMode
 import com.ninebotfighterhud.app.core.models.POITip
 import com.ninebotfighterhud.app.core.models.RecentDestination
@@ -38,6 +39,7 @@ import com.ninebotfighterhud.app.core.telemetry.DisplayTelemetryAnimator
 import com.ninebotfighterhud.app.core.telemetry.HallGPSSpeedCalibrator
 import com.ninebotfighterhud.app.core.telemetry.MockRideSimulator
 import com.ninebotfighterhud.app.core.telemetry.NitroBoostEngine
+import com.ninebotfighterhud.app.core.telemetry.NitroTriggerMode
 import com.ninebotfighterhud.app.core.weather.AmapWeatherService
 import com.ninebotfighterhud.app.core.weather.WeatherHUDState
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +86,10 @@ data class AppCoordinatorUiState(
     val navStatusBanner: String? = null,
     val isNavigating: Boolean = false,
     val activeRouteDestinationName: String? = null,
+    val pendingDestination: RecentDestination? = null,
+    val candidateRoutes: List<NavRoute> = emptyList(),
+    val selectedCandidateRouteIndex: Int = 0,
+    val isLoadingCandidateRoutes: Boolean = false,
     val castTelemetry: NinebotCastEngine.CastTelemetry = NinebotCastEngine.CastTelemetry(),
     val diagnosticAlertCount: Int = 0,
     val diagnosticEntryCount: Int = 0,
@@ -111,39 +117,39 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
     val vehicleBLEManager = NinebotVehicleBLEManager(application, storage)
     val telemetryManager = LiveTelemetryManager(application)
 
-    private val amapService = AmapWebService(application)
-    private val weatherService = AmapWeatherService(application)
+    internal val amapService = AmapWebService(application)
+    internal val weatherService = AmapWeatherService(application)
     val p2pManager = NinebotP2pManager(application)
-    private val navEngine = NavigationEngine()
-    private val castEngine = NinebotCastEngine(application)
-    private val previewRenderer = FighterHUDRenderer()
-    private val mockSimulator = MockRideSimulator()
-    private val displayAnimator = DisplayTelemetryAnimator()
-    private val hallCalibrator = HallGPSSpeedCalibrator()
-    private val peakTracker = YYBMSPeakTracker()
-    private val nitroEngine = NitroBoostEngine()
+    internal val navEngine = NavigationEngine()
+    internal val castEngine = NinebotCastEngine(application)
+    internal val previewRenderer = FighterHUDRenderer()
+    internal val mockSimulator = MockRideSimulator()
+    internal val displayAnimator = DisplayTelemetryAnimator()
+    internal val hallCalibrator = HallGPSSpeedCalibrator()
+    internal val peakTracker = YYBMSPeakTracker()
+    internal val nitroEngine = NitroBoostEngine()
 
-    private val _uiState = MutableStateFlow(AppCoordinatorUiState())
+    internal val _uiState = MutableStateFlow(AppCoordinatorUiState())
     val uiState: StateFlow<AppCoordinatorUiState> = _uiState.asStateFlow()
 
-    private val _metrics = MutableStateFlow(LiveMetrics())
+    internal val _metrics = MutableStateFlow(LiveMetrics())
     val metrics: StateFlow<LiveMetrics> = _metrics.asStateFlow()
 
-    private val _previewBitmap = MutableStateFlow<Bitmap?>(null)
+    internal val _previewBitmap = MutableStateFlow<Bitmap?>(null)
     val previewBitmap: StateFlow<Bitmap?> = _previewBitmap.asStateFlow()
 
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val previewExecutor = Executors.newSingleThreadExecutor { r ->
+    internal val mainHandler = Handler(Looper.getMainLooper())
+    internal val previewExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "NinebotHUD-Preview").apply { isDaemon = true }
     }
-    private val previewInFlight = AtomicBoolean(false)
-    private val previewBitmapRing = arrayOfNulls<Bitmap>(3)
-    private var previewBitmapIndex = 0
+    internal val previewInFlight = AtomicBoolean(false)
+    internal val previewBitmapRing = arrayOfNulls<Bitmap>(3)
+    internal var previewBitmapIndex = 0
     @Volatile
-    private var cachedWifiIP: String? = null
-    private var searchJob: Job? = null
-    private var routeJob: Job? = null
-    private var mapFetchJob: Job? = null
+    internal var cachedWifiIP: String? = null
+    internal var searchJob: Job? = null
+    internal var routeJob: Job? = null
+    internal var mapFetchJob: Job? = null
 
     var activeTabIndex: Int = 0
         set(value) {
@@ -161,41 +167,41 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             if (value) scheduleImmediateFrameRender()
         }
 
-    private var cachedAmapKey: String = ""
-    private var latestMockReading: YYBMSReading? = null
-    private var lastFrameTickUptime = 0.0
-    private var lastMetricsPublishedAt = 0.0
-    private var lastPreviewRenderedAt = 0.0
-    private var lastMapFetchLocation: GeoCoordinate? = null
-    private var lastMapFetchAt = 0.0
-    private var isFetchingMap = false
-    private var isRerouting = false
-    private val animStartUptime = uptimeSec()
-    private var lastHealthAuditAt = 0.0
-    private var avgPreviewRenderMs = 0.0
-    private var amapRequestSuccessCount = 0
-    private var amapRequestFailCount = 0
-    private var amapLastErrorCode: String? = null
-    private var amapLastErrorMessage: String? = null
-    private var lastWeatherFetchAt = 0.0
-    private var lastWeatherFetchSucceeded = false
-    private var lastRegeoCoord: GeoCoordinate? = null
-    private var cachedAdcode: String? = null
-    private var isFetchingWeather = false
-    private var mockRainPreviewSinceUptime = 0.0
-    private var tripMaxSpeedKmh = 0.0
-    private var vehicleTripBaseOffsetKm: Double? = null
-    private var isAppInBackground = false
-    private var renderAnomalyCount = 0
-    private var lastRenderAnomaly: String? = null
-    private var lastRenderAnomalyLogAt = 0.0
-    private var lastBMSTelemetryLogAt = 0.0
-    private val powerHistoryWatts = ArrayDeque<Int>()
-    private var lastPowerSampleAt = 0.0
-    private var gaugeSweepStartUptime = 0.0
+    internal var cachedAmapKey: String = ""
+    internal var latestMockReading: YYBMSReading? = null
+    internal var lastFrameTickUptime = 0.0
+    internal var lastMetricsPublishedAt = 0.0
+    internal var lastPreviewRenderedAt = 0.0
+    internal var lastMapFetchLocation: GeoCoordinate? = null
+    internal var lastMapFetchAt = 0.0
+    internal var isFetchingMap = false
+    internal var isRerouting = false
+    internal val animStartUptime = uptimeSec()
+    internal var lastHealthAuditAt = 0.0
+    internal var avgPreviewRenderMs = 0.0
+    internal var amapRequestSuccessCount = 0
+    internal var amapRequestFailCount = 0
+    internal var amapLastErrorCode: String? = null
+    internal var amapLastErrorMessage: String? = null
+    internal var lastWeatherFetchAt = 0.0
+    internal var lastWeatherFetchSucceeded = false
+    internal var lastRegeoCoord: GeoCoordinate? = null
+    internal var cachedAdcode: String? = null
+    internal var isFetchingWeather = false
+    internal var mockRainPreviewSinceUptime = 0.0
+    internal var tripMaxSpeedKmh = 0.0
+    internal var vehicleTripBaseOffsetKm: Double? = null
+    internal var isAppInBackground = false
+    internal var renderAnomalyCount = 0
+    internal var lastRenderAnomaly: String? = null
+    internal var lastRenderAnomalyLogAt = 0.0
+    internal var lastBMSTelemetryLogAt = 0.0
+    internal val powerHistoryWatts = ArrayDeque<Int>()
+    internal var lastPowerSampleAt = 0.0
+    internal var gaugeSweepStartUptime = 0.0
 
-    private var frameSchedulerRunning = false
-    private val frameTickRunnable = object : Runnable {
+    internal var frameSchedulerRunning = false
+    internal val frameTickRunnable = object : Runnable {
         override fun run() {
             if (!frameSchedulerRunning) return
             onFrameTick(forceMetrics = false)
@@ -222,6 +228,8 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         setupCallbacks()
         bmsManager.setCurrentPolarity(loadedSettings.bmsCurrentPolarity)
         vehicleBLEManager.tirePressureEnabled = loadedSettings.ninebotTirePressureEnabled
+        vehicleBLEManager.nitroPollingEnabled =
+            loadedSettings.nitroConfig.enabled && loadedSettings.nitroConfig.mode != NitroTriggerMode.ALGORITHM_ONLY
         telemetryManager.updateFusionConfig(loadedSettings.gpsLagPreset, loadedSettings.bumpFilterLevel)
 
         recordDiagnostic(
@@ -268,7 +276,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         refreshDiagnosticBadge()
     }
 
-    private fun setupCallbacks() {
+    internal fun setupCallbacks() {
         val anomalyHandler: (String, String) -> Unit = { themeTag, rawText ->
             mainHandler.post {
                 renderAnomalyCount += 1
@@ -439,6 +447,10 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
             vehicleBLEManager.tirePressureEnabled = next.ninebotTirePressureEnabled
             appendLog("九号原厂胎压/胎温读取已${if (next.ninebotTirePressureEnabled) "开启" else "关闭"}")
         }
+        val shouldPollNitro = next.nitroConfig.enabled && next.nitroConfig.mode != NitroTriggerMode.ALGORITHM_ONLY
+        if (vehicleBLEManager.nitroPollingEnabled != shouldPollNitro) {
+            vehicleBLEManager.nitroPollingEnabled = shouldPollNitro
+        }
         if (old.mockRainPreviewEnabled != next.mockRainPreviewEnabled && next.mockRainPreviewEnabled) {
             mockRainPreviewSinceUptime = uptimeSec()
         }
@@ -450,6 +462,9 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                     maybeRefreshWeather(it, uptimeSec(), force = true)
                 }
             }
+        }
+        if (old.cyclingRouteMode != next.cyclingRouteMode && _uiState.value.pendingDestination != null) {
+            refreshCandidateRoutesForCurrentMode()
         }
         val oldLight = old.hudAppearanceMode == com.ninebotfighterhud.app.core.models.HUDAppearanceMode.LIGHT || old.themeStyle.prefersLightMap
         val newLight = next.hudAppearanceMode == com.ninebotfighterhud.app.core.models.HUDAppearanceMode.LIGHT || next.themeStyle.prefersLightMap
@@ -526,13 +541,13 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         return favs + rest
     }
 
-    private fun startFrameScheduler() {
+    internal fun startFrameScheduler() {
         if (frameSchedulerRunning) return
         frameSchedulerRunning = true
         mainHandler.post(frameTickRunnable)
     }
 
-    private fun stopFrameScheduler() {
+    internal fun stopFrameScheduler() {
         frameSchedulerRunning = false
         mainHandler.removeCallbacks(frameTickRunnable)
     }
@@ -541,7 +556,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         onFrameTick(forceMetrics = true)
     }
 
-    private fun onFrameTick(forceMetrics: Boolean) {
+    internal fun onFrameTick(forceMetrics: Boolean) {
         val nowMillis = System.currentTimeMillis()
         val uptime = uptimeSec()
         val tickDt = if (lastFrameTickUptime > 0.0) (uptime - lastFrameTickUptime).coerceIn(0.002, 0.15) else (1.0 / 30.0)
@@ -712,14 +727,20 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
                 1.0
             }
         } else 1.0
+        val freshNos = vehicleBLEManager.freshFactoryNos
         val nitroState = nitroEngine.step(
             uptime = uptime,
             config = settings.nitroConfig,
             speedKmh = state.speedKmh,
             powerWatts = state.powerWatts,
             voltageVolts = state.voltageVolts,
+            nominalVoltage = Math.round(settings.batteryNominalVoltage).toInt(),
             longitudinalG = state.longitudinalG,
-            factoryNosPercent = null,
+            bleConnected = vehicleBLEManager.state.value.connectionState.isAuthenticated,
+            factoryNosPercent = freshNos?.first?.percent,
+            factoryNosOpen = freshNos?.first?.isOpen,
+            factoryNosUpdatedUptime = freshNos?.second,
+            isSimulated = settings.mockModeEnabled,
             demoForceActive = settings.mockNitroPreviewEnabled
         )
         state = state.copy(
@@ -817,7 +838,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private fun handleMockModeToggle(enabled: Boolean) {
+    internal fun handleMockModeToggle(enabled: Boolean) {
         if (enabled) {
             telemetryManager.pauseForBackground()
             appendLog("已开启模拟骑行与彦阳模拟功率模式（无车调试）")
@@ -832,7 +853,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
 
     // MARK: - Hall vs GPS Auto Calibration
 
-    private fun evaluateHallGPSCalibration(uptime: Double) {
+    internal fun evaluateHallGPSCalibration(uptime: Double) {
         val s = _uiState.value.settings
         if (!s.preferNinebotBLESpeed || !s.hallAutoCalibrateEnabled || _uiState.value.pendingCalibrationSuggestion != null) return
         val rawHall = vehicleBLEManager.freshVehicleSpeedKmh
@@ -1019,420 +1040,6 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    // MARK: - Amap Navigation & Weather
-
-    fun saveAndVerifyAmapKey(rawKey: String) {
-        val trimmed = rawKey.trim()
-        storage.saveAmapKey(trimmed)
-        cachedAmapKey = trimmed
-        if (trimmed.isEmpty()) {
-            _uiState.value = _uiState.value.copy(amapKeyStatus = "已清除高德 Key")
-            return
-        }
-        _uiState.value = _uiState.value.copy(isVerifyingKey = true, amapKeyStatus = "正在验证高德 Web 服务 Key…")
-        viewModelScope.launch {
-            runCatching { amapService.verifyKey(trimmed) }
-                .onSuccess { msg ->
-                    _uiState.value = _uiState.value.copy(isVerifyingKey = false, amapKeyStatus = msg)
-                    recordAmapSuccess("AMAP_KEY_OK", "高德 Web 服务 Key 校验通过")
-                }
-                .onFailure { e ->
-                    _uiState.value = _uiState.value.copy(isVerifyingKey = false, amapKeyStatus = e.localizedMessage ?: "校验失败")
-                    recordAmapFailure(e, "Key 校验")
-                }
-        }
-    }
-
-    fun performPOISearch(query: String) {
-        val q = query.trim()
-        if (q.isEmpty()) {
-            _uiState.value = _uiState.value.copy(searchResults = emptyList())
-            return
-        }
-        val key = cachedAmapKey
-        val nearGCJ02 = telemetryManager.currentSnapshot().lastCoordinateWGS84?.let(CoordinateTransform::wgs84ToGCJ02)
-        _uiState.value = _uiState.value.copy(isSearchingPOI = true)
-        searchJob?.cancel()
-        searchJob = viewModelScope.launch {
-            runCatching { amapService.searchInputTips(q, nearGCJ02, key) }
-                .onSuccess { tips ->
-                    _uiState.value = _uiState.value.copy(
-                        isSearchingPOI = false,
-                        searchResults = tips,
-                        navStatusBanner = if (tips.isEmpty()) "未找到匹配地点" else null
-                    )
-                    recordAmapSuccess("AMAP_POI_OK", "目的地联想命中 ${tips.size} 条结果")
-                }
-                .onFailure { e ->
-                    if (e is kotlinx.coroutines.CancellationException) return@launch
-                    _uiState.value = _uiState.value.copy(isSearchingPOI = false, navStatusBanner = e.localizedMessage)
-                    recordAmapFailure(e, "目的地搜索")
-                }
-        }
-    }
-
-    fun startNavigation(tip: POITip) {
-        recordRecentDestination(RecentDestination(name = tip.name, address = tip.address.ifEmpty { tip.district }, location = tip.location))
-        startNavigation(tip.location, tip.name)
-    }
-
-    fun startNavigation(recent: RecentDestination) {
-        recordRecentDestination(recent)
-        startNavigation(recent.location, recent.name)
-    }
-
-    fun startNavigation(destinationGCJ02: GeoCoordinate, name: String) {
-        val key = cachedAmapKey
-        if (key.isEmpty()) {
-            _uiState.value = _uiState.value.copy(navStatusBanner = "请先配置并保存高德「Web服务」Key")
-            return
-        }
-        val live = telemetryManager.currentSnapshot().lastCoordinateWGS84 ?: if (_uiState.value.settings.mockModeEnabled) {
-            GeoCoordinate(39.9985, 116.4720)
-        } else null
-        if (live == null) {
-            _uiState.value = _uiState.value.copy(navStatusBanner = "正在等待手机 GPS 定位锁定，请移至室外或开启模拟模式")
-            return
-        }
-        val originGCJ02 = CoordinateTransform.wgs84ToGCJ02(live)
-        val mode = _uiState.value.settings.cyclingRouteMode
-        _uiState.value = _uiState.value.copy(navStatusBanner = "正在规划${mode.title}路线…")
-
-        routeJob?.cancel()
-        routeJob = viewModelScope.launch {
-            runCatching { amapService.planRoute(originGCJ02, destinationGCJ02, name, mode, key) }
-                .onSuccess { route ->
-                    navEngine.startNavigation(route)
-                    _uiState.value = _uiState.value.copy(
-                        isNavigating = true,
-                        activeRouteDestinationName = route.destinationName,
-                        navStatusBanner = "导航中：前往 $name（${String.format(Locale.US, "%.1f", route.totalDistanceMeters / 1000.0)} km）"
-                    )
-                    recordAmapSuccess("AMAP_ROUTE_OK", "已开航：$name · ${mode.title}（${String.format(Locale.US, "%.1f", route.totalDistanceMeters / 1000.0)} km）")
-                    maybeRefreshDarkMapSnapshot(live, uptimeSec(), force = true)
-                    scheduleImmediateFrameRender()
-                }
-                .onFailure { e ->
-                    if (e is kotlinx.coroutines.CancellationException) return@launch
-                    _uiState.value = _uiState.value.copy(navStatusBanner = e.localizedMessage)
-                    recordAmapFailure(e, "路线规划")
-                }
-        }
-    }
-
-    fun stopNavigation() {
-        routeJob?.cancel()
-        routeJob = null
-        mapFetchJob?.cancel()
-        mapFetchJob = null
-        isRerouting = false
-        isFetchingMap = false
-        navEngine.stopNavigation()
-        _uiState.value = _uiState.value.copy(
-            isNavigating = false,
-            activeRouteDestinationName = null,
-            navStatusBanner = "已结束导航，切回自由巡航战术雷达"
-        )
-        appendLog("已停止导航")
-        scheduleImmediateFrameRender()
-    }
-
-    private fun triggerAutoReroute(trigger: NavigationEngine.RerouteTrigger) {
-        if (isRerouting || cachedAmapKey.isEmpty()) return
-        isRerouting = true
-        _uiState.value = _uiState.value.copy(navStatusBanner = "检测到偏航，正在自动重算路线…")
-        appendLog("触发偏航自动重算")
-        routeJob?.cancel()
-        routeJob = viewModelScope.launch {
-            try {
-                val route = amapService.planRoute(trigger.originGCJ02, trigger.destinationGCJ02, trigger.destinationName, trigger.mode, cachedAmapKey)
-                if (!_uiState.value.isNavigating) return@launch
-                navEngine.startNavigation(route)
-                _uiState.value = _uiState.value.copy(navStatusBanner = "偏航重算完成：继续前往 ${trigger.destinationName}")
-                recordAmapSuccess("AMAP_REROUTE_OK", "偏航自动重算完成")
-            } catch (e: kotlinx.coroutines.CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                if (_uiState.value.isNavigating) {
-                    _uiState.value = _uiState.value.copy(navStatusBanner = "偏航重算暂不可用，保持雷达引导")
-                    recordAmapFailure(e, "偏航重算")
-                }
-            } finally {
-                isRerouting = false
-            }
-        }
-    }
-
-    private fun maybeRefreshDarkMapSnapshot(wgs84: GeoCoordinate, uptime: Double, force: Boolean = false) {
-        val s = _uiState.value.settings
-        if (s.navDisplayMode != NavDisplayMode.DARK_STREET_MAP ||
-            (s.navWindowMode == HUDNavWindowMode.OFF && s.themeStyle != HUDThemeStyle.PURE_MAP) ||
-            !_uiState.value.isNavigating ||
-            (isFetchingMap && !force)
-        ) return
-        val gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
-        val existing = navEngine.hudState
-        val distFromCenter = if (existing.mapSnapshotBitmap != null && existing.mapCenterGCJ02 != null) {
-            CoordinateTransform.distanceMeters(existing.mapCenterGCJ02, gcj)
-        } else {
-            Double.MAX_VALUE
-        }
-        val prefetchThreshold = if (existing.mapSafePanRadiusMeters > 0.0) {
-            kotlin.math.max(28.0, existing.mapSafePanRadiusMeters * 0.72)
-        } else 35.0
-        val needPrefetch = existing.mapSnapshotBitmap == null || distFromCenter >= prefetchThreshold
-        if (!force && (!needPrefetch || uptime - lastMapFetchAt < 1.2)) return
-        isFetchingMap = true
-        lastMapFetchAt = uptime
-        lastMapFetchLocation = gcj
-        val lightMode = s.hudAppearanceMode == com.ninebotfighterhud.app.core.models.HUDAppearanceMode.LIGHT || s.themeStyle.prefersLightMap
-        mapFetchJob?.cancel()
-        mapFetchJob = viewModelScope.launch(Dispatchers.IO) {
-            try {
-                val snap = amapService.fetchDarkStreetSnapshot(gcj, 17, lightMode)
-                mainHandler.post {
-                    if (!_uiState.value.isNavigating) return@post
-                    if (snap != null) {
-                        navEngine.updateMapSnapshot(
-                            bitmap = snap.bitmap,
-                            centerGCJ02 = snap.centerGCJ02,
-                            metersPerPixel = snap.metersPerPixel,
-                            safePanRadiusMeters = snap.safePanRadiusMeters,
-                            isWeakNetwork = false
-                        )
-                    } else {
-                        val cur = navEngine.hudState
-                        val stillCovered = cur.mapSnapshotBitmap != null &&
-                            cur.mapCenterGCJ02 != null &&
-                            cur.mapSafePanRadiusMeters > 0.0 &&
-                            CoordinateTransform.distanceMeters(cur.mapCenterGCJ02, gcj) <= cur.mapSafePanRadiusMeters
-                        navEngine.updateMapSnapshot(
-                            bitmap = cur.mapSnapshotBitmap,
-                            centerGCJ02 = cur.mapCenterGCJ02 ?: gcj,
-                            metersPerPixel = cur.mapMetersPerPixel,
-                            safePanRadiusMeters = cur.mapSafePanRadiusMeters,
-                            isWeakNetwork = !stillCovered
-                        )
-                    }
-                }
-            } finally {
-                mainHandler.post { isFetchingMap = false }
-            }
-        }
-    }
-
-    private fun maybeRefreshWeather(wgs84: GeoCoordinate, uptime: Double, force: Boolean = false) {
-        val s = _uiState.value.settings
-        if (!s.weatherAlertEnabled || isFetchingWeather || cachedAmapKey.isEmpty()) return
-        val interval = if (lastWeatherFetchSucceeded) AmapWeatherService.REFRESH_INTERVAL_SECONDS else AmapWeatherService.FAILURE_RETRY_SECONDS
-        if (!force && lastWeatherFetchAt > 0.0 && (uptime - lastWeatherFetchAt) < interval) return
-
-        val gcj = CoordinateTransform.wgs84ToGCJ02(wgs84)
-        val needRegeo = cachedAdcode == null ||
-            (lastRegeoCoord?.let { CoordinateTransform.distanceMeters(it, gcj) >= AmapWeatherService.REGEO_MOVE_THRESHOLD_METERS } ?: true)
-        isFetchingWeather = true
-        lastWeatherFetchAt = uptime
-        val prevWeather = _uiState.value.weatherState
-        val key = cachedAmapKey
-
-        viewModelScope.launch {
-            try {
-                var adcode = cachedAdcode
-                if (needRegeo) {
-                    val resolved = weatherService.fetchAdcode(gcj, key)
-                    if (resolved != null) {
-                        adcode = resolved
-                        cachedAdcode = resolved
-                        lastRegeoCoord = gcj
-                    }
-                }
-                val finalAdcode = adcode
-                if (finalAdcode == null) {
-                    lastWeatherFetchSucceeded = false
-                    return@launch
-                }
-                val (live, forecast) = weatherService.fetchWeather(finalAdcode, key)
-                if (live == null && forecast == null) {
-                    lastWeatherFetchSucceeded = false
-                    return@launch
-                }
-                val next = AmapWeatherService.buildHUDState(live, forecast, prevWeather, uptimeSec())
-                _uiState.value = _uiState.value.copy(weatherState = next)
-                lastWeatherFetchSucceeded = true
-                if (next.rainAlertActive && next.alertText != prevWeather.alertText) {
-                    appendLog("高德天气提醒：${next.alertText}")
-                }
-            } finally {
-                isFetchingWeather = false
-            }
-        }
-    }
-
-    private fun recordRecentDestination(item: RecentDestination) {
-        val next = listOf(item) + _uiState.value.recentDestinations.filter { it.name != item.name }.take(9)
-        _uiState.value = _uiState.value.copy(recentDestinations = next)
-        storage.saveRecentDestinations(next)
-    }
-
-    // MARK: - Diagnostics
-
-    fun appendLog(msg: String) {
-        recordDiagnostic(DiagnosticLevel.INFO, DiagnosticCategory.SYSTEM, "EVENT", msg)
-    }
-
-    fun recordDiagnostic(
-        level: DiagnosticLevel = DiagnosticLevel.INFO,
-        category: DiagnosticCategory,
-        code: String,
-        message: String,
-        metadata: Map<String, String> = emptyMap()
-    ) {
-        diagnosticStore.record(level, category, code, message, metadata)
-        val count = diagnosticStore.entryCount
-        val rev = diagnosticStore.revision
-        if (_uiState.value.diagnosticEntryCount != count || _uiState.value.diagnosticRevision != rev) {
-            _uiState.value = _uiState.value.copy(diagnosticEntryCount = count, diagnosticRevision = rev)
-        }
-        if (level.rank >= DiagnosticLevel.WARN.rank) refreshDiagnosticBadge()
-    }
-
-    private fun recordAmapSuccess(code: String, message: String) {
-        amapRequestSuccessCount += 1
-        amapLastErrorCode = null
-        amapLastErrorMessage = null
-        recordDiagnostic(DiagnosticLevel.INFO, DiagnosticCategory.NAV, code, message)
-        refreshDiagnosticBadge()
-    }
-
-    private fun recordAmapFailure(e: Throwable, action: String) {
-        amapRequestFailCount += 1
-        when (e) {
-            is AmapException.ApiError -> {
-                amapLastErrorCode = e.code
-                amapLastErrorMessage = e.info
-                recordDiagnostic(DiagnosticLevel.ERROR, DiagnosticCategory.NAV, "AMAP_${e.code}", "${action}失败：${e.localizedMessage}", mapOf("infocode" to e.code))
-            }
-            is AmapException.HttpStatus -> {
-                amapLastErrorCode = "HTTP_${e.code}"
-                amapLastErrorMessage = "HTTP ${e.code}"
-                recordDiagnostic(DiagnosticLevel.ERROR, DiagnosticCategory.NAV, "AMAP_HTTP_${e.code}", "${action}返回 HTTP ${e.code}")
-            }
-            else -> {
-                amapLastErrorCode = "NET"
-                amapLastErrorMessage = e.localizedMessage
-                recordDiagnostic(DiagnosticLevel.WARN, DiagnosticCategory.NAV, "AMAP_NET", "${action}网络受阻：${e.localizedMessage}")
-            }
-        }
-        refreshDiagnosticBadge()
-    }
-
-    fun currentHealthSnapshot(): DiagnosticHealthSnapshot {
-        val ui = _uiState.value
-        val s = ui.settings
-        val cast = ui.castTelemetry
-        val bmsState = bmsManager.state.value
-        val vBle = vehicleBLEManager.state.value
-        val tel = telemetryManager.diagnosticInfo()
-
-        val activeBMS = if (s.mockModeEnabled) latestMockReading else bmsManager.freshReading
-        val liveMetrics = _metrics.value
-
-        return DiagnosticHealthSnapshot(
-            appVersion = BuildConfig.VERSION_NAME,
-            buildNumber = BuildConfig.VERSION_CODE.toString(),
-            deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}",
-            osVersion = "Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
-            screenSizeTitle = s.screenSize.title,
-            themeTitle = "${s.themeStyle.title} (${s.themeStyle.englishTag})",
-            currentThemeId = s.themeStyle.id,
-            mockModeEnabled = s.mockModeEnabled,
-            isCasting = cast.isCasting,
-            castStatusText = cast.statusText,
-            instrumentConnected = cast.instrumentConnected,
-            localWiFiIP = cast.localWiFiIP ?: cachedWifiIP,
-            targetIP = s.targetIP,
-            targetFPS = s.effectiveFPS,
-            actualFPS = cast.actualFPS,
-            framePipelineMs = cast.framePipelineMs,
-            rttMilliseconds = cast.rttMilliseconds,
-            sentFrames = cast.sentFrames,
-            encoderErrorCount = cast.encoderErrorCount,
-            congestionLevel = cast.congestionLevel,
-            effectiveBitrateKbps = cast.effectiveBitrateKbps,
-            portOccupiedWarning = cast.portOccupiedWarning,
-            avgPreviewRenderMs = avgPreviewRenderMs,
-            renderAnomalyCount = renderAnomalyCount,
-            lastRenderAnomaly = lastRenderAnomaly,
-            bmsPhase = bmsState.phase.displayName,
-            bmsBoundName = bmsState.boundDeviceName,
-            bmsActiveChannel = bmsManager.activeChannelDescription,
-            bmsProtocolName = bmsManager.activeProtocolName,
-            bmsPacketsReceived = bmsManager.packetsReceivedCount,
-            bmsCRCErrorCount = bmsManager.crcErrorCount,
-            bmsHasAlarm = activeBMS?.hasAlarm ?: false,
-            bmsAlarmSummary = activeBMS?.alarmSummary,
-            bmsLastValidAgeSeconds = bmsManager.lastValidAgeSeconds,
-            bmsVoltageVolts = activeBMS?.voltage,
-            bmsCurrentAmps = activeBMS?.current,
-            bmsPowerWatts = activeBMS?.power,
-            bmsSocPercent = activeBMS?.soc,
-            bmsDirectionMode = s.bmsCurrentPolarity.title,
-            bmsRecentHexFrames = bmsManager.recentRawHexFrames.toList(),
-            amapKeyConfigured = cachedAmapKey.isNotEmpty(),
-            amapKeyMasked = DiagnosticDoctor.maskKey(cachedAmapKey),
-            amapKeyStatus = ui.amapKeyStatus,
-            amapRequestSuccessCount = amapRequestSuccessCount,
-            amapRequestFailCount = amapRequestFailCount,
-            amapLastErrorCode = amapLastErrorCode,
-            amapLastErrorMessage = amapLastErrorMessage,
-            isNavigating = ui.isNavigating,
-            vehicleBLEConfigured = vBle.credentials?.isConfigured == true,
-            vehicleBLEStatus = vBle.connectionState.summaryText,
-            vehicleBLEAuthenticated = vBle.connectionState.isAuthenticated,
-            vehicleBLEProjectionStatus = vBle.projectionState.statusText,
-            vehicleBLEHallSpeedKmh = vehicleBLEManager.freshVehicleSpeedKmh,
-            vehicleBLEHallMultiplier = s.hallSpeedMultiplier,
-            vehicleBLEAuthTimeoutHalted = vBle.authTimeoutHalted,
-            locationAuthStatus = tel.locationAuthStatus,
-            gpsLocked = tel.gpsLocked,
-            gpsHorizontalAccuracy = tel.horizontalAccuracy,
-            gpsSpeedAccuracy = tel.speedAccuracy,
-            imuActive = tel.imuActive,
-            imuForwardBiasG = tel.imuForwardBiasG,
-            isStationaryLocked = tel.isStationaryLocked,
-            bumpIntensity = tel.bumpIntensity,
-            effectiveLagSec = tel.effectiveLagSec,
-            liveSpeedKmh = liveMetrics.speedKmh,
-            liveSpeedSource = liveMetrics.sourceBadge.label
-        )
-    }
-
-    fun currentFindings(): List<DiagnosticFinding> = DiagnosticDoctor.evaluate(currentHealthSnapshot())
-
-    fun refreshDiagnosticBadge() {
-        val count = currentFindings().count { it.severity.rank >= DiagnosticSeverity.WARNING.rank }
-        if (_uiState.value.diagnosticAlertCount != count) {
-            _uiState.value = _uiState.value.copy(diagnosticAlertCount = count)
-        }
-    }
-
-    fun buildDiagnosticMarkdown(): String = diagnosticStore.buildMarkdownSummary(currentHealthSnapshot())
-
-    fun exportDiagnosticReportFile(): File? = runCatching {
-        val dir = File(getApplication<Application>().cacheDir, "NinebotDiagExports")
-        diagnosticStore.exportFullReportFile(currentHealthSnapshot(), dir)
-    }.getOrNull()
-
-    fun exportDiagnosticJSONFile(): File? = runCatching {
-        val dir = File(getApplication<Application>().cacheDir, "NinebotDiagExports")
-        diagnosticStore.exportJSONBundleFile(currentHealthSnapshot(), dir)
-    }.getOrNull()
-
-    fun clearDiagnosticLogs() {
-        diagnosticStore.clear()
-        _uiState.value = _uiState.value.copy(diagnosticEntryCount = 0)
-        recordDiagnostic(DiagnosticLevel.INFO, DiagnosticCategory.SYSTEM, "LOG_CLEARED", "已清空历史诊断日志")
-    }
 
     override fun onCleared() {
         CastForegroundService.onStopRequested = null
@@ -1445,5 +1052,5 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
         super.onCleared()
     }
 
-    private fun uptimeSec(): Double = SystemClock.elapsedRealtime() / 1000.0
+    internal fun uptimeSec(): Double = SystemClock.elapsedRealtime() / 1000.0
 }

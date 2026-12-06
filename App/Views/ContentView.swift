@@ -75,16 +75,17 @@ struct ContentView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
                     VStack(alignment: .leading, spacing: 6) {
-                        Text("九号骑行仪表g v1.5.0")
+                        Text("九号骑行仪表g v1.6.0 (Build 27)")
                             .font(.title2.bold())
-                        Text("全新氮气加速特效、3 套创意皮肤、主题收藏置顶与暗色地图升级")
+                        Text("出发前最多 3 条备选路线挑选、原厂氮气 0x5E 直读与高清现代地图升级")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
-                    whatsNewRow(icon: "flame.fill", color: .purple, title: "全局三阶段氮气加速特效", detail: "支持彦阳功率 / 50Hz IMU G 值智能触发、虚拟气罐冷却与 8 套配色（含幻彩光），可在设置或首页一键试看。")
-                    whatsNewRow(icon: "sparkles", color: .teal, title: "新增 3 套创意皮肤（共 25 套）", detail: "新增「极光弦澜」「萤火微光」「功率动效」，全系支持深色版 / 白色版双切。")
-                    whatsNewRow(icon: "star.fill", color: .orange, title: "主题星标收藏与首页置顶", detail: "在主题库点击星标即可收藏常用皮肤，首页快捷皮肤栏自动置顶。")
-                    whatsNewRow(icon: "map.fill", color: .blue, title: "全屏地图暗色瓦片联动", detail: "切深色/白色版实时刷新高德暗黑/亮色街景底图，全屏地图不再受左上小窗开关限制。")
+                    whatsNewRow(icon: "arrow.triangle.branch", color: .indigo, title: "出发前最多 3 条备选路线挑选", detail: "点选目的地先进入路线对比页，支持最多 3 条高德骑行方案矢量对比图、红绿灯数与主要途经路查看，选定再出发。")
+                    whatsNewRow(icon: "flame.fill", color: .purple, title: "九号原厂氮气（0x5E）直读", detail: "支持自动读取原车 DIS 0x01:0x5E 氮气余量与开关状态，无氮气车型自动降频，零额外蓝牙开销。")
+                    whatsNewRow(icon: "gauge.with.needle.fill", color: .orange, title: "氮气算法 1:1 精准调校", detail: "新增「自动 / 原厂 / 算法」三模式，双级爬升率与功率平滑大幅降低巡航误触，自动兼容旧配置。")
+                    whatsNewRow(icon: "map.fill", color: .blue, title: "高清现代地图底图升级", detail: "优先采用系统高清 2x 抗锯齿底图（支持建筑轮廓与深浅色自适应），小导航窗自动超采样锐利显示。")
+                    whatsNewRow(icon: "location.north.line.fill", color: .teal, title: "全屏地图巡航真底图与立体路线", detail: "全屏地图皮肤在未开启导航时也会实时加载当前位置真底图，并统一叠加带动态箭头的立体路线。")
                 }
                 .padding(20)
             }

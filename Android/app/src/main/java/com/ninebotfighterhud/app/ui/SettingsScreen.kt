@@ -414,22 +414,29 @@ fun SettingsScreen(
                                 ) { Text(m.shortTitle) }
                             }
                         }
-                        Text("算法触发灵敏度", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                            com.ninebotfighterhud.app.core.telemetry.NitroSensitivity.entries.forEachIndexed { idx, sens ->
-                                SegmentedButton(
-                                    selected = s.nitroConfig.sensitivity == sens,
-                                    onClick = { coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(sensitivity = sens)) } },
-                                    shape = SegmentedButtonDefaults.itemShape(idx, com.ninebotfighterhud.app.core.telemetry.NitroSensitivity.entries.size)
-                                ) { Text(sens.shortTitle) }
+                        Text(
+                            s.nitroConfig.mode.title,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (s.nitroConfig.mode != com.ninebotfighterhud.app.core.telemetry.NitroTriggerMode.FACTORY_ONLY) {
+                            Text("算法触发灵敏度", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                                com.ninebotfighterhud.app.core.telemetry.NitroSensitivity.entries.forEachIndexed { idx, sens ->
+                                    SegmentedButton(
+                                        selected = s.nitroConfig.sensitivity == sens,
+                                        onClick = { coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(sensitivity = sens)) } },
+                                        shape = SegmentedButtonDefaults.itemShape(idx, com.ninebotfighterhud.app.core.telemetry.NitroSensitivity.entries.size)
+                                    ) { Text(sens.shortTitle) }
+                                }
                             }
-                        }
-                        SwitchSettingRow(
-                            title = "虚拟气罐冷却机制",
-                            checked = s.nitroConfig.algorithmCooldownEnabled,
-                            subtitle = "满罐约 12.8 秒，巡航慢充、动能回收快充"
-                        ) { checked ->
-                            coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(algorithmCooldownEnabled = checked)) }
+                            SwitchSettingRow(
+                                title = "虚拟气罐冷却机制",
+                                checked = s.nitroConfig.algorithmCooldownEnabled,
+                                subtitle = "满罐约 12.8 秒，巡航慢充、动能回收快充"
+                            ) { checked ->
+                                coordinator.updateSettings { it.copy(nitroConfig = it.nitroConfig.copy(algorithmCooldownEnabled = checked)) }
+                            }
                         }
                         Text("特效配色（8 选 1）", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         val presets = com.ninebotfighterhud.app.core.telemetry.NitroColorPreset.entries
@@ -504,7 +511,7 @@ fun SettingsScreen(
                     OutlinedButton(
                         onClick = { coordinator.openWhatsNew() },
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text("查看 v1.5.0 新版特性") }
+                    ) { Text("查看 v1.6.0 新版特性") }
                     HorizontalDivider()
                     Row(
                         modifier = Modifier

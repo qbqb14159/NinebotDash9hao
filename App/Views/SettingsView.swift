@@ -296,19 +296,24 @@ struct SettingsView: View {
                                 }
                             }
                             .pickerStyle(.segmented)
-                        }
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("算法触发灵敏度")
-                                .font(.caption)
+                            Text(coordinator.settings.nitroConfig.mode.title)
+                                .font(.caption2)
                                 .foregroundStyle(.secondary)
-                            Picker("算法触发灵敏度", selection: $coordinator.settings.nitroConfig.sensitivity) {
-                                ForEach(NitroSensitivity.allCases) { sens in
-                                    Text(sens.shortTitle).tag(sens)
-                                }
-                            }
-                            .pickerStyle(.segmented)
                         }
-                        Toggle("虚拟气罐冷却机制（满罐约 12.8 秒）", isOn: $coordinator.settings.nitroConfig.algorithmCooldownEnabled)
+                        if coordinator.settings.nitroConfig.mode != .factoryOnly {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("算法触发灵敏度")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Picker("算法触发灵敏度", selection: $coordinator.settings.nitroConfig.sensitivity) {
+                                    ForEach(NitroSensitivity.allCases) { sens in
+                                        Text(sens.shortTitle).tag(sens)
+                                    }
+                                }
+                                .pickerStyle(.segmented)
+                            }
+                            Toggle("虚拟气罐冷却机制（满罐约 12.8 秒）", isOn: $coordinator.settings.nitroConfig.algorithmCooldownEnabled)
+                        }
                         VStack(alignment: .leading, spacing: 8) {
                             Text("特效配色（8 选 1）")
                                 .font(.caption)
@@ -370,7 +375,7 @@ struct SettingsView: View {
                     Button {
                         coordinator.openWhatsNew()
                     } label: {
-                        Label("查看 v1.5.0 新版特性", systemImage: "sparkles")
+                        Label("查看 v1.6.0 新版特性", systemImage: "sparkles")
                     }
 
                     Button {

@@ -457,6 +457,7 @@ extension FighterHUDRenderer {
         riderPt: CGPoint,
         isLight: Bool,
         hasLiveTile: Bool,
+        displayScale: CGFloat,
         palette: HUDThemePalette,
         in ctx: CGContext
     ) {
@@ -468,7 +469,7 @@ extension FighterHUDRenderer {
         let headingRad = state.headingDegrees.finiteOr(0) * .pi / 180.0
         let cosH = cos(headingRad)
         let sinH = sin(headingRad)
-        let effectiveMPP = max(0.25, nav.mapMetersPerPixel / 1.55)
+        let effectiveMPP = max(0.25, nav.mapMetersPerPixel / Double(max(0.35, displayScale)))
 
         var points: [CGPoint] = []
         points.reserveCapacity(nav.upcomingPolylineGCJ02.count)
@@ -580,23 +581,36 @@ extension FighterHUDRenderer {
         ctx.fill(CGRect(x: 0, y: 0, width: FighterHUDTheme.baseWidth, height: FighterHUDTheme.baseHeight))
 
         var drewLiveTile = false
-        if state.navState.isNavigating && !state.navState.isWeakNetwork && state.navState.mapSnapshotImage != nil {
+        var activeDisplayScale: CGFloat = 1.55
+        if !state.navState.isWeakNetwork, let mapImg = state.navState.mapSnapshotImage {
+            // 高清 2x 底图（如 iOS MapKit 1400×1400）1:1 像素对齐渲染，杜绝拉伸模糊；旧 512px 兜底图维持 1.55x
+            activeDisplayScale = mapImg.width >= 900 ? 1.0 : 1.55
             drewLiveTile = drawAlignedStreetMapAndRoute(
                 state: state,
                 riderPt: riderPt,
-                displayScale: 1.55,
+                displayScale: activeDisplayScale,
                 accentColor: palette.accentSecondary,
                 isLight: isLight,
                 glowWidth: 16.0,
                 coreWidth: 10.0,
                 innerWidth: 3.2,
+                allowFreeCruiseMap: true,
+                drawRouteOverlay: false,
                 in: ctx
             )
         }
         if !drewLiveTile {
             drawProceduralPureMapBackdrop(state: state, riderPt: riderPt, isLight: isLight, in: ctx)
-            drawPureMapRouteRibbon(state: state, riderPt: riderPt, isLight: isLight, hasLiveTile: false, palette: palette, in: ctx)
         }
+        drawPureMapRouteRibbon(
+            state: state,
+            riderPt: riderPt,
+            isLight: isLight,
+            hasLiveTile: drewLiveTile,
+            displayScale: activeDisplayScale,
+            palette: palette,
+            in: ctx
+        )
 
         // 骑行者呼吸光环 + 前方视野锥 + 导航指针圆盘
         let breath = CGFloat(0.5 + 0.5 * sin(state.animationTime.finiteOr(0) * 2.24))

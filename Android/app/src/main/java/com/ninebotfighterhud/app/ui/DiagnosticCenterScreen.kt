@@ -51,7 +51,7 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import com.ninebotfighterhud.app.core.diagnostics.DiagnosticCategory
 import com.ninebotfighterhud.app.core.diagnostics.DiagnosticSeverity
-import com.ninebotfighterhud.app.services.AppCoordinator
+import com.ninebotfighterhud.app.services.*
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale

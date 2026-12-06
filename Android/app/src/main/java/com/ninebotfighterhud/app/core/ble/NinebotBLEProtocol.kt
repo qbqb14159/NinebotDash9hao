@@ -13,9 +13,16 @@ object NinebotVehicleBLEConstants {
     const val DIS_BOARD = 0x01
     const val TFT_BOARD = 0x23
     const val SPEED_REGISTER = 0x26        // DIS 0x01:0x26 -> u16 LE * 0.1 km/h
+    const val NOS_REGISTER = 0x5E          // DIS 0x01:0x5E -> 2B rNos (low=nos_value 0..100, high=nos_open 0/1)
     const val TRIP_DISTANCE_REGISTER = 0xB9 // DIS 0x01:0xB9 -> u16 LE * 0.01 km
     const val TIRE_PRESSURE_REGISTER = 0x8A // BLE 0x04:0x8A -> 10B rTirePressureRealTimeInfo
 }
+
+/** 九号原厂氮气实时状态（来自 DIS 0x01:0x5E，2 字节：低字节为剩余百分比 0..100，高字节为氮气开关状态 0/1） */
+data class FactoryNosReading(
+    val percent: Int,
+    val isOpen: Boolean
+)
 
 data class TirePressureReading(
     val frontPressureBar: Double? = null,
@@ -184,6 +191,16 @@ data class NinebotRegisterResponse(
             val u16 = (payload[0].toInt() and 0xFF) or ((payload[1].toInt() and 0xFF) shl 8)
             if (u16 == 0xFFFF) return null
             return u16 * 0.01
+        }
+
+        /** 解析 DIS 0x01:0x5E 九号原厂氮气状态（2B: b0=nos_value 0..100%, b1=nos_open 0/1） */
+        fun decodeFactoryNos(payload: ByteArray): FactoryNosReading? {
+            if (payload.size < 2) return null
+            val b0 = payload[0].toInt() and 0xFF
+            val b1 = payload[1].toInt() and 0xFF
+            val u16 = b0 or (b1 shl 8)
+            if (u16 == 0xFFFF || b0 > 100 || b1 > 1) return null
+            return FactoryNosReading(percent = b0, isOpen = b1 != 0)
         }
     }
 }

@@ -10,8 +10,20 @@ public enum NinebotVehicleBLEConstants {
     public static let disBoard: UInt8 = 0x01
     public static let tftBoard: UInt8 = 0x23
     public static let speedRegister: UInt8 = 0x26        // DIS 0x01:0x26 -> u16 LE * 0.1 km/h
+    public static let nosRegister: UInt8 = 0x5E          // DIS 0x01:0x5E -> 2B rNos (low=nos_value 0..100, high=nos_open 0/1)
     public static let tripDistanceRegister: UInt8 = 0xB9 // DIS 0x01:0xB9 -> u16 LE * 0.01 km
     public static let tirePressureRegister: UInt8 = 0x8A // BLE 0x04:0x8A -> 10B rTirePressureRealTimeInfo
+}
+
+/// 九号原厂氮气实时状态（来自 DIS `0x01:0x5E`，2 字节：低字节为剩余百分比 0..100，高字节为氮气开关状态 0/1）
+public struct FactoryNosReading: Equatable, Sendable {
+    public var percent: Int
+    public var isOpen: Bool
+
+    public init(percent: Int, isOpen: Bool) {
+        self.percent = percent
+        self.isOpen = isOpen
+    }
 }
 
 /// 九号原厂胎压与胎温实时读数（来自 BLE 板 `0x04` 寄存器 `0x8A`，10 字节；0 表示未安装传感器）
@@ -287,6 +299,16 @@ public struct NinebotRegisterResponse: Sendable, Equatable {
         let u16 = UInt16(payload[payload.startIndex]) | (UInt16(payload[payload.startIndex + 1]) << 8)
         guard u16 != 0xFFFF else { return nil }
         return Double(u16) * 0.01
+    }
+
+    /// 解析 DIS `0x01:0x5E` 九号原厂氮气状态（2B: b0=nos_value 0..100%, b1=nos_open 0/1）
+    public static func decodeFactoryNos(from payload: Data) -> FactoryNosReading? {
+        guard payload.count >= 2 else { return nil }
+        let b0 = payload[payload.startIndex]
+        let b1 = payload[payload.startIndex + 1]
+        let u16 = UInt16(b0) | (UInt16(b1) << 8)
+        guard u16 != 0xFFFF, b0 <= 100, b1 <= 1 else { return nil }
+        return FactoryNosReading(percent: Int(b0), isOpen: b1 != 0)
     }
 }
 

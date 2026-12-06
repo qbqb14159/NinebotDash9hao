@@ -229,13 +229,14 @@ private fun NinebotHUDAppRoot(coordinator: AppCoordinator) {
     if (ui.showWhatsNewSheet) {
         AlertDialog(
             onDismissRequest = { coordinator.dismissWhatsNew() },
-            title = { Text("九号骑行仪表g v1.5.0 新版特性", fontWeight = FontWeight.Bold) },
+            title = { Text("九号骑行仪表g v1.6.0 新版特性", fontWeight = FontWeight.Bold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("• 全局三阶段氮气加速特效：彦阳功率 / 50Hz IMU G 值智能触发、虚拟气罐冷却与 8 套配色（含幻彩光）", style = MaterialTheme.typography.bodySmall)
-                    Text("• 新增 3 套创意皮肤（共 25 套）：极光弦澜、萤火微光、功率动效，全系支持深色/白色双版", style = MaterialTheme.typography.bodySmall)
-                    Text("• 主题星标收藏与首页置顶：常用皮肤在首页快捷栏自动排最前", style = MaterialTheme.typography.bodySmall)
-                    Text("• 全屏地图暗色瓦片联动：切换深色/白色版实时刷新暗黑/亮色街景底图", style = MaterialTheme.typography.bodySmall)
+                    Text("• 出发前最多 3 条备选路线挑选：点选目的地先进入路线对比页，支持最多 3 条高德骑行方案矢量对比图、红绿灯数与主要途经路查看，选定再出发", style = MaterialTheme.typography.bodySmall)
+                    Text("• 九号原厂氮气（0x5E）直读：支持读取原车 DIS 0x01:0x5E 氮气余量与开关状态，无氮气车型自动降频零负担", style = MaterialTheme.typography.bodySmall)
+                    Text("• 氮气算法 1:1 精准调校：支持「自动 / 原厂 / 算法」三模式，双级爬升率平滑防巡航误触，自动兼容旧配置", style = MaterialTheme.typography.bodySmall)
+                    Text("• 高清 2x 地图底图升级：升级高德 2x 高清瓦片与连续平滑暗黑着色，保留道路与路名抗锯齿，360° 旋转零露边", style = MaterialTheme.typography.bodySmall)
+                    Text("• 全屏地图巡航真底图与立体路线：未开启导航也可实时加载真底图，统一叠加带动态前进箭头的立体路线", style = MaterialTheme.typography.bodySmall)
                 }
             },
             confirmButton = {

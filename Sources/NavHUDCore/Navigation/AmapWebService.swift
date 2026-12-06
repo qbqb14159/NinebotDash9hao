@@ -120,13 +120,13 @@ public final class AmapWebService: @unchecked Sendable {
 
     // MARK: - Electrobike / Bicycling Route Planning
 
-    public func planRoute(
+    public static func buildDirectionURL(
         from originGCJ02: GeoCoordinate,
         to destinationGCJ02: GeoCoordinate,
-        destinationName: String,
         mode: CyclingRouteMode,
-        apiKey: String
-    ) async throws -> NavRoute {
+        apiKey: String,
+        alternativeRouteCount: Int = 1
+    ) throws -> URL {
         let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty else { throw AmapError.emptyKey }
 
@@ -134,22 +134,85 @@ public final class AmapWebService: @unchecked Sendable {
             ? "https://restapi.amap.com/v5/direction/electrobike"
             : "https://restapi.amap.com/v5/direction/bicycling"
 
-        var components = URLComponents(string: endpoint)
-        components?.queryItems = [
+        var items = [
             URLQueryItem(name: "key", value: key),
             URLQueryItem(name: "origin", value: originGCJ02.amapString),
-            URLQueryItem(name: "destination", value: destinationGCJ02.amapString),
-            URLQueryItem(name: "show_fields", value: "cost,polyline,navi")
+            URLQueryItem(name: "destination", value: destinationGCJ02.amapString)
         ]
-        guard let url = components?.url else { throw AmapError.invalidURL }
+        let clampedAlt = max(1, min(3, alternativeRouteCount))
+        if clampedAlt > 1 {
+            items.append(URLQueryItem(name: "alternative_route", value: "\(clampedAlt)"))
+        }
+        items.append(URLQueryItem(name: "show_fields", value: "cost,polyline,navi"))
 
-        let data = try await fetchData(url: url)
-        return try Self.parseRouteV5JSON(
-            data,
-            destinationName: destinationName,
-            destination: destinationGCJ02,
-            mode: mode
+        var components = URLComponents(string: endpoint)
+        components?.queryItems = items
+        guard let url = components?.url else { throw AmapError.invalidURL }
+        return url
+    }
+
+    /// 规划最多 3 条候选路线（用于出发前选路），若接口返回 `20000` 参数错误则自动降级为单路线重试
+    public func planRouteOptions(
+        from originGCJ02: GeoCoordinate,
+        to destinationGCJ02: GeoCoordinate,
+        destinationName: String,
+        mode: CyclingRouteMode,
+        apiKey: String,
+        maxAlternatives: Int = 3
+    ) async throws -> [NavRoute] {
+        let clampedMax = max(1, min(3, maxAlternatives))
+        let url = try Self.buildDirectionURL(
+            from: originGCJ02,
+            to: destinationGCJ02,
+            mode: mode,
+            apiKey: apiKey,
+            alternativeRouteCount: clampedMax
         )
+        do {
+            let data = try await fetchData(url: url)
+            return try Self.parseRoutesV5JSON(
+                data,
+                destinationName: destinationName,
+                destination: destinationGCJ02,
+                mode: mode,
+                maxRoutes: clampedMax
+            )
+        } catch let AmapError.apiError(code, _) where code == "20000" && clampedMax > 1 {
+            let fallbackURL = try Self.buildDirectionURL(
+                from: originGCJ02,
+                to: destinationGCJ02,
+                mode: mode,
+                apiKey: apiKey,
+                alternativeRouteCount: 1
+            )
+            let data = try await fetchData(url: fallbackURL)
+            return try Self.parseRoutesV5JSON(
+                data,
+                destinationName: destinationName,
+                destination: destinationGCJ02,
+                mode: mode,
+                maxRoutes: clampedMax
+            )
+        }
+    }
+
+    public func planRoute(
+        from originGCJ02: GeoCoordinate,
+        to destinationGCJ02: GeoCoordinate,
+        destinationName: String,
+        mode: CyclingRouteMode,
+        apiKey: String
+    ) async throws -> NavRoute {
+        let routes = try await planRouteOptions(
+            from: originGCJ02,
+            to: destinationGCJ02,
+            destinationName: destinationName,
+            mode: mode,
+            apiKey: apiKey,
+            maxAlternatives: 1
+        )
+        guard let first = routes.first else { throw AmapError.emptyRoute }
+        return first
     }
 
     public static func parseRouteV5JSON(
@@ -158,24 +221,82 @@ public final class AmapWebService: @unchecked Sendable {
         destination: GeoCoordinate,
         mode: CyclingRouteMode
     ) throws -> NavRoute {
+        let routes = try parseRoutesV5JSON(
+            data,
+            destinationName: destinationName,
+            destination: destination,
+            mode: mode,
+            maxRoutes: 1
+        )
+        guard let first = routes.first else { throw AmapError.emptyRoute }
+        return first
+    }
+
+    public static func parseRoutesV5JSON(
+        _ data: Data,
+        destinationName: String,
+        destination: GeoCoordinate,
+        mode: CyclingRouteMode,
+        maxRoutes: Int = 3
+    ) throws -> [NavRoute] {
         let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
         try validateAmapStatus(json)
 
         guard let routeDict = json["route"] as? [String: Any],
               let paths = routeDict["paths"] as? [[String: Any]],
-              let firstPath = paths.first else {
+              !paths.isEmpty else {
             throw AmapError.emptyRoute
         }
 
-        let totalDistance = parseDouble(firstPath["distance"]) ?? 0
-        var totalDuration = parseDouble(firstPath["duration"])
-        if totalDuration == nil, let cost = firstPath["cost"] as? [String: Any] {
-            totalDuration = parseDouble(cost["duration"])
+        let limit = max(1, min(3, maxRoutes))
+        var routes: [NavRoute] = []
+        routes.reserveCapacity(min(paths.count, limit))
+
+        for pathDict in paths {
+            if routes.count >= limit { break }
+            guard let parsed = parseSinglePathV5(
+                pathDict,
+                destinationName: destinationName,
+                destination: destination,
+                mode: mode
+            ) else { continue }
+
+            let isDuplicate = routes.contains { existing in
+                abs(existing.totalDistanceMeters - parsed.totalDistanceMeters) < 5.0
+                    && abs(existing.totalDurationSeconds - parsed.totalDurationSeconds) < 5.0
+                    && existing.viaRoads == parsed.viaRoads
+                    && existing.steps.count == parsed.steps.count
+            }
+            if !isDuplicate {
+                routes.append(parsed)
+            }
         }
 
-        let rawSteps = firstPath["steps"] as? [[String: Any]] ?? []
+        guard !routes.isEmpty else { throw AmapError.emptyRoute }
+        return routes
+    }
+
+    private static func parseSinglePathV5(
+        _ pathDict: [String: Any],
+        destinationName: String,
+        destination: GeoCoordinate,
+        mode: CyclingRouteMode
+    ) -> NavRoute? {
+        let totalDistance = parseDouble(pathDict["distance"]) ?? 0
+        let pathCost = pathDict["cost"] as? [String: Any]
+        var totalDuration = parseDouble(pathDict["duration"])
+        if totalDuration == nil {
+            totalDuration = parseDouble(pathCost?["duration"])
+        }
+        let rawStrategy = (pathDict["strategy"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let strategyLabel = (!rawStrategy.isEmpty && !rawStrategy.allSatisfy(\.isNumber)) ? rawStrategy : ""
+        let pathLights = parseDouble(pathCost?["traffic_lights"]) ?? parseDouble(pathDict["traffic_lights"])
+
+        let rawSteps = pathDict["steps"] as? [[String: Any]] ?? []
         var steps: [NavStep] = []
         var accumulatedDuration = 0.0
+        var summedStepLights = 0
+        var hasStepLights = false
 
         for stepDict in rawSteps {
             let instruction = stepDict["instruction"] as? String ?? "继续骑行"
@@ -187,6 +308,11 @@ public final class AmapWebService: @unchecked Sendable {
             let stepCost = stepDict["cost"] as? [String: Any]
             let duration = parseDouble(stepCost?["duration"]) ?? parseDouble(stepDict["duration"]) ?? (distance / 4.8)
             accumulatedDuration += duration
+
+            if let stepLights = parseDouble(stepCost?["traffic_lights"]) ?? parseDouble(stepDict["traffic_lights"]) {
+                summedStepLights += Int(stepLights.rounded())
+                hasStepLights = true
+            }
 
             let polylineStr = stepDict["polyline"] as? String ?? ""
             let polyline = parsePolyline(polylineStr)
@@ -203,7 +329,16 @@ public final class AmapWebService: @unchecked Sendable {
             ))
         }
 
-        guard !steps.isEmpty else { throw AmapError.emptyRoute }
+        guard !steps.isEmpty else { return nil }
+
+        let resolvedLights: Int?
+        if let pathLights {
+            resolvedLights = max(0, Int(pathLights.rounded()))
+        } else if hasStepLights {
+            resolvedLights = max(0, summedStepLights)
+        } else {
+            resolvedLights = nil
+        }
 
         return NavRoute(
             destinationName: destinationName,
@@ -211,7 +346,9 @@ public final class AmapWebService: @unchecked Sendable {
             mode: mode,
             totalDistanceMeters: totalDistance > 0 ? totalDistance : steps.reduce(0) { $0 + $1.distanceMeters },
             totalDurationSeconds: totalDuration ?? accumulatedDuration,
-            steps: steps
+            steps: steps,
+            strategyLabel: strategyLabel,
+            trafficLightsCount: resolvedLights
         )
     }
 

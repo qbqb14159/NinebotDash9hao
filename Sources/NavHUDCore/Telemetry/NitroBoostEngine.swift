@@ -1,32 +1,42 @@
 import Foundation
 
-/// 氮气加速触发模式
+/// 氮气加速触发模式（与 NinebotDash 1:1 对齐）
 public enum NitroTriggerMode: String, CaseIterable, Codable, Sendable, Identifiable {
     case auto = "auto"
-    case powerOnly = "powerOnly"
-    case gForceOnly = "gForceOnly"
+    case factoryOnly = "factoryOnly"
+    case algorithmOnly = "algorithmOnly"
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .auto: return "智能综合（功率优先 / G值兜底）"
-        case .powerOnly: return "仅彦阳功率触发"
-        case .gForceOnly: return "仅加速 G 值触发"
+        case .auto: return "自动（原厂优先 / 算法兜底）"
+        case .factoryOnly: return "仅原厂直读（0x5E）"
+        case .algorithmOnly: return "算法模拟（全车型通用）"
         }
     }
 
     public var shortTitle: String {
         switch self {
-        case .auto: return "智能"
-        case .powerOnly: return "功率"
-        case .gForceOnly: return "G值"
+        case .auto: return "自动"
+        case .factoryOnly: return "原厂"
+        case .algorithmOnly: return "算法"
         }
     }
 
     public init(from decoder: Decoder) throws {
-        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "auto"
-        self = NitroTriggerMode(rawValue: raw) ?? .auto
+        let raw = ((try? decoder.singleValueContainer().decode(String.self)) ?? "auto")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        switch raw {
+        case "auto":
+            self = .auto
+        case "factoryOnly", "factory":
+            self = .factoryOnly
+        case "algorithmOnly", "algorithm", "powerOnly", "gForceOnly":
+            self = .algorithmOnly
+        default:
+            self = .auto
+        }
     }
 }
 
@@ -170,6 +180,7 @@ public struct NitroRenderState: Sendable, Equatable {
     public var colorPreset: NitroColorPreset
     public var cooldownLocked: Bool
     public var isDemoPreview: Bool
+    public var isFactorySource: Bool
 
     public init(
         isActive: Bool = false,
@@ -182,7 +193,8 @@ public struct NitroRenderState: Sendable, Equatable {
         tankPercent: Double = 100,
         colorPreset: NitroColorPreset = .purple,
         cooldownLocked: Bool = false,
-        isDemoPreview: Bool = false
+        isDemoPreview: Bool = false,
+        isFactorySource: Bool = false
     ) {
         self.isActive = isActive
         self.stage = stage
@@ -195,20 +207,33 @@ public struct NitroRenderState: Sendable, Equatable {
         self.colorPreset = colorPreset
         self.cooldownLocked = cooldownLocked
         self.isDemoPreview = isDemoPreview
+        self.isFactorySource = isFactorySource
     }
 }
 
-/// 双路径氮气加速检测与三阶段视觉编排状态机（iOS & Android 1:1 算法对齐）
+/// 双路径氮气加速检测与三阶段视觉编排状态机（与 NinebotDash 1:1 阈值与状态机对齐）
 public final class NitroBoostEngine {
     public static let unlockThresholdPercent: Double = 60.0
     public static let drainPercentPerSec: Double = 7.8
     public static let holdDropGraceLimitSec: Double = 1.60
     public static let rechargeDelaySec: Double = 3.0
     public static let postBurstCooldownSec: Double = 10.0
+    public static let unlimitedRefractorySec: Double = 3.0
     public static let cruiseRechargePercentPerSec: Double = 3.2
     public static let regenRechargePercentPerSec: Double = 8.5
 
     private var lastUptime: TimeInterval = -1
+
+    // 路径 1：九号原厂 DIS 0x01:0x5E 状态
+    private var sessionFactorySupported: Bool = false
+    private var factorySmoothed: Double = -1.0
+    private var lastRawFactoryPct: Int = -1
+    private var lastProcessedFactoryUptime: TimeInterval = -1.0
+    private var factoryFlatPollCount: Int = 0
+    private var factoryActive: Bool = false
+    private var factoryTankPercent: Double = 0.0
+
+    // 路径 2：跨功率自适应算法状态
     private var virtualTankPercent: Double = 100.0
     private var cooldownLocked: Bool = false
     private var algoActive: Bool = false
@@ -217,18 +242,28 @@ public final class NitroBoostEngine {
     private var triggerHoldSec: Double = 0
     private var holdDropGraceSec: Double = 0
     private var learnedPeakWatts: Double = 0
+    private var fastPowerWatts: Double = 0
+    private var hasPowerHistory: Bool = false
+    private var smoothedSpeedKmh: Double = 0
+    private var hasSpeedHistory: Bool = false
+    private var smoothedAccelKmhPerSec: Double = 0
+
+    // 连接/模式切换追踪
+    private var wasBleConnected: Bool = false
+    private var wasSimulated: Bool = false
+
+    // 三阶段视觉状态
     private var entryElapsed: Double = 0
     private var strobeMix: Double = 0
     private var edgeSteadyMix: Double = 0
     private var shuttleMix: Double = 0
     private var takeoverMix: Double = 0
-    private var factorySmoothed: Double = -1
-    private var factoryActive: Bool = false
 
     public init() {}
 
     public func reset() {
         lastUptime = -1
+        resetFactoryState()
         virtualTankPercent = 100.0
         cooldownLocked = false
         algoActive = false
@@ -236,13 +271,19 @@ public final class NitroBoostEngine {
         reigniteCooldownRemainingSec = 0
         triggerHoldSec = 0
         holdDropGraceSec = 0
+        learnedPeakWatts = 0
+        fastPowerWatts = 0
+        hasPowerHistory = false
+        smoothedSpeedKmh = 0
+        hasSpeedHistory = false
+        smoothedAccelKmhPerSec = 0
+        wasBleConnected = false
+        wasSimulated = false
         entryElapsed = 0
         strobeMix = 0
         edgeSteadyMix = 0
         shuttleMix = 0
         takeoverMix = 0
-        factorySmoothed = -1
-        factoryActive = false
     }
 
     public func step(
@@ -251,22 +292,42 @@ public final class NitroBoostEngine {
         speedKmh: Double,
         powerWatts: Int?,
         voltageVolts: Double?,
+        nominalVoltage: Int? = nil,
         longitudinalG: Double,
+        bleConnected: Bool = false,
         factoryNosPercent: Int? = nil,
+        factoryNosOpen: Bool? = nil,
+        factoryNosUpdatedUptime: TimeInterval? = nil,
+        isSimulated: Bool = false,
         demoForceActive: Bool = false
     ) -> NitroRenderState {
         let dt: Double
         if lastUptime < 0 || !uptime.isFinite {
             dt = 0.05
         } else {
-            dt = min(0.25, max(0.0, uptime - lastUptime))
+            dt = min(0.25, max(0.001, uptime - lastUptime))
         }
         lastUptime = uptime
 
+        let simChanged = wasSimulated != isSimulated
+        if wasBleConnected != bleConnected || simChanged {
+            wasBleConnected = bleConnected
+            wasSimulated = isSimulated
+            resetFactoryState()
+            if simChanged {
+                hasSpeedHistory = false
+                hasPowerHistory = false
+            }
+        }
+
         let enabled = config.enabled || demoForceActive
         guard enabled else {
+            factoryActive = false
+            algoActive = false
+            triggerHoldSec = 0
+            holdDropGraceSec = 0
             decayVisuals(dt: dt)
-            return currentState(active: false, config: config, demo: false)
+            return currentState(active: false, tankPercent: virtualTankPercent, config: config, demo: false, isFactorySource: false)
         }
 
         // 1. 演示预览模式：直接保持满罐激活，完整走完 0~2s 爆闪 -> 2~2.72s 穿梭 -> 纯氮气三阶段
@@ -274,139 +335,415 @@ public final class NitroBoostEngine {
             virtualTankPercent = max(25.0, virtualTankPercent - dt * 4.5)
             if virtualTankPercent <= 26.0 { virtualTankPercent = 100.0 }
             advanceVisuals(active: true, dt: dt)
-            return currentState(active: true, config: config, demo: true)
+            return currentState(active: true, tankPercent: virtualTankPercent, config: config, demo: true, isFactorySource: false)
         }
 
-        // 2. 原厂直读路径（DIS 0x01:0x5E）
-        if let rawPct = factoryNosPercent, rawPct >= 0, rawPct <= 100 {
-            if factorySmoothed < 0 {
-                factorySmoothed = Double(rawPct)
-            } else {
-                let next = 0.2 * Double(rawPct) + 0.8 * factorySmoothed
-                let isDischarging = next < factorySmoothed - 0.05 && rawPct > 0 && speedKmh > 6.0 && (powerWatts ?? 100) >= -20
-                factoryActive = isDischarging
-                factorySmoothed = next
-            }
-            virtualTankPercent = Double(rawPct)
+        let speed = max(0.0, speedKmh.finiteOr(0))
+        let g = longitudinalG.finiteOr(0)
+        let watts = powerWatts.map(Double.init)
+
+        // 两级平滑速度爬升率（km/h/s），防止 1 km/h 整数阶梯量化引起误判刹车
+        if hasSpeedHistory {
+            let prevSmoothed = smoothedSpeedKmh
+            let sAlpha = 1.0 - exp(-dt / 0.20)
+            smoothedSpeedKmh += (speed - smoothedSpeedKmh) * sAlpha
+            let rawAccel = min(max((smoothedSpeedKmh - prevSmoothed) / dt, -45.0), 45.0)
+            let aAlpha = 1.0 - exp(-dt / 0.20)
+            smoothedAccelKmhPerSec += (rawAccel - smoothedAccelKmhPerSec) * aAlpha
         } else {
-            factoryActive = false
+            hasSpeedHistory = true
+            smoothedSpeedKmh = speed
+            smoothedAccelKmhPerSec = 0.0
         }
 
-        // 3. 跨功率 / G 值算法路径（原厂直读若未来接入则自动优先）
-        if factoryNosPercent == nil {
-            updateAlgorithmicTank(
-                dt: dt,
-                config: config,
-                speedKmh: speedKmh.finiteOr(0),
-                powerWatts: powerWatts,
-                voltageVolts: voltageVolts,
-                longitudinalG: longitudinalG.finiteOr(0)
-            )
-        } else {
+        // 检测已连接九号车辆是否真正支持原厂 DIS 0x01:0x5E（无氮气车型常返 [0x00, 0x00]）
+        if !isSimulated && bleConnected,
+           let pct = factoryNosPercent,
+           let open = factoryNosOpen,
+           (open || pct > 0) {
+            sessionFactorySupported = true
+        }
+
+        let useFactory = !isSimulated && bleConnected && (
+            config.mode == .factoryOnly || (config.mode == .auto && sessionFactorySupported)
+        )
+
+        if config.mode == .factoryOnly && !useFactory {
+            resetFactoryState()
             algoActive = false
+            triggerHoldSec = 0
+            holdDropGraceSec = 0
+            decayVisuals(dt: dt)
+            return currentState(active: false, tankPercent: 0, config: config, demo: false, isFactorySource: true)
         }
 
-        let isActive = factoryActive || algoActive
-        advanceVisuals(active: isActive, dt: dt)
-        return currentState(active: isActive, config: config, demo: false)
+        if useFactory {
+            // 后台温和回充算法气罐，防止骑行中切回算法模式时气罐空置
+            algoActive = false
+            triggerHoldSec = 0
+            holdDropGraceSec = 0
+            reigniteCooldownRemainingSec = max(0, reigniteCooldownRemainingSec - dt)
+            if config.algorithmCooldownEnabled {
+                if rechargeDelayRemainingSec > 0 {
+                    rechargeDelayRemainingSec = max(0, rechargeDelayRemainingSec - dt)
+                } else {
+                    virtualTankPercent = min(100.0, virtualTankPercent + Self.cruiseRechargePercentPerSec * dt)
+                    if virtualTankPercent >= Self.unlockThresholdPercent {
+                        cooldownLocked = false
+                    }
+                }
+            } else {
+                virtualTankPercent = 100.0
+                cooldownLocked = false
+                rechargeDelayRemainingSec = 0
+            }
+            stepFactory(
+                speed: speed,
+                powerWatts: watts,
+                nosPercent: factoryNosPercent,
+                nosOpen: factoryNosOpen,
+                nosUpdatedUptime: factoryNosUpdatedUptime
+            )
+            advanceVisuals(active: factoryActive, dt: dt)
+            return currentState(active: factoryActive, tankPercent: factoryTankPercent, config: config, demo: false, isFactorySource: true)
+        }
+
+        // 路径 2：算法兜底路径
+        factoryActive = false
+        updateAlgorithmicTank(
+            dt: dt,
+            config: config,
+            speed: speed,
+            powerWatts: watts,
+            longitudinalG: g,
+            nominalVoltage: nominalVoltage,
+            voltageVolts: voltageVolts
+        )
+        advanceVisuals(active: algoActive, dt: dt)
+        return currentState(active: algoActive, tankPercent: virtualTankPercent, config: config, demo: false, isFactorySource: false)
+    }
+
+    private func resetFactoryState() {
+        sessionFactorySupported = false
+        factorySmoothed = -1.0
+        lastRawFactoryPct = -1
+        lastProcessedFactoryUptime = -1.0
+        factoryFlatPollCount = 0
+        factoryActive = false
+        factoryTankPercent = 0.0
+    }
+
+    // MARK: - 路径 1：九号原厂 DIS 0x01:0x5E（0.2 * newVal + 0.8 * old）
+
+    private func stepFactory(
+        speed: Double,
+        powerWatts: Double?,
+        nosPercent: Int?,
+        nosOpen: Bool?,
+        nosUpdatedUptime: TimeInterval?
+    ) {
+        guard let pct = nosPercent, let open = nosOpen else {
+            factoryActive = false
+            factoryTankPercent = 0.0
+            return
+        }
+
+        let clampedPct = min(max(pct, 0), 100)
+        let level = Double(clampedPct)
+        factoryTankPercent = level
+
+        // 帧级安全切断：原厂开关关闭 / 气罐耗尽 / 驻车低速 / 动能回收刹车
+        if !open || clampedPct <= 0 || speed < 2.0 || (powerWatts ?? 0.0) < -35.0 {
+            factoryActive = false
+            if clampedPct <= 0 {
+                factorySmoothed = -1.0
+                lastRawFactoryPct = 0
+            } else if factorySmoothed > level {
+                factorySmoothed = level
+            }
+            factoryFlatPollCount = 0
+            if let up = nosUpdatedUptime {
+                lastProcessedFactoryUptime = up
+            }
+            return
+        }
+
+        // 严格按每帧新鲜 BLE 0x5E 应答推进官方 0.2/0.8 EMA
+        let isNewPacket: Bool
+        if let up = nosUpdatedUptime {
+            isNewPacket = abs(up - lastProcessedFactoryUptime) > 1e-6
+            if isNewPacket {
+                lastProcessedFactoryUptime = up
+            }
+        } else {
+            isNewPacket = (clampedPct != lastRawFactoryPct)
+        }
+
+        if isNewPacket {
+            if factorySmoothed < 0.0 {
+                factorySmoothed = level
+                factoryActive = false
+                factoryFlatPollCount = 0
+            } else if clampedPct > lastRawFactoryPct && lastRawFactoryPct >= 0 {
+                // 气罐回充中 -> 立即退出氮气并同步 EMA
+                factorySmoothed = 0.2 * level + 0.8 * factorySmoothed
+                factoryActive = false
+                factoryFlatPollCount = 0
+            } else {
+                if clampedPct == lastRawFactoryPct {
+                    factoryFlatPollCount += 1
+                } else {
+                    factoryFlatPollCount = 0
+                }
+                let old = factorySmoothed
+                let smoothed = 0.2 * level + 0.8 * old
+                factorySmoothed = smoothed
+
+                if factoryFlatPollCount >= 2 {
+                    // 连续 2 次轮询（~0.85s）不再消耗 -> 消除 EMA 渐近拖尾
+                    factoryActive = false
+                    factorySmoothed = level
+                } else {
+                    factoryActive = (old - smoothed) >= 0.05 && open
+                }
+            }
+            lastRawFactoryPct = clampedPct
+        }
+    }
+
+    // MARK: - 路径 2：跨功率自适应算法路径（与 NinebotDash 阈值 1:1 对齐）
+
+    private func exitAlgoBurst(depleted: Bool, cooldownEnabled: Bool) {
+        algoActive = false
+        triggerHoldSec = 0.0
+        holdDropGraceSec = 0.0
+        if cooldownEnabled {
+            let locked = depleted || virtualTankPercent < Self.unlockThresholdPercent
+            rechargeDelayRemainingSec = Self.rechargeDelaySec
+            reigniteCooldownRemainingSec = Self.postBurstCooldownSec
+            if locked {
+                cooldownLocked = true
+            }
+        } else {
+            rechargeDelayRemainingSec = 0.0
+            reigniteCooldownRemainingSec = Self.unlimitedRefractorySec
+            cooldownLocked = false
+        }
     }
 
     private func updateAlgorithmicTank(
         dt: Double,
         config: NitroBoostConfig,
-        speedKmh: Double,
-        powerWatts: Int?,
-        voltageVolts: Double?,
-        longitudinalG: Double
+        speed: Double,
+        powerWatts: Double?,
+        longitudinalG: Double,
+        nominalVoltage: Int?,
+        voltageVolts: Double?
     ) {
-        let isRegen = (powerWatts ?? 0) < -40 || longitudinalG < -0.14
-        let v = voltageVolts ?? 60.0
-        let floorWatts: Double = v >= 68.0 ? 1800.0 : (v >= 56.0 ? 1200.0 : 650.0)
+        let voltageFloor = Self.inferReferencePowerFloor(
+            nominalVoltage: nominalVoltage,
+            voltageVolts: voltageVolts
+        )
 
-        let sensitivityRatio: Double
-        let gThreshold: Double
-        let holdRequired: Double
+        var dPowerDt = 0.0
+        if let w = powerWatts {
+            if hasPowerHistory {
+                let prevFast = fastPowerWatts
+                let pAlpha = 1.0 - exp(-dt / 0.10)
+                fastPowerWatts += (w - fastPowerWatts) * pAlpha
+                dPowerDt = (fastPowerWatts - prevFast) / dt
+            } else {
+                hasPowerHistory = true
+                fastPowerWatts = w
+            }
+
+            let basePeak = max(learnedPeakWatts, voltageFloor)
+            if fastPowerWatts > basePeak {
+                let upAlpha = 1.0 - exp(-dt / 0.22)
+                learnedPeakWatts = basePeak + (fastPowerWatts - basePeak) * upAlpha
+            } else {
+                // 极慢衰减（~1.5%/min），等红灯不侵蚀已学到的峰值功率包络
+                learnedPeakWatts = max(voltageFloor, basePeak * (1.0 - 0.00025 * dt))
+            }
+        } else {
+            hasPowerHistory = false
+        }
+
+        let effectiveRefPower = max(voltageFloor, learnedPeakWatts)
+
+        let entryPowerRatio: Double
+        let holdPowerRatio: Double
+        let entryMinAccelForPower: Double
+        let entryG: Double
+        let entryAccel: Double
+        let debounceSec: Double
         switch config.sensitivity {
-        case .conservative:
-            sensitivityRatio = 0.84; gThreshold = 0.28; holdRequired = 0.55
-        case .standard:
-            sensitivityRatio = 0.72; gThreshold = 0.20; holdRequired = 0.35
         case .aggressive:
-            sensitivityRatio = 0.58; gThreshold = 0.14; holdRequired = 0.20
+            entryPowerRatio = 0.74
+            holdPowerRatio = 0.45
+            entryMinAccelForPower = 2.4
+            entryG = 0.16
+            entryAccel = 4.5
+            debounceSec = 0.50
+        case .standard:
+            entryPowerRatio = 0.82
+            holdPowerRatio = 0.50
+            entryMinAccelForPower = 3.2
+            entryG = 0.20
+            entryAccel = 5.5
+            debounceSec = 0.70
+        case .conservative:
+            entryPowerRatio = 0.88
+            holdPowerRatio = 0.56
+            entryMinAccelForPower = 4.2
+            entryG = 0.25
+            entryAccel = 6.8
+            debounceSec = 0.90
         }
 
-        let powerDemand: Bool
-        if let p = powerWatts {
-            let pw = Double(p)
-            if pw > learnedPeakWatts && pw >= floorWatts {
-                learnedPeakWatts = pw
-            }
-            let target = max(floorWatts, learnedPeakWatts * sensitivityRatio)
-            powerDemand = pw >= target && speedKmh >= 10.0 && !isRegen
+        let minActiveSpeed = 6.0
+        let brakingOrStopped: Bool
+        let isRegen: Bool
+        if let watts = powerWatts {
+            isRegen = watts < -40.0
+            brakingOrStopped = speed < minActiveSpeed
+                || watts < -35.0
+                || (watts < 120.0 && longitudinalG < -0.18)
+                || (watts < 120.0 && smoothedAccelKmhPerSec < -4.5)
+                || smoothedAccelKmhPerSec < -7.0
         } else {
-            powerDemand = false
-        }
-        let gDemand = longitudinalG >= gThreshold && speedKmh >= 12.0 && !isRegen
-
-        let highDemand: Bool
-        switch config.mode {
-        case .powerOnly:
-            highDemand = powerDemand
-        case .gForceOnly:
-            highDemand = gDemand
-        case .auto:
-            highDemand = (powerWatts != nil) ? powerDemand : gDemand
+            isRegen = longitudinalG < -0.12
+            brakingOrStopped = speed < minActiveSpeed
+                || smoothedAccelKmhPerSec < -4.2
+                || longitudinalG < -0.18
         }
 
-        if reigniteCooldownRemainingSec > 0 {
-            reigniteCooldownRemainingSec = max(0, reigniteCooldownRemainingSec - dt)
-        }
-        if rechargeDelayRemainingSec > 0 {
-            rechargeDelayRemainingSec = max(0, rechargeDelayRemainingSec - dt)
-        }
+        let rawTrigger: Bool
+        let rawHold: Bool
+        if let watts = powerWatts {
+            let ratio = watts / max(300.0, effectiveRefPower)
+            let highOutputTrigger = speed >= 12.0
+                && ratio >= entryPowerRatio
+                && smoothedAccelKmhPerSec >= entryMinAccelForPower
+            let punchTrigger = speed >= 10.0
+                && ratio >= max(0.88, entryPowerRatio)
+                && dPowerDt >= 0.65 * effectiveRefPower
+                && smoothedAccelKmhPerSec >= max(4.8, entryMinAccelForPower + 1.6)
+            rawTrigger = !brakingOrStopped && watts > 100.0 && (highOutputTrigger || punchTrigger)
 
-        if algoActive {
-            if highDemand {
-                holdDropGraceSec = 0
-            } else {
-                holdDropGraceSec += dt
-            }
+            let holdMinWatts = config.algorithmCooldownEnabled
+                ? min(180.0, max(100.0, effectiveRefPower * 0.15))
+                : max(100.0, effectiveRefPower * holdPowerRatio)
+            rawHold = !brakingOrStopped
+                && speed >= 10.0
+                && watts >= holdMinWatts
+                && smoothedAccelKmhPerSec >= -1.5
+        } else {
+            rawTrigger = !brakingOrStopped
+                && speed >= 14.0
+                && (smoothedAccelKmhPerSec >= entryAccel
+                    || (longitudinalG >= entryG && smoothedAccelKmhPerSec >= entryAccel * 0.60))
             if config.algorithmCooldownEnabled {
-                virtualTankPercent = max(0, virtualTankPercent - Self.drainPercentPerSec * dt)
+                rawHold = !brakingOrStopped
+                    && speed >= 12.0
+                    && smoothedAccelKmhPerSec >= -1.2
+            } else {
+                rawHold = !brakingOrStopped
+                    && speed >= 9.0
+                    && (smoothedAccelKmhPerSec >= max(1.2, entryAccel * 0.25)
+                        || (longitudinalG >= max(0.07, entryG * 0.40) && smoothedAccelKmhPerSec >= 0.4))
             }
-            let exhausted = config.algorithmCooldownEnabled && virtualTankPercent <= 0.5
-            let liftedTooLong = holdDropGraceSec >= Self.holdDropGraceLimitSec || speedKmh < 5.0 || isRegen
-            if exhausted || liftedTooLong {
-                algoActive = false
-                triggerHoldSec = 0
-                holdDropGraceSec = 0
-                rechargeDelayRemainingSec = Self.rechargeDelaySec
-                if exhausted {
-                    cooldownLocked = true
-                    reigniteCooldownRemainingSec = Self.postBurstCooldownSec
+        }
+
+        if config.algorithmCooldownEnabled {
+            if !algoActive {
+                reigniteCooldownRemainingSec = max(0.0, reigniteCooldownRemainingSec - dt)
+                if cooldownLocked && virtualTankPercent >= Self.unlockThresholdPercent {
+                    cooldownLocked = false
+                }
+                let canIgnite = !cooldownLocked
+                    && virtualTankPercent >= Self.unlockThresholdPercent
+                    && reigniteCooldownRemainingSec <= 0.0
+
+                if canIgnite && rawTrigger {
+                    triggerHoldSec += dt
+                    if triggerHoldSec >= debounceSec {
+                        algoActive = true
+                        holdDropGraceSec = 0.0
+                        rechargeDelayRemainingSec = 0.0
+                    }
                 } else {
-                    reigniteCooldownRemainingSec = 2.5
+                    triggerHoldSec = max(0.0, triggerHoldSec - dt * 1.8)
+                }
+
+                if !algoActive {
+                    if rechargeDelayRemainingSec > 0.0 {
+                        rechargeDelayRemainingSec = max(0.0, rechargeDelayRemainingSec - dt)
+                    } else {
+                        let rate = isRegen ? Self.regenRechargePercentPerSec : Self.cruiseRechargePercentPerSec
+                        virtualTankPercent = min(100.0, virtualTankPercent + rate * dt)
+                        if cooldownLocked && virtualTankPercent >= Self.unlockThresholdPercent {
+                            cooldownLocked = false
+                        }
+                    }
+                }
+            } else {
+                virtualTankPercent = max(0.0, virtualTankPercent - Self.drainPercentPerSec * dt)
+                if virtualTankPercent <= 0.01 {
+                    virtualTankPercent = 0.0
+                    exitAlgoBurst(depleted: true, cooldownEnabled: true)
+                } else if brakingOrStopped {
+                    exitAlgoBurst(depleted: false, cooldownEnabled: true)
+                } else if !rawHold {
+                    holdDropGraceSec += dt
+                    if holdDropGraceSec >= Self.holdDropGraceLimitSec {
+                        exitAlgoBurst(depleted: false, cooldownEnabled: true)
+                    }
+                } else {
+                    holdDropGraceSec = max(0.0, holdDropGraceSec - dt * 3.0)
                 }
             }
         } else {
-            if rechargeDelayRemainingSec <= 0 && virtualTankPercent < 100.0 {
-                let rate = isRegen ? Self.regenRechargePercentPerSec : Self.cruiseRechargePercentPerSec
-                virtualTankPercent = min(100.0, virtualTankPercent + rate * dt)
-            }
-            if cooldownLocked && virtualTankPercent >= Self.unlockThresholdPercent && reigniteCooldownRemainingSec <= 0 {
-                cooldownLocked = false
-            }
-            let canIgnite = !cooldownLocked && reigniteCooldownRemainingSec <= 0 && (!config.algorithmCooldownEnabled || virtualTankPercent >= 25.0)
-            if canIgnite && highDemand {
-                triggerHoldSec += dt
-                if triggerHoldSec >= holdRequired {
-                    algoActive = true
-                    holdDropGraceSec = 0
+            cooldownLocked = false
+            rechargeDelayRemainingSec = 0.0
+            virtualTankPercent = 100.0
+
+            if !algoActive {
+                reigniteCooldownRemainingSec = max(0.0, reigniteCooldownRemainingSec - dt)
+                if reigniteCooldownRemainingSec <= 0.0 && rawTrigger {
+                    triggerHoldSec += dt
+                    if triggerHoldSec >= debounceSec {
+                        algoActive = true
+                        holdDropGraceSec = 0.0
+                    }
+                } else {
+                    triggerHoldSec = max(0.0, triggerHoldSec - dt * 1.8)
+                }
+            } else if brakingOrStopped {
+                exitAlgoBurst(depleted: false, cooldownEnabled: false)
+            } else if !rawHold {
+                holdDropGraceSec += dt
+                if holdDropGraceSec >= Self.holdDropGraceLimitSec {
+                    exitAlgoBurst(depleted: false, cooldownEnabled: false)
                 }
             } else {
-                triggerHoldSec = max(0, triggerHoldSec - dt * 2.0)
+                holdDropGraceSec = max(0.0, holdDropGraceSec - dt * 3.0)
             }
         }
+    }
+
+    public static func inferReferencePowerFloor(nominalVoltage: Int?, voltageVolts: Double?) -> Double {
+        if let nom = nominalVoltage, nom > 0 {
+            if nom <= 48 { return 650.0 }
+            if nom <= 64 { return 1200.0 }
+            return 1800.0
+        }
+        if let v = voltageVolts, v >= 20.0 {
+            if v <= 57.5 { return 650.0 }
+            if v <= 69.5 { return 1200.0 }
+            return 1800.0
+        }
+        return 800.0
     }
 
     private func advanceVisuals(active: Bool, dt: Double) {
@@ -442,7 +779,13 @@ public final class NitroBoostEngine {
         takeoverMix = max(0.0, takeoverMix - dt * 2.8)
     }
 
-    private func currentState(active: Bool, config: NitroBoostConfig, demo: Bool) -> NitroRenderState {
+    private func currentState(
+        active: Bool,
+        tankPercent: Double,
+        config: NitroBoostConfig,
+        demo: Bool,
+        isFactorySource: Bool
+    ) -> NitroRenderState {
         let stage: NitroStage
         if takeoverMix >= 0.98 {
             stage = .pureNitro
@@ -461,10 +804,11 @@ public final class NitroBoostEngine {
             edgeSteadyMix: edgeSteadyMix,
             shuttleMix: shuttleMix,
             takeoverMix: takeoverMix,
-            tankPercent: virtualTankPercent,
+            tankPercent: tankPercent,
             colorPreset: config.colorPreset,
-            cooldownLocked: cooldownLocked,
-            isDemoPreview: demo
+            cooldownLocked: isFactorySource ? false : cooldownLocked,
+            isDemoPreview: demo,
+            isFactorySource: isFactorySource
         )
     }
 }

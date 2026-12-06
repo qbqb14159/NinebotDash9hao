@@ -73,23 +73,23 @@ final class V130RegressionTests: XCTestCase {
     func testAll21ThemesClockReadableWithoutOverlayCollision() {
         let canvasBounds = CGRect(x: 0, y: 0, width: FighterHUDTheme.baseWidth, height: FighterHUDTheme.baseHeight)
         let wetWeather = WeatherHUDState(liveWeather: "小雨", temperatureC: 19, rainAlertActive: true, alertText: "当前小雨 · 注意防滑", alertSinceUptime: 100.0)
-        let sampleTPMS = TirePressureReading(frontPressureBar: 2.3, rearPressureBar: 2.5, frontTemperatureC: 26, rearTemperatureC: 28)
+        let sampleTPMS = TirePressureReading(frontPressureBar: 2.3, frontTemperatureC: 26, rearPressureBar: 2.5, rearTemperatureC: 28)
 
         for theme in HUDThemeStyle.allCases {
             for safeMode in [HUDSafeAreaMode.ninebotAvoidance, HUDSafeAreaMode.phoneStandalone] {
                 for showNav in [false, true] {
                     for showWaveform in [false, true] {
                         let state = HUDRenderState(
+                            themeStyle: theme,
                             speedKmh: 36,
                             longitudinalG: 0.12,
-                            headingDegrees: 45,
-                            themeStyle: theme,
-                            safeAreaMode: safeMode,
-                            navWindowMode: showNav ? .alwaysOn : .off,
-                            weatherState: wetWeather,
                             tirePressure: sampleTPMS,
-                            showPowerWaveformCard: showWaveform,
-                            nowUptime: 102.0
+                            headingDegrees: 45,
+                            navWindowMode: showNav ? .alwaysOn : .off,
+                            safeAreaMode: safeMode,
+                            weatherState: wetWeather,
+                            nowUptime: 102.0,
+                            showPowerWaveformCard: showWaveform
                         )
                         let clockRect = FighterHUDRenderer.clockRect(for: state)
                         XCTAssertFalse(clockRect.isEmpty)

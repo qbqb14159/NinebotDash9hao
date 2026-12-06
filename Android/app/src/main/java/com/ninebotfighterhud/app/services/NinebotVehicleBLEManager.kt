@@ -22,6 +22,7 @@ import android.os.Looper
 import android.os.ParcelUuid
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.ninebotfighterhud.app.core.ble.FactoryNosReading
 import com.ninebotfighterhud.app.core.ble.NinebotBLECredentialParser
 import com.ninebotfighterhud.app.core.ble.NinebotBLECredentials
 import com.ninebotfighterhud.app.core.ble.NinebotFrameAccumulator
@@ -91,6 +92,7 @@ class NinebotVehicleBLEManager(
         val liveVehicleSpeedKmh: Double? = null,
         val liveVehicleTripDistanceKm: Double? = null,
         val liveTirePressure: TirePressureReading? = null,
+        val liveFactoryNos: FactoryNosReading? = null,
         val pairingNotice: String? = null,
         val isWaitingForPButton: Boolean = false,
         val authTimeoutHalted: Boolean = false
@@ -110,6 +112,20 @@ class NinebotVehicleBLEManager(
             if (!value) {
                 lastTirePressureUptime = 0.0
                 _state.value = _state.value.copy(liveTirePressure = null)
+            }
+        }
+
+    /** 是否开启原厂氮气状态轮询（DIS 0x01:0x5E），关闭时不发查询帧、零蓝牙带宽开销 */
+    var nitroPollingEnabled: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            lastNosQuerySentUptime = 0.0
+            consecutiveZeroNosReads = 0
+            if (!value) {
+                lastFactoryNosUptime = 0.0
+                loggedFactoryNosDetected = false
+                _state.value = _state.value.copy(liveFactoryNos = null)
             }
         }
 
@@ -148,11 +164,15 @@ class NinebotVehicleBLEManager(
     private var lastSpeedQuerySentUptime = 0.0
     private var lastTripQuerySentUptime = 0.0
     private var lastTireQuerySentUptime = 0.0
+    private var lastNosQuerySentUptime = 0.0
+    private var consecutiveZeroNosReads = 0
+    private var loggedFactoryNosDetected = false
     private var rawLiveVehicleSpeedKmh: Double? = null
     private var lastSpeedUptime = 0.0
     private var lastPublishedSpeedUptime = 0.0
     private var lastTripDistanceUptime = 0.0
     private var lastTirePressureUptime = 0.0
+    private var lastFactoryNosUptime = 0.0
     private var lastDashExitLogUptime = 0.0
     private var currentMtuPayload = 20
 
@@ -213,6 +233,15 @@ class NinebotVehicleBLEManager(
             val tp = s.liveTirePressure ?: return null
             if (!tirePressureEnabled || !s.connectionState.isAuthenticated || !tp.hasSamples) return null
             return if ((uptimeSec() - lastTirePressureUptime) <= 75.0) tp else null
+        }
+
+    /** 6 秒内新鲜的原厂氮气寄存器读数（DIS 0x01:0x5E） */
+    val freshFactoryNos: Pair<FactoryNosReading, Double>?
+        get() {
+            val s = _state.value
+            val nos = s.liveFactoryNos ?: return null
+            if (!nitroPollingEnabled || !s.connectionState.isAuthenticated || lastFactoryNosUptime <= 0.0) return null
+            return if ((uptimeSec() - lastFactoryNosUptime) <= 6.0) Pair(nos, lastFactoryNosUptime) else null
         }
 
     fun hasBlePermissions(): Boolean {
@@ -764,6 +793,29 @@ class NinebotVehicleBLEManager(
                         }
                     }
                 }
+                // 只读原厂氮气状态应答：DIS 0x01:0x5E（2 字节：low=nos_value 0..100, high=nos_open 0/1）
+                if (resp.sourceBoard == NinebotVehicleBLEConstants.DIS_BOARD &&
+                    resp.command == 0x04 &&
+                    resp.register == NinebotVehicleBLEConstants.NOS_REGISTER
+                ) {
+                    val nos = NinebotRegisterResponse.decodeFactoryNos(resp.payload)
+                    if (nos != null) {
+                        val now = uptimeSec()
+                        if (_state.value.liveFactoryNos != nos) {
+                            _state.value = _state.value.copy(liveFactoryNos = nos)
+                        }
+                        lastFactoryNosUptime = now
+                        if (nos.isOpen || nos.percent > 0) {
+                            consecutiveZeroNosReads = 0
+                            if (!loggedFactoryNosDetected) {
+                                loggedFactoryNosDetected = true
+                                onLog?.invoke("检测到九号原厂氮气（0x01:0x5E）：余量 ${nos.percent}% / ${if (nos.isOpen) "已就绪" else "关闭"}")
+                            }
+                        } else {
+                            consecutiveZeroNosReads = min(consecutiveZeroNosReads + 1, 100)
+                        }
+                    }
+                }
             }
 
             HandshakePhase.NONE -> Unit
@@ -858,6 +910,9 @@ class NinebotVehicleBLEManager(
         lastSpeedQuerySentUptime = 0.0
         lastTripQuerySentUptime = now - 4.0
         lastTireQuerySentUptime = now - 9.2
+        lastNosQuerySentUptime = 0.0
+        consecutiveZeroNosReads = 0
+        loggedFactoryNosDetected = false
         pollWatchdogRunning = true
         mainHandler.postDelayed(pollWatchdogRunnable, 120L)
     }
@@ -896,7 +951,19 @@ class NinebotVehicleBLEManager(
 
         sendSpeedQueryIfReady(now)
 
-        if (tirePressureEnabled && (now - lastTireQuerySentUptime) >= 10.0) {
+        // 原厂氮气（DIS 0x01:0x5E）：支持车型 0.42s（~2.4Hz）轮询，无氮气车型连续 6 次读到 0x0000 自动降频至 5.0s
+        val nosInterval = if (!loggedFactoryNosDetected && consecutiveZeroNosReads >= 6) 5.0 else 0.42
+        if (nitroPollingEnabled && (lastNosQuerySentUptime == 0.0 || (now - lastNosQuerySentUptime) >= nosInterval)) {
+            lastNosQuerySentUptime = now
+            runCatching {
+                val wire = activeSession.makeReadRegisterFrame(
+                    NinebotVehicleBLEConstants.DIS_BOARD,
+                    NinebotVehicleBLEConstants.NOS_REGISTER,
+                    2
+                ).wire
+                enqueueWrite(wire)
+            }
+        } else if (tirePressureEnabled && (now - lastTireQuerySentUptime) >= 10.0) {
             lastTireQuerySentUptime = now
             runCatching {
                 val wire = activeSession.makeReadRegisterFrame(
@@ -1026,10 +1093,18 @@ class NinebotVehicleBLEManager(
         lastPublishedSpeedUptime = 0.0
         lastTripDistanceUptime = 0.0
         lastTirePressureUptime = 0.0
+        lastFactoryNosUptime = 0.0
+        lastSpeedQuerySentUptime = 0.0
+        lastTripQuerySentUptime = 0.0
+        lastTireQuerySentUptime = 0.0
+        lastNosQuerySentUptime = 0.0
+        consecutiveZeroNosReads = 0
+        loggedFactoryNosDetected = false
         _state.value = _state.value.copy(
             liveVehicleSpeedKmh = null,
             liveVehicleTripDistanceKm = null,
-            liveTirePressure = null
+            liveTirePressure = null,
+            liveFactoryNos = null
         )
     }
 

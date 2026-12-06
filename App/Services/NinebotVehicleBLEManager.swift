@@ -50,6 +50,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     @Published private(set) var liveVehicleSpeedKmh: Double?
     @Published private(set) var liveVehicleTripDistanceKm: Double?
     @Published private(set) var liveTirePressure: TirePressureReading?
+    @Published private(set) var liveFactoryNos: FactoryNosReading?
     @Published private(set) var pairingNotice: String?
     @Published private(set) var isWaitingForPButton: Bool = false
     @Published private(set) var authTimeoutHalted: Bool = false
@@ -60,6 +61,20 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
             if !tirePressureEnabled {
                 liveTirePressure = nil
                 lastTirePressureUptime = 0
+            }
+        }
+    }
+
+    /// 是否开启原厂氮气状态轮询（DIS `0x01:0x5E`），关闭时不发查询帧、零蓝牙带宽开销
+    var nitroPollingEnabled: Bool = false {
+        didSet {
+            guard nitroPollingEnabled != oldValue else { return }
+            lastNosQuerySentUptime = 0
+            consecutiveZeroNosReads = 0
+            if !nitroPollingEnabled {
+                liveFactoryNos = nil
+                lastFactoryNosUptime = 0
+                loggedFactoryNosDetected = false
             }
         }
     }
@@ -108,6 +123,9 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private var lastSpeedQuerySentUptime: TimeInterval = 0
     private var lastTripQuerySentUptime: TimeInterval = 0
     private var lastTireQuerySentUptime: TimeInterval = 0
+    private var lastNosQuerySentUptime: TimeInterval = 0
+    private var consecutiveZeroNosReads: Int = 0
+    private var loggedFactoryNosDetected: Bool = false
     private let minSpeedPollIntervalSeconds: TimeInterval = 0.055
     private let speedQueryWatchdogTimeoutSeconds: TimeInterval = 0.180
 
@@ -126,6 +144,7 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
     private var lastPublishedSpeedUptime: TimeInterval = 0
     private var lastTripDistanceUptime: TimeInterval = 0
     private var lastTirePressureUptime: TimeInterval = 0
+    private var lastFactoryNosUptime: TimeInterval = 0
     private var lastDashExitLogUptime: TimeInterval = 0
 
     private nonisolated static let nusServiceCBUUID = CBUUID(string: NinebotVehicleBLEConstants.nusServiceUUID)
@@ -167,6 +186,14 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
               let tp = liveTirePressure, tp.hasSamples else { return nil }
         let age = ProcessInfo.processInfo.systemUptime - lastTirePressureUptime
         return age <= 75.0 ? tp : nil
+    }
+
+    /// 6 秒内新鲜的原厂氮气寄存器读数（DIS 0x01:0x5E）
+    var freshFactoryNos: (reading: FactoryNosReading, updatedUptime: TimeInterval)? {
+        guard nitroPollingEnabled, connectionState.isAuthenticated,
+              let nos = liveFactoryNos, lastFactoryNosUptime > 0 else { return nil }
+        let age = ProcessInfo.processInfo.systemUptime - lastFactoryNosUptime
+        return age <= 6.0 ? (nos, lastFactoryNosUptime) : nil
     }
 
     // MARK: - Credentials & Binding
@@ -653,6 +680,26 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
                     }
                     lastTirePressureUptime = ProcessInfo.processInfo.systemUptime
                 }
+                // 只读原厂氮气状态应答：DIS 0x01:0x5E（2 字节：low=nos_value 0..100, high=nos_open 0/1）
+                if resp.sourceBoard == NinebotVehicleBLEConstants.disBoard
+                    && resp.command == 0x04
+                    && resp.register == NinebotVehicleBLEConstants.nosRegister,
+                   let nos = NinebotRegisterResponse.decodeFactoryNos(from: resp.payload) {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if liveFactoryNos != nos {
+                        liveFactoryNos = nos
+                    }
+                    lastFactoryNosUptime = now
+                    if nos.isOpen || nos.percent > 0 {
+                        consecutiveZeroNosReads = 0
+                        if !loggedFactoryNosDetected {
+                            loggedFactoryNosDetected = true
+                            onLog?("检测到九号原厂氮气（0x01:0x5E）：余量 \(nos.percent)% / \(nos.isOpen ? "已就绪" : "关闭")")
+                        }
+                    } else {
+                        consecutiveZeroNosReads = min(consecutiveZeroNosReads + 1, 100)
+                    }
+                }
             } catch {
                 // 忽略单帧解析异常，保持会话
             }
@@ -744,6 +791,9 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         lastSpeedQuerySentUptime = 0
         lastTripQuerySentUptime = now - 4.0 // 建链 1 秒后首查里程
         lastTireQuerySentUptime = now - 9.2 // 建链 0.8 秒后首查胎压
+        lastNosQuerySentUptime = 0
+        consecutiveZeroNosReads = 0
+        loggedFactoryNosDetected = false
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 0.12, repeating: .milliseconds(55), leeway: .milliseconds(5))
@@ -790,10 +840,21 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
             isSpeedQueryInFlight = false
         }
 
-        // 2. 低频辅助查询（胎压 10s / 单次里程 5s）仅在发完车速后错峰附带，绝不跳过车速拍
+        // 2. 辅助查询（原厂氮气 0.42s / 胎压 10s / 单次里程 5s）仅在发完车速后错峰附带，绝不跳过车速拍
         sendSpeedQueryIfReady(now: now)
 
-        if tirePressureEnabled && (now - lastTireQuerySentUptime) >= 10.0 {
+        // 原厂氮气（DIS 0x01:0x5E）：支持车型 0.42s（~2.4Hz）轮询，无氮气车型连续 6 次读到 0x0000 自动降频至 5.0s
+        let nosInterval: TimeInterval = (!loggedFactoryNosDetected && consecutiveZeroNosReads >= 6) ? 5.0 : 0.42
+        if nitroPollingEnabled && (lastNosQuerySentUptime == 0 || (now - lastNosQuerySentUptime) >= nosInterval) {
+            lastNosQuerySentUptime = now
+            if let (wire, _) = try? session.makeReadRegisterFrame(
+                board: NinebotVehicleBLEConstants.disBoard,
+                register: NinebotVehicleBLEConstants.nosRegister,
+                readLength: 2
+            ) {
+                writeFrame(wire)
+            }
+        } else if tirePressureEnabled && (now - lastTireQuerySentUptime) >= 10.0 {
             lastTireQuerySentUptime = now
             if let (wire, _) = try? session.makeReadRegisterFrame(
                 board: NinebotVehicleBLEConstants.bleBoard,
@@ -890,13 +951,18 @@ final class NinebotVehicleBLEManager: NSObject, ObservableObject {
         liveVehicleSpeedKmh = nil
         liveVehicleTripDistanceKm = nil
         liveTirePressure = nil
+        liveFactoryNos = nil
         lastSpeedUptime = 0
         lastPublishedSpeedUptime = 0
         lastTripDistanceUptime = 0
         lastTirePressureUptime = 0
+        lastFactoryNosUptime = 0
         lastSpeedQuerySentUptime = 0
         lastTripQuerySentUptime = 0
         lastTireQuerySentUptime = 0
+        lastNosQuerySentUptime = 0
+        consecutiveZeroNosReads = 0
+        loggedFactoryNosDetected = false
         stopPollTimer()
     }
 

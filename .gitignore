@@ -23,3 +23,6 @@ Android/local.properties
 Android/build/
 Android/app/build/
 Android/.idea/
+
+# Agent cross-session handoff file
+.handoff.md

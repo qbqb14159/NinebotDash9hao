@@ -181,4 +181,103 @@ final class NinebotBLEProtocolTests: XCTestCase {
         // 同版本应返回 nil
         XCTAssertNil(try AppUpdateChecker.parseLatestReleaseJSON(json, currentVersion: "0.10.0"))
     }
+
+    func testFactoryNosRegisterDecoding() {
+        let active = NinebotRegisterResponse.decodeFactoryNos(from: Data([96, 1]))
+        XCTAssertEqual(active, FactoryNosReading(percent: 96, isOpen: true))
+
+        let closed = NinebotRegisterResponse.decodeFactoryNos(from: Data([100, 0]))
+        XCTAssertEqual(closed, FactoryNosReading(percent: 100, isOpen: false))
+
+        XCTAssertNil(NinebotRegisterResponse.decodeFactoryNos(from: Data([0xFF, 0xFF])))
+        XCTAssertNil(NinebotRegisterResponse.decodeFactoryNos(from: Data([101, 1])))
+        XCTAssertNil(NinebotRegisterResponse.decodeFactoryNos(from: Data([80, 2])))
+        XCTAssertNil(NinebotRegisterResponse.decodeFactoryNos(from: Data([80])))
+    }
+
+    func testNitroEngineFactoryNosSyncAndFlatTailCutoff() {
+        let engine = NitroBoostEngine()
+        let config = NitroBoostConfig(enabled: true, mode: .auto, sensitivity: .standard)
+
+        // 首帧种子：100% 且开启，尚未消耗，不触发
+        let s0 = engine.step(
+            uptime: 1.0, config: config, speedKmh: 35, powerWatts: 1200, voltageVolts: 62,
+            longitudinalG: 0.1, bleConnected: true, factoryNosPercent: 100, factoryNosOpen: true,
+            factoryNosUpdatedUptime: 1.0
+        )
+        XCTAssertTrue(s0.isFactorySource)
+        XCTAssertEqual(s0.stage, .inactive)
+
+        // 实车氮气消耗 100 -> 96：立即激活原厂路径
+        let s1 = engine.step(
+            uptime: 1.42, config: config, speedKmh: 40, powerWatts: 1800, voltageVolts: 62,
+            longitudinalG: 0.2, bleConnected: true, factoryNosPercent: 96, factoryNosOpen: true,
+            factoryNosUpdatedUptime: 1.42
+        )
+        XCTAssertTrue(s1.isFactorySource)
+        XCTAssertTrue(s1.isActive)
+        XCTAssertEqual(s1.tankPercent, 96, accuracy: 0.01)
+
+        // 连续 2 次新包停在 96%（不再消耗）：防 EMA 平尾粘连，退出激发
+        _ = engine.step(
+            uptime: 1.84, config: config, speedKmh: 40, powerWatts: 800, voltageVolts: 62,
+            longitudinalG: 0.0, bleConnected: true, factoryNosPercent: 96, factoryNosOpen: true,
+            factoryNosUpdatedUptime: 1.84
+        )
+        let s3 = engine.step(
+            uptime: 2.26, config: config, speedKmh: 40, powerWatts: 800, voltageVolts: 62,
+            longitudinalG: 0.0, bleConnected: true, factoryNosPercent: 96, factoryNosOpen: true,
+            factoryNosUpdatedUptime: 2.26
+        )
+        XCTAssertTrue(s3.isFactorySource)
+        // 视觉淡出前 elapsedSec 已归零
+        XCTAssertEqual(s3.elapsedSec, 0, accuracy: 0.001)
+    }
+
+    func testNitroEngineAlgorithmicThresholdRejectsSteadyCruiseAndTriggersOnHardPull() {
+        let engine = NitroBoostEngine()
+        let config = NitroBoostConfig(enabled: true, mode: .algorithmOnly, sensitivity: .standard)
+
+        // 1. 60V 车匀速 28 km/h + 1400W 巡航 2 秒（无加速爬升）：不应误触发
+        var t = 1.0
+        var last = NitroRenderState()
+        for _ in 0..<40 {
+            last = engine.step(
+                uptime: t, config: config, speedKmh: 28.0, powerWatts: 1400, voltageVolts: 62.0,
+                nominalVoltage: 60, longitudinalG: 0.02
+            )
+            t += 0.05
+        }
+        XCTAssertFalse(last.isActive, "匀速高功率巡航不应误触发氮气")
+
+        // 2. 真实全油门持续拉速（每秒 +8 km/h，1800W）：0.35s 时仍在防抖期未触发，超过 0.70s 后触发
+        var speed = 16.0
+        var activatedAt: Double?
+        let pullStart = t
+        for _ in 0..<30 {
+            speed += 0.45 // 9 km/h/s
+            last = engine.step(
+                uptime: t, config: config, speedKmh: speed, powerWatts: 1800, voltageVolts: 62.0,
+                nominalVoltage: 60, longitudinalG: 0.24
+            )
+            if last.isActive && activatedAt == nil {
+                activatedAt = t - pullStart
+            }
+            t += 0.05
+        }
+        let delay = try? XCTUnwrap(activatedAt)
+        XCTAssertNotNil(delay, "持续全油门加速应触发氮气")
+        if let d = delay {
+            XCTAssertGreaterThanOrEqual(d, 0.65, "标准档应经过 ~0.70s 防抖才触发")
+        }
+    }
+
+    func testNitroTriggerModeLegacyDecodingCompatibility() throws {
+        let legacyPower = try JSONDecoder().decode(NitroTriggerMode.self, from: Data("\"powerOnly\"".utf8))
+        let legacyG = try JSONDecoder().decode(NitroTriggerMode.self, from: Data("\"gForceOnly\"".utf8))
+        let factory = try JSONDecoder().decode(NitroTriggerMode.self, from: Data("\"factoryOnly\"".utf8))
+        XCTAssertEqual(legacyPower, .algorithmOnly)
+        XCTAssertEqual(legacyG, .algorithmOnly)
+        XCTAssertEqual(factory, .factoryOnly)
+    }
 }

@@ -122,20 +122,18 @@ final class V10FeaturesTests: XCTestCase {
                 return
             }
 
-            if theme == .warpTunnel || theme == .interstellarWarp { continue }
-            let bpr = cg.bytesPerRow
-            let expectedHex = FighterHUDTheme.palette(for: theme).safeAreaFillHex
-            let expR = UInt8((expectedHex >> 16) & 0xFF)
-            let expG = UInt8((expectedHex >> 8) & 0xFF)
-            let expB = UInt8(expectedHex & 0xFF)
-            // 校验顶栏与右上避让区严格等于当前主题的 safeAreaFill（深色纯黑，亮色 daylightPro 保持亮色 0xF2F5FA）
-            let samplePoints = [(120, 10), (424, 24), (720, 12), (650, 80), (760, 160), (830, 250)]
-            for (x, y) in samplePoints {
-                let offset = y * bpr + x * 4
-                let r = ptr[offset]
-                let g = ptr[offset + 1]
-                let b = ptr[offset + 2]
-                XCTAssertTrue(r == expR && g == expG && b == expB, "Theme \(theme.rawValue) safe area mismatch at (\(x),\(y)): (\(r),\(g),\(b)) != (\(expR),\(expG),\(expB))")
+            XCTAssertEqual(cg.width, 848)
+            XCTAssertEqual(cg.height, 480)
+
+            // 避让区仅约束不摆放 UI 内容/控件，不强制涂黑；仅校验亮色主题 daylightPro 保持亮色不被黑块挖空
+            if theme == .daylightPro {
+                let bpr = cg.bytesPerRow
+                let samplePoints = [(120, 10), (424, 24), (720, 12), (650, 80), (760, 160), (830, 250)]
+                for (x, y) in samplePoints {
+                    let offset = y * bpr + x * 4
+                    let luma = (Int(ptr[offset]) + Int(ptr[offset + 1]) + Int(ptr[offset + 2])) / 3
+                    XCTAssertGreaterThan(luma, 200, "Theme \(theme.rawValue) daylight safe area should stay bright at (\(x),\(y))")
+                }
             }
         }
     }

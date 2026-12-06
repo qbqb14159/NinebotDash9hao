@@ -441,6 +441,7 @@ private fun FighterHUDRenderer.drawPureMapRouteRibbon(
     riderX: Float, riderY: Float,
     isLight: Boolean,
     hasLiveTile: Boolean,
+    displayScale: Float,
     palette: HUDThemePalette,
     canvas: Canvas
 ) {
@@ -452,7 +453,7 @@ private fun FighterHUDRenderer.drawPureMapRouteRibbon(
     val headingRad = state.headingDegrees.finiteOr(0.0) * PI / 180.0
     val cosH = cos(headingRad)
     val sinH = sin(headingRad)
-    val effectiveMPP = max(0.25, nav.mapMetersPerPixel / 1.55)
+    val effectiveMPP = max(0.25, nav.mapMetersPerPixel / max(0.35, displayScale.toDouble()))
 
     val xs = FloatArray(nav.upcomingPolylineGCJ02.size)
     val ys = FloatArray(nav.upcomingPolylineGCJ02.size)
@@ -552,13 +553,39 @@ internal fun FighterHUDRenderer.drawPureMapTheme(state: HUDRenderState, canvas: 
     canvas.drawRect(0f, 0f, FighterHUDTheme.BASE_WIDTH, FighterHUDTheme.BASE_HEIGHT, s.fillPaint)
 
     var drewLiveTile = false
-    if (state.navState.isNavigating && !state.navState.isWeakNetwork && state.navState.mapSnapshotBitmap != null) {
-        drewLiveTile = drawAlignedStreetMapAndRoute(state, riderX, riderY, 1.55f, palette.accentSecondary, isLight, 16f, 10f, 3.2f, canvas)
+    var activeDisplayScale = 1.55f
+    val mapBmp = state.navState.mapSnapshotBitmap
+    if (!state.navState.isWeakNetwork && mapBmp != null && !mapBmp.isRecycled) {
+        // 高清 2x 底图（1280×1280）1:1 像素对齐渲染，杜绝拉伸模糊；旧 512px 兜底图维持 1.55x
+        activeDisplayScale = if (mapBmp.width >= 900) 1.0f else 1.55f
+        drewLiveTile = drawAlignedStreetMapAndRoute(
+            state = state,
+            riderX = riderX,
+            riderY = riderY,
+            displayScale = activeDisplayScale,
+            accentColor = palette.accentSecondary,
+            isLight = isLight,
+            glowWidth = 16f,
+            coreWidth = 10f,
+            innerWidth = 3.2f,
+            canvas = canvas,
+            allowFreeCruiseMap = true,
+            drawRouteOverlay = false
+        )
     }
     if (!drewLiveTile) {
         drawProceduralPureMapBackdrop(state, riderX, riderY, isLight, canvas)
-        drawPureMapRouteRibbon(state, riderX, riderY, isLight, hasLiveTile = false, palette = palette, canvas = canvas)
     }
+    drawPureMapRouteRibbon(
+        state = state,
+        riderX = riderX,
+        riderY = riderY,
+        isLight = isLight,
+        hasLiveTile = drewLiveTile,
+        displayScale = activeDisplayScale,
+        palette = palette,
+        canvas = canvas
+    )
 
     // 骑行者呼吸光环 + 前方视野锥 + 导航指针圆盘
     val breath = (0.5 + 0.5 * sin(state.animationTime.finiteOr(0.0) * 2.24)).toFloat()

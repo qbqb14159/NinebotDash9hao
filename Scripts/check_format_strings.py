@@ -120,6 +120,20 @@ def check_versions(include_source_json: bool) -> list[str]:
     if and_code != ios_build:
         errors.append(f"[VERSION-MISMATCH] Android versionCode={and_code} != iOS ({ios_build})")
 
+    # 校验双端「新版特性」弹窗与设置页入口必须同步为当前版本号，防止升版后仍显示旧版特性
+    whats_new_checks = [
+        ("App/Views/ContentView.swift", f"九号骑行仪表g v{ios_ver}"),
+        ("App/Views/SettingsView.swift", f"查看 v{ios_ver} 新版特性"),
+        ("Android/app/src/main/java/com/ninebotfighterhud/app/ui/MainActivity.kt", f"九号骑行仪表g v{ios_ver} 新版特性"),
+        ("Android/app/src/main/java/com/ninebotfighterhud/app/ui/SettingsScreen.kt", f"查看 v{ios_ver} 新版特性"),
+    ]
+    for rel_path, expected_text in whats_new_checks:
+        file_text = (ROOT / rel_path).read_text(encoding="utf-8")
+        if expected_text not in file_text:
+            errors.append(
+                f"[WHATS-NEW-MISMATCH] {rel_path} 未包含当前版本「{expected_text}」，请同步更新该版本的新版特性弹窗与设置入口文案"
+            )
+
     if include_source_json:
         src_json = json.loads((ROOT / "source.json").read_text(encoding="utf-8"))
         app0 = src_json["apps"][0]
