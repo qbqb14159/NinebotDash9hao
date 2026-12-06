@@ -263,6 +263,10 @@ final class AppCoordinator: ObservableObject {
                 decoded.targetFPS = clampedFPS
                 needsResave = true
             }
+            if decoded.mockNitroPreviewEnabled {
+                decoded.mockNitroPreviewEnabled = false
+                needsResave = true
+            }
             self.settings = decoded
             if needsResave, let migratedData = try? JSONEncoder().encode(decoded) {
                 defaults.set(migratedData, forKey: settingsKey)

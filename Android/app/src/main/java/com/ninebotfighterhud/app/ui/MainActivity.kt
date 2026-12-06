@@ -9,7 +9,9 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -20,12 +22,16 @@ import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -216,6 +222,24 @@ private fun NinebotHUDAppRoot(coordinator: AppCoordinator) {
                 TextButton(onClick = { coordinator.ignoreCalibrationSuggestion() }) {
                     Text("本次骑行忽略")
                 }
+            }
+        )
+    }
+
+    if (ui.showWhatsNewSheet) {
+        AlertDialog(
+            onDismissRequest = { coordinator.dismissWhatsNew() },
+            title = { Text("九号骑行仪表g v1.5.0 新版特性", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("• 全局三阶段氮气加速特效：彦阳功率 / 50Hz IMU G 值智能触发、虚拟气罐冷却与 8 套配色（含幻彩光）", style = MaterialTheme.typography.bodySmall)
+                    Text("• 新增 3 套创意皮肤（共 25 套）：极光弦澜、萤火微光、功率动效，全系支持深色/白色双版", style = MaterialTheme.typography.bodySmall)
+                    Text("• 主题星标收藏与首页置顶：常用皮肤在首页快捷栏自动排最前", style = MaterialTheme.typography.bodySmall)
+                    Text("• 全屏地图暗色瓦片联动：切换深色/白色版实时刷新暗黑/亮色街景底图", style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                Button(onClick = { coordinator.dismissWhatsNew() }) { Text("开始体验") }
             }
         )
     }

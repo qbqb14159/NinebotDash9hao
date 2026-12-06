@@ -6,9 +6,9 @@ import kotlin.math.min
 
 /** 氮气加速触发模式（与 iOS NitroTriggerMode 1:1 对齐） */
 enum class NitroTriggerMode(val rawValue: String, val title: String, val shortTitle: String) {
-    AUTO("auto", "自动（原厂优先 / 算法兜底）", "自动"),
-    ALGORITHM_ONLY("algorithm", "算法模拟（全车型通用）", "算法"),
-    FACTORY_ONLY("factory", "仅原厂直读（0x5E）", "原厂");
+    AUTO("auto", "智能综合（功率优先 / G值兜底）", "智能"),
+    POWER_ONLY("powerOnly", "仅彦阳功率触发", "功率"),
+    G_FORCE_ONLY("gForceOnly", "仅加速 G 值触发", "G值");
 
     companion object {
         fun fromRaw(raw: String?): NitroTriggerMode =
@@ -168,12 +168,7 @@ class NitroBoostEngine {
             factoryActive = false
         }
 
-        val wantsAlgo = when (config.mode) {
-            NitroTriggerMode.FACTORY_ONLY -> false
-            NitroTriggerMode.ALGORITHM_ONLY -> true
-            NitroTriggerMode.AUTO -> factoryNosPercent == null
-        }
-        if (wantsAlgo) {
+        if (factoryNosPercent == null) {
             updateAlgorithmicTank(dt, config, speedKmh.finiteOr(0.0), powerWatts, voltageVolts, longitudinalG.finiteOr(0.0))
         } else {
             algoActive = false
@@ -208,12 +203,17 @@ class NitroBoostEngine {
             NitroSensitivity.AGGRESSIVE -> { sensitivityRatio = 0.58; gThreshold = 0.14; holdRequired = 0.20 }
         }
 
-        val highDemand = if (powerWatts != null) {
+        val powerDemand = if (powerWatts != null) {
             val pw = powerWatts.toDouble()
             if (pw > learnedPeakWatts && pw >= floorWatts) learnedPeakWatts = pw
             pw >= max(floorWatts, learnedPeakWatts * sensitivityRatio) && speedKmh >= 10.0 && !isRegen
-        } else {
-            longitudinalG >= gThreshold && speedKmh >= 12.0
+        } else false
+        val gDemand = longitudinalG >= gThreshold && speedKmh >= 12.0 && !isRegen
+
+        val highDemand = when (config.mode) {
+            NitroTriggerMode.POWER_ONLY -> powerDemand
+            NitroTriggerMode.G_FORCE_ONLY -> gDemand
+            NitroTriggerMode.AUTO -> if (powerWatts != null) powerDemand else gDemand
         }
 
         if (reigniteCooldownRemainingSec > 0.0) reigniteCooldownRemainingSec = max(0.0, reigniteCooldownRemainingSec - dt)

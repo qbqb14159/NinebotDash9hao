@@ -257,8 +257,9 @@ internal fun FighterHUDRenderer.drawPowerFXTheme(state: HUDRenderState, canvas: 
         s.strokePaint.strokeWidth = 2.4f
         canvas.drawPath(s.path, s.strokePaint)
 
+        val peakX = min(waveR, if (state.safeAreaMode == com.ninebotfighterhud.app.core.models.HUDSafeAreaMode.NINEBOT_AVOIDANCE) 604f else waveR)
         drawText("${pInfo.value} W", waveL, 234f, FighterHUDTheme.FontStyle.HEAVY_ITALIC_DISPLAY, 32f, levelColor, FighterHUDRenderer.TextAlignment.LEFT, canvas)
-        drawText("PEAK ${state.peakPowerWatts} W", waveR, 248f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 13f, palette.textSecondary, FighterHUDRenderer.TextAlignment.RIGHT, canvas)
+        drawText("PEAK ${state.peakPowerWatts} W", peakX, 248f, FighterHUDTheme.FontStyle.BOLD_DISPLAY, 13f, palette.textSecondary, FighterHUDRenderer.TextAlignment.RIGHT, canvas)
 
         drawSegmentedEnergyBar(waveL, 316f, waveR - waveL, 18f, 26, pInfo.fraction, peakFrac, pInfo.isRegen, slanted = true, palette = palette, canvas = canvas)
         drawCompactGForceStrip(state, heroX, 368f, 92f, palette, canvas)

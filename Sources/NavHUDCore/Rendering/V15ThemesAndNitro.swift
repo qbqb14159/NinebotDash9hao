@@ -284,8 +284,9 @@ extension FighterHUDRenderer {
         ctx.setLineWidth(2.4)
         ctx.strokePath()
 
+        let peakX: CGFloat = min(waveR, state.safeAreaMode == .ninebotAvoidance ? 604 : waveR)
         drawText("\(pInfo.value) W", at: CGPoint(x: waveL, y: 234), font: FighterHUDTheme.font(.heavyItalicDisplay, size: 32), color: levelColor, alignment: .left, in: ctx)
-        drawText("PEAK \(state.peakPowerWatts) W", at: CGPoint(x: waveR, y: 248), font: FighterHUDTheme.font(.boldDisplay, size: 13), color: palette.textSecondary, alignment: .right, in: ctx)
+        drawText("PEAK \(state.peakPowerWatts) W", at: CGPoint(x: peakX, y: 248), font: FighterHUDTheme.font(.boldDisplay, size: 13), color: palette.textSecondary, alignment: .right, in: ctx)
 
         drawSegmentedEnergyBar(
             rect: CGRect(x: waveL, y: 316, width: waveR - waveL, height: 18),

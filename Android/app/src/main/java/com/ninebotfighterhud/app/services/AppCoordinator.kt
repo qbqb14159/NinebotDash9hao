@@ -206,7 +206,7 @@ class AppCoordinator(application: Application) : AndroidViewModel(application) {
 
     init {
         val rawLoaded = storage.loadSettings()
-        val loadedSettings = rawLoaded.normalized()
+        val loadedSettings = rawLoaded.normalized().copy(mockNitroPreviewEnabled = false)
         if (loadedSettings != rawLoaded) {
             storage.saveSettings(loadedSettings)
         }

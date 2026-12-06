@@ -123,12 +123,27 @@ struct ThemeGalleryView: View {
                         }
                         .pickerStyle(.segmented)
 
-                        LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
-                            spacing: 12
-                        ) {
-                            ForEach(filteredThemes) { theme in
-                                themeCard(theme)
+                        if filter == .favorites && filteredThemes.isEmpty {
+                            VStack(spacing: 8) {
+                                Image(systemName: "star")
+                                    .font(.title2)
+                                    .foregroundStyle(.secondary)
+                                Text("还没有收藏的皮肤")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("点击任意主题卡片右上角的星标即可收藏并置顶到首页")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 36)
+                        } else {
+                            LazyVGrid(
+                                columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
+                                spacing: 12
+                            ) {
+                                ForEach(filteredThemes) { theme in
+                                    themeCard(theme)
+                                }
                             }
                         }
                     }
@@ -162,64 +177,65 @@ struct ThemeGalleryView: View {
         let rgb = theme.accentRGB
         let accent = Color(red: rgb.0, green: rgb.1, blue: rgb.2)
 
-        return Button {
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 9, height: 9)
+                Text(theme.title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(isSelected ? .white : .primary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                Button {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        coordinator.toggleFavoriteTheme(theme)
+                    }
+                } label: {
+                    Image(systemName: isFav ? "star.fill" : "star")
+                        .font(.caption)
+                        .foregroundStyle(isFav ? (isSelected ? .yellow : .orange) : (isSelected ? .white.opacity(0.75) : .secondary))
+                        .padding(4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                if isSelected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.white)
+                }
+            }
+
+            Text(theme.englishTag)
+                .font(.caption2.monospaced())
+                .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
+
+            Text(theme.tagline)
+                .font(.caption2)
+                .foregroundStyle(isSelected ? .white.opacity(0.88) : .secondary)
+                .lineLimit(2)
+                .multilineTextAlignment(.leading)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(12)
+        .background(
+            isSelected
+                ? AnyShapeStyle(Color.accentColor)
+                : AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)),
+            in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(
+                    isSelected ? Color.clear : Color(uiColor: .separator).opacity(0.30),
+                    lineWidth: 0.5
+                )
+        )
+        .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .onTapGesture {
             withAnimation(.easeInOut(duration: 0.16)) {
                 coordinator.settings.themeStyle = theme
             }
-        } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(accent)
-                        .frame(width: 9, height: 9)
-                    Text(theme.title)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(isSelected ? .white : .primary)
-                        .lineLimit(1)
-                    Spacer(minLength: 2)
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            coordinator.toggleFavoriteTheme(theme)
-                        }
-                    } label: {
-                        Image(systemName: isFav ? "star.fill" : "star")
-                            .font(.caption)
-                            .foregroundStyle(isFav ? (isSelected ? .yellow : .orange) : (isSelected ? .white.opacity(0.75) : .secondary))
-                    }
-                    .buttonStyle(.plain)
-                    if isSelected {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.subheadline)
-                            .foregroundStyle(.white)
-                    }
-                }
-
-                Text(theme.englishTag)
-                    .font(.caption2.monospaced())
-                    .foregroundStyle(isSelected ? .white.opacity(0.85) : .secondary)
-
-                Text(theme.tagline)
-                    .font(.caption2)
-                    .foregroundStyle(isSelected ? .white.opacity(0.88) : .secondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(12)
-            .background(
-                isSelected
-                    ? AnyShapeStyle(Color.accentColor)
-                    : AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)),
-                in: RoundedRectangle(cornerRadius: 14, style: .continuous)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(
-                        isSelected ? Color.clear : Color(uiColor: .separator).opacity(0.30),
-                        lineWidth: 0.5
-                    )
-            )
         }
-        .buttonStyle(.plain)
     }
 }

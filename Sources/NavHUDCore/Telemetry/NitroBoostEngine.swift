@@ -3,25 +3,30 @@ import Foundation
 /// 氮气加速触发模式
 public enum NitroTriggerMode: String, CaseIterable, Codable, Sendable, Identifiable {
     case auto = "auto"
-    case algorithmOnly = "algorithm"
-    case factoryOnly = "factory"
+    case powerOnly = "powerOnly"
+    case gForceOnly = "gForceOnly"
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .auto: return "自动（原厂优先 / 算法兜底）"
-        case .algorithmOnly: return "算法模拟（全车型通用）"
-        case .factoryOnly: return "仅原厂直读（0x5E）"
+        case .auto: return "智能综合（功率优先 / G值兜底）"
+        case .powerOnly: return "仅彦阳功率触发"
+        case .gForceOnly: return "仅加速 G 值触发"
         }
     }
 
     public var shortTitle: String {
         switch self {
-        case .auto: return "自动"
-        case .algorithmOnly: return "算法"
-        case .factoryOnly: return "原厂"
+        case .auto: return "智能"
+        case .powerOnly: return "功率"
+        case .gForceOnly: return "G值"
         }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let raw = (try? decoder.singleValueContainer().decode(String.self)) ?? "auto"
+        self = NitroTriggerMode(rawValue: raw) ?? .auto
     }
 }
 
@@ -287,18 +292,8 @@ public final class NitroBoostEngine {
             factoryActive = false
         }
 
-        // 3. 跨功率 / G 值算法路径
-        let wantsAlgo: Bool
-        switch config.mode {
-        case .factoryOnly:
-            wantsAlgo = false
-        case .algorithmOnly:
-            wantsAlgo = true
-        case .auto:
-            wantsAlgo = (factoryNosPercent == nil)
-        }
-
-        if wantsAlgo {
+        // 3. 跨功率 / G 值算法路径（原厂直读若未来接入则自动优先）
+        if factoryNosPercent == nil {
             updateAlgorithmicTank(
                 dt: dt,
                 config: config,
@@ -340,16 +335,27 @@ public final class NitroBoostEngine {
             sensitivityRatio = 0.58; gThreshold = 0.14; holdRequired = 0.20
         }
 
-        let highDemand: Bool
+        let powerDemand: Bool
         if let p = powerWatts {
             let pw = Double(p)
             if pw > learnedPeakWatts && pw >= floorWatts {
                 learnedPeakWatts = pw
             }
             let target = max(floorWatts, learnedPeakWatts * sensitivityRatio)
-            highDemand = pw >= target && speedKmh >= 10.0 && !isRegen
+            powerDemand = pw >= target && speedKmh >= 10.0 && !isRegen
         } else {
-            highDemand = longitudinalG >= gThreshold && speedKmh >= 12.0
+            powerDemand = false
+        }
+        let gDemand = longitudinalG >= gThreshold && speedKmh >= 12.0 && !isRegen
+
+        let highDemand: Bool
+        switch config.mode {
+        case .powerOnly:
+            highDemand = powerDemand
+        case .gForceOnly:
+            highDemand = gDemand
+        case .auto:
+            highDemand = (powerWatts != nil) ? powerDemand : gDemand
         }
 
         if reigniteCooldownRemainingSec > 0 {
