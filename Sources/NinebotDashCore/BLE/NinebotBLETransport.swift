@@ -170,6 +170,7 @@ public struct AccessoryScanResults {
 /// and reconnect logic can be verified 100% offline with `MockBLETransport` in CI/Harness.
 public protocol BLETransport: AnyObject {
     var adapterState: BLEAdapterState { get }
+    var connectedPeripheralName: String? { get }
     var onAdapterStateChanged: ((BLEAdapterState) -> Void)? { get set }
     var onDiscoveredDevice: ((BLEDiscoveredDevice) -> Void)? { get set }
     var onConnected: (() -> Void)? { get set }
@@ -182,6 +183,10 @@ public protocol BLETransport: AnyObject {
     func connect(deviceID: String?, snHint: String)
     func disconnect()
     func writeWithoutResponse(_ data: Data)
+}
+
+public extension BLETransport {
+    var connectedPeripheralName: String? { nil }
 }
 
 /// Deterministic offline mock transport for unit tests and Harness CI verification.

@@ -15,6 +15,8 @@ import android.os.SystemClock
 import com.zyfzsi.ninebotdash.BuildConfig
 import com.zyfzsi.ninebotdash.ble.AndroidBleTransport
 import com.zyfzsi.ninebotdash.ble.AndroidKeystoreCredentialStore
+import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
+import com.zyfzsi.ninebotdash.custom.GlobalDashboardLightMode
 import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.battery.BatterySettingsConfig
 import com.zyfzsi.ninebotdash.core.battery.BatterySourceKind
@@ -262,7 +264,9 @@ data class DashboardUiState(
             dashboardModel.supportsTFTNaviTheme &&
             (vehicleProfile.tftBoard and 0xFF) == 0x23
         ) {
-            bleTFTNaviThemeMode.resolvedAppearance(selectedTheme.isLightAppearance)
+            bleTFTNaviThemeMode.resolvedAppearance(
+                selectedTheme.isLightAppearance || GlobalDashboardLightMode.isEnabled
+            )
         } else {
             null
         }
@@ -575,6 +579,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         loadStoredBleConfig()
         loadStoredNavigationConfig()
         darkMapTiles.onLog = { msg -> appendLog(msg, "NAV") }
+        val customStore = CustomFeatureStore.get(appContext)
+        customStore.bind(darkMapTiles)
+        customStore.onDashboardLightModeChanged = {
+            syncTFTNaviThemeToBleClient(forceSend = false)
+        }
         externalControllerClient.updateConfig(_uiState.value.externalControllerConfig)
         smartBMSClient.updateConfig(_uiState.value.bmsConfig)
         setupCallbacks()
@@ -2825,8 +2834,15 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     ctrlImuDeltaKmh = lead.imuDeltaKmh
                 }
             }
+            val customStore = CustomFeatureStore.get(appContext)
+            val calParams = customStore.liveCalibrationParams()
+            val nbLeadDelta = customStore.computeNinebotLeadDeltaKmh(
+                rawHallSpeedKmh = ble.speedKmh,
+                longitudinalG = snap.longitudinalG
+            )
+            val baseGpsSnap = snap
             val arb = TelemetrySourceArbiter.merge(
-                baseGpsSnapshot = snap,
+                baseGpsSnapshot = baseGpsSnap,
                 nowUptimeSec = now,
                 preferNinebotBLE = state.preferBleTelemetry,
                 ninebotConnected = bleConnected,
@@ -2842,9 +2858,19 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 bmsPowerFallbackWatts = bmsPowerFallback,
                 bmsPeakPowerWatts = if (bmsPowerFallback != null) bmsTel.peakPowerWatts else 0.0,
                 bmsPeakRegenWatts = if (bmsPowerFallback != null) bmsTel.peakRegenWatts else 0.0,
+                ninebotSpeedMultiplier = calParams.multiplier,
+                ninebotSpeedLeadDeltaKmh = nbLeadDelta,
                 speedHistory = bleSpeedHistory,
                 lastHistoryUptimeSec = lastBleHistoryUptime
             )
+            if (!arb.controllerOwnsSpeedAndPower && bleConnected) {
+                customStore.ingestLiveCalibrationSample(
+                    uptimeSec = now,
+                    rawHallSpeedKmh = arb.rawDirectSpeedForDiag,
+                    hallAgeSeconds = arb.directSpeedAgeSec,
+                    baseGpsSnapshot = baseGpsSnap
+                )
+            }
             snap = arb.snapshot
             rawBleSpeed = arb.rawDirectSpeedForDiag
             compensatedSpeedForDiag = arb.compensatedDirectSpeedForDiag
@@ -2985,7 +3011,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val effectiveSimpleNav = state.navSimpleModeEnabled && !fullScreenMap
             val wantsMapTiles = state.selectedTheme.capabilities.usesMapBackdrop &&
                 (fullScreenMap || (navSessionActive && !effectiveSimpleNav && state.navDarkMapBackdropEnabled))
-            if (wantsMapTiles && tileQueryGcj != null && curKey.isNotEmpty()) {
+            if (wantsMapTiles && tileQueryGcj != null && (curKey.isNotEmpty() || darkMapTiles.allowKeylessCustomTile)) {
                 val tileStyle = if (fullScreenMap && state.selectedTheme.isLightAppearance) {
                     AndroidDarkMapTileManager.StyleMode.ORIGINAL_DAYLIGHT
                 } else {
@@ -4113,6 +4139,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             } else {
                 null
             }
+            val calParams = CustomFeatureStore.get(appContext).liveCalibrationParams()
             val arb = TelemetrySourceArbiter.merge(
                 baseGpsSnapshot = base,
                 nowUptimeSec = now,
@@ -4130,6 +4157,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 bmsPowerFallbackWatts = bmsPowerFallback,
                 bmsPeakPowerWatts = if (bmsPowerFallback != null) bmsTel.peakPowerWatts else 0.0,
                 bmsPeakRegenWatts = if (bmsPowerFallback != null) bmsTel.peakRegenWatts else 0.0,
+                ninebotSpeedMultiplier = calParams.multiplier,
                 speedHistory = bleSpeedHistory,
                 lastHistoryUptimeSec = lastBleHistoryUptime
             )

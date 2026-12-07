@@ -46,6 +46,7 @@ import com.zyfzsi.ninebotdash.ble.AndroidBleTransport
 import com.zyfzsi.ninebotdash.sensor.LocationPermissionPolicy
 import com.zyfzsi.ninebotdash.service.DashboardRuntime
 import com.zyfzsi.ninebotdash.stream.NinebotP2pManager
+import com.zyfzsi.ninebotdash.ui.custom.CustomRootScreen
 
 class MainActivity : ComponentActivity() {
 
@@ -126,7 +127,7 @@ class MainActivity : ComponentActivity() {
                     CompositionLocalProvider(
                         LocalHostWindowSize provides DpSize(maxWidth, maxHeight)
                     ) {
-                        MainScreen(
+                        CustomRootScreen(
                             runtime = runtime,
                             onRequestP2pPermissions = { requestP2pPermissions() },
                             onRequestBlePermissions = { requestBlePermissions() },

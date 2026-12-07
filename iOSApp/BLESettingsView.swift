@@ -803,14 +803,16 @@ struct BLESettingsView: View {
             let inheritedAdvertisedSNLen: Int? = (controller.bleCredentials?.sn == validSN)
                 ? controller.bleCredentials?.advertisedSNLength
                 : nil
-            let matchedSelectedName: String? = selectedDeviceName.flatMap { name in
-                name.uppercased() == validSN ? name : nil
+            let validSelectedName: String? = selectedDeviceName.flatMap { name in
+                let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (!trimmed.isEmpty && !trimmed.hasPrefix("Ninebot BLE")) ? trimmed : nil
             }
             let creds = NinebotBLECredentials.manualOffline(
                 sn: validSN,
                 bleKeyHex: parsed.bleKeyHex,
+                preferShortFrame: parsed.wasStructuredPayload,
                 preferredPeripheralID: selectedPeripheralID ?? inheritedPeripheralID,
-                preferredDeviceName: matchedSelectedName ?? inheritedDeviceName,
+                preferredDeviceName: validSelectedName ?? inheritedDeviceName,
                 advertisedSNLength: inheritedAdvertisedSNLen,
                 issuedAtEpochSec: parsed.issuedAtEpochSec,
                 validityDurationRaw: parsed.validityDurationRaw,

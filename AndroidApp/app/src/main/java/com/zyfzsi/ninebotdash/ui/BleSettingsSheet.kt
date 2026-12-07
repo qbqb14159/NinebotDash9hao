@@ -676,14 +676,15 @@ fun BleSettingsSheet(
                                 } else {
                                     null
                                 }
-                                val matchedSelectedName = selectedDeviceName?.takeIf {
-                                    it.uppercase(Locale.US) == validSn
+                                val validSelectedName = selectedDeviceName?.trim()?.takeIf {
+                                    it.isNotEmpty() && !it.startsWith("Ninebot BLE")
                                 }
                                 val creds = NinebotBLECredentials.manualOffline(
                                     sn = validSn,
                                     bleKeyHex = parsed.bleKeyHex,
+                                    preferShortFrame = parsed.wasStructuredPayload,
                                     preferredDeviceAddress = selectedMac ?: inheritedMac,
-                                    preferredDeviceName = matchedSelectedName ?: inheritedDeviceName,
+                                    preferredDeviceName = validSelectedName ?: inheritedDeviceName,
                                     advertisedSNLength = inheritedAdvSnLen,
                                     issuedAtEpochSec = parsed.issuedAtEpochSec,
                                     validityDurationRaw = parsed.validityDurationRaw,

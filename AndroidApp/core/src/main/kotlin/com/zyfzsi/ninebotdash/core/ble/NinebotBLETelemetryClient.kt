@@ -789,7 +789,20 @@ class NinebotBLETelemetryClient(
         val creds = activeCredentials ?: return
         if (!userWantsConnection) return
         cancelTimers()
-        if (session?.kind != creds.protocolKind) {
+        val liveBLEName = transport.connectedPeripheralName?.trim()?.takeIf { it.isNotEmpty() }
+        val effectiveCreds = if (liveBLEName != null && liveBLEName != creds.effectiveBLEName) {
+            creds.copy(preferredDeviceName = liveBLEName)
+        } else {
+            creds
+        }
+        if (effectiveCreds != creds) {
+            try {
+                val rebuilt = sessionFactory(effectiveCreds)
+                session = rebuilt
+                setActiveProtocolKind(rebuilt.kind)
+            } catch (_: Exception) {
+            }
+        } else if (session?.kind != creds.protocolKind) {
             try {
                 val restored = sessionFactory(creds)
                 session = restored
@@ -835,8 +848,8 @@ class NinebotBLETelemetryClient(
                 emitLog(
                     String.format(
                         Locale.US,
-                        "蓝牙已建链，发送 V2 0x5B 预通信请求帧（%dB，bleBoard=0x%02X）",
-                        preComm5B.size, activeProfile.bleBoard
+                        "蓝牙已建链，发送 V2 0x5B 预通信请求帧（%dB，BLE名=%s，bleBoard=0x%02X）",
+                        preComm5B.size, effectiveCreds.effectiveBLEName, activeProfile.bleBoard
                     )
                 )
                 transport.writeWithoutResponse(preComm5B)
@@ -967,8 +980,10 @@ class NinebotBLETelemetryClient(
         if (shortHandshakeFallbackActive) return false
         val creds = activeCredentials ?: return false
         val bleKey = creds.bleKeyData ?: return false
+        val resolvedBLEName = transport.connectedPeripheralName?.trim()?.takeIf { it.isNotEmpty() }
+            ?: creds.effectiveBLEName
         val v2Session = try {
-            NinebotV2ReadOnlySession(creds.effectiveBLEName, creds.normalizedSN, bleKey, creds.advertisedSNLength)
+            NinebotV2ReadOnlySession(resolvedBLEName, creds.normalizedSN, bleKey, creds.advertisedSNLength)
         } catch (_: Exception) {
             return false
         }

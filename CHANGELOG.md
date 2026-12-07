@@ -1,0 +1,11 @@
+# 版本更新日志（Changelog）
+
+## v1.6.7 (Build 30 · NinebotDash9hao 定制移植版) - 2026-12-07
+基于上游 `zyfzsi/NinebotDash` v1.6.7 (Build 30, commit `b0044cc`)，保留上游 GPL-3.0 LICENSE 与 NOTICE 署名，双端（iOS + Android）完成以下 6 项定制（0 行改动上游 27 套仪表主题源码）：
+
+1. **霍尔/GPS 速度校准**：新增 `HallGPSSpeedCalibrator`（稳态巡航自动检测偏差弹窗 + 手动倍率 `0.50–1.50×` + 可选 IMU 超前补偿），通过 `TelemetrySourceArbiter` 默认参数钩子接入。
+2. **高清导航底图**：新增 `AmapHDTileFetcher`（高德 `scale=2` 512px 视网膜瓦片拼接与暗色重着色，免静态图配额），iOS 额外保留 Apple Maps（`MKMapSnapshotter`）切换。
+3. **九号蓝牙离线密钥修复**：连接后透传真实蓝牙广播名（`peripheral.name`）参与 `0x5B` 密钥派生；手动输入裸 32/64 位 Hex 密钥直走 V2 `0x5B/0x5D` 握手（仅结构化 JSON 走 `0x60/0x05`）。
+4. **画布级全局日间白底模式**：新增 `LightAppearanceDashCanvasProxy`，拦截 `DashCanvas` 在不改上游主题源码的前提下将所有黑底仪表转为高对比白底黑字（保留彩色色相），首页/设置页一键切换并联动九号 TFT 原厂状态栏字体颜色。
+5. **双端 4-Tab 原生 UI**：重构为「仪表 / 导航 / 连接 / 设置」，在「连接」页集中放置九号原车蓝牙与彦阳 YYBMS / 智能保护板入口，隐藏外接控制器入口。
+6. **上游同步脚本**：新增 `Tools/sync_upstream.sh` 自动化拉取上游更新、同步主题与生成 Xcode 工程。

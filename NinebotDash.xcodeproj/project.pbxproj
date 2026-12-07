@@ -42,6 +42,9 @@
 		9CC6EB6089B4B0197C2A49F8 /* SPDControllerDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C707327BA8021B88FBB6904 /* SPDControllerDriver.swift */; };
 		97F0B1EE03DD238F839913A1 /* SuniuControllerDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74CCACED93BDBEB3655EC068 /* SuniuControllerDriver.swift */; };
 		8B64A3552D30743976FF91B1 /* TelemetrySourceArbiter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 49064F65B427A619D6E6D180 /* TelemetrySourceArbiter.swift */; };
+		C0D53E1F43AB4B3DBC8B0E27 /* AmapHDTileFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */; };
+		C7971A54013FC04D060752E7 /* HallGPSSpeedCalibrator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */; };
+		669EF55DA5B6EB70C14F20B6 /* LightAppearanceDashCanvasProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */; };
 		1B0C7B69C9ECCD9186B5AA4D /* DashboardRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */; };
 		B90EC9CAAE45372E4207E8F7 /* DiagnosticLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B184DCC718F6CAA47036482 /* DiagnosticLogStore.swift */; };
 		DA9A480E777C8710FBD9684E /* DisplayTelemetryAnimator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5CDF092F38AEA9404F2C4BF /* DisplayTelemetryAnimator.swift */; };
@@ -110,6 +113,10 @@
 		F7512BCCE0158778A0EDB5BF /* BatterySettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CC8D4A1C4E4E31D97DE5B197 /* BatterySettingsView.swift */; };
 		107902592732E1CC5DC04AA4 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CB583DC71C744CFF1BCDD0C /* ContentView.swift */; };
 		7700BF7AD9821E2EF80CBBAB /* CoreBluetoothTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AA45959B827CC7286577649 /* CoreBluetoothTransport.swift */; };
+		B61686B53CB4B848263B865F /* AppleMapTileProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB8CE87C7ABA2C181C6F5A72 /* AppleMapTileProvider.swift */; };
+		00674EF3EBF1B18973E1C03F /* CustomDesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = C11C4525C01DBEB0711B343B /* CustomDesignSystem.swift */; };
+		9AF2DF05E7A562F2021687B9 /* CustomFeatureStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04B9BFD52F332412DFC5A790 /* CustomFeatureStore.swift */; };
+		1F5D299057BDFF4589880B58 /* CustomRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0571BB6F973A50178D428B6E /* CustomRootView.swift */; };
 		35F21487CD084E7E751A2D65 /* DashboardController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5F9D2AC685C3B76EA674AEA1 /* DashboardController.swift */; };
 		0A435A5CDCEEE12BCDF67B79 /* ExternalControllerSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 33CC8BFDC3BFEDB79D3AB333 /* ExternalControllerSettingsView.swift */; };
 		6BD883AB92227B6AB7EFD70E /* KeychainCredentialStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5868001BE61ED271BD4BBFA0 /* KeychainCredentialStore.swift */; };
@@ -256,6 +263,9 @@
 		7C707327BA8021B88FBB6904 /* SPDControllerDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SPDControllerDriver.swift"; path = "Sources/NinebotDashCore/Controllers/SPDControllerDriver.swift"; sourceTree = "<group>"; };
 		74CCACED93BDBEB3655EC068 /* SuniuControllerDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SuniuControllerDriver.swift"; path = "Sources/NinebotDashCore/Controllers/SuniuControllerDriver.swift"; sourceTree = "<group>"; };
 		49064F65B427A619D6E6D180 /* TelemetrySourceArbiter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TelemetrySourceArbiter.swift"; path = "Sources/NinebotDashCore/Controllers/TelemetrySourceArbiter.swift"; sourceTree = "<group>"; };
+		334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmapHDTileFetcher.swift"; path = "Sources/NinebotDashCore/Custom/AmapHDTileFetcher.swift"; sourceTree = "<group>"; };
+		DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "HallGPSSpeedCalibrator.swift"; path = "Sources/NinebotDashCore/Custom/HallGPSSpeedCalibrator.swift"; sourceTree = "<group>"; };
+		32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LightAppearanceDashCanvasProxy.swift"; path = "Sources/NinebotDashCore/Custom/LightAppearanceDashCanvasProxy.swift"; sourceTree = "<group>"; };
 		CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DashboardRenderer.swift"; path = "Sources/NinebotDashCore/DashboardRenderer.swift"; sourceTree = "<group>"; };
 		1B184DCC718F6CAA47036482 /* DiagnosticLogStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DiagnosticLogStore.swift"; path = "Sources/NinebotDashCore/DiagnosticLogStore.swift"; sourceTree = "<group>"; };
 		B5CDF092F38AEA9404F2C4BF /* DisplayTelemetryAnimator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DisplayTelemetryAnimator.swift"; path = "Sources/NinebotDashCore/DisplayTelemetryAnimator.swift"; sourceTree = "<group>"; };
@@ -324,6 +334,10 @@
 		CC8D4A1C4E4E31D97DE5B197 /* BatterySettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "BatterySettingsView.swift"; path = "iOSApp/BatterySettingsView.swift"; sourceTree = "<group>"; };
 		4CB583DC71C744CFF1BCDD0C /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ContentView.swift"; path = "iOSApp/ContentView.swift"; sourceTree = "<group>"; };
 		6AA45959B827CC7286577649 /* CoreBluetoothTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CoreBluetoothTransport.swift"; path = "iOSApp/CoreBluetoothTransport.swift"; sourceTree = "<group>"; };
+		AB8CE87C7ABA2C181C6F5A72 /* AppleMapTileProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppleMapTileProvider.swift"; path = "iOSApp/CustomUI/AppleMapTileProvider.swift"; sourceTree = "<group>"; };
+		C11C4525C01DBEB0711B343B /* CustomDesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomDesignSystem.swift"; path = "iOSApp/CustomUI/CustomDesignSystem.swift"; sourceTree = "<group>"; };
+		04B9BFD52F332412DFC5A790 /* CustomFeatureStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomFeatureStore.swift"; path = "iOSApp/CustomUI/CustomFeatureStore.swift"; sourceTree = "<group>"; };
+		0571BB6F973A50178D428B6E /* CustomRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomRootView.swift"; path = "iOSApp/CustomUI/CustomRootView.swift"; sourceTree = "<group>"; };
 		5F9D2AC685C3B76EA674AEA1 /* DashboardController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DashboardController.swift"; path = "iOSApp/DashboardController.swift"; sourceTree = "<group>"; };
 		33CC8BFDC3BFEDB79D3AB333 /* ExternalControllerSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ExternalControllerSettingsView.swift"; path = "iOSApp/ExternalControllerSettingsView.swift"; sourceTree = "<group>"; };
 		5868001BE61ED271BD4BBFA0 /* KeychainCredentialStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "KeychainCredentialStore.swift"; path = "iOSApp/KeychainCredentialStore.swift"; sourceTree = "<group>"; };
@@ -491,6 +505,9 @@
 				7C707327BA8021B88FBB6904 /* SPDControllerDriver.swift */,
 				74CCACED93BDBEB3655EC068 /* SuniuControllerDriver.swift */,
 				49064F65B427A619D6E6D180 /* TelemetrySourceArbiter.swift */,
+				334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */,
+				DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */,
+				32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */,
 				CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */,
 				1B184DCC718F6CAA47036482 /* DiagnosticLogStore.swift */,
 				B5CDF092F38AEA9404F2C4BF /* DisplayTelemetryAnimator.swift */,
@@ -663,6 +680,10 @@
 				CC8D4A1C4E4E31D97DE5B197 /* BatterySettingsView.swift */,
 				4CB583DC71C744CFF1BCDD0C /* ContentView.swift */,
 				6AA45959B827CC7286577649 /* CoreBluetoothTransport.swift */,
+				AB8CE87C7ABA2C181C6F5A72 /* AppleMapTileProvider.swift */,
+				C11C4525C01DBEB0711B343B /* CustomDesignSystem.swift */,
+				04B9BFD52F332412DFC5A790 /* CustomFeatureStore.swift */,
+				0571BB6F973A50178D428B6E /* CustomRootView.swift */,
 				5F9D2AC685C3B76EA674AEA1 /* DashboardController.swift */,
 				33CC8BFDC3BFEDB79D3AB333 /* ExternalControllerSettingsView.swift */,
 				5868001BE61ED271BD4BBFA0 /* KeychainCredentialStore.swift */,
@@ -885,6 +906,9 @@
 				9CC6EB6089B4B0197C2A49F8 /* SPDControllerDriver.swift in Sources */,
 				97F0B1EE03DD238F839913A1 /* SuniuControllerDriver.swift in Sources */,
 				8B64A3552D30743976FF91B1 /* TelemetrySourceArbiter.swift in Sources */,
+				C0D53E1F43AB4B3DBC8B0E27 /* AmapHDTileFetcher.swift in Sources */,
+				C7971A54013FC04D060752E7 /* HallGPSSpeedCalibrator.swift in Sources */,
+				669EF55DA5B6EB70C14F20B6 /* LightAppearanceDashCanvasProxy.swift in Sources */,
 				1B0C7B69C9ECCD9186B5AA4D /* DashboardRenderer.swift in Sources */,
 				B90EC9CAAE45372E4207E8F7 /* DiagnosticLogStore.swift in Sources */,
 				DA9A480E777C8710FBD9684E /* DisplayTelemetryAnimator.swift in Sources */,
@@ -953,6 +977,10 @@
 				F7512BCCE0158778A0EDB5BF /* BatterySettingsView.swift in Sources */,
 				107902592732E1CC5DC04AA4 /* ContentView.swift in Sources */,
 				7700BF7AD9821E2EF80CBBAB /* CoreBluetoothTransport.swift in Sources */,
+				B61686B53CB4B848263B865F /* AppleMapTileProvider.swift in Sources */,
+				00674EF3EBF1B18973E1C03F /* CustomDesignSystem.swift in Sources */,
+				9AF2DF05E7A562F2021687B9 /* CustomFeatureStore.swift in Sources */,
+				1F5D299057BDFF4589880B58 /* CustomRootView.swift in Sources */,
 				35F21487CD084E7E751A2D65 /* DashboardController.swift in Sources */,
 				0A435A5CDCEEE12BCDF67B79 /* ExternalControllerSettingsView.swift in Sources */,
 				6BD883AB92227B6AB7EFD70E /* KeychainCredentialStore.swift in Sources */,

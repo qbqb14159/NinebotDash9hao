@@ -44,6 +44,14 @@ public final class DarkMapTileProcessor {
     private var activeTile: CachedTile?
 
     public var onLog: ((String) -> Void)?
+    /// 可选自定义高清底图拉取器（高清高德 scale=2 瓦片 / iOS Apple Maps）
+    public typealias CustomTileFetcher = @Sendable (
+        _ cell: GeoCoordMath.QuantizedTileCell,
+        _ sizePx: Int,
+        _ styleMode: MapTileStyleMode
+    ) async -> CGImage?
+    public var customTileFetcher: CustomTileFetcher?
+    public var allowKeylessCustomTile: Bool = false
 
     public init(client: AmapWebServiceClient = AmapWebServiceClient()) {
         self.client = client
@@ -78,7 +86,9 @@ public final class DarkMapTileProcessor {
             return nil
         }
         let cleanKey = AmapWebServiceClient.normalizedKey(apiKey)
-        guard !cleanKey.isEmpty else { return nil }
+        if cleanKey.isEmpty && !(allowKeylessCustomTile && customTileFetcher != nil) {
+            return nil
+        }
 
         let reqSizePx = fullScreenCoverage ? Self.fullScreenTileSizePx : Self.tileSizePx
         let reqGridStep = fullScreenCoverage ? Self.fullScreenGridStepPx : Self.gridStepPx
@@ -168,22 +178,32 @@ public final class DarkMapTileProcessor {
     ) async {
         do {
             try Task.checkCancellation()
-            let data = try await client.fetchStaticMapPNG(
-                key: apiKey,
-                centerGcj02: cell.center,
-                zoom: cell.zoom,
-                sizePx: sizePx
-            )
-            try Task.checkCancellation()
-            let decoded: CGImage?
-            switch styleMode {
-            case .darkCockpit:
-                decoded = Self.decodeAndDarkStyle(pngData: data)
-            case .originalDaylight:
-                decoded = Self.decodeOriginalDaylight(pngData: data)
-            }
-            guard let styled = decoded else {
-                throw AmapNavigationError.invalidResponse
+            let styled: CGImage
+            if let customFetcher = customTileFetcher,
+               let customImg = await customFetcher(cell, sizePx, styleMode) {
+                styled = customImg
+            } else {
+                guard !apiKey.isEmpty else {
+                    throw AmapNavigationError.invalidResponse
+                }
+                let data = try await client.fetchStaticMapPNG(
+                    key: apiKey,
+                    centerGcj02: cell.center,
+                    zoom: cell.zoom,
+                    sizePx: sizePx
+                )
+                try Task.checkCancellation()
+                let decoded: CGImage?
+                switch styleMode {
+                case .darkCockpit:
+                    decoded = Self.decodeAndDarkStyle(pngData: data)
+                case .originalDaylight:
+                    decoded = Self.decodeOriginalDaylight(pngData: data)
+                }
+                guard let img = decoded else {
+                    throw AmapNavigationError.invalidResponse
+                }
+                styled = img
             }
             lock.withLock {
                 guard generation == expectedGeneration else { return }

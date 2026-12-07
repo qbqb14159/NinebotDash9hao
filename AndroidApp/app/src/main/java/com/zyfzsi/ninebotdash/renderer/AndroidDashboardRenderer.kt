@@ -18,6 +18,8 @@ import com.zyfzsi.ninebotdash.renderer.generated.ReactiveThemeState
 import com.zyfzsi.ninebotdash.renderer.generated.dispatchGeneratedTheme
 import com.zyfzsi.ninebotdash.renderer.generated.drawKeepoutDebugOverlay
 import com.zyfzsi.ninebotdash.renderer.generated.drawNitroWarpOverlay
+import com.zyfzsi.ninebotdash.custom.GlobalDashboardLightMode
+import com.zyfzsi.ninebotdash.custom.LightAppearanceDashCanvasProxy
 import com.zyfzsi.ninebotdash.renderer.generated.drawWeatherAlertBanner
 import com.zyfzsi.ninebotdash.renderer.generated.stepNitroOverlayFX
 import java.io.ByteArrayOutputStream
@@ -158,6 +160,9 @@ class AndroidDashboardRenderer(
         }
     }
 
+    /** Optional per-renderer daytime white-background override (combined with [GlobalDashboardLightMode.isEnabled]). */
+    var forceLightAppearance: Boolean = false
+
     /**
      * Renders [snapshot] with [theme] into the internal ARGB_8888 bitmap matching [screenProfile].
      * Callers must finish reading/copying/blitting before the next call to [renderFrame].
@@ -172,7 +177,8 @@ class AndroidDashboardRenderer(
         val renderH = max(64, screenProfile.height.roundToInt())
         ensureBitmapSize(renderW, renderH)
 
-        rawCanvas.drawColor(Color.BLACK)
+        val effectiveLight = theme.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
+        rawCanvas.drawColor(if (effectiveLight) Color.rgb(252, 253, 254) else Color.BLACK)
         dashCanvas.bind(rawCanvas, screenProfile)
 
         stepNitroOverlayFX(nitroFX, snapshot, theme.rawValue)
@@ -221,9 +227,14 @@ class AndroidDashboardRenderer(
                 dashCanvas.screen = DashScreenProfile.FIVE_INCH
             }
 
-            dispatchGeneratedTheme(theme, dashCanvas, powerFX, reactiveFX, snapshot)
+            val activeCanvas: DashCanvas = if (effectiveLight && !theme.isLightAppearance) {
+                LightAppearanceDashCanvasProxy(dashCanvas)
+            } else {
+                dashCanvas
+            }
+            dispatchGeneratedTheme(theme, activeCanvas, powerFX, reactiveFX, snapshot)
             // Shared rain alert strip on top of every theme (Spec §3.4).
-            drawWeatherAlertBanner(dashCanvas, snapshot)
+            drawWeatherAlertBanner(activeCanvas, snapshot)
 
             if (needsZeehoViewport || needsLegacyViewport) {
                 dashCanvas.restore()
@@ -232,7 +243,7 @@ class AndroidDashboardRenderer(
         }
 
         // Full-bleed pure Nitro Boost takeover (when active) & smooth exit crossfade across all themes & screen profiles.
-        drawNitroWarpOverlay(dashCanvas, nitroFX, snapshot, theme.isLightAppearance)
+        drawNitroWarpOverlay(dashCanvas, nitroFX, snapshot, effectiveLight)
 
         if (drawKeepoutGuides) {
             drawKeepoutDebugOverlay(dashCanvas)

@@ -842,6 +842,7 @@ class NinebotBLETransportSwitch(private val underlying: BLETransport) {
 
     private inner class Port(private val mode: Mode) : BLETransport {
         override val adapterState: BLEAdapterState get() = underlying.adapterState
+        override val connectedPeripheralName: String? get() = underlying.connectedPeripheralName
         override var onAdapterStateChanged: ((BLEAdapterState) -> Unit)? = null
         override var onDiscoveredDevice: ((BLEDiscoveredDevice) -> Unit)? = null
         override var onConnected: (() -> Unit)? = null

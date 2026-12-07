@@ -91,6 +91,7 @@ data class NinebotBLECredentials(
         fun manualOffline(
             sn: String,
             bleKeyHex: String,
+            preferShortFrame: Boolean = true,
             preferredDeviceAddress: String? = null,
             preferredDeviceName: String? = null,
             advertisedSNLength: Int? = null,
@@ -100,7 +101,7 @@ data class NinebotBLECredentials(
         ): NinebotBLECredentials = NinebotBLECredentials(
             sn = sn,
             bleKeyHex = bleKeyHex,
-            protocolKind = preferredManualOfflineProtocol(sn, bleKeyHex),
+            protocolKind = if (preferShortFrame) preferredManualOfflineProtocol(sn, bleKeyHex) else NinebotBLEProtocolKind.V2_AUTH,
             preferredDeviceAddress = preferredDeviceAddress,
             preferredDeviceName = preferredDeviceName,
             advertisedSNLength = advertisedSNLength,

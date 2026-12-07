@@ -32,7 +32,7 @@ struct NinebotDashApp: App {
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            CustomRootView()
         }
     }
 }

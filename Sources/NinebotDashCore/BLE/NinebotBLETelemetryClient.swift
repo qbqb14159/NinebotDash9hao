@@ -876,7 +876,15 @@ public final class NinebotBLETelemetryClient {
     private func handleConnectedOnQueue() {
         guard userWantsConnection, let creds = activeCredentials else { return }
         cancelTimers()
-        if session?.kind != creds.protocolKind {
+        let liveBLEName = transport.connectedPeripheralName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        var effectiveCreds = creds
+        if let liveBLEName, !liveBLEName.isEmpty, liveBLEName != creds.effectiveBLEName {
+            effectiveCreds.preferredDeviceName = liveBLEName
+            if let rebuilt = try? sessionFactory(effectiveCreds) {
+                session = rebuilt
+                setActiveProtocolKind(rebuilt.kind)
+            }
+        } else if session?.kind != creds.protocolKind {
             if let restored = try? sessionFactory(creds) {
                 session = restored
                 setActiveProtocolKind(restored.kind)
@@ -913,7 +921,7 @@ public final class NinebotBLETelemetryClient {
                 handshakePhase = .awaitingPreComm
                 let preComm5B = try session.makePreCommChallenge(bleBoard: activeProfile.bleBoard)
                 setState(.authenticating)
-                emitLog("蓝牙已建链，发送 V2 0x5B 预通信请求帧（\(preComm5B.count)B，bleBoard=0x\(String(format: "%02X", activeProfile.bleBoard))）")
+                emitLog("蓝牙已建链，发送 V2 0x5B 预通信请求帧（\(preComm5B.count)B，BLE名=\(effectiveCreds.effectiveBLEName)，bleBoard=0x\(String(format: "%02X", activeProfile.bleBoard))）")
                 transport.writeWithoutResponse(preComm5B)
                 scheduleTimeout(seconds: timing.authTimeoutSec) { [weak self] in
                     self?.handleAuthTimeoutOnQueue()
@@ -1048,9 +1056,13 @@ public final class NinebotBLETelemetryClient {
     private func beginSameLinkV2FallbackOnQueue(reason: String, diagSuffix: String) -> Bool {
         guard !shortHandshakeFallbackActive,
               let creds = activeCredentials,
-              let bleKey = creds.bleKeyData,
-              let v2Session = try? NinebotV2ReadOnlySession(
-                bleName: creds.effectiveBLEName,
+              let bleKey = creds.bleKeyData else {
+            return false
+        }
+        let liveBLEName = transport.connectedPeripheralName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedBLEName = (liveBLEName?.isEmpty == false) ? liveBLEName! : creds.effectiveBLEName
+        guard let v2Session = try? NinebotV2ReadOnlySession(
+                bleName: resolvedBLEName,
                 sn: creds.sn,
                 bleKey: bleKey,
                 advertisedSNLength: creds.advertisedSNLength

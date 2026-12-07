@@ -20,6 +20,8 @@ import AppKit
 public final class DashboardRenderer {
     public static let width = 848
     public static let height = 480
+    /// Optional per-renderer daytime white-background override (combined with `GlobalDashboardLightMode.isEnabled`).
+    public var forceLightAppearance: Bool = false
     /// Default decoded sprite LRU cache budget per renderer (28 MiB fits all 3 tiers + blink states
     /// of the heaviest Live2D theme without thrashing, while evicting older themes on switch).
     public static let defaultSpriteCacheByteLimit = 28 * 1024 * 1024
@@ -128,7 +130,12 @@ public final class DashboardRenderer {
         ctx.setShouldAntialias(true)
         ctx.setAllowsFontSmoothing(true)
         ctx.setShouldSmoothFonts(true)
-        ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        let effectiveLight = theme.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
+        if effectiveLight {
+            ctx.setFillColor(red: 0.988, green: 0.991, blue: 0.996, alpha: 1)
+        } else {
+            ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        }
         ctx.fill(CGRect(x: 0, y: 0, width: renderW, height: renderH))
 
         let canvas = CoreGraphicsDashCanvas(
@@ -189,15 +196,18 @@ public final class DashboardRenderer {
                 canvas.screen = .fiveInch
             }
 
+            let activeCanvas: DashCanvas = (effectiveLight && !theme.isLightAppearance)
+                ? LightAppearanceDashCanvasProxy(wrapping: canvas)
+                : canvas
             dispatchRegisteredTheme(
                 theme: theme,
-                canvas: canvas,
+                canvas: activeCanvas,
                 powerFX: powerFX,
                 reactiveFX: reactiveFX,
                 snapshot: snapshot
             )
             // Shared rain alert strip on top of every theme (Spec §3.4).
-            drawWeatherAlertBanner(canvas: canvas, s: snapshot)
+            drawWeatherAlertBanner(canvas: activeCanvas, s: snapshot)
 
             if needsZeehoViewport || needsLegacyViewport {
                 canvas.restore()
@@ -210,7 +220,7 @@ public final class DashboardRenderer {
             canvas: canvas,
             fx: nitroFX,
             s: snapshot,
-            isLightTheme: theme.isLightAppearance
+            isLightTheme: effectiveLight
         )
 
         if drawKeepoutGuides {

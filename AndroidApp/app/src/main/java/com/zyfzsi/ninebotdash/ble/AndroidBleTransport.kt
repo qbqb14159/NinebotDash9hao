@@ -168,6 +168,9 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     var connectedDeviceAddress: String? = null
         private set
     @Volatile
+    override var connectedPeripheralName: String? = null
+        private set
+    @Volatile
     private var isScanning = false
     @Volatile
     private var userScanning = false
@@ -1131,6 +1134,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         activeGatt = null
         activeGattLowPowerPriorityApplied = null
         connectedDeviceAddress = null
+        connectedPeripheralName = null
         writeChar = null
         notifyChar = null
         notifiedReady = false
@@ -1409,6 +1413,14 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     gatt.device?.address?.let { addr ->
                         connectedDeviceAddress = addr
                         onConnectedDeviceAddress?.invoke(addr)
+                    }
+                    val liveName = if (hasPermissions(appContext)) {
+                        runCatching { gatt.device?.name }.getOrNull()?.trim()
+                    } else {
+                        null
+                    }
+                    connectedPeripheralName = liveName?.takeIf {
+                        it.isNotEmpty() && !it.startsWith("Ninebot BLE")
                     }
                     val useLowPowerPriority = lowPowerConnectionPriority
                     val priority = if (useLowPowerPriority) {

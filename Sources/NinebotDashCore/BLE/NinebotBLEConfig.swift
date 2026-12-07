@@ -87,6 +87,7 @@ public struct NinebotBLECredentials: Codable, Sendable, Equatable {
     public static func manualOffline(
         sn: String,
         bleKeyHex: String,
+        preferShortFrame: Bool = true,
         preferredPeripheralID: String? = nil,
         preferredDeviceName: String? = nil,
         advertisedSNLength: Int? = nil,
@@ -94,7 +95,9 @@ public struct NinebotBLECredentials: Codable, Sendable, Equatable {
         validityDurationRaw: Double? = nil,
         refreshWindowMinutes: Double? = nil
     ) -> NinebotBLECredentials {
-        let proto = preferredManualOfflineProtocol(sn: sn, bleKeyHex: bleKeyHex)
+        let proto: NinebotBLEProtocolKind = preferShortFrame
+            ? preferredManualOfflineProtocol(sn: sn, bleKeyHex: bleKeyHex)
+            : .v2Auth
         return NinebotBLECredentials(
             sn: sn,
             bleKeyHex: bleKeyHex,

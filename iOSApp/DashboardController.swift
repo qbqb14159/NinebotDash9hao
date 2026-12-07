@@ -348,6 +348,11 @@ private final class RenderPipeline {
                 }
             }
 
+            let calParams = CustomFeatureStore.shared.liveCalibrationParams()
+            let nbLeadDelta = CustomFeatureStore.shared.computeNinebotLeadDeltaKmh(
+                rawHallSpeedKmh: ble.speedKmh,
+                longitudinalG: baseSnap.longitudinalG
+            )
             let arb = TelemetrySourceArbiter.merge(
                 baseGpsSnapshot: baseSnap,
                 nowUptime: now,
@@ -365,9 +370,19 @@ private final class RenderPipeline {
                 bmsPowerFallbackWatts: bmsPowerFallback,
                 bmsPeakPowerWatts: bmsPowerFallback != nil ? bmsTel.peakPowerWatts : 0,
                 bmsPeakRegenWatts: bmsPowerFallback != nil ? bmsTel.peakRegenWatts : 0,
+                ninebotSpeedMultiplier: calParams.multiplier,
+                ninebotSpeedLeadDeltaKmh: nbLeadDelta,
                 speedHistory: &bleSpeedHistory,
                 lastHistoryUptime: &lastBLEHistoryAt
             )
+            if !arb.controllerOwnsSpeedAndPower && bleConnected {
+                CustomFeatureStore.shared.ingestLiveCalibrationSample(
+                    uptime: now,
+                    rawHallSpeedKmh: arb.rawDirectSpeedForDiag,
+                    hallAgeSeconds: arb.directSpeedAgeSec,
+                    baseGpsSnapshot: baseSnap
+                )
+            }
             snap = arb.snapshot
             rawBLESpeedForDiag = arb.rawDirectSpeedForDiag
             compensatedSpeedForDiag = arb.compensatedDirectSpeedForDiag
@@ -813,6 +828,7 @@ private final class RenderPipeline {
                 : nil
             var tempHistory = bleSpeedHistory
             var tempHistoryAt = lastBLEHistoryAt
+            let calParams = CustomFeatureStore.shared.liveCalibrationParams()
             let arb = TelemetrySourceArbiter.merge(
                 baseGpsSnapshot: baseSnap,
                 nowUptime: now,
@@ -830,6 +846,7 @@ private final class RenderPipeline {
                 bmsPowerFallbackWatts: bmsPowerFallback,
                 bmsPeakPowerWatts: bmsPowerFallback != nil ? bmsTel.peakPowerWatts : 0,
                 bmsPeakRegenWatts: bmsPowerFallback != nil ? bmsTel.peakRegenWatts : 0,
+                ninebotSpeedMultiplier: calParams.multiplier,
                 speedHistory: &tempHistory,
                 lastHistoryUptime: &tempHistoryAt
             )
@@ -1375,7 +1392,9 @@ final class DashboardController: ObservableObject {
         guard hasEverConnectedBLE,
               dashboardModel.supportsTFTNaviTheme,
               vehicleProfile.tftBoard == 0x23 else { return nil }
-        return bleTFTNaviThemeMode.resolvedAppearance(forLightTheme: selectedTheme.isLightAppearance)
+        return bleTFTNaviThemeMode.resolvedAppearance(
+            forLightTheme: selectedTheme.isLightAppearance || CustomFeatureStore.shared.dashboardLightModeEnabled
+        )
     }
 
     private func syncTFTNaviThemeToBLEClient(forceSend: Bool) {
@@ -1509,7 +1528,11 @@ final class DashboardController: ObservableObject {
     private var activeKeyValidationTask: Task<Void, Never>?
     private let amapClient = AmapWebServiceClient()
     private let navEngine = CyclingNavigationEngine()
-    private lazy var tileProcessor = DarkMapTileProcessor(client: amapClient)
+    private lazy var tileProcessor: DarkMapTileProcessor = {
+        let p = DarkMapTileProcessor(client: amapClient)
+        CustomFeatureStore.shared.bind(tileProcessor: p)
+        return p
+    }()
 
     private let streamer = NinebotStreamer()
     private let previewServer = HTTPPreviewServer()

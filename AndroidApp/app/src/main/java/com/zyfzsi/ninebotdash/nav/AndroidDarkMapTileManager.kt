@@ -176,6 +176,10 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
     private var activeTile: CachedTile? = null
 
     var onLog: ((String) -> Unit)? = null
+    @Volatile
+    var customTileFetcher: ((GeoCoordMath.QuantizedTileCell, Int, StyleMode) -> Bitmap?)? = null
+    @Volatile
+    var allowKeylessCustomTile: Boolean = false
 
     fun clearCache() {
         val toCancel = synchronized(lock) {
@@ -200,7 +204,7 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
     ): CachedTile? {
         if (!enabled) return null
         val cleanKey = AmapWebServiceClient.normalizedKey(apiKey)
-        if (cleanKey.isEmpty()) return null
+        if (cleanKey.isEmpty() && !(allowKeylessCustomTile && customTileFetcher != null)) return null
 
         val reqSizePx = if (fullScreenCoverage) FULL_SCREEN_TILE_SIZE_PX else TILE_SIZE_PX
         val reqGridStep = if (fullScreenCoverage) FULL_SCREEN_GRID_STEP_PX else GRID_STEP_PX
@@ -276,12 +280,19 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
         expectedGeneration: Long
     ) {
         try {
-            val bytes = client.fetchStaticMapBytes(apiKey, cell.center, cell.zoom, sizePx)
+            val customBmp = customTileFetcher?.invoke(cell, sizePx, styleMode)
             if (Thread.currentThread().isInterrupted) return
-            val bmp = when (styleMode) {
-                StyleMode.DARK_COCKPIT -> decodeAndDarkStyle(bytes)
-                StyleMode.ORIGINAL_DAYLIGHT -> decodeOriginalDaylight(bytes)
-            } ?: throw AmapNavigationException("DECODE_ERROR", "地图服务返回格式异常，请稍后重试")
+            val bmp = customBmp ?: run {
+                if (apiKey.isEmpty()) {
+                    throw AmapNavigationException("NO_API_KEY", "未配置高德 Key 且高清瓦片拉取失败")
+                }
+                val bytes = client.fetchStaticMapBytes(apiKey, cell.center, cell.zoom, sizePx)
+                if (Thread.currentThread().isInterrupted) return
+                when (styleMode) {
+                    StyleMode.DARK_COCKPIT -> decodeAndDarkStyle(bytes)
+                    StyleMode.ORIGINAL_DAYLIGHT -> decodeOriginalDaylight(bytes)
+                } ?: throw AmapNavigationException("DECODE_ERROR", "地图服务返回格式异常，请稍后重试")
+            }
             synchronized(lock) {
                 if (generation != expectedGeneration) return
                 inFlight.remove(key)

@@ -162,6 +162,7 @@ class AccessoryScanResults(
 
 interface BLETransport {
     val adapterState: BLEAdapterState
+    val connectedPeripheralName: String? get() = null
     var onAdapterStateChanged: ((BLEAdapterState) -> Unit)?
     var onDiscoveredDevice: ((BLEDiscoveredDevice) -> Unit)?
     var onConnected: (() -> Unit)?

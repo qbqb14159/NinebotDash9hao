@@ -1,0 +1,735 @@
+// Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
+// SPDX-License-Identifier: GPL-3.0-only
+
+#if os(iOS)
+import SwiftUI
+import UIKit
+
+#if canImport(NinebotDashCore)
+import NinebotDashCore
+#endif
+
+/// 自有原生 4-Tab 根视图（仪表 / 导航 / 连接 / 设置）：
+/// - 仪表渲染与全部主题 100% 复用上游 NinebotDashCore
+/// - 「连接」页集中管理九号原车蓝牙与彦阳 BMS 电池蓝牙（隐藏外接控制器，底层零删除，确保上游更新 0 冲突）
+/// - 内置霍尔/GPS 速度校准弹窗与高清高德 / Apple Maps 切换
+struct CustomRootView: View {
+    @StateObject private var controller = DashboardController()
+    @ObservedObject private var customStore = CustomFeatureStore.shared
+    @AppStorage("custom.colorSchemePreference") private var colorSchemeRaw = CustomColorSchemePreference.system.rawValue
+    @State private var selectedTab = 0
+
+    private var colorSchemePref: CustomColorSchemePreference {
+        CustomColorSchemePreference(rawValue: colorSchemeRaw) ?? .system
+    }
+
+    private var calibrationAlertPresented: Binding<Bool> {
+        Binding(
+            get: { customStore.pendingCalibrationSuggestion != nil },
+            set: { presented in
+                if !presented, customStore.pendingCalibrationSuggestion != nil {
+                    customStore.snoozeCalibrationSuggestion()
+                }
+            }
+        )
+    }
+
+    var body: some View {
+        TabView(selection: $selectedTab) {
+            CustomCockpitHomeView(controller: controller, customStore: customStore)
+                .tabItem {
+                    Label("仪表", systemImage: "gauge.with.dots.needle.67percent")
+                }
+                .tag(0)
+
+            CustomNavigationTabView(controller: controller, customStore: customStore)
+                .tabItem {
+                    Label("导航", systemImage: "location.north.line.fill")
+                }
+                .tag(1)
+
+            CustomConnectTabView(controller: controller)
+                .tabItem {
+                    Label("连接", systemImage: "antenna.radiowaves.left.and.right")
+                }
+                .tag(2)
+
+            CustomSettingsTabView(
+                controller: controller,
+                customStore: customStore,
+                colorSchemeRaw: $colorSchemeRaw
+            )
+            .tabItem {
+                Label("设置", systemImage: "gearshape.fill")
+            }
+            .tag(3)
+        }
+        .preferredColorScheme(colorSchemePref.swiftUIScheme)
+        .alert("建议校准霍尔车速倍率", isPresented: calibrationAlertPresented) {
+            if let s = customStore.pendingCalibrationSuggestion {
+                Button("应用 \(s.formattedSuggestedMultiplier)×") {
+                    customStore.applyCalibrationSuggestion()
+                }
+                Button("稍后提醒") {
+                    customStore.snoozeCalibrationSuggestion()
+                }
+                Button("本次骑行忽略", role: .cancel) {
+                    customStore.ignoreCalibrationSuggestion()
+                }
+            }
+        } message: {
+            if let s = customStore.pendingCalibrationSuggestion {
+                Text(
+                    "稳态巡航检测到 GPS 约 \(String(format: "%.1f", s.medianGPSKmh)) km/h，原始霍尔约 \(String(format: "%.1f", s.medianRawHallKmh)) km/h。\n建议将霍尔车速倍率由 \(String(format: "%.3f", s.currentMultiplier))× 调整为 \(s.formattedSuggestedMultiplier)×（显示 = 原始霍尔 × \(s.formattedSuggestedMultiplier)）。"
+                )
+            }
+        }
+    }
+}
+
+// MARK: - 1. 仪表首页（原生分组白卡风格）
+
+struct CustomCockpitHomeView: View {
+    @ObservedObject var controller: DashboardController
+    @ObservedObject var customStore: CustomFeatureStore
+    @State private var showFullScreenHUD = false
+    @State private var showThemeGallery = false
+    @State private var showBLESettings = false
+    @State private var confirmResetTrip = false
+
+    private var previewAspectRatio: CGFloat {
+        CGFloat(controller.dashboardModel.width) / CGFloat(max(1, controller.dashboardModel.height))
+    }
+
+    private var quickThemes: [DashboardTheme] {
+        let favs = DashboardTheme.allCases.filter { controller.favoriteThemes.contains($0) }
+        if favs.count >= 4 {
+            return Array(favs.prefix(8))
+        }
+        var result = favs
+        for theme in DashboardTheme.allCases where !result.contains(theme) {
+            result.append(theme)
+            if result.count >= 8 { break }
+        }
+        return result
+    }
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(spacing: 16) {
+                    if controller.isStreamingToNinebot && controller.streamStats.portConflictDetected {
+                        portConflictBanner
+                    }
+
+                    // 1. 实时仪表离屏渲染预览卡
+                    hudPreviewCard
+
+                    // 2. 仪表主题快捷切换栏 + 主题画廊入口
+                    themeSelectorCard
+
+                    // 3. 一键开始 / 停止投屏原生主按钮
+                    castControlButton
+
+                    // 4. 4 宫格状态与遥测总览
+                    telemetryGridCard
+
+                    // 5. 快捷驾驶控制分组卡
+                    quickActionCard
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+            }
+            .background(Color(uiColor: .systemGroupedBackground))
+            .navigationTitle("仪表")
+            .navigationBarTitleDisplayMode(.large)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showBLESettings = true
+                    } label: {
+                        Image(systemName: controller.bleState.isConnected ? "antenna.radiowaves.left.and.right" : "dot.radiowaves.left.and.right")
+                            .foregroundStyle(controller.bleState.isConnected ? .green : .secondary)
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showFullScreenHUD = true
+                    } label: {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                    }
+                }
+            }
+            .fullScreenCover(isPresented: $showFullScreenHUD) {
+                CustomFullScreenHUDView(controller: controller)
+            }
+            .sheet(isPresented: $showThemeGallery) {
+                NavigationStack {
+                    ThemeGalleryView(controller: controller, isActiveTab: true)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("完成") { showThemeGallery = false }
+                                    .fontWeight(.semibold)
+                            }
+                        }
+                }
+            }
+            .sheet(isPresented: $showBLESettings) {
+                BLESettingsView(controller: controller, initialPage: .settings)
+            }
+            .confirmationDialog("清零本次行程？", isPresented: $confirmResetTrip, titleVisibility: .visible) {
+                Button("清零", role: .destructive) { controller.resetTrip() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("将重置本次骑行的里程、极速与功率峰值。")
+            }
+        }
+    }
+
+    private var portConflictBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("检测到投屏端口被占用")
+                    .font(.subheadline.weight(.semibold))
+                Text(controller.streamStats.portConflictMessage ?? "请上划彻底关闭后台官方「九号出行」App 后再重开投屏。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+        }
+        .padding(14)
+        .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+
+    private var hudPreviewCard: some View {
+        VStack(spacing: 10) {
+            CustomCardHeader(
+                title: "实时仪表预览",
+                systemImage: "display",
+                trailingText: controller.isStreamingToNinebot
+                    ? String(format: "%.0f FPS · %.0f kbps", controller.streamStats.currentFps, controller.streamStats.currentKbps)
+                    : controller.dashboardModel.displayName,
+                tint: controller.isStreamingToNinebot ? .green : .blue
+            )
+
+            ZStack(alignment: .topLeading) {
+                CustomDashboardPreviewCanvas(
+                    store: controller.previewStore,
+                    aspectRatio: previewAspectRatio
+                )
+                .onTapGesture { showFullScreenHUD = true }
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(controller.isStreamingToNinebot ? Color.green : Color.secondary)
+                        .frame(width: 7, height: 7)
+                    Text(controller.isStreamingToNinebot ? controller.streamStats.statusText : "待机预览")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white)
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(.black.opacity(0.55), in: Capsule())
+                .padding(8)
+            }
+        }
+        .padding(14)
+        .customNativeCard()
+    }
+
+    private var themeSelectorCard: some View {
+        VStack(spacing: 12) {
+            HStack {
+                CustomCardHeader(
+                    title: "仪表主题",
+                    systemImage: "paintbrush.fill",
+                    tint: .indigo
+                )
+                Button {
+                    customStore.dashboardLightModeEnabled.toggle()
+                    controller.triggerTFTNaviThemeSyncNow()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: customStore.dashboardLightModeEnabled ? "sun.max.fill" : "moon.fill")
+                            .font(.caption.weight(.semibold))
+                        Text(customStore.dashboardLightModeEnabled ? "白底" : "黑底")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        customStore.dashboardLightModeEnabled ? Color.orange.opacity(0.18) : Color.secondary.opacity(0.14),
+                        in: Capsule()
+                    )
+                    .foregroundStyle(customStore.dashboardLightModeEnabled ? .orange : .primary)
+                }
+                .buttonStyle(.plain)
+                Button {
+                    showThemeGallery = true
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("全部画廊")
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.blue)
+                }
+                .buttonStyle(.plain)
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 8) {
+                    ForEach(quickThemes, id: \.self) { theme in
+                        let selected = controller.selectedTheme == theme
+                        Button {
+                            controller.selectedTheme = theme
+                        } label: {
+                            Text(theme.displayName)
+                                .font(.caption.weight(selected ? .semibold : .medium))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(
+                                    selected ? Color.accentColor : Color(uiColor: .tertiarySystemGroupedBackground),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .customNativeCard()
+    }
+
+    private var castControlButton: some View {
+        Button {
+            controller.toggleNinebotStreaming()
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: controller.isStreamingToNinebot ? "stop.circle.fill" : "airplayvideo")
+                    .font(.title3.weight(.semibold))
+                Text(controller.isStreamingToNinebot ? "停止投屏" : "开始投屏到仪表")
+                    .font(.headline.weight(.semibold))
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 15)
+            .background(
+                controller.isStreamingToNinebot ? Color.red : Color.accentColor,
+                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+            )
+            .foregroundStyle(.white)
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var telemetryGridCard: some View {
+        let speedText: String = {
+            if let v = controller.bleTelemetry.speedKmh, controller.bleState.isConnected {
+                let cal = v * customStore.hallSpeedMultiplier
+                return String(format: "%.1f", cal)
+            }
+            return controller.isDemoMode ? "模拟中" : "--"
+        }()
+
+        let powerText: String = {
+            if let p = controller.bleTelemetry.powerWatts, controller.bleState.isConnected {
+                return "\(Int(p.rounded())) W"
+            }
+            return "--"
+        }()
+
+        let sourceTitle: String = {
+            if controller.isDemoMode { return "模拟骑行" }
+            if controller.bleState.isConnected && controller.preferBLETelemetry {
+                return String(format: "原车霍尔 ×%.3f", customStore.hallSpeedMultiplier)
+            }
+            return "GPS + IMU"
+        }()
+
+        return LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+            metricTile(title: "当前车速", value: speedText, unit: "km/h", icon: "speedometer", tint: .blue)
+            metricTile(title: "实时功率", value: powerText, unit: "", icon: "bolt.fill", tint: .orange)
+            metricTile(title: "测速来源", value: sourceTitle, unit: "", icon: "location.fill", tint: .teal)
+            metricTile(title: "底图源", value: customStore.mapTileProvider == .appleMaps ? "Apple 地图" : (customStore.mapTileProvider == .amapHD ? "高清高德 2x" : "高德静态图"), unit: "", icon: "map.fill", tint: .indigo)
+        }
+    }
+
+    private func metricTile(title: String, value: String, unit: String, icon: String, tint: Color) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: icon)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.headline.monospacedDigit().weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.75)
+                if !unit.isEmpty {
+                    Text(unit)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14)
+        .customNativeCard(cornerRadius: 14)
+    }
+
+    private var quickActionCard: some View {
+        VStack(spacing: 12) {
+            CustomCardHeader(title: "快捷控制", systemImage: "slider.horizontal.3", tint: .blue)
+
+            Toggle(isOn: $controller.isDemoMode) {
+                Label("模拟骑行预览", systemImage: "play.circle")
+                    .font(.subheadline)
+            }
+            Divider()
+            Toggle(isOn: $controller.nitroEnabled) {
+                Label("氮气加速特效", systemImage: "flame.fill")
+                    .font(.subheadline)
+            }
+            Divider()
+            HStack(spacing: 10) {
+                Button {
+                    showBLESettings = true
+                } label: {
+                    Label("原车蓝牙", systemImage: "antenna.radiowaves.left.and.right")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    confirmResetTrip = true
+                } label: {
+                    Label("清零行程", systemImage: "arrow.counterclockwise")
+                        .font(.subheadline.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .customNativeCard()
+    }
+}
+
+// MARK: - 2. 导航 Tab（内嵌高清高德 / Apple Maps 切换条 + 复用上游导航页）
+
+struct CustomNavigationTabView: View {
+    @ObservedObject var controller: DashboardController
+    @ObservedObject var customStore: CustomFeatureStore
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Image(systemName: "map.fill")
+                    .foregroundStyle(.blue)
+                    .font(.caption.weight(.semibold))
+                Text("底图源")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Picker("底图源", selection: $customStore.mapTileProvider) {
+                    Text("高清高德").tag(MapTileProviderMode.amapHD)
+                    Text("Apple 地图").tag(MapTileProviderMode.appleMaps)
+                    Text("原版静态").tag(MapTileProviderMode.amapStatic)
+                }
+                .pickerStyle(.segmented)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 8)
+            .background(Color(uiColor: .secondarySystemGroupedBackground))
+
+            Divider()
+
+            NavigationSheetView(controller: controller)
+        }
+    }
+}
+
+// MARK: - 3. 连接 Tab（九号原车蓝牙 + 彦阳/智能 BMS 电池蓝牙）
+
+struct CustomConnectTabView: View {
+    @ObservedObject var controller: DashboardController
+    @State private var showBLESettings = false
+    @State private var showBLEPairing = false
+    @State private var showBatterySettings = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    HStack {
+                        Label("连接状态", systemImage: "antenna.radiowaves.left.and.right")
+                        Spacer()
+                        Text(controller.bleState.statusText)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(controller.bleState.isConnected ? .green : .secondary)
+                    }
+
+                    Button {
+                        showBLESettings = true
+                    } label: {
+                        HStack {
+                            Label("原车蓝牙连接与离线密钥", systemImage: "key.horizontal.fill")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    Button {
+                        showBLEPairing = true
+                    } label: {
+                        HStack {
+                            Label("一键按 P 键配对九号车辆", systemImage: "link.badge.plus")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+
+                    Toggle("优先使用原车蓝牙车速", isOn: $controller.preferBLETelemetry)
+                } header: {
+                    Text("九号原车蓝牙")
+                } footer: {
+                    Text("手动导入 32/64 位 Hex 离线密钥将默认直连 V2 握手，并自动采用车辆实际广播名派生认证密钥。")
+                }
+
+                Section {
+                    HStack {
+                        Label("BMS 连接状态", systemImage: "battery.100percent.bolt")
+                        Spacer()
+                        Text(controller.bmsState.statusText)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(controller.bmsState.isConnected ? .green : .secondary)
+                    }
+
+                    HStack {
+                        Label("当前电量来源", systemImage: "bolt.batteryblock.fill")
+                        Spacer()
+                        Text(controller.resolvedBattery.summaryText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+
+                    Button {
+                        showBatterySettings = true
+                    } label: {
+                        HStack {
+                            Label("彦阳 YYBMS / 智能保护板设置", systemImage: "slider.horizontal.3")
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                } header: {
+                    Text("电池与彦阳 BMS 蓝牙")
+                } footer: {
+                    Text("支持彦阳 (YYBMS)、极空 (JK)、嘉佰达 (JBD)、蚂蚁 (ANT)、达锂、天邦达等蓝牙保护板与小哈电量，可与九号原车蓝牙并行只读。")
+                }
+            }
+            .navigationTitle("设备连接")
+            .sheet(isPresented: $showBLESettings) {
+                BLESettingsView(controller: controller, initialPage: .settings)
+            }
+            .sheet(isPresented: $showBLEPairing) {
+                BLESettingsView(controller: controller, initialPage: .pairing)
+            }
+            .sheet(isPresented: $showBatterySettings) {
+                BatterySettingsView(controller: controller)
+            }
+        }
+    }
+}
+
+// MARK: - 4. 设置 Tab（聚焦投屏 / 速度矫正 / 地图清晰度 / 蓝牙）
+
+struct CustomSettingsTabView: View {
+    @ObservedObject var controller: DashboardController
+    @ObservedObject var customStore: CustomFeatureStore
+    @Binding var colorSchemeRaw: String
+    @State private var showBLESettings = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("外观与仪表") {
+                    Picker("界面外观", selection: $colorSchemeRaw) {
+                        ForEach(CustomColorSchemePreference.allCases) { pref in
+                            Text(pref.title).tag(pref.rawValue)
+                        }
+                    }
+
+                    Toggle(isOn: Binding(
+                        get: { customStore.dashboardLightModeEnabled },
+                        set: { newValue in
+                            customStore.dashboardLightModeEnabled = newValue
+                            controller.triggerTFTNaviThemeSyncNow()
+                        }
+                    )) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("仪表日间白底模式")
+                            Text("将所有深色仪表自动转为高对比白底黑字，保留彩色元素与上游 0 冲突同步")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Picker("仪表型号", selection: $controller.dashboardModel) {
+                        ForEach(NinebotDashboardModel.allCases, id: \.self) { model in
+                            Text(model.displayName).tag(model)
+                        }
+                    }
+
+                    Picker("表盘满量程", selection: $controller.maxScaleKmh) {
+                        Text("60 km/h").tag(60.0)
+                        Text("80 km/h").tag(80.0)
+                        Text("100 km/h").tag(100.0)
+                        Text("120 km/h").tag(120.0)
+                        Text("160 km/h").tag(160.0)
+                    }
+                }
+
+                Section {
+                    HStack {
+                        Text("霍尔车速倍率")
+                        Spacer()
+                        Text(String(format: "%.3f×", customStore.hallSpeedMultiplier))
+                            .font(.body.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.blue)
+                    }
+                    Slider(
+                        value: $customStore.hallSpeedMultiplier,
+                        in: HallGPSSpeedCalibrator.minMultiplier...HallGPSSpeedCalibrator.maxMultiplier,
+                        step: 0.005
+                    )
+                    Toggle("稳态巡航自动检测偏差", isOn: $customStore.hallAutoCalibrateEnabled)
+                    Toggle("IMU 加速超前延迟补偿", isOn: $customStore.hallLeadCompensationEnabled)
+                    if customStore.hallLeadCompensationEnabled {
+                        HStack {
+                            Text("超前补偿窗口")
+                            Spacer()
+                            Text(String(format: "%.2f s", customStore.hallLeadSeconds))
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Slider(value: $customStore.hallLeadSeconds, in: 0.04...HallGPSSpeedCalibrator.maxLeadSeconds, step: 0.02)
+                    }
+                    Button("恢复默认 1.000×") {
+                        customStore.resetCalibrationMultiplier()
+                    }
+                    .foregroundStyle(.orange)
+                } header: {
+                    Text("速度矫正（霍尔 vs GPS）")
+                } footer: {
+                    Text("显示车速 = 原始霍尔车速 × 倍率。开启自动检测后，稳态巡航时若霍尔与 GPS 存在持续偏差将弹窗提示一键校准。")
+                }
+
+                Section {
+                    Picker("底图清晰度方案", selection: $customStore.mapTileProvider) {
+                        ForEach(MapTileProviderMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
+                        }
+                    }
+                } header: {
+                    Text("导航底图")
+                } footer: {
+                    Text("「高清高德瓦片 (2x)」采用 512px 视网膜瓦片拼接且免静态图配额；「Apple 地图」使用 iOS 原生 MapKit 抗锯齿底图。")
+                }
+
+                Section("投屏与原车蓝牙") {
+                    Button {
+                        showBLESettings = true
+                    } label: {
+                        HStack {
+                            Label("原车蓝牙连接与凭证", systemImage: "antenna.radiowaves.left.and.right")
+                            Spacer()
+                            Text(controller.bleState.isConnected ? "已连接" : "未连接")
+                                .font(.caption)
+                                .foregroundStyle(controller.bleState.isConnected ? .green : .secondary)
+                        }
+                    }
+
+                    Toggle("优先使用原车蓝牙车速", isOn: $controller.preferBLETelemetry)
+                    Toggle("连上仪表 Wi-Fi 自动投屏", isOn: $controller.autoConnectAndCastOnDashboardWiFi)
+                    Toggle("后台防挂起保活", isOn: $controller.keepAliveEnabled)
+                    Toggle("省电模式", isOn: $controller.powerSavingEnabled)
+                    Toggle("防官方 App 抢占", isOn: $controller.antiPreemptKeepalive)
+                    Toggle("天气预警横幅", isOn: $controller.weatherAlertEnabled)
+                }
+
+                Section("关于与开源声明") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("基于 zyfzsi/NinebotDash (GPL-3.0) 二次定制")
+                            .font(.subheadline.weight(.medium))
+                        Text("仪表核心与主题引擎遵循上游单一真源，保留原项目 LICENSE 与 NOTICE 署名。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .navigationTitle("设置")
+            .sheet(isPresented: $showBLESettings) {
+                BLESettingsView(controller: controller, initialPage: .settings)
+            }
+        }
+    }
+}
+
+// MARK: - 4. 全屏横屏 HUD 预览
+
+struct CustomFullScreenHUDView: View {
+    @ObservedObject var controller: DashboardController
+    @Environment(\.dismiss) private var dismiss
+
+    private var aspectRatio: CGFloat {
+        CGFloat(controller.dashboardModel.width) / CGFloat(max(1, controller.dashboardModel.height))
+    }
+
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            Color.black.ignoresSafeArea()
+            CustomDashboardPreviewCanvas(store: controller.previewStore, aspectRatio: aspectRatio)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+            Button {
+                dismiss()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.subheadline.weight(.bold))
+                    .foregroundStyle(.white)
+                    .padding(10)
+                    .customGlassCapsule()
+            }
+            .padding(16)
+        }
+        .statusBarHidden(true)
+    }
+}
+#endif

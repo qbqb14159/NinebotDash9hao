@@ -43,6 +43,8 @@ public enum TelemetrySourceArbiter {
         bmsPowerFallbackWatts: Double? = nil,
         bmsPeakPowerWatts: Double = 0,
         bmsPeakRegenWatts: Double = 0,
+        ninebotSpeedMultiplier: Double = 1.0,
+        ninebotSpeedLeadDeltaKmh: Double = 0.0,
         speedHistory: inout [Double],
         lastHistoryUptime: inout TimeInterval
     ) -> Result {
@@ -151,22 +153,24 @@ public enum TelemetrySourceArbiter {
             snap.speedHistory = speedHistory
             switchReason = "已切换为外接控制器实时车速"
         } else if ninebotConnected, preferNinebotBLE, nbSpeedFresh, let nbSpeed = ninebotTelemetry.speedKmh {
+            let safeScale = HallGPSSpeedCalibrator.clampMultiplier(ninebotSpeedMultiplier)
+            let calibratedSpeed = max(0.0, nbSpeed * safeScale + ninebotSpeedLeadDeltaKmh)
             snap.telemetrySource = .vehicleBLE
-            snap.speedKmh = nbSpeed
+            snap.speedKmh = calibratedSpeed
             rawDirectSpeed = nbSpeed
-            compensatedDirectSpeed = nbSpeed
+            compensatedDirectSpeed = calibratedSpeed
             directSpeedAge = nbSpeedAge
             activeHz = ninebotSpeedHz
 
             if let maxV = freshNinebot.tripMaxSpeedKmh {
-                snap.maxSpeedKmh = max(maxV, nbSpeed)
+                snap.maxSpeedKmh = max(maxV * safeScale, calibratedSpeed)
             } else {
-                snap.maxSpeedKmh = max(snap.maxSpeedKmh, nbSpeed)
+                snap.maxSpeedKmh = max(snap.maxSpeedKmh, calibratedSpeed)
             }
-            if let avgV = freshNinebot.tripAvgSpeedKmh { snap.avgSpeedKmh = avgV }
+            if let avgV = freshNinebot.tripAvgSpeedKmh { snap.avgSpeedKmh = avgV * safeScale }
             if let distKm = freshNinebot.tripDistanceKm { snap.tripDistanceKm = distKm }
             if let durSec = freshNinebot.tripDurationSec { snap.tripDurationSec = durSec }
-            appendHistory(&speedHistory, lastAt: &lastHistoryUptime, speed: nbSpeed, now: nowUptime)
+            appendHistory(&speedHistory, lastAt: &lastHistoryUptime, speed: calibratedSpeed, now: nowUptime)
             snap.speedHistory = speedHistory
             switchReason = "已切换为九号蓝牙实时车速"
         } else if activeControllerConnected && !useControllerSpeed {

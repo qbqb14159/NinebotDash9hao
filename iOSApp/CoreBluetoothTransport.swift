@@ -42,6 +42,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     private var connectingStartUptime: TimeInterval = 0
     private var lastLoggedUnmatchedConnectedSig: String?
     private var _connectedPeripheralID: String?
+    private var _connectedPeripheralName: String?
 
     private struct ControllerWriteCommand {
         let chunks: [Data]
@@ -145,6 +146,10 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
 
     var connectedPeripheralID: String? {
         lock.withLock { _connectedPeripheralID }
+    }
+
+    var connectedPeripheralName: String? {
+        lock.withLock { _connectedPeripheralName }
     }
 
     var connectedControllerPeripheralID: String? {
@@ -1033,7 +1038,10 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
         notifyCharacteristic = nil
         notifiedReady = false
         connectingViaFallbackCandidate = nil
-        lock.withLock { _connectedPeripheralID = nil }
+        lock.withLock {
+            _connectedPeripheralID = nil
+            _connectedPeripheralName = nil
+        }
     }
 
     private func mapState(_ state: CBManagerState) -> BLEAdapterState {
@@ -1320,7 +1328,12 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             stopConnectedReprobeTimerOnQueue()
             syncUnderlyingScanOnQueue()
             let idStr = peripheral.identifier.uuidString
-            lock.withLock { _connectedPeripheralID = idStr }
+            let liveName = (peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let validLiveName = (!liveName.isEmpty && !liveName.hasPrefix("Ninebot BLE")) ? liveName : nil
+            lock.withLock {
+                _connectedPeripheralID = idStr
+                _connectedPeripheralName = validLiveName
+            }
             onConnectedDeviceID?(idStr)
             onLog?("BLE 物理建链成功，正在发现 Nordic UART (NUS) 服务…")
             peripheral.discoverServices([Self.nusServiceUUID])

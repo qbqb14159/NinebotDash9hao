@@ -5,6 +5,7 @@
 package com.zyfzsi.ninebotdash.core.controller
 
 import com.zyfzsi.ninebotdash.core.ble.VehicleBLETelemetry
+import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
 import com.zyfzsi.ninebotdash.core.telemetry.NinebotRangeMode
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
@@ -54,6 +55,8 @@ object TelemetrySourceArbiter {
         bmsPowerFallbackWatts: Double? = null,
         bmsPeakPowerWatts: Double = 0.0,
         bmsPeakRegenWatts: Double = 0.0,
+        ninebotSpeedMultiplier: Double = 1.0,
+        ninebotSpeedLeadDeltaKmh: Double = 0.0,
         speedHistory: MutableList<Double>,
         lastHistoryUptimeSec: Double
     ): Result {
@@ -169,16 +172,18 @@ object TelemetrySourceArbiter {
             switchReason = "已切换为外接控制器实时车速"
         } else if (ninebotConnected && preferNinebotBLE && nbSpeedFresh && freshNinebot.speedKmh != null) {
             val nbSpeed = freshNinebot.speedKmh
+            val safeScale = HallGPSSpeedCalibrator.clampMultiplier(ninebotSpeedMultiplier)
+            val calibratedSpeed = max(0.0, nbSpeed * safeScale + ninebotSpeedLeadDeltaKmh)
             rawDirectSpeed = nbSpeed
-            compensatedDirectSpeed = nbSpeed
+            compensatedDirectSpeed = calibratedSpeed
             directSpeedAge = nbSpeedAge
             activeHz = ninebotSpeedHz
-            nextHistoryUptime = appendHistory(speedHistory, nextHistoryUptime, nbSpeed, nowUptimeSec)
+            nextHistoryUptime = appendHistory(speedHistory, nextHistoryUptime, calibratedSpeed, nowUptimeSec)
             snap = snap.copy(
                 telemetrySource = TelemetrySource.VEHICLE_BLE,
-                speedKmh = nbSpeed,
-                maxSpeedKmh = max(freshNinebot.tripMaxSpeedKmh ?: snap.maxSpeedKmh, nbSpeed),
-                avgSpeedKmh = freshNinebot.tripAvgSpeedKmh ?: snap.avgSpeedKmh,
+                speedKmh = calibratedSpeed,
+                maxSpeedKmh = max(freshNinebot.tripMaxSpeedKmh?.let { it * safeScale } ?: snap.maxSpeedKmh, calibratedSpeed),
+                avgSpeedKmh = freshNinebot.tripAvgSpeedKmh?.let { it * safeScale } ?: snap.avgSpeedKmh,
                 tripDistanceKm = freshNinebot.tripDistanceKm ?: snap.tripDistanceKm,
                 tripDurationSec = freshNinebot.tripDurationSec ?: snap.tripDurationSec,
                 speedHistory = speedHistory.toList()
