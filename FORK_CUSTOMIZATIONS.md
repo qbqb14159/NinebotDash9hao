@@ -8,7 +8,7 @@
 - **上游仓库**：`https://github.com/zyfzsi/NinebotDash`（`upstream`，GPL-3.0）
 - **自用 Fork**：`https://github.com/qbqb14159/NinebotDash9hao`（`origin`，日常开发与发版分支为 `custom`）
 - **应用展示名**：双端统一显示为 **`九号仪表投屏`**（iOS `iOSApp/Info.plist` 的 `CFBundleDisplayName`；Android `AndroidApp/app/src/main/res/values/strings.xml` 的 `app_name`）
-- **版本号策略**：严格跟随上游版本号与 Build 号（如 `1.6.7` / Build `30`），不另起独立版本号
+- **版本号策略**：严格跟随上游版本号与 Build 号（当前基线 `1.6.7.1` / Build `31`），不另起独立版本号
 - **开源合规红线**：完整保留上游 `LICENSE`（GPL-3.0）与 `NOTICE` 署名，不删除上游版权声明
 
 ---
@@ -17,7 +17,9 @@
 1. **绝不修改上游仪表主题源码**：上游 `Sources/NinebotDashCore/Themes/*` 及 Android 对应同步主题文件保持 100% 原样，确保上游新增主题通过 `Tools/sync_themes.py` 增量同步时 **0 冲突**。
 2. **自定义代码隔离存放**：所有新增功能尽量放在独立目录（iOS `Sources/NinebotDashCore/Custom/`、`iOSApp/CustomUI/`；Android `custom/`、`ui/custom/`），对上游文件的改动仅限极薄的挂钩点。
 3. **只隐藏 UI，不删上游后端**：不使用的外设/第三方控制器入口仅在自定义 UI 层隐藏，不删除上游底层服务代码，避免合并冲突。
-4. **双端拆会话同步**：每次同步上游或迭代新功能，优先完成 iOS + Core 单测与打包，再通过交接单同步 Android。
+4. **按改动规模自动决定是否双端拆会话**：
+   - **纯同步上游小版本（合并冲突 ≤ 3 个文件、无大段双端自研 UI/功能改动）**：**不拆会话**，单会话内完成 `git merge`、解决挂钩点冲突并跑通双端单测。
+   - **涉及双端自研新功能或大改 UI（需读/改多份双端原生界面或反复排错编译）**：**拆会话执行**（先 iOS + Core 单测，写入 `.handoff.md`，新会话只改 Android），避免上下文滚雪球消耗 Token。
 
 ---
 
@@ -56,6 +58,7 @@
   - 九号原车蓝牙（离线密钥配置 + 一键 P 键配对）
   - 电池 / 彦阳 `YYBMS`（直接复用上游 `BatterySettingsView` / 对应 Android 电池配置页）
   - 隐藏第三方控制器等与自用硬件无关的 UI 入口
+- **「设置」页内容**：保留原版「诊断与反馈（诊断日志脱敏开关 + 日志预览 + 文件导出分享 + 一键复制 + 清空）」。
 - **核心文件**：
   - iOS：`iOSApp/CustomUI/CustomRootView.swift`、`CustomDesignSystem.swift`、`CustomFeatureStore.swift`、`NinebotDashApp.swift`
   - Android：`ui/custom/CustomRootScreen.kt`、`CustomTheme.kt`、`custom/CustomFeatureStore.kt`、`MainActivity.kt`
