@@ -65,6 +65,13 @@ struct CustomRootView: View {
             .tag(3)
         }
         .preferredColorScheme(colorSchemePref.swiftUIScheme)
+        .onAppear {
+            if controller.bmsConfig.kind != .yanyang {
+                var next = controller.bmsConfig
+                next.kind = .yanyang
+                controller.updateBMSConfig(next)
+            }
+        }
         .alert("建议校准霍尔车速倍率", isPresented: calibrationAlertPresented) {
             if let s = customStore.pendingCalibrationSuggestion {
                 Button("应用 \(s.formattedSuggestedMultiplier)×") {
@@ -540,7 +547,7 @@ struct CustomConnectTabView: View {
                         showBatterySettings = true
                     } label: {
                         HStack {
-                            Label("彦阳 YYBMS / 智能保护板设置", systemImage: "slider.horizontal.3")
+                            Label("彦阳 YYBMS 保护板设置", systemImage: "slider.horizontal.3")
                             Spacer()
                             Image(systemName: "chevron.right")
                                 .font(.caption.weight(.semibold))
@@ -550,7 +557,7 @@ struct CustomConnectTabView: View {
                 } header: {
                     Text("电池与彦阳 BMS 蓝牙")
                 } footer: {
-                    Text("支持彦阳 (YYBMS)、极空 (JK)、嘉佰达 (JBD)、蚂蚁 (ANT)、达锂、天邦达等蓝牙保护板与小哈电量，可与九号原车蓝牙并行只读。")
+                    Text("已默认锁定彦阳 (YYBMS) 蓝牙保护板协议（严格只读），可与九号原车蓝牙并行在线。")
                 }
             }
             .navigationTitle("设备连接")
@@ -561,7 +568,7 @@ struct CustomConnectTabView: View {
                 BLESettingsView(controller: controller, initialPage: .pairing)
             }
             .sheet(isPresented: $showBatterySettings) {
-                BatterySettingsView(controller: controller)
+                BatterySettingsView(controller: controller, lockedBMSKind: .yanyang)
             }
         }
     }
@@ -598,6 +605,15 @@ struct CustomSettingsTabView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("仪表日间白底模式")
                             Text("将所有深色仪表自动转为高对比白底黑字，保留彩色元素与上游 0 冲突同步")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $customStore.powerWaveformOverlayEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("实时功率波形浮窗")
+                            Text("在所有主题右下安全区叠加近 15 秒实时功率/回收波形，0 改动主题源码")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }

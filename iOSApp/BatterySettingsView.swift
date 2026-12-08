@@ -18,6 +18,7 @@ import NinebotDashCore
 struct BatterySettingsView: View {
     @ObservedObject var controller: DashboardController
     var embedsInNavigationStack: Bool = true
+    var lockedBMSKind: BMSKind? = nil
     var onDone: (() -> Void)? = nil
     @Environment(\.dismiss) private var dismiss
 
@@ -33,7 +34,10 @@ struct BatterySettingsView: View {
     }
 
     private var shouldShowLanbaoMatchCode: Bool {
-        bmsCfg.kind == .lanbao
+        if let locked = lockedBMSKind, locked != .lanbao {
+            return false
+        }
+        return bmsCfg.kind == .lanbao
             || controller.bmsTelemetry.detectedKind == .lanbao
             || LanbaoBMSDriver.looksLikeLanbaoDeviceName(bmsCfg.deviceNameHint)
     }
@@ -66,6 +70,11 @@ struct BatterySettingsView: View {
             }
         }
         .onAppear {
+            if let locked = lockedBMSKind, controller.bmsConfig.kind != locked {
+                var next = controller.bmsConfig
+                next.kind = locked
+                controller.updateBMSConfig(next)
+            }
             capacityDraft = formatCapacity(controller.batterySettings.batteryCapacityAh)
             lanbaoMatchCodeDraft = controller.bmsConfig.lanbaoMatchCode
         }
@@ -183,36 +192,51 @@ struct BatterySettingsView: View {
     private var smartBMSSection: some View {
         Section {
             Toggle(
-                "启用蓝牙 BMS / 计量模块直连",
+                lockedBMSKind == .yanyang ? "启用彦阳 YYBMS 蓝牙直连" : "启用蓝牙 BMS / 计量模块直连",
                 isOn: Binding(
                     get: { bmsCfg.enabled },
                     set: { enabled in
                         var next = bmsCfg
                         next.enabled = enabled
+                        if let locked = lockedBMSKind {
+                            next.kind = locked
+                        }
                         controller.updateBMSConfig(next)
                     }
                 )
             )
 
             if bmsCfg.enabled {
-                Picker(
-                    "BMS / 计量模块协议",
-                    selection: Binding(
-                        get: { bmsCfg.kind },
-                        set: { kind in
-                            var next = bmsCfg
-                            next.kind = kind
-                            controller.updateBMSConfig(next)
-                        }
-                    )
-                ) {
-                    ForEach(BMSKind.allCases) { kind in
-                        Text(kind.displayName).tag(kind)
+                if let locked = lockedBMSKind {
+                    HStack {
+                        Text("BMS 协议")
+                        Spacer()
+                        Text(locked.displayName)
+                            .foregroundStyle(.secondary)
                     }
+                    Text(locked.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                } else {
+                    Picker(
+                        "BMS / 计量模块协议",
+                        selection: Binding(
+                            get: { bmsCfg.kind },
+                            set: { kind in
+                                var next = bmsCfg
+                                next.kind = kind
+                                controller.updateBMSConfig(next)
+                            }
+                        )
+                    ) {
+                        ForEach(BMSKind.allCases) { kind in
+                            Text(kind.displayName).tag(kind)
+                        }
+                    }
+                    Text(bmsCfg.kind.subtitle)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
-                Text(bmsCfg.kind.subtitle)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
 
                 if shouldShowLanbaoMatchCode {
                     VStack(alignment: .leading, spacing: 6) {

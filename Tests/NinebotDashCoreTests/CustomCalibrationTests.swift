@@ -75,4 +75,38 @@ final class CustomCalibrationTests: XCTestCase {
         XCTAssertGreaterThan(redAccent.r, redAccent.g * 3.0)
         XCTAssertGreaterThan(redAccent.r, redAccent.b * 3.0)
     }
+
+    func testPowerWaveformOverlayIngestThrottlingAndCap() {
+        let state = PowerWaveformOverlayState()
+        for i in 0..<100 {
+            // 0.1s step -> only every >= 0.25s should be accepted, capped at 60 samples
+            _ = state.ingest(powerWatts: Double(i * 25), at: 1000.0 + Double(i) * 0.1)
+        }
+        XCTAssertGreaterThanOrEqual(state.sampleCount, 30)
+        XCTAssertLessThanOrEqual(state.sampleCount, PowerWaveformOverlayState.maxSamples)
+
+        // Stale nil readings >= 4s reset history cleanly
+        _ = state.ingest(powerWatts: nil, at: 1020.0)
+        XCTAssertEqual(state.sampleCount, 0)
+    }
+
+    func testPowerWaveformOverlayRendersWithoutCrash() {
+        let prev = GlobalPowerWaveformOverlay.isEnabled
+        defer { GlobalPowerWaveformOverlay.isEnabled = prev }
+        GlobalPowerWaveformOverlay.isEnabled = true
+
+        let theme = DashboardTheme.allCases[0]
+        let renderer = DashboardRenderer()
+        var snap = TelemetrySnapshot()
+        snap.speedKmh = 36
+        snap.vehiclePowerWatts = 1280
+        snap.peakPowerWatts = 1800
+        snap.timestamp = Date(timeIntervalSince1970: 2000)
+        XCTAssertNotNil(renderer.renderPixelBuffer(snapshot: snap, theme: theme, screenProfile: .fiveInch))
+
+        snap.vehiclePowerWatts = -320
+        snap.peakRegenWatts = 450
+        snap.timestamp = Date(timeIntervalSince1970: 2000.5)
+        XCTAssertNotNil(renderer.renderPixelBuffer(snapshot: snap, theme: theme, screenProfile: .fiveInch))
+    }
 }

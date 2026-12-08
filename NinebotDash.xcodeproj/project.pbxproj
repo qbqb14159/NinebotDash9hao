@@ -45,6 +45,7 @@
 		C0D53E1F43AB4B3DBC8B0E27 /* AmapHDTileFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */; };
 		C7971A54013FC04D060752E7 /* HallGPSSpeedCalibrator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */; };
 		669EF55DA5B6EB70C14F20B6 /* LightAppearanceDashCanvasProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */; };
+		8A2028170152C5636EDDAB6F /* PowerWaveformOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */; };
 		1B0C7B69C9ECCD9186B5AA4D /* DashboardRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */; };
 		B90EC9CAAE45372E4207E8F7 /* DiagnosticLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B184DCC718F6CAA47036482 /* DiagnosticLogStore.swift */; };
 		DA9A480E777C8710FBD9684E /* DisplayTelemetryAnimator.swift in Sources */ = {isa = PBXBuildFile; fileRef = B5CDF092F38AEA9404F2C4BF /* DisplayTelemetryAnimator.swift */; };
@@ -267,6 +268,7 @@
 		334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmapHDTileFetcher.swift"; path = "Sources/NinebotDashCore/Custom/AmapHDTileFetcher.swift"; sourceTree = "<group>"; };
 		DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "HallGPSSpeedCalibrator.swift"; path = "Sources/NinebotDashCore/Custom/HallGPSSpeedCalibrator.swift"; sourceTree = "<group>"; };
 		32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LightAppearanceDashCanvasProxy.swift"; path = "Sources/NinebotDashCore/Custom/LightAppearanceDashCanvasProxy.swift"; sourceTree = "<group>"; };
+		3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PowerWaveformOverlay.swift"; path = "Sources/NinebotDashCore/Custom/PowerWaveformOverlay.swift"; sourceTree = "<group>"; };
 		CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DashboardRenderer.swift"; path = "Sources/NinebotDashCore/DashboardRenderer.swift"; sourceTree = "<group>"; };
 		1B184DCC718F6CAA47036482 /* DiagnosticLogStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DiagnosticLogStore.swift"; path = "Sources/NinebotDashCore/DiagnosticLogStore.swift"; sourceTree = "<group>"; };
 		B5CDF092F38AEA9404F2C4BF /* DisplayTelemetryAnimator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DisplayTelemetryAnimator.swift"; path = "Sources/NinebotDashCore/DisplayTelemetryAnimator.swift"; sourceTree = "<group>"; };
@@ -510,6 +512,7 @@
 				334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */,
 				DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */,
 				32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */,
+				3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */,
 				CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */,
 				1B184DCC718F6CAA47036482 /* DiagnosticLogStore.swift */,
 				B5CDF092F38AEA9404F2C4BF /* DisplayTelemetryAnimator.swift */,
@@ -912,6 +915,7 @@
 				C0D53E1F43AB4B3DBC8B0E27 /* AmapHDTileFetcher.swift in Sources */,
 				C7971A54013FC04D060752E7 /* HallGPSSpeedCalibrator.swift in Sources */,
 				669EF55DA5B6EB70C14F20B6 /* LightAppearanceDashCanvasProxy.swift in Sources */,
+				8A2028170152C5636EDDAB6F /* PowerWaveformOverlay.swift in Sources */,
 				1B0C7B69C9ECCD9186B5AA4D /* DashboardRenderer.swift in Sources */,
 				B90EC9CAAE45372E4207E8F7 /* DiagnosticLogStore.swift in Sources */,
 				DA9A480E777C8710FBD9684E /* DisplayTelemetryAnimator.swift in Sources */,

@@ -74,6 +74,7 @@ public final class DashboardRenderer {
     private let powerFX = PowerFXState()
     private let reactiveFX = ReactiveThemeState()
     private let nitroFX = NitroOverlayFXState()
+    private let powerWaveformFX = PowerWaveformOverlayState()
     public var nitroEffectOverride: NitroEffectOverride? = nil
 
     public init(spriteCacheByteLimit: Int = DashboardRenderer.defaultSpriteCacheByteLimit) {
@@ -234,6 +235,11 @@ public final class DashboardRenderer {
                 canvas.restore()
                 canvas.screen = screenProfile
             }
+            powerWaveformFX.recordAndDrawIfEnabled(
+                canvas: canvas,
+                snapshot: snapshot,
+                isLightTheme: effectiveLight
+            )
         }
 
         // Full-bleed Nitro Boost dispatch: theme-declared `nitroEntry` (or explicit override) -> built-in default.

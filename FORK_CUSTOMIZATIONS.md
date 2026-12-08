@@ -56,14 +56,19 @@
 - **目标**：用更清爽的 4-Tab 结构替代上游繁杂入口：**仪表 / 导航 / 连接 / 设置**。
 - **「连接」页内容**：
   - 九号原车蓝牙（离线密钥配置 + 一键 P 键配对）
-  - 电池 / 彦阳 `YYBMS`（直接复用上游 `BatterySettingsView` / 对应 Android 电池配置页）
-  - 隐藏第三方控制器等与自用硬件无关的 UI 入口
-- **「设置」页内容**：保留原版「诊断与反馈（诊断日志脱敏开关 + 日志预览 + 文件导出分享 + 一键复制 + 清空）」。
+  - 电池 / 彦阳 `YYBMS`（默认强制锁定为彦阳 `YYBMS` 且隐藏协议下拉选择器，不暴露其他 BMS 协议与第三方控制器入口）
+- **「设置」页内容**：保留原版「诊断与反馈（诊断日志脱敏开关 + 日志预览 + 文件导出分享 + 一键复制 + 清空）」，以及「仪表日间白底模式」「实时功率波形浮窗」开关。
 - **核心文件**：
   - iOS：`iOSApp/CustomUI/CustomRootView.swift`、`CustomDesignSystem.swift`、`CustomFeatureStore.swift`、`NinebotDashApp.swift`
   - Android：`ui/custom/CustomRootScreen.kt`、`CustomTheme.kt`、`custom/CustomFeatureStore.kt`、`MainActivity.kt`
 
-### 3.6 零 Token 上游更新哨兵（本机自动化）
+### 3.6 实时功率波形通用浮窗（零冲突外挂，双端）
+- **目标**：在不改动上游任何仪表主题源码的前提下，在所有主题右下安全区叠绘近 15 秒（60 点 @ 4 Hz）实时功率/动能回收波形浮窗，自动适配日间白底与深色主题。
+- **核心文件**：
+  - iOS：`Sources/NinebotDashCore/Custom/PowerWaveformOverlay.swift`（`GlobalPowerWaveformOverlay` + `PowerWaveformOverlayState`，仅在 `DashboardRenderer.swift` 末尾加 1 行挂钩）
+  - Android：`core/custom/PowerWaveformOverlay.kt`（仅在 `AndroidDashboardRenderer.kt` 末尾加 1 行挂钩）
+
+### 3.7 零 Token 上游更新哨兵（本机自动化）
 - **位置**：`~/.gemini/config/watchers/ninebotdash/watch_ninebotdash.py` + `~/Library/LaunchAgents/com.qbqb14159.ninebotdash-watcher.plist`
 - **机制**：每 30 分钟用 GitHub ETag 条件请求检测 `zyfzsi/NinebotDash` 新 Release（无更新返回 304，0 Token、0 API 限额）；发现新版本自动执行只读 `git merge-tree` 冲突预检，推送 Telegram（`@qbxopencode_bot`）+ macOS 通知，用户确认后再启动同步。
 

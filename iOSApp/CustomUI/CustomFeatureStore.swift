@@ -19,6 +19,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         static let hallLeadSeconds = "custom.hallLeadSeconds"
         static let mapTileProvider = "custom.mapTileProvider"
         static let dashboardLightMode = "custom.dashboardLightModeEnabled"
+        static let powerWaveformOverlay = "custom.powerWaveformOverlayEnabled"
     }
 
     struct LiveCalibrationParams: Sendable {
@@ -94,6 +95,13 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @Published var powerWaveformOverlayEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(powerWaveformOverlayEnabled, forKey: Keys.powerWaveformOverlay)
+            GlobalPowerWaveformOverlay.isEnabled = powerWaveformOverlayEnabled
+        }
+    }
+
     @Published var pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion?
 
     private init() {
@@ -111,6 +119,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         let savedProvider = ud.string(forKey: Keys.mapTileProvider)
             .flatMap(MapTileProviderMode.init(rawValue:)) ?? .amapHD
         let savedLightMode = ud.bool(forKey: Keys.dashboardLightMode)
+        let savedPowerWaveform = ud.bool(forKey: Keys.powerWaveformOverlay)
 
         self._params = LiveCalibrationParams(
             multiplier: savedMult,
@@ -126,6 +135,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         self.mapTileProvider = savedProvider
         self.dashboardLightModeEnabled = savedLightMode
         GlobalDashboardLightMode.isEnabled = savedLightMode
+        self.powerWaveformOverlayEnabled = savedPowerWaveform
+        GlobalPowerWaveformOverlay.isEnabled = savedPowerWaveform
     }
 
     private func syncLockedParams() {
