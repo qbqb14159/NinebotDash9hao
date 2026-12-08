@@ -82,6 +82,7 @@ public struct DashReactiveSignals: Equatable, Sendable {
     public let hasVoltage: Bool
     public let hasTirePressure: Bool
     public let hasVehicleGear: Bool
+    public let isNitroActive: Bool
 }
 
 public func isNavigationSessionActive(_ nav: NavigationHUDState?) -> Bool {
@@ -110,7 +111,8 @@ public func evaluateReactiveSignals(
         hasRange: s.vehicleRangeKm != nil,
         hasVoltage: bat.voltageText != nil,
         hasTirePressure: s.tirePressure.hasSamples,
-        hasVehicleGear: s.vehicleGear.hasData
+        hasVehicleGear: s.vehicleGear.hasData,
+        isNitroActive: s.nitro.isEnabled && s.nitro.isActive
     )
 }
 
@@ -130,6 +132,7 @@ public final class ReactiveThemeState {
     public var batteryMix: Double = 0.0
     public var tireMix: Double = 0.0
     public var gearMix: Double = 0.0
+    public var nitroMix: Double = 0.0
 
     // Gear-shift animation bus (dt-decoupled, ready for slide/pop/glow/color-morph theme effects)
     public var activeGearLabel: String = ""
@@ -273,6 +276,7 @@ public func beginReactiveThemeFrame(
     let targetBatMix = sig.hasVehicleBattery ? 1.0 : 0.0
     let targetTireMix = sig.hasTirePressure ? 1.0 : 0.0
     let targetGearMix = sig.hasVehicleGear ? 1.0 : 0.0
+    let targetNitroMix = sig.isNitroActive ? 1.0 : 0.0
 
     let maxScale = dMax(40.0, s.maxScaleKmh)
     let speed = dMax(0.0, s.speedKmh)
@@ -326,6 +330,7 @@ public func beginReactiveThemeFrame(
         state.batteryMix = targetBatMix
         state.tireMix = targetTireMix
         state.gearMix = targetGearMix
+        state.nitroMix = targetNitroMix
         if sig.hasVehicleGear {
             state.activeGearLabel = s.vehicleGear.label
             state.activeGearRaw = s.vehicleGear.rawValue ?? -99
@@ -400,6 +405,10 @@ public func beginReactiveThemeFrame(
         state.batteryMix = reactiveExpEase(state.batteryMix, targetBatMix, dt, 0.22)
         state.tireMix = reactiveExpEase(state.tireMix, targetTireMix, dt, 0.20)
         state.gearMix = reactiveExpEase(state.gearMix, targetGearMix, dt, 0.18)
+        state.nitroMix = reactiveExpEase(state.nitroMix, targetNitroMix, dt, sig.isNitroActive ? 0.12 : 0.16)
+        if !sig.isNitroActive && state.nitroMix < 0.006 {
+            state.nitroMix = 0.0
+        }
         if sig.hasVehicleGear {
             let curGearLabel = s.vehicleGear.label
             let curGearRaw = s.vehicleGear.rawValue ?? -99

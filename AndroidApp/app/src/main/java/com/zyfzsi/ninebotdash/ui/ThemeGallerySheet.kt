@@ -1395,6 +1395,9 @@ private fun ThemeDetailBottomSheet(
                     if (theme.isContinuousDynamic) {
                         Pill("常驻动效", DashColors.Purple)
                     }
+                    if (theme.capabilities.hasCustomNitroEffect) {
+                        Pill("专属氮气特效", DashColors.Purple)
+                    }
                     if (theme.capabilities.requiresNinebotBLE) {
                         Pill("需九号蓝牙凭证", DashColors.Amber)
                     }

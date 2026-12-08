@@ -29,7 +29,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // name: 明日香 · 贰号机
 // shortTag: 插入栓座舱
 // subtitle: 中央驾驶员 · 同步率光带 · 双模导航
-// description: 红色作战服与双层八角光环保留在画面中央，独立发梢随风摆动。左翼显示车速与功率或纵向 G，巡航显示车电；小屏用转向提示，大屏可展开地图。
+// description: 明日香的头肩和胸口随呼吸起伏，发梢随风摆动，双眼自然眨动。身后双层八角环交替外扩，流焰与火星升起。左翼显示车速与功率或纵向 G，巡航显示车电；小屏用转向提示，大屏可展开地图。
 // author: SilenceXSJ
 // authorUrl: https://github.com/SilenceXSJ
 // tier: community
@@ -72,7 +72,8 @@ fun drawAsukaTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Reacti
         val cx = toDouble(roundInt(work.midX + work.width * 0.0125))
         portrait = DashRect(x = cx - w * 0.5, y = toDouble(roundInt(footerY)) - h, width = w, height = h)
     }
-    asukaCockpit(canvas, ctx, portrait)
+    val rings = asukaRingPulses(ctx.now)
+    asukaCockpit(canvas, ctx, portrait, rings)
 
     canvas.save()
     canvas.clipOutKeepouts()
@@ -104,7 +105,12 @@ fun drawAsukaTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Reacti
         drawNavViewportWidget(canvas = canvas, slot = slot, slideOffsetX = stage.navSlideOffsetX, ctx = ctx, pal = asukaPalette, frameStyle = NavFrameStyle.SEAMLESS_VIGNETTE)
     }
     val speedBox = DashRect(x = speedX, y = speedTop, width = speedEnd - speedX, height = footerY - speedTop)
-    asukaSpeed(canvas, ctx, speedBox, mapMix, stage.navDockedLeft)
+    // Dim the fixed rails gently as one pair of octagons hands over to the next.
+    var railLight = 0.55
+    for (ring in rings) {
+        railLight += 0.45 * ring.light * ring.light
+    }
+    asukaSpeed(canvas, ctx, speedBox, mapMix, stage.navDockedLeft, railLight)
 
     var pocketY = work.minY + panelH * 0.33
     val _opt1 = ctx.screen.floatingKeepout
@@ -216,48 +222,213 @@ private val asukaBloomBounds = DashRect(x = -135.0, y = -135.0, width = 270.0, h
 private val asukaBloomStops = listOf(0.0, 0.14, 0.25, 0.33, 0.395, 0.45, 0.49, 0.535, 0.565, 0.61, 0.67, 0.75, 0.86, 1.0)
 private val asukaBloomInks = listOf(asukaEmber(0.0), asukaEmber(0.02), asukaEmber(0.085), asukaEmber(0.20), asukaEmber(0.54), asukaEmber(0.30), asukaEmber(0.17), asukaEmber(0.38), asukaEmber(0.60), asukaEmber(0.32), asukaEmber(0.12), asukaEmber(0.045), asukaEmber(0.01), asukaEmber(0.0), )
 
-private fun asukaCockpit(c: DashCanvas, ctx: DashThemeContext, pilot: DashRect) {
+// The octagons and power rails share the same white-hot core and diffuse amber halo.
+private fun asukaLitEdge(c: DashCanvas, path: DashPath, intensity: Double, inner: Boolean, scale: Double) {
+    val light = intensity * (if (inner) 0.86 else 1.0)
+    c.save()
+    c.setShadow(blur = 4.5 * scale, color = rgba(255.0, 101.0, 39.0, 0.88 * light))
+    c.strokePath(path = path, color = rgba(255.0, 118.0, 43.0, 0.53 * light), lineWidth = 3.8 * scale, join = DashLineJoin.ROUND)
+    c.clearShadow()
+    c.strokePath(path = path, color = rgba(255.0, 169.0, 73.0, 0.75 * light), lineWidth = 2.55 * scale, join = DashLineJoin.ROUND)
+    c.strokePath(path = path, color = rgba(255.0, 224.0, 152.0, 0.96 * light), lineWidth = 1.65 * scale, join = DashLineJoin.ROUND)
+    c.strokePath(path = path, color = rgba(255.0, 250.0, 232.0, 0.94 * light), lineWidth = 0.85 * scale, join = DashLineJoin.ROUND)
+    c.restore()
+}
+
+private fun asukaCycle(now: Double, period: Double): Double {
+    val elapsed = dRem(now, period)
+    return (if (elapsed < 0.0) elapsed + period else elapsed) / period
+}
+
+private data class AsukaRingPulse(
+    val scale: Double,
+    val light: Double
+)
+
+private fun asukaRingPulse(age: Double, interval: Double): AsukaRingPulse {
+    val fade = 0.46
+    val u = dClamp(age / (interval + fade), 0.0, 1.0)
+    val travel = u + 0.075 * dSin(2.0 * DASH_PI * u)
+    val alpha = smoothstep(age / fade) * (1.0 - smoothstep((age - interval) / fade))
+    return AsukaRingPulse(scale = dLerp(0.952, 1.048, travel), light = alpha * (0.86 + 0.14 * dSin(DASH_PI * u)))
+}
+
+private fun asukaRingPulses(now: Double): List<AsukaRingPulse> {
+    // A long expansion and a short one alternate. During the handoff both pairs
+    // travel outwards, so the old outline never appears to jump back in.
+    val slow = 2.9
+    val fast = 1.5
+    val period = slow + fast
+    val t = asukaCycle(now + 1.25, period) * period
+    return listOf(asukaRingPulse(t, slow), asukaRingPulse(dRem(t + fast, period), fast))
+}
+
+// Overlapping soft ellipses follow the plume. Their centres drift with the wind
+// and their widths taper towards the tip, without a hard outline around the fire.
+private val asukaFlameStops = listOf(0.0, 0.24, 0.55, 0.80, 1.0)
+
+private fun asukaFlameEdge(path: DashPath, points: List<DashPoint>, reverse: Boolean) {
+    val last = points.size - 1
+    var prev = if (reverse) points[last] else points[0]
+    for (i in 1..last) {
+        val index = if (reverse) last - i else i
+        val next = points[index]
+        path.quadTo(prev.x, prev.y, (prev.x + next.x) * 0.5, (prev.y + next.y) * 0.5)
+        prev = next
+    }
+    path.lineTo(prev.x, prev.y)
+}
+
+private fun asukaFlame(c: DashCanvas, height: Double, width: Double, curl: Double, heat: Double) {
+    if (heat < 0.025) {
+        return
+    }
+    val steps = 20
+    val left = mutableListOf<DashPoint>()
+    val right = mutableListOf<DashPoint>()
+    for (i in 0..steps) {
+        val u = toDouble(i) / toDouble(steps)
+        val taper = dSin(DASH_PI * u)
+        val wave = curl - u * 6.4
+        val curlX = (0.20 + 0.92 * u) * dSin(wave) + 0.21 * u * dSin(2.0 * wave - 0.8)
+        val x = width * (u * 0.65 + curlX)
+        val radius = width * taper * (1.60 - 0.78 * u) * (0.90 + 0.24 * dSin(wave - 0.65))
+        val alpha = heat * taper
+        val lip = x + radius * (0.18 + 0.33 * dSin(wave - 1.1))
+        val hotWidth = radius * (0.18 + 0.11 * dCos(1.35 * wave))
+        left.add(DashPoint(x = lip - hotWidth, y = -u * height))
+        right.add(DashPoint(x = lip + hotWidth, y = -u * height))
+        if (i == 0 || i == steps) {
+            continue
+        }
+        c.save()
+        c.translate(dx = x, dy = -u * height)
+        c.scale(sx = radius, sy = height * (0.095 + 0.055 * taper))
+        c.drawRadialGradient(cx = 0.0, cy = 0.0, radius = 1.0, colors = listOf(rgba(255.0, 239.0, 156.0, 0.68 * alpha), rgba(255.0, 197.0, 74.0, 0.53 * alpha), rgba(255.0, 122.0, 29.0, 0.27 * alpha), rgba(248.0, 77.0, 20.0, 0.08 * alpha), rgba(248.0, 77.0, 20.0, 0.0)), locations = asukaFlameStops)
+        c.restore()
+    }
+    val filament = DashPath()
+    filament.moveTo(left[0].x, left[0].y)
+    asukaFlameEdge(filament, left, false)
+    asukaFlameEdge(filament, right, true)
+    filament.close()
+    c.save()
+    c.clipPath(path = filament)
+    c.fillLinearGradient(rect = DashRect(x = -width * 3.0, y = -height, width = width * 6.0, height = height), x1 = 0.0, y1 = 0.0, x2 = 0.0, y2 = -height, colors = listOf(rgba(255.0, 137.0, 40.0, 0.0), rgba(255.0, 188.0, 70.0, 0.42 * heat), rgba(255.0, 233.0, 143.0, 0.83 * heat), rgba(255.0, 204.0, 95.0, 0.53 * heat), rgba(255.0, 158.0, 55.0, 0.0)), locations = listOf(0.0, 0.23, 0.55, 0.77, 1.0))
+    c.restore()
+}
+
+private fun asukaFirelight(c: DashCanvas, now: Double) {
+    val gust = asukaCycle(now, 5.6) * 2.0 * DASH_PI
+    for (i in 0 until 6) {
+        val lane = toDouble(i / 2)
+        val side = if (i % 2 == 0) -1.0 else 1.0
+        val life = 3.9 + 0.38 * lane + (side + 1.0) * 0.24
+        val age = dRem(asukaCycle(now, life) + toDouble(i) * 0.371, 1.0)
+        val arc = dSin(age * DASH_PI)
+        val curl = age * 2.0 * DASH_PI + toDouble(i) * 1.72
+        val x = side * (38.0 + lane * 11.0 + 20.0 * arc + 5.5 * dSin(curl))
+        val y = 118.0 - age * 177.0
+        val height = (66.0 + 31.0 * arc + 7.0 * lane) * (0.94 + 0.16 * dSin(curl + 0.4))
+        val width = 13.0 + 6.5 * arc + 2.5 * lane
+        val heat = arc * arc * (0.82 + 0.28 * dSin(gust + side * 0.85))
+        c.save()
+        c.translate(dx = x, dy = y)
+        c.scale(sx = side, sy = 1.0)
+        c.drawRadialGlow(cx = 0.0, cy = -height * 0.44, radius = width * 2.05, innerColor = rgba(255.0, 119.0, 34.0, 0.38 * heat), outerColor = rgba(255.0, 102.0, 28.0, 0.0))
+        asukaFlame(c, height, width, curl, heat)
+        c.restore()
+    }
+
+    for (i in 0 until 26) {
+        val seed = toDouble((i * 17) % 29) / 29.0
+        val life = 4.4 + 2.2 * seed
+        val age = dRem(asukaCycle(now, life) + toDouble((i * 13) % 31) / 31.0, 1.0)
+        val side = if (i % 2 == 0) -1.0 else 1.0
+        val x = side * (18.0 + 125.0 * seed + 21.0 * age) + 7.0 * dSin(age * 6.0 + toDouble(i))
+        val y = 112.0 - age * 252.0
+        val light = dSin(age * DASH_PI) * (0.48 + 0.40 * seed)
+        val dx = side * (0.3 + 1.35 * seed)
+        val dy = 1.1 + 2.8 * seed
+        c.drawLine(x1 = x, y1 = y, x2 = x + dx, y2 = y - dy, color = rgba(255.0, 116.0, 35.0, light * 0.25), width = 2.7, cap = DashLineCap.ROUND)
+        c.drawLine(x1 = x, y1 = y, x2 = x + dx, y2 = y - dy, color = rgba(255.0, 203.0, 120.0, light), width = 0.65 + seed * 0.45, cap = DashLineCap.ROUND)
+    }
+}
+
+private fun asukaCockpit(c: DashCanvas, ctx: DashThemeContext, pilot: DashRect, rings: List<AsukaRingPulse>) {
     val screen = ctx.screen
     val bounds = DashRect(x = 0.0, y = 0.0, width = screen.width, height = screen.height)
     // The same edge colour fills the screen and ends the glow, including under the OEM overlays.
     val breath = dSin(dRem(ctx.now, 6.0) * DASH_PI / 3.0)
-    val edge = rgba(16.0 + 4.0 * breath, 10.0 + 2.0 * breath, 14.0 + 1.5 * breath)
+    val edge = rgba(8.0 + 2.0 * breath, 7.0 + 1.5 * breath, 13.0 + 1.5 * breath)
     c.fillRect(rect = bounds, color = edge)
     val k = pilot.height / 204.0
     c.save()
     c.translate(dx = pilot.midX - k * 7.0, dy = pilot.minY + k * 97.3)
     c.scale(sx = k, sy = k)
-    c.drawRadialGradient(cx = 0.0, cy = 0.0, radius = 238.0 + 7.0 * breath, colors = listOf(rgba(162.0, 62.0, 34.0), rgba(106.0, 36.0, 30.0), rgba(50.0, 19.0, 24.0), edge), locations = listOf(0.0, 0.40, 0.72, 1.0))
+    c.drawRadialGradient(cx = 0.0, cy = 0.0, radius = 238.0 + 7.0 * breath, colors = listOf(rgba(145.0, 51.0, 29.0), rgba(94.0, 29.0, 25.0), rgba(40.0, 15.0, 22.0), edge), locations = listOf(0.0, 0.40, 0.72, 1.0))
     for (i in 0 until 6) {
         c.strokePath(path = asukaCells[i], color = rgba(211.0, 78.0, 55.0, 0.21 * toDouble(i + 1) / 6.0), lineWidth = 0.55)
     }
-    for (face in asukaBloom) {
-        c.save()
-        c.clipPath(path = face.sector)
-        c.fillLinearGradient(rect = asukaBloomBounds, x1 = 60.0 * face.nx, y1 = 60.0 * face.ny, x2 = 124.0 * face.nx, y2 = 124.0 * face.ny, colors = asukaBloomInks, locations = asukaBloomStops)
-        c.restore()
-    }
-    for (i in 0 until 2) {
-        val ring = if (i == 0) asukaOuterRing else asukaInnerRing
-        val strength = if (i == 0) 1.0 else 0.78
-        c.strokePath(path = ring, color = rgba(255.0, 114.0, 38.0, 0.28 * strength), lineWidth = 6.4, join = DashLineJoin.ROUND)
-        c.strokePath(path = ring, color = rgba(255.0, 162.0, 66.0, 0.58 * strength), lineWidth = 3.4, join = DashLineJoin.ROUND)
-        c.strokePath(path = ring, color = rgba(255.0, 224.0, 152.0, 0.96 * strength), lineWidth = 1.65, join = DashLineJoin.ROUND)
-        c.strokePath(path = ring, color = rgba(255.0, 250.0, 232.0, 0.90 * strength), lineWidth = 0.85, join = DashLineJoin.ROUND)
+    asukaFirelight(c, ctx.now)
+    for (ring in rings) {
+        if (ring.light > 0.001) {
+            asukaDrawRings(c, ring)
+        }
     }
     c.restore()
 }
 
-private fun asukaPowerArc(c: DashCanvas, ctx: DashThemeContext, box: DashRect, cy: Double, faceH: Double) {
+private fun asukaDrawRings(c: DashCanvas, ring: AsukaRingPulse) {
+    c.save()
+    c.scale(sx = ring.scale, sy = ring.scale)
+    val halo = mutableListOf<DashColor>()
+    for (ink in asukaBloomInks) {
+        halo.add(withAlpha(ink, ink.a * ring.light))
+    }
+    for (face in asukaBloom) {
+        c.save()
+        c.clipPath(path = face.sector)
+        c.fillLinearGradient(rect = asukaBloomBounds, x1 = 60.0 * face.nx, y1 = 60.0 * face.ny, x2 = 124.0 * face.nx, y2 = 124.0 * face.ny, colors = halo, locations = asukaBloomStops)
+        c.restore()
+    }
+    asukaLitEdge(c, asukaOuterRing, ring.light, false, 1.0)
+    asukaLitEdge(c, asukaInnerRing, ring.light, true, 1.0)
+    c.restore()
+}
+
+// At 100 design units the quadratic controls meet on each pair of arc tangents.
+private fun asukaRailPath(radius: Double): DashPath {
+    val path = DashPath()
+    val start = 148.3 * DASH_PI / 180.0
+    val step = (211.7 - 148.3) * DASH_PI / 180.0 / 6.0
+    val controlRadius = radius / dCos(step * 0.5)
+    path.moveTo(radius * dCos(start), radius * dSin(start))
+    for (i in 0 until 6) {
+        val mid = start + (toDouble(i) + 0.5) * step
+        val end = mid + step * 0.5
+        path.quadTo(controlRadius * dCos(mid), controlRadius * dSin(mid), radius * dCos(end), radius * dSin(end))
+    }
+    return path
+}
+
+private val asukaOuterRail = asukaRailPath(100.0)
+private val asukaInnerRail = asukaRailPath(87.9)
+
+private fun asukaPowerArc(c: DashCanvas, ctx: DashThemeContext, box: DashRect, cy: Double, faceH: Double, light: Double) {
     val radius = dMin(box.width * 0.94, faceH * 0.736)
     val cx = box.minX + radius + dMin(box.width * 0.060, radius * 0.070)
     val railY = cy + faceH * 0.007
-    val stroke = dMax(0.7, radius * 0.0078)
-    for (i in 0 until 2) {
-        val railR = if (i == 0) radius else radius * 0.879
-        c.drawArc(cx = cx, cy = railY, radius = railR, startDeg = 148.3, endDeg = 211.7, color = rgba(243.0, 97.0, 60.0, 0.18), lineWidth = stroke * 2.3, cap = DashLineCap.BUTT)
-        c.drawArc(cx = cx, cy = railY, radius = railR, startDeg = 148.3, endDeg = 211.7, color = rgba(250.0, 151.0, 117.0,if (i == 0) 0.90 else 0.82), lineWidth = stroke, cap = DashLineCap.BUTT)
+    if (radius <= 0.0) {
+        return
     }
+    c.save()
+    c.translate(dx = cx, dy = railY)
+    c.scale(sx = radius / 100.0, sy = radius / 100.0)
+    val stroke = dMax(0.75 * 100.0 / radius, 0.84)
+    asukaLitEdge(c, asukaOuterRail, light, false, stroke)
+    asukaLitEdge(c, asukaInnerRail, light, true, stroke)
+    c.restore()
     val fraction = dMax(ctx.fx.loadOutFrac, ctx.fx.loadRegenFrac)
     val braking = ctx.fx.loadRegenFrac > ctx.fx.loadOutFrac
     val pitch = 62.6 / 17.0
@@ -305,6 +476,8 @@ private fun asukaSpeedRail(c: DashCanvas, ctx: DashThemeContext, box: DashRect, 
     // Native 4.3-inch blade artwork, fitted under the current screen's status bar.
     val k = dMin(box.width / 140.0, box.height / 216.0)
     val left = if (speedOnLeft) box.minX + 5.0 * k else box.maxX - 177.3 * k
+    // Round once so easing back to 0.0% also turns off the last lit segment.
+    val syncPercent = toDouble(roundInt(ctx.fx.speedFrac * 1000.0)) / 10.0
     c.save()
     c.translate(dx = left, dy = box.minY - 2.0 * k)
     c.scale(sx = k, sy = k)
@@ -327,15 +500,15 @@ private fun asukaSpeedRail(c: DashCanvas, ctx: DashThemeContext, box: DashRect, 
         } else {
             color = mixColor(rgba(255.0, 132.0, 55.0), rgba(242.0, 68.0, 65.0), (t - 0.76) / 0.24)
         }
-        c.fillPath(path = p, color = withAlpha(color,if (toDouble(i) < ctx.fx.speedFrac * 20.0) 1.0 else 0.36))
+        c.fillPath(path = p, color = withAlpha(color,if (toDouble(i) * 5.0 < syncPercent) 1.0 else 0.36))
     }
     c.drawLine(x1 = 4.7, y1 = 11.2, x2 = 177.0, y2 = 5.1, color = rgba(233.0, 144.0, 107.0, 0.58), width = 1.0)
     c.restore()
-    val sync = fmt1(80.0 + 20.0 * ctx.fx.speedFrac)
+    val sync = fmt1(syncPercent)
     asukaLabel(c, "EVA-02  //  SYNC ${sync}%", left + k, box.minY + 32.0 * k, 9.5 * k, asukaPalette.textSecondary, DashTextAlign.LEFT, DashFontWeight.BOLD)
 }
 
-private fun asukaSpeed(c: DashCanvas, ctx: DashThemeContext, box: DashRect, mapMix: Double, speedOnLeft: Boolean) {
+private fun asukaSpeed(c: DashCanvas, ctx: DashThemeContext, box: DashRect, mapMix: Double, speedOnLeft: Boolean, railLight: Double) {
     val pal = asukaPalette
     val m = ctx.metrics
     val showRail = mapMix < 0.5
@@ -345,7 +518,7 @@ private fun asukaSpeed(c: DashCanvas, ctx: DashThemeContext, box: DashRect, mapM
     }
     val faceH = box.height - railH
     val cy = box.minY + railH + faceH * 0.44
-    asukaPowerArc(c, ctx, box, cy, faceH)
+    asukaPowerArc(c, ctx, box, cy, faceH, railLight)
     val speed = fmt0(dMax(0.0, ctx.s.speedKmh))
     val nudge = dMin(mWx(m, 7.0), box.width * 0.031)
     val speedX = box.minX + box.width * 0.59 + (if (speedOnLeft) -nudge else nudge)
@@ -833,13 +1006,13 @@ private fun asukaCompactWheel(c: DashCanvas, label: String, pressure: Double?, t
 
 // Paths follow the original 583 × 592 illustration. The integers in each outline
 // are quarter-pixel coordinates, preserving thin seams and catchlights when scaled.
-// The three loose locks have independent poses. The face and suit use fixed paths.
+// The three loose locks have independent poses. The full portrait shares the torso's breathing motion.
 private data class AsukaInk(
     val color: DashColor,
     val poses: List<DashPath>
 )
 
-private val asukaPoseCount = 64
+private val asukaPoseCount = 96
 
 private fun asukaDigit(mark: String): Int {
     when (mark) {
@@ -864,22 +1037,24 @@ private fun asukaHairPoint(lock: Int, x: Double, y: Double, phase: Double): Dash
     if (lock == 1) {
         bend = smoothstep((145.0 - x) / 131.0)
         delay = 0.3
-        dx = -1.8
-        dy = 10.5
+        dx = -8.0
+        dy = 25.0
     } else if (lock == 2) {
         bend = smoothstep((x - 430.0) / 144.0)
         delay = 1.35
-        dx = -1.4
-        dy = 12.2
+        dx = 12.0
+        dy = 31.0
     } else {
         val root = dMax(449.0, 445.0 + (y - 276.0) * 0.095)
         bend = smoothstep((y - 300.0) / 128.0) * smoothstep((x - root) / 12.0)
         delay = 2.45
-        dx = 8.0
-        dy = 3.4
+        dx = 19.0
+        dy = 8.0
     }
-    val wave = bend * (0.84 * dSin(phase - 1.3 * bend + delay) + 0.16 * dSin(2.0 * phase - 1.9 * bend + delay))
-    return DashPoint(x = x + dx * wave, y = y + dy * wave)
+    val wave = phase - 1.6 * bend + delay
+    val lift = bend * (0.82 * dSin(wave) + 0.18 * dSin(2.0 * wave - 0.4))
+    val sway = bend * (0.78 * dSin(wave - 0.75) + 0.22 * dSin(2.0 * wave - 1.4))
+    return DashPoint(x = x + dx * sway, y = y + dy * lift)
 }
 
 private fun asukaOutlines(lock: Int, contours: List<String>): List<DashPath> {
@@ -936,22 +1111,101 @@ private fun asukaPaint(c: DashCanvas, inks: List<AsukaInk>, pose: Int) {
     }
 }
 
+private fun asukaBlink(now: Double): Double {
+    val t = asukaCycle(now, 10.0) * 10.0
+    val elapsed = t - (if (t < 4.9) 1.0 else 4.9)
+    val release = if (t < 4.9) 0.30 else 0.24
+    return smoothstep(elapsed / 0.105) * (1.0 - smoothstep((elapsed - release) / 0.16))
+}
+
+// The signed span follows each eye from its outer corner towards the nose.
+// Both lids meet on the same curve. The iris keeps its shape behind the aperture.
+private fun asukaLids(opening: DashPath, lashes: DashPath, crease: DashPath, blink: Double, x: Double, y: Double, span: Double, slant: Double) {
+    val innerX = x + span
+    val midX = x + span * 0.46
+    val outerY = y + blink * 7.4
+    val innerY = y + slant + blink * 4.2
+    val upperY = y + slant * 0.46 + dLerp(-30.0, 16.0, blink)
+    val lowerY = y + slant * 0.46 + dLerp(37.0, 16.0, blink)
+    opening.moveTo(x, outerY)
+    opening.quadTo(midX, upperY, innerX, innerY)
+    opening.quadTo(midX, lowerY, x, outerY)
+    opening.close()
+
+    lashes.moveTo(x - span * 0.055, outerY + 0.35)
+    lashes.quadTo(x + span * 0.05, outerY - 1.0, x + span * 0.08, outerY - 2.1)
+    lashes.quadTo(midX, upperY - 3.7, innerX, innerY - 0.55)
+    lashes.quadTo(midX, upperY + 3.8, x + span * 0.07, outerY + 1.4)
+    lashes.close()
+    crease.moveTo(x + span * 0.26, outerY - 5.5)
+    crease.quadTo(midX, upperY - 5.0, innerX - span * 0.07, innerY - 4.0)
+}
+
+private fun asukaPaintOpenEyes(c: DashCanvas) {
+    val compact = c.screen.id == "4.3inch"
+    for (eye in asukaEyes) {
+        c.fillPath(path = eye.path, color = if (compact) eye.compactColor else eye.color)
+    }
+}
+
+private fun asukaDrawEyes(c: DashCanvas, now: Double) {
+    val blink = asukaBlink(now)
+    if (blink < 0.001) {
+        asukaPaintOpenEyes(c)
+        return
+    }
+    val opening = DashPath()
+    val lashes = DashPath()
+    val crease = DashPath()
+    asukaLids(opening, lashes, crease, blink, 214.8, 179.6, 40.0, -1.0)
+    asukaLids(opening, lashes, crease, blink, 342.7, 160.3, -44.0, 8.0)
+
+    // The first pigment is the traced silhouette of both eyes, including the sclera.
+    val sockets = asukaEyes[0].path
+    val skin = rgba(252.0, 215.0, 197.0)
+    c.strokePath(path = sockets, color = skin, lineWidth = 3.4, join = DashLineJoin.ROUND)
+    c.fillPath(path = sockets, color = skin)
+    if (blink < 0.999) {
+        c.save()
+        c.clipPath(path = opening)
+        asukaPaintOpenEyes(c)
+        c.restore()
+    }
+    c.strokePath(path = crease, color = rgba(142.0, 79.0, 71.0, 0.45 * blink), lineWidth = 1.15, cap = DashLineCap.ROUND)
+    c.fillPath(path = lashes, color = rgba(32.0, 18.0, 21.0))
+}
+
+private fun asukaPilotBreath(now: Double): Double {
+    // One deeper breath and one shallower breath, with slightly longer exhales.
+    val cycle = asukaCycle(now - 0.65, 7.6) * 7.6
+    val deep = cycle < 4.5
+    val t = if (deep) cycle else cycle - 4.5
+    val inhale = if (deep) 2.1 else 1.5
+    val exhale = if (deep) 2.4 else 1.6
+    val air = if (t < inhale) smoothstep(t / inhale) else 1.0 - smoothstep((t - inhale) / exhale)
+    return -1.0 + (if (deep) 2.0 else 1.24) * air
+}
+
 private fun asukaDrawPilot(c: DashCanvas, rect: DashRect, now: Double) {
-    val period = toDouble(asukaPoseCount) / 24.0
-    val progress = dRem(now, period) / period
+    val gust = asukaCycle(now, 12.0)
+    val progress = 3.0 * gust + 0.08 * dSin(2.0 * DASH_PI * gust)
     val pose = (roundInt(progress * toDouble(asukaPoseCount)) + asukaPoseCount) % asukaPoseCount
     c.save()
     c.translate(dx = rect.x, dy = rect.y)
     c.scale(sx = rect.width / 583.0, sy = rect.height / 592.0)
+    // The waist rises a little. Above it the torso opens, carrying the collar,
+    // jaw, eyes and hair roots together while the loose ends keep their own motion.
+    val breath = asukaPilotBreath(now)
+    val expand = 0.0036 * breath
+    val stretch = 0.0056 * breath
+    c.translate(dx = -291.5 * expand - 1.0 * breath, dy = -592.0 * stretch - 1.20 * breath)
+    c.scale(sx = 1.0 + expand, sy = 1.0 + stretch)
     asukaPaint(c, asukaLeftLock, pose)
     asukaPaint(c, asukaUpperLock, pose)
     asukaPaint(c, asukaLowerLock, pose)
     asukaPaint(c, asukaPilot, 0)
     asukaDrawComplexion(c)
-    val compact = c.screen.id == "4.3inch"
-    for (eye in asukaEyes) {
-        c.fillPath(path = eye.path, color = if (compact) eye.compactColor else eye.color)
-    }
+    asukaDrawEyes(c, now)
     c.fillPath(path = asukaSmile, color = rgba(26.0, 12.0, 9.0))
 
     // The suit in the original artwork fades into the cockpit at the footer.

@@ -1433,6 +1433,9 @@ private struct ThemeDetailSheet: View {
         if theme.isContinuousDynamic {
             tags.append(("常驻动效", DS.purple))
         }
+        if theme.capabilities.hasCustomNitroEffect {
+            tags.append(("专属氮气特效", DS.purple))
+        }
         if theme.capabilities.requiresNinebotBLE {
             tags.append(("需九号蓝牙凭证", DS.amber))
         }

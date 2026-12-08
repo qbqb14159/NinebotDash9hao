@@ -211,7 +211,8 @@ public final class DarkMapTileProcessor {
                 failedCooldownUntil.removeValue(forKey: key)
                 let tok = nextToken
                 nextToken += 1
-                let entry = CachedTile(cell: cell, image: styled, token: tok, tileSizePx: sizePx, styleMode: styleMode)
+                let actualTilePx = (styled.width == styled.height && styled.width >= 256) ? styled.width : sizePx
+                let entry = CachedTile(cell: cell, image: styled, token: tok, tileSizePx: actualTilePx, styleMode: styleMode)
                 cache[key] = entry
                 touchLRULocked(key)
                 evictIfNeededLocked()

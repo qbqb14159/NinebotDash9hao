@@ -1420,8 +1420,16 @@ if CommandLine.arguments.contains("--self-test") {
                 immSnap.timestamp = Date(timeIntervalSince1970: 1_700_000_500.0 + 1.0 / 15.0)
                 immSnap.nitro = NitroReading(isEnabled: true, hasTank: true, isOpen: true, isActive: true, levelPercent: 95.0, intensity: 1.0, isFactorySource: false, strobeDelaySec: 0.0)
                 stepNitroOverlayFX(fx: immFX, s: immSnap, themeKey: "cyber")
-                check(immFX.strobeMix == 0.0 && immFX.takeoverMix == 1.0, "0.0s strobe delay skips flashing and enters Pure Nitro on frame 1")
-                print("[PASS] 20/21 Nitro Boost (0..3s strobe delay, immediate entry, realtime sensitivity & urban algorithm)")
+                check(immFX.strobeMix == 0.0 && immFX.takeoverMix == 1.0 && immFX.activeMix == 1.0, "0.0s strobe delay skips flashing and enters Pure Nitro on frame 1")
+                let customRend = DashboardRenderer()
+                var customInvoked = false
+                customRend.nitroEffectOverride = NitroEffectOverride(opaqueTakeover: false) { canvas, ctx in
+                    customInvoked = true
+                    canvas.fillRect(rect: DashRect(x: 0.0, y: 0.0, width: 40.0, height: 40.0), color: ctx.scheme.speedGlow)
+                }
+                _ = customRend.renderPixelBuffer(snapshot: immSnap, theme: .cyberSport, screenProfile: .fiveInch, drawKeepoutGuides: false)
+                check(customInvoked, "Pluggable custom Nitro override executes when Nitro is active")
+                print("[PASS] 20/21 Nitro Boost (pluggable custom Nitro, 0..3s strobe delay, immediate entry, realtime sensitivity & urban algorithm)")
             }
 
             // 21. Vehicle gear data source (`DIS 0x01:0x09` + External Controller priority + parked frame gate)

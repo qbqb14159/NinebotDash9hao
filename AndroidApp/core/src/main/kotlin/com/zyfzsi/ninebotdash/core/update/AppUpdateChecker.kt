@@ -11,28 +11,31 @@ import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 
 /**
- * Parsed semantic version (e.g. `v1.3.5`, `1.3.1-beta.5`) with SemVer 2.0 ordering.
+ * Parsed semantic version (e.g. `v1.3.5`, `v1.6.7.1`, `1.3.1-beta.5`) with SemVer 2.0 + 4-part ordering.
  */
 data class AppSemanticVersion(
     val major: Int,
     val minor: Int,
     val patch: Int,
+    val revision: Int = 0,
     val prereleaseIdentifiers: List<String> = emptyList()
 ) : Comparable<AppSemanticVersion> {
 
     val isPrerelease: Boolean get() = prereleaseIdentifiers.isNotEmpty()
-    val coreString: String get() = "$major.$minor.$patch"
+    val coreString: String
+        get() = if (revision > 0) "$major.$minor.$patch.$revision" else "$major.$minor.$patch"
     val normalizedTag: String
         get() = if (prereleaseIdentifiers.isEmpty()) {
-            "v$major.$minor.$patch"
+            "v$coreString"
         } else {
-            "v$major.$minor.$patch-${prereleaseIdentifiers.joinToString(".")}"
+            "v$coreString-${prereleaseIdentifiers.joinToString(".")}"
         }
 
     override fun compareTo(other: AppSemanticVersion): Int {
         if (major != other.major) return major.compareTo(other.major)
         if (minor != other.minor) return minor.compareTo(other.minor)
         if (patch != other.patch) return patch.compareTo(other.patch)
+        if (revision != other.revision) return revision.compareTo(other.revision)
 
         if (prereleaseIdentifiers.isEmpty() && other.prereleaseIdentifiers.isEmpty()) return 0
         // Stable version is always greater than prerelease of the same core version.
@@ -108,6 +111,7 @@ data class AppSemanticVersion(
                 major = nums[0],
                 minor = nums[1],
                 patch = if (nums.size >= 3) nums[2] else 0,
+                revision = if (nums.size >= 4) nums[3] else 0,
                 prereleaseIdentifiers = preIds
             )
         }

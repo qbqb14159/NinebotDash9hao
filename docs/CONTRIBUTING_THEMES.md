@@ -3,7 +3,7 @@
 欢迎为 **NinebotDash** 创作自定义仪表盘主题！  
 基于自研的 **FluxCluster（流光座舱引擎）**，你只需编写 **1 个纯矢量 Swift 主题文件**，经由 `Tools/sync_themes.py` 自动转译与注册后，即可原生运行在 **iOS / Android / macOS** 全平台，并在 App 内的 **「仪表主题画廊 → 社区主题」** 中展示你的署名、简介、适配范围与实时预览效果。
 
-> 阅读本指南前，请先通读核心设计规范：[仪表盘设计规范 v3.4](DASHBOARD_DESIGN_SPEC.md)（包含 5 寸实车人因字高建议、车机无框设计原则、原生遮挡避让与动态主题全屏扩散动效规范、胎压省略 `bar` 适度放大优显、实车档位与切档动效总线，以及功率 ↔ 纵向 G 同组件复用建议）。
+> 阅读本指南前，请先通读核心设计规范：[仪表盘设计规范 v3.5](DASHBOARD_DESIGN_SPEC.md)（包含 5 寸实车人因字高建议、车机无框设计原则、原生遮挡避让与动态主题全屏扩散动效规范、胎压省略 `bar` 适度放大优显、实车档位与切档动效总线、可插拔专属氮气特效 `nitroEntry`，以及功率 ↔ 纵向 G 同组件复用建议）。
 
 ---
 
@@ -105,6 +105,8 @@ import Foundation
 | `continuousDynamic` | 否 | 默认 `false`（停车降频 2 FPS 省电，遮挡区保持纯净底色）；有连续/扩散动效时设为 `true`，且**背景动态效果应无视原生遮挡区做到扩散全屏**（在 `clipOutKeepouts()` 之前绘制动效层，之后再裁剪绘制读数） |
 | `requiresNinebotBLE` | 否 | 默认 `false`；当主题强依赖九号原厂蓝牙凭证（例如实时实车档位驱动的核心特效）时设为 `true`，此时 `brands:` 必须仅为 `ninebot`（由 `sync_themes.py` 强制校验，明确排除极核并在双端画廊标注提示） |
 | `usesGear` | 否 | 默认 `false`（非档位主题下九号 BLE **零查档发包**，避免占用车速/多蓝牙空口）；若主题渲染 `s.vehicleGear` / `ctx.effectiveGear` 须声明 `usesGear: true` 以按需开启九号 `DIS 0x01:0x09` 轮询 |
+| `nitroEntry` | 否 | 省略则触发氮气时自动使用**官方内置默认氮气特效**；若需制作主题专属氮气特效，可在此声明同文件内的公开函数名（签名须为 `public func <nitroEntry>(canvas: DashCanvas, ctx: NitroEffectContext)`），触发氮气后自动只运行主题自己的特效 |
+| `nitroOpaqueTakeover` | 否 | 仅可与 `nitroEntry` 同时声明，默认 `false`（底层主题持续绘制，适合火焰/光翼/速度线叠加或渐进融合）；若自定义氮气在 `ctx.fx.takeoverMix >= 0.645` 时已 100% 不透明铺满全屏，可设为 `true` 以在稳态阶段跳过底层绘制节省 CPU |
 
 ---
 
@@ -131,6 +133,15 @@ NinebotDash 的主题层与数据源完全解耦：你只需从 `TelemetrySnapsh
      - `ctx.fx.gearShiftProgress`（切档后 `0.55s` 线性推进 `0.0 → 1.0`）、`ctx.fx.gearShiftPulse`（`1.0 → 0.0` 指数爆发高光脉冲）与 `ctx.fx.gearShiftElapsedSec`（切档后精确经过秒数）
      - **重要：默认拿不到全车可用档位清单，渲染未选中档位时须全部渲染**：九号 `DIS 0x01:0x09` 仅上报**当前激活档位**，无法预先读出车主在九号 App 中自定义开启/关闭了哪些档位。若主题只显示当前档位可直接展示 `ctx.effectiveGear.label`；**若主题需要同时渲染「未选中档位」列表/档位条，必须完整渲染全部九号标准档位（`A / E / D / S / X1 / X2`，兼容保留位 `4`）**，避免某车型缺失或自定义了特定档位导致高亮错位或跳动，未启用的档位保持未选中暗态即可。
      - 驻车 `0 km/h` 切档时，`DashboardFrameGate` 会自动维持 `0.90s` 全帧率（无需将主题设为 `continuousDynamic: true`），确保切档动效在等红灯/静止状态下同样丝滑；无实车档位数据时（`ctx.fx.gearMix < 0.01`）建议 0 像素平滑收起隐藏（若主题基于实时功率设计虚拟挡位玩法，如 `ctx.fx.virtualPowerGear`，建议在视觉上区分于原车物理档位）。
+5. **专属氮气加速特效（可选声明，默认自动继承官方氮气特效）**：
+   - 不需要自定义氮气时**什么都不用写**：主题触发氮气后会自动展示官方三段式默认氮气特效（支持 8 套配色与 `0.0–3.0 s` 爆闪延迟）。
+   - 想打造贴合主题画风的专属氮气特效（如二次元觉醒光翼、赛博过载、街机 Turbo 模式、自定义全屏接管）时，在 `// @ninebot-theme` 文件头增加 `// nitroEntry: draw<Theme>Nitro`，并在同一文件内实现 `public func draw<Theme>Nitro(canvas: DashCanvas, ctx: NitroEffectContext)`：
+     - **触发即切换为你的特效**：声明后官方默认氮气不再叠加，未触发时分发器自动跳过调用（零开销）。
+     - **两套状态通道随心选**：一段式即时爆发直接读 `ctx.fx.activeMix`（`0→1`）、`ctx.fx.ignitionFlash`、`ctx.fx.effectTime`、`ctx.fx.shuttlePhase`；三段式（跟随用户 `strobeDelaySec` 爆闪延迟）读 `ctx.fx.strobeMix` / `edgeSteadyMix` / `shuttleMix` / `takeoverMix` / `entryElapsed`（还可一行调用 `drawDefaultNitroEdgeStrobes(canvas: canvas, ctx: ctx)` 复用官方左右边灯）。
+     - **配色自由**：既可使用主题专属配色，也可直接读取 `ctx.scheme`（自动同步用户在设置页选的 8 套氮气配色，含 `ctx.scheme.isPrism` 幻彩光）。
+     - **全屏铺展 & 静态截图兼容**：入口画布为完整物理屏（`0..ctx.screen.width × 0..ctx.screen.height`），动效可无视遮挡全屏铺展，可读数字须避开遮挡区并用 `ctx.metrics` 缩放；确保静态单帧（`ctx.fx.didSnap == true`，此时 `activeMix = 1.0`, `takeoverMix = 1.0`, `strobeMix = 0.0`）下能正常呈现稳态氮气画面。
+     - **底层联动与优化**：底层主主题可通过 `ctx.signals.isNitroActive` / `ctx.fx.nitroMix` 同步淡出或变色；若专属氮气在 `ctx.fx.takeoverMix >= 0.645` 时已 100% 不透明覆盖全屏，可额外声明 `// nitroOpaqueTakeover: true` 跳过底层绘制以省电。
+     - **本地预览**：启动 `swift run NinebotDashPreview --theme <id> --fps 30` 后在浏览器点击「氮气预览 / 演练完整氮气三段式」，或执行 `swift run NinebotDashPreview --dump-screens ./nitro_check --theme <id> --nitro --keepout-overlay` 核验多尺寸效果（详见 [设计规范 §3.5](DASHBOARD_DESIGN_SPEC.md#35-可插拔氮气加速特效规范默认特效抽离--主题自定义-nitroentry)）。
 
 #### 最小可编译响应式骨架参考
 
@@ -264,6 +275,32 @@ public func drawNeonPulseTheme(
 
     canvas.restore()
 }
+
+// （可选）若在文件头声明了 `// nitroEntry: drawNeonPulseNitro`，触发氮气后自动执行此函数替代官方默认氮气特效
+public func drawNeonPulseNitro(
+    canvas: DashCanvas,
+    ctx: NitroEffectContext
+) {
+    let mix = dClamp(ctx.fx.activeMix, 0.0, 1.0)
+    if mix <= 0.01 { return }
+    let sp = ctx.screen
+    let m = ctx.metrics
+    // 1. 全屏边缘能量脉冲（不裁剪，铺满 0..sp.width × 0..sp.height）
+    let edgeW = mWx(m, 52.0)
+    let glow = ctx.scheme.speedGlow
+    canvas.fillLinearGradient(
+        rect: DashRect(x: 0.0, y: 0.0, width: edgeW, height: sp.height),
+        x1: 0.0, y1: sp.height * 0.5, x2: edgeW, y2: sp.height * 0.5,
+        colors: [withAlpha(glow, 0.55 * mix), withAlpha(glow, 0.0)],
+        locations: [0.0, 1.0]
+    )
+    canvas.fillLinearGradient(
+        rect: DashRect(x: sp.width - edgeW, y: 0.0, width: edgeW, height: sp.height),
+        x1: sp.width, y1: sp.height * 0.5, x2: sp.width - edgeW, y2: sp.height * 0.5,
+        colors: [withAlpha(glow, 0.55 * mix), withAlpha(glow, 0.0)],
+        locations: [0.0, 1.0]
+    )
+}
 ```
 
 > 更多高阶画法可直接参考内置主题源码，如 [CyberSportTheme.swift](../Sources/NinebotDashCore/Themes/CyberSportTheme.swift)、[MotoSportTheme.swift](../Sources/NinebotDashCore/Themes/MotoSportTheme.swift) 与 [WarpTunnelTheme.swift](../Sources/NinebotDashCore/Themes/WarpTunnelTheme.swift)。
@@ -302,7 +339,7 @@ swift run NinebotDashPreview --theme neonpulse --fps 30
 # 3. （macOS）导出 9 张标准多尺寸/多态单图 + 3×3 评审总览拼图
 swift run NinebotDashPreview --dump-review ./review_out --theme neonpulse
 
-# 4. （macOS）运行离线自测与 Swift 全量单元测试（含静态遮挡避让 / 动态主题全屏动效 + Spec v3.4 审计）
+# 4. （macOS）运行离线自测与 Swift 全量单元测试（含静态遮挡避让 / 动态主题全屏动效 + Spec v3.5 审计）
 swift run NinebotDashPreview --self-test && swift test
 
 # 5. （Android / 全平台）运行 Android 双模块单元测试与 Debug APK 构建

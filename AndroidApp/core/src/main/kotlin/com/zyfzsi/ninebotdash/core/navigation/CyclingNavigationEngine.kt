@@ -62,6 +62,8 @@ class CyclingNavigationEngine {
     private var smoothedHeadingDeg: Double = 0.0
     private var hasHeadingInit: Boolean = false
     private var hasMovingHeading: Boolean = false
+    private var smoothedSnapWeight: Double = 0.0
+    private var hasSnapInit: Boolean = false
     private var smoothedMetersPerPx: Double = 1.60
     private var hasZoomInit: Boolean = false
     private var lastUpdateUptime: Double = Double.NEGATIVE_INFINITY
@@ -98,11 +100,15 @@ class CyclingNavigationEngine {
         matchedVertexIndex = 0
         matchedCumulativeMeters = 0.0
         offRouteSinceUptime = null
+        smoothedSnapWeight = 0.0
+        hasSnapInit = false
         clearFullRecoveryCacheLocked()
         if (isReroute && uptime > 0.0) {
             lastRerouteUptime = uptime
         } else if (!isReroute) {
             lastRerouteUptime = Double.NEGATIVE_INFINITY
+            hasHeadingInit = false
+            hasMovingHeading = false
         }
         rebuildFlattenedRouteLocked(route)
     }
@@ -140,6 +146,10 @@ class CyclingNavigationEngine {
         matchedCumulativeMeters = 0.0
         offRouteSinceUptime = null
         lastRerouteUptime = Double.NEGATIVE_INFINITY
+        smoothedSnapWeight = 0.0
+        hasSnapInit = false
+        hasHeadingInit = false
+        hasMovingHeading = false
         clearFullRecoveryCacheLocked()
     }
 
@@ -161,7 +171,8 @@ class CyclingNavigationEngine {
         uptime: Double,
         tileAlignment: NavigationTileAlignment? = null,
         fixUptime: Double? = null,
-        simpleMode: Boolean = false
+        simpleMode: Boolean = false,
+        hasValidCourse: Boolean = true
     ): UpdateOutput = synchronized(lock) {
         val dt = if (lastUpdateUptime.isFinite() && uptime > lastUpdateUptime) {
             min(max(uptime - lastUpdateUptime, 0.005), 1.0)
@@ -204,17 +215,19 @@ class CyclingNavigationEngine {
         val hasValidCurrentFix = fixAgeValid && wgs84Point != null && gpsAccuracyMeters >= 0.0 && gpsAccuracyMeters <= 35.0
 
         val rawHead = GeoCoordMath.normalizeDegrees(if (headingDegrees.isFinite()) headingDegrees else 0.0)
-        if (!hasHeadingInit) {
+        if (hasValidCourse && speedKmh >= 3.0) {
+            if (!hasMovingHeading) {
+                smoothedHeadingDeg = rawHead
+                hasHeadingInit = true
+                hasMovingHeading = true
+            } else {
+                val delta = GeoCoordMath.shortestAngleDeltaDeg(smoothedHeadingDeg, rawHead)
+                val alpha = 1.0 - exp(-dt / 0.18)
+                smoothedHeadingDeg = GeoCoordMath.normalizeDegrees(smoothedHeadingDeg + delta * alpha)
+            }
+        } else if (!hasHeadingInit) {
             smoothedHeadingDeg = rawHead
             hasHeadingInit = true
-            if (speedKmh >= 3.0) {
-                hasMovingHeading = true
-            }
-        } else if (speedKmh >= 3.0) {
-            val delta = GeoCoordMath.shortestAngleDeltaDeg(smoothedHeadingDeg, rawHead)
-            val alpha = 1.0 - exp(-dt / 0.18)
-            smoothedHeadingDeg = GeoCoordMath.normalizeDegrees(smoothedHeadingDeg + delta * alpha)
-            hasMovingHeading = true
         }
 
         if (status == NavigationStatus.PLANNING && (activeRoute == null || flattened.isEmpty())) {
@@ -456,11 +469,46 @@ class CyclingNavigationEngine {
             smoothedMetersPerPx += (targetMpp - smoothedMetersPerPx) * (1.0 - exp(-dt / 0.45))
         }
 
-        val cameraGcj = if (bestDist <= 22.0) bestProj else riderGcj
         val cameraHeading = if (hasMovingHeading) {
             smoothedHeadingDeg
         } else {
             lookaheadRouteBearingLocked(bestSegIdx, smoothedHeadingDeg)
+        }
+
+        // Lane-faithful soft road snapping:
+        // Only absorb small single-lane GPS jitter (<= 3.5 m full, tapering to 0 at 7.5 m) while moving along
+        // the route with an aligned GNSS course. Never teleport a stationary rider or a rider on the left side
+        // / opposite non-motorized lane across a wide road onto Amap's right-side route centerline.
+        val segBearing = flattened[min(bestSegIdx, flattened.size - 1)].segBearingDeg
+        val targetSnapWeight = computeRouteSnapWeight(
+            crossTrackMeters = bestDist,
+            speedKmh = speedKmh,
+            gpsAccuracyMeters = gpsAccuracyMeters,
+            hasValidCurrentFix = hasValidCurrentFix,
+            hasReliableCourse = hasReliableCourse,
+            headingDegrees = cameraHeading,
+            segmentBearingDegrees = segBearing
+        )
+        if (!hasSnapInit) {
+            smoothedSnapWeight = targetSnapWeight
+            hasSnapInit = true
+        } else {
+            val snapAlpha = 1.0 - exp(-dt / 0.35)
+            smoothedSnapWeight += (targetSnapWeight - smoothedSnapWeight) * snapAlpha
+        }
+        val snapW = min(1.0, max(0.0, smoothedSnapWeight))
+        val cameraGcj = when {
+            snapW <= 1e-4 -> riderGcj
+            snapW >= 1.0 - 1e-4 -> bestProj
+            else -> {
+                var snapLng = riderGcj.longitude + GeoCoordMath.shortestLngDeltaDeg(riderGcj.longitude, bestProj.longitude) * snapW
+                if (snapLng > 180.0) snapLng -= 360.0
+                if (snapLng < -180.0) snapLng += 360.0
+                NavigationGeoPoint(
+                    latitude = riderGcj.latitude + (bestProj.latitude - riderGcj.latitude) * snapW,
+                    longitude = snapLng
+                )
+            }
         }
 
         val projZoom = tileAlignment?.zoom ?: 16
@@ -616,6 +664,33 @@ class CyclingNavigationEngine {
             return max(0.0, route.totalDurationSeconds * (remainingMeters / totalRouteLen))
         }
         return max(0.0, total)
+    }
+
+    private fun computeRouteSnapWeight(
+        crossTrackMeters: Double,
+        speedKmh: Double,
+        gpsAccuracyMeters: Double,
+        hasValidCurrentFix: Boolean,
+        hasReliableCourse: Boolean,
+        headingDegrees: Double,
+        segmentBearingDegrees: Double
+    ): Double {
+        if (!hasValidCurrentFix ||
+            gpsAccuracyMeters < 0.0 ||
+            gpsAccuracyMeters > 25.0 ||
+            !hasReliableCourse ||
+            speedKmh < 5.0 ||
+            !crossTrackMeters.isFinite() ||
+            crossTrackMeters >= 7.5
+        ) {
+            return 0.0
+        }
+        val ang = abs(GeoCoordMath.shortestAngleDeltaDeg(headingDegrees, segmentBearingDegrees))
+        if (ang >= 40.0) return 0.0
+        val distFactor = if (crossTrackMeters <= 3.5) 1.0 else (7.5 - crossTrackMeters) / 4.0
+        val speedFactor = if (speedKmh >= 8.0) 1.0 else (speedKmh - 5.0) / 3.0
+        val angleFactor = if (ang <= 25.0) 1.0 else (40.0 - ang) / 15.0
+        return min(1.0, max(0.0, distFactor * speedFactor * angleFactor))
     }
 
     private fun selectHudMetersPerPx(speedKmh: Double, distToTurnMeters: Double): Double = when {

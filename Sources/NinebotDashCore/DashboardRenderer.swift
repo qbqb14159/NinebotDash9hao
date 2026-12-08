@@ -14,6 +14,21 @@ import UIKit
 import AppKit
 #endif
 
+/// Optional per-renderer Nitro effect override (defaults to `nil`, which dispatches each theme's
+/// declared `// nitroEntry:` or falls back to the built-in default Nitro effect).
+public struct NitroEffectOverride {
+    public let opaqueTakeover: Bool
+    public let draw: (DashCanvas, NitroEffectContext) -> Void
+
+    public init(
+        opaqueTakeover: Bool = false,
+        draw: @escaping (DashCanvas, NitroEffectContext) -> Void
+    ) {
+        self.opaqueTakeover = opaqueTakeover
+        self.draw = draw
+    }
+}
+
 /// Pure offscreen CoreGraphics + CoreText renderer targeting 848x480 BGRA CVPixelBuffer.
 /// All 5 themes live in `Sources/NinebotDashCore/Themes/*.swift` (single source of truth
 /// shared with Android via `Tools/sync_themes.py`) and draw strictly through `DashCanvas`.
@@ -59,6 +74,7 @@ public final class DashboardRenderer {
     private let powerFX = PowerFXState()
     private let reactiveFX = ReactiveThemeState()
     private let nitroFX = NitroOverlayFXState()
+    public var nitroEffectOverride: NitroEffectOverride? = nil
 
     public init(spriteCacheByteLimit: Int = DashboardRenderer.defaultSpriteCacheByteLimit) {
         self.spriteCacheByteLimit = max(1, spriteCacheByteLimit)
@@ -146,7 +162,12 @@ public final class DashboardRenderer {
         )
 
         stepNitroOverlayFX(fx: nitroFX, s: snapshot, themeKey: theme.rawValue)
-        let nitroFullyOpaque = nitroFX.takeoverMix >= 0.645
+        let nitroFullyOpaque: Bool
+        if let override = nitroEffectOverride {
+            nitroFullyOpaque = override.opaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
+        } else {
+            nitroFullyOpaque = shouldSkipBaseThemeForNitro(theme: theme, nitroFX: nitroFX)
+        }
         if !nitroFullyOpaque {
             let needsZeehoViewport = (screenProfile.id == DashScreenProfile.zeehoSixTwoInch.id)
             let needsLegacyViewport = !needsZeehoViewport && !theme.capabilities.isReactiveLayout && (renderW != Self.width || renderH != Self.height)
@@ -215,13 +236,32 @@ public final class DashboardRenderer {
             }
         }
 
-        // Full-bleed pure Nitro Boost takeover (when active) & smooth exit crossfade across all themes & screen profiles.
-        drawNitroWarpOverlay(
-            canvas: canvas,
-            fx: nitroFX,
-            s: snapshot,
-            isLightTheme: effectiveLight
-        )
+        // Full-bleed Nitro Boost dispatch: theme-declared `nitroEntry` (or explicit override) -> built-in default.
+        let nitroCanvas: DashCanvas = (effectiveLight && !theme.isLightAppearance)
+            ? LightAppearanceDashCanvasProxy(wrapping: canvas)
+            : canvas
+        if let override = nitroEffectOverride {
+            if isNitroOverlayFXVisible(nitroFX) {
+                let nitroCtx = makeNitroEffectContext(
+                    canvas: nitroCanvas,
+                    nitroFX: nitroFX,
+                    powerFX: powerFX,
+                    reactiveFX: reactiveFX,
+                    s: snapshot,
+                    isLightTheme: effectiveLight
+                )
+                override.draw(nitroCanvas, nitroCtx)
+            }
+        } else {
+            dispatchRegisteredNitroEffect(
+                theme: theme,
+                canvas: nitroCanvas,
+                nitroFX: nitroFX,
+                powerFX: powerFX,
+                reactiveFX: reactiveFX,
+                snapshot: snapshot
+            )
+        }
 
         if drawKeepoutGuides {
             drawKeepoutDebugOverlay(canvas: canvas)

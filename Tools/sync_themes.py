@@ -93,6 +93,7 @@ BRAND_ORDER = ["ninebot", "zeeho"]
 SCREEN_ORDER = ["4.3inch", "5inch", "6.2inch", "7inch"]
 GITHUB_URL_RE = re.compile(r"^https://github\.com/[A-Za-z0-9-]+(?:/[A-Za-z0-9._-]+)?$")
 THEME_ID_RE = re.compile(r"^[a-z][a-z0-9_]{1,23}$")
+SWIFT_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 ENUM_CASE_MAP = {
     "DashFontWeight": {"medium": "MEDIUM", "semibold": "SEMIBOLD", "bold": "BOLD", "heavy": "HEAVY"},
@@ -300,7 +301,22 @@ def validate_community_source(source: str, rel_path: str, meta: dict) -> None:
         raise ValueError(f"{rel_path}: reactive community theme must call `beginReactiveThemeFrame(...)`")
 
 
-def parse_theme_metadata(source: str, filename: str, is_community_dir: bool = False) -> dict | None:
+def has_valid_nitro_entry_signature(source: str, nitro_entry_fn: str) -> bool:
+    """Checks for `public func <nitroEntry>(canvas: DashCanvas, ctx: NitroEffectContext)` (single or multi-line)."""
+    pattern = (
+        rf"\bpublic\s+func\s+{re.escape(nitro_entry_fn)}\s*\(\s*"
+        r"canvas\s*:\s*DashCanvas\s*,\s*"
+        r"ctx\s*:\s*NitroEffectContext\s*\)"
+    )
+    return bool(re.search(pattern, source, re.S))
+
+
+def parse_theme_metadata(
+    source: str,
+    filename: str,
+    is_community_dir: bool = False,
+    allow_external_nitro_helper: bool = False,
+) -> dict | None:
     rel_label = f"Community/{filename}" if is_community_dir else filename
     lines = source.splitlines()
     start_idx = -1
@@ -402,6 +418,30 @@ def parse_theme_metadata(source: str, filename: str, is_community_dir: bool = Fa
     continuous_dynamic = parse_bool(kv.get("continuousDynamic", "false"), False)
     requires_ninebot_ble = parse_bool(kv.get("requiresNinebotBLE", "false"), False)
     uses_gear = parse_bool(kv.get("usesGear", "false"), False)
+    nitro_entry_fn = kv.get("nitroEntry", "").strip()
+    nitro_opaque_raw = kv.get("nitroOpaqueTakeover")
+
+    if nitro_entry_fn:
+        if not SWIFT_IDENT_RE.match(nitro_entry_fn):
+            raise ValueError(
+                f"{rel_label}: `nitroEntry:` must be a valid Swift/Kotlin identifier (got {nitro_entry_fn!r})"
+            )
+        if nitro_entry_fn == entry_fn:
+            raise ValueError(
+                f"{rel_label}: `nitroEntry:` ({nitro_entry_fn!r}) must be a dedicated Nitro function, not `entry:`"
+            )
+        if not allow_external_nitro_helper and not has_valid_nitro_entry_signature(source, nitro_entry_fn):
+            raise ValueError(
+                f"{rel_label}: Declared `nitroEntry: {nitro_entry_fn}` must define "
+                f"`public func {nitro_entry_fn}(canvas: DashCanvas, ctx: NitroEffectContext)` in {rel_label}"
+            )
+    if nitro_opaque_raw is not None and not nitro_entry_fn:
+        raise ValueError(
+            f"{rel_label}: `nitroOpaqueTakeover:` may only be declared alongside `nitroEntry:` "
+            f"(the default Nitro effect already manages its own opaque takeover)"
+        )
+    has_custom_nitro = bool(nitro_entry_fn)
+    nitro_opaque_takeover = parse_bool(nitro_opaque_raw, False) if (has_custom_nitro and nitro_opaque_raw is not None) else False
 
     if requires_ninebot_ble and (supports_all_brands or brands != ["ninebot"]):
         raise ValueError(
@@ -448,6 +488,9 @@ def parse_theme_metadata(source: str, filename: str, is_community_dir: bool = Fa
         "continuousDynamic": continuous_dynamic,
         "requiresNinebotBLE": requires_ninebot_ble,
         "usesGear": uses_gear,
+        "nitroEntry": nitro_entry_fn or None,
+        "hasCustomNitroEffect": has_custom_nitro,
+        "nitroOpaqueTakeover": nitro_opaque_takeover,
         "legacyAliases": aliases,
     }
     if is_community_dir:
@@ -518,8 +561,10 @@ def render_swift_theme_registry(themes: list[dict]) -> str:
         fs_str = "true" if t["fullScreenMap"] else "false"
         rnb_str = "true" if t["requiresNinebotBLE"] else "false"
         ug_str = "true" if t["usesGear"] else "false"
+        cn_str = "true" if t["hasCustomNitroEffect"] else "false"
+        not_str = "true" if t["nitroOpaqueTakeover"] else "false"
         lines.append(
-            f'        case .{t["swiftCase"]}: return ThemeCapabilities(isReactiveLayout: {r_str}, supportsNavigation: {n_str}, usesMapBackdrop: {m_str}, isContinuousDynamic: {c_str}, usesFullScreenMap: {fs_str}, requiresNinebotBLE: {rnb_str}, usesGear: {ug_str})'
+            f'        case .{t["swiftCase"]}: return ThemeCapabilities(isReactiveLayout: {r_str}, supportsNavigation: {n_str}, usesMapBackdrop: {m_str}, isContinuousDynamic: {c_str}, usesFullScreenMap: {fs_str}, requiresNinebotBLE: {rnb_str}, usesGear: {ug_str}, hasCustomNitroEffect: {cn_str}, nitroOpaqueTakeover: {not_str})'
         )
     lines.extend([
         "        }",
@@ -652,6 +697,46 @@ def render_swift_theme_registry(themes: list[dict]) -> str:
         "    }",
         "}",
         "",
+        "/// Returns true when the active theme's Nitro effect renders a 100% opaque full-screen backdrop",
+        "/// at this frame phase, allowing host renderers to skip drawing the underlying theme and weather banner.",
+        "public func shouldSkipBaseThemeForNitro(",
+        "    theme: DashboardTheme,",
+        "    nitroFX: NitroOverlayFXState",
+        ") -> Bool {",
+        "    if !theme.capabilities.hasCustomNitroEffect {",
+        "        return defaultNitroEffectIsFullyOpaque(nitroFX)",
+        "    }",
+        "    return theme.capabilities.nitroOpaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)",
+        "}",
+        "",
+        "/// Auto-generated Nitro effect dispatcher invoked by `DashboardRenderer`.",
+        "/// Themes declaring `// nitroEntry: <func>` render their own Nitro effect; others use `drawDefaultNitroEffect`.",
+        "public func dispatchRegisteredNitroEffect(",
+        "    theme: DashboardTheme,",
+        "    canvas: DashCanvas,",
+        "    nitroFX: NitroOverlayFXState,",
+        "    powerFX: PowerFXState,",
+        "    reactiveFX: ReactiveThemeState,",
+        "    snapshot: TelemetrySnapshot",
+        ") {",
+        "    guard isNitroOverlayFXVisible(nitroFX) else { return }",
+        "    let ctx = makeNitroEffectContext(",
+        "        canvas: canvas,",
+        "        nitroFX: nitroFX,",
+        "        powerFX: powerFX,",
+        "        reactiveFX: reactiveFX,",
+        "        s: snapshot,",
+        "        isLightTheme: theme.isLightAppearance",
+        "    )",
+        "    switch theme {",
+    ])
+    for t in themes:
+        nitro_fn = t["nitroEntry"] or "drawDefaultNitroEffect"
+        lines.append(f'    case .{t["swiftCase"]}: {nitro_fn}(canvas: canvas, ctx: ctx)')
+    lines.extend([
+        "    }",
+        "}",
+        "",
     ])
     return "\n".join(lines)
 
@@ -704,8 +789,10 @@ def render_kotlin_core_registry(themes: list[dict]) -> str:
         fs_str = "true" if t["fullScreenMap"] else "false"
         rnb_str = "true" if t["requiresNinebotBLE"] else "false"
         ug_str = "true" if t["usesGear"] else "false"
+        cn_str = "true" if t["hasCustomNitroEffect"] else "false"
+        not_str = "true" if t["nitroOpaqueTakeover"] else "false"
         lines.append(
-            f'            {t["kotlinCase"]} -> ThemeCapabilities(isReactiveLayout = {r_str}, supportsNavigation = {n_str}, usesMapBackdrop = {m_str}, isContinuousDynamic = {c_str}, usesFullScreenMap = {fs_str}, requiresNinebotBLE = {rnb_str}, usesGear = {ug_str})'
+            f'            {t["kotlinCase"]} -> ThemeCapabilities(isReactiveLayout = {r_str}, supportsNavigation = {n_str}, usesMapBackdrop = {m_str}, isContinuousDynamic = {c_str}, usesFullScreenMap = {fs_str}, requiresNinebotBLE = {rnb_str}, usesGear = {ug_str}, hasCustomNitroEffect = {cn_str}, nitroOpaqueTakeover = {not_str})'
         )
     lines.extend([
         "        }",
@@ -790,6 +877,42 @@ def render_kotlin_theme_dispatch(themes: list[dict]) -> str:
         lines.append(
             f'        DashboardTheme.{t["kotlinCase"]} -> {t["entry"]}(canvas = canvas, powerFX = powerFX, reactiveFX = reactiveFX, s = s)'
         )
+    lines.extend([
+        "    }",
+        "}",
+        "",
+        "fun shouldSkipBaseThemeForNitro(",
+        "    theme: DashboardTheme,",
+        "    nitroFX: NitroOverlayFXState",
+        "): Boolean {",
+        "    if (!theme.capabilities.hasCustomNitroEffect) {",
+        "        return defaultNitroEffectIsFullyOpaque(nitroFX)",
+        "    }",
+        "    return theme.capabilities.nitroOpaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)",
+        "}",
+        "",
+        "fun dispatchGeneratedNitroEffect(",
+        "    theme: DashboardTheme,",
+        "    canvas: DashCanvas,",
+        "    nitroFX: NitroOverlayFXState,",
+        "    powerFX: PowerFXState,",
+        "    reactiveFX: ReactiveThemeState,",
+        "    s: TelemetrySnapshot",
+        ") {",
+        "    if (!isNitroOverlayFXVisible(nitroFX)) return",
+        "    val ctx = makeNitroEffectContext(",
+        "        canvas = canvas,",
+        "        nitroFX = nitroFX,",
+        "        powerFX = powerFX,",
+        "        reactiveFX = reactiveFX,",
+        "        s = s,",
+        "        isLightTheme = theme.isLightAppearance",
+        "    )",
+        "    when (theme) {",
+    ])
+    for t in themes:
+        nitro_fn = t["nitroEntry"] or "drawDefaultNitroEffect"
+        lines.append(f'        DashboardTheme.{t["kotlinCase"]} -> {nitro_fn}(canvas = canvas, ctx = ctx)')
     lines.extend([
         "    }",
         "}",
@@ -1683,7 +1806,12 @@ def main() -> int:
         with open(full_path, "r", encoding="utf-8") as f:
             src_text = f.read()
         sources_by_rel[rel_path] = src_text
-        meta = parse_theme_metadata(src_text, basename, is_community_dir=is_comm)
+        meta = parse_theme_metadata(
+            src_text,
+            basename,
+            is_community_dir=is_comm,
+            allow_external_nitro_helper=(not is_comm),
+        )
         if meta is not None:
             if meta["id"] in seen_ids:
                 raise ValueError(f"Duplicate @ninebot-theme id {meta['id']!r} in {rel_path}")
@@ -1695,6 +1823,18 @@ def main() -> int:
             seen_swift.add(meta["swiftCase"])
             seen_kt.add(meta["kotlinCase"])
             themes.append(meta)
+
+    official_shared_sources = "\n".join(
+        sources_by_rel[rel] for _, _, rel, is_comm in source_entries if not is_comm
+    )
+    for meta in themes:
+        nitro_fn = meta["nitroEntry"]
+        if nitro_fn and meta["tier"] == "official":
+            if not has_valid_nitro_entry_signature(official_shared_sources, nitro_fn):
+                raise ValueError(
+                    f"{meta['relPath']}: Declared `nitroEntry: {nitro_fn}` must define "
+                    f"`public func {nitro_fn}(canvas: DashCanvas, ctx: NitroEffectContext)`"
+                )
 
     if not themes:
         print("No `// @ninebot-theme` declarations found in Sources/NinebotDashCore/Themes/**/*.swift", file=sys.stderr)

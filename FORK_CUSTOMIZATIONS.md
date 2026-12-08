@@ -1,0 +1,75 @@
+# NinebotDash9hao 改造需求与同步核对清单
+
+> 本文件记录 `qbqb14159/NinebotDash9hao`（分支 `custom`）相对于上游 `zyfzsi/NinebotDash` 的全部定制需求、零冲突设计红线与发版核对项。每次同步上游新版本时，AI 与开发者均以本文件为唯一验收基准。
+
+---
+
+## 1. 仓库与版本策略
+- **上游仓库**：`https://github.com/zyfzsi/NinebotDash`（`upstream`，GPL-3.0）
+- **自用 Fork**：`https://github.com/qbqb14159/NinebotDash9hao`（`origin`，日常开发与发版分支为 `custom`）
+- **应用展示名**：双端统一显示为 **`九号仪表投屏`**（iOS `iOSApp/Info.plist` 的 `CFBundleDisplayName`；Android `AndroidApp/app/src/main/res/values/strings.xml` 的 `app_name`）
+- **版本号策略**：严格跟随上游版本号与 Build 号（如 `1.6.7` / Build `30`），不另起独立版本号
+- **开源合规红线**：完整保留上游 `LICENSE`（GPL-3.0）与 `NOTICE` 署名，不删除上游版权声明
+
+---
+
+## 2. 零冲突架构红线（核心原则）
+1. **绝不修改上游仪表主题源码**：上游 `Sources/NinebotDashCore/Themes/*` 及 Android 对应同步主题文件保持 100% 原样，确保上游新增主题通过 `Tools/sync_themes.py` 增量同步时 **0 冲突**。
+2. **自定义代码隔离存放**：所有新增功能尽量放在独立目录（iOS `Sources/NinebotDashCore/Custom/`、`iOSApp/CustomUI/`；Android `custom/`、`ui/custom/`），对上游文件的改动仅限极薄的挂钩点。
+3. **只隐藏 UI，不删上游后端**：不使用的外设/第三方控制器入口仅在自定义 UI 层隐藏，不删除上游底层服务代码，避免合并冲突。
+4. **双端拆会话同步**：每次同步上游或迭代新功能，优先完成 iOS + Core 单测与打包，再通过交接单同步 Android。
+
+---
+
+## 3. 已落地的 6 大定制需求
+
+### 3.1 霍尔 / GPS 速度校准（双端）
+- **目标**：修正电动车表显/霍尔轮速与真实 GPS 速度的偏差，支持自动学习校准系数与手动微调。
+- **核心文件**：
+  - iOS：`Sources/NinebotDashCore/Custom/HallGPSSpeedCalibrator.swift`、`Sources/NinebotDashCore/Controllers/TelemetrySourceArbiter.swift`
+  - Android：`core/custom/HallGPSSpeedCalibrator.kt`、`core/controller/TelemetrySourceArbiter.kt`
+- **单测**：`Tests/NinebotDashCoreTests/CustomCalibrationTests.swift` / `CustomCalibrationTests.kt`
+
+### 3.2 高清导航底图 + 地图源切换（双端）
+- **目标**：提供比默认底图更清晰的高德高清瓦片（`scale=2` 512px）；iOS 额外支持切换原生 Apple Maps（`MKMapSnapshotter`）底图。
+- **核心文件**：
+  - iOS：`Sources/NinebotDashCore/Custom/AmapHDTileFetcher.swift`、`Sources/NinebotDashCore/Navigation/DarkMapTileProcessor.swift`、`iOSApp/CustomUI/AppleMapTileProvider.swift`
+  - Android：`custom/AmapHDTileFetcher.kt`、`nav/AndroidDarkMapTileManager.kt`
+
+### 3.3 九号原车蓝牙离线密钥握手修复（双端）
+- **目标**：确保在原 App（`九号仪表投屏计划`）可用的 32/64 位 Hex 离线密钥，在 NinebotDash9hao 上同样可稳定握手连接。
+- **关键修复点（同步上游时务必核对不被覆盖）**：
+  1. `BLETransport` 暴露当前实际连接的 `connectedPeripheralName`（iOS `CoreBluetoothTransport.swift`、Android `AndroidBleTransport.kt`），在 `NinebotBLETelemetryClient` 计算 `0x5B PRE_COMM` 会话密钥时优先使用真实外设蓝牙名。
+  2. 保存离线密钥时不再因 `name.uppercased() != validSN` 而丢弃 `selectedDeviceName`。
+  3. 裸 32/64 位手动 Hex 密钥（`!parsed.wasStructuredPayload`）传 `preferShortFrame: false`，直走 V2 `0x5B -> 0x5D`；结构化 JSON 载荷保持 `preferShortFrame: true`（不破坏上游 `NinebotBLEPairingTests` 契约）。
+
+### 3.4 全局仪表「日间白底模式」（画布级代理，0 主题改动）
+- **目标**：无需逐一修改上游黑底主题，让现有全部 27 套及未来上游新增的黑底主题自动获得清晰的白天白底版本，并联动车机 TFT 导航日/夜主题同步。
+- **实现方式**：
+  - 画布代理 `LightAppearanceDashCanvasProxy` + `LightAppearanceColorMapper`（注意 `DashColor` 为 `0...255` RGB、`0...1` Alpha）：把深色中性背景反转为白/浅灰卡片、浅色中性文字转为深炭灰、保留高饱和彩色并做日间亮度钳制、柔化发光并关闭叠加混合。
+  - 在 `DashboardRenderer`（iOS）/ `AndroidDashboardRenderer`（Android）渲染入口统一包裹 `canvas`，且同步联动 `effectiveTFTNaviThemeAppearance`。
+  - 入口：首页主题卡片右上角一键白/暗胶囊切换 + 设置页「仪表日间白底模式」开关（持久化在 `CustomFeatureStore`）。
+
+### 3.5 精简原生 4-Tab UI 与彦阳 BMS 入口（双端）
+- **目标**：用更清爽的 4-Tab 结构替代上游繁杂入口：**仪表 / 导航 / 连接 / 设置**。
+- **「连接」页内容**：
+  - 九号原车蓝牙（离线密钥配置 + 一键 P 键配对）
+  - 电池 / 彦阳 `YYBMS`（直接复用上游 `BatterySettingsView` / 对应 Android 电池配置页）
+  - 隐藏第三方控制器等与自用硬件无关的 UI 入口
+- **核心文件**：
+  - iOS：`iOSApp/CustomUI/CustomRootView.swift`、`CustomDesignSystem.swift`、`CustomFeatureStore.swift`、`NinebotDashApp.swift`
+  - Android：`ui/custom/CustomRootScreen.kt`、`CustomTheme.kt`、`custom/CustomFeatureStore.kt`、`MainActivity.kt`
+
+### 3.6 零 Token 上游更新哨兵（本机自动化）
+- **位置**：`~/.gemini/config/watchers/ninebotdash/watch_ninebotdash.py` + `~/Library/LaunchAgents/com.qbqb14159.ninebotdash-watcher.plist`
+- **机制**：每 30 分钟用 GitHub ETag 条件请求检测 `zyfzsi/NinebotDash` 新 Release（无更新返回 304，0 Token、0 API 限额）；发现新版本自动执行只读 `git merge-tree` 冲突预检，推送 Telegram（`@qbxopencode_bot`）+ macOS 通知，用户确认后再启动同步。
+
+---
+
+## 4. 每次同步上游新版本的 6 步验收清单
+1. `git fetch upstream --tags` 并将新 tag 合并/变基到 `custom`（优先保证 `Themes/*` 零冲突）。
+2. 核对应用名仍为 **`九号仪表投屏`**，版本号已对齐新 Release。
+3. 核对第 3.3 节 BLE 离线密钥 3 处挂钩点未被上游覆盖。
+4. 核对第 3.4 节 `DashboardRenderer` 白底代理挂钩点与 TFT 日夜联动正常，且上游新增主题在白底模式下可正常渲染。
+5. 跑通双端单测（iOS `CustomCalibrationTests|NinebotBLEPairingTests`、Android `:app:testDebugUnitTest`）。
+6. 产出 iOS 无签名 Release IPA 与 Android Release APK 后，更新 `CHANGELOG.md` 顶部记录。

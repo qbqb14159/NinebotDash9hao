@@ -441,7 +441,9 @@ fun SettingsSheet(
                 val displayDelaySec = ((nitroStrobeDelayDraft * 10f).roundToInt() / 10.0)
                     .coerceIn(NitroBoostConfig.MIN_STROBE_DELAY_SEC, NitroBoostConfig.MAX_STROBE_DELAY_SEC)
                 val nitroImmediate = displayDelaySec <= 0.01
-                val nitroDelayBrief = if (nitroImmediate) {
+                val nitroDelayBrief = if (state.selectedTheme.capabilities.hasCustomNitroEffect) {
+                    "当前主题内置专属氮气特效（其他主题使用默认氮气）"
+                } else if (nitroImmediate) {
                     "检测到触发立即进入纯氮气"
                 } else {
                     String.format(Locale.US, "双侧先爆闪 %.1f 秒再穿梭进入纯氮气", displayDelaySec)

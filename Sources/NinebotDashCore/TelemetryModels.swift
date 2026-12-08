@@ -185,6 +185,10 @@ public struct ThemeCapabilities: Equatable, Sendable {
     public let requiresNinebotBLE: Bool
     /// Reads/renders live vehicle gear (`s.vehicleGear` / `ctx.effectiveGear`); enables on-demand BLE gear polling (`0x01:0x09`).
     public let usesGear: Bool
+    /// Declares its own custom Nitro effect (`// nitroEntry: <func>`) instead of using the built-in default Nitro overlay.
+    public let hasCustomNitroEffect: Bool
+    /// Opt-in CPU optimization for custom Nitro effects that paint 100% opaque across the full screen once `takeoverMix >= 0.645`.
+    public let nitroOpaqueTakeover: Bool
 
     public init(
         isReactiveLayout: Bool = false,
@@ -193,7 +197,9 @@ public struct ThemeCapabilities: Equatable, Sendable {
         isContinuousDynamic: Bool = false,
         usesFullScreenMap: Bool = false,
         requiresNinebotBLE: Bool = false,
-        usesGear: Bool = false
+        usesGear: Bool = false,
+        hasCustomNitroEffect: Bool = false,
+        nitroOpaqueTakeover: Bool = false
     ) {
         self.isReactiveLayout = isReactiveLayout
         self.supportsNavigation = supportsNavigation
@@ -202,6 +208,8 @@ public struct ThemeCapabilities: Equatable, Sendable {
         self.usesFullScreenMap = usesFullScreenMap
         self.requiresNinebotBLE = requiresNinebotBLE
         self.usesGear = usesGear
+        self.hasCustomNitroEffect = hasCustomNitroEffect
+        self.nitroOpaqueTakeover = nitroOpaqueTakeover
     }
 }
 
@@ -337,7 +345,8 @@ public struct WeatherReading: Equatable, Sendable {
 ///
 /// Mirrors the official 3-state progress semantics (`isOpen == false` -> disabled gray;
 /// `isOpen && (isActive || levelPercent >= 99.5)` -> surge/full highlight; else -> accumulation)
-/// while `isActive` drives the global frameless purple shuttle + dual side strobe overlay.
+/// while `isActive` drives either the active theme's declared custom Nitro effect (`// nitroEntry:`)
+/// or the built-in default 3-stage strobe -> warp -> Pure Nitro overlay.
 public struct NitroReading: Equatable, Sendable {
     public var isEnabled: Bool
     public var hasTank: Bool

@@ -1934,9 +1934,11 @@ private struct SettingsSheet: View {
                     let nitroRGB = controller.nitroColorPreset.swatchRGB
                     let nitroTint = Color(red: nitroRGB.r / 255.0, green: nitroRGB.g / 255.0, blue: nitroRGB.b / 255.0)
                     let nitroImmediate = controller.nitroStrobeDelaySec <= 0.01
-                    let nitroDelayBrief = nitroImmediate
-                        ? "检测到触发立即进入纯氮气"
-                        : String(format: "双侧先爆闪 %.1f 秒再穿梭进入纯氮气", controller.nitroStrobeDelaySec)
+                    let nitroDelayBrief = controller.selectedTheme.capabilities.hasCustomNitroEffect
+                        ? "当前主题内置专属氮气特效（其他主题使用默认氮气）"
+                        : (nitroImmediate
+                            ? "检测到触发立即进入纯氮气"
+                            : String(format: "双侧先爆闪 %.1f 秒再穿梭进入纯氮气", controller.nitroStrobeDelaySec))
                     Toggle(isOn: $controller.nitroEnabled) {
                         SettingsLabel(
                             title: "氮气加速特效",

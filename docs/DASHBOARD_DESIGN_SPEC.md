@@ -1,9 +1,9 @@
 # NinebotDash 跨车型动态响应式仪表盘设计规范
 
-> 版本：`3.4`  
+> 版本：`3.5`  
 > 适用范围：NinebotDash 全部内置及后续扩展仪表盘主题（iOS / Android / macOS 全端，覆盖 5 寸主力屏、4.3 寸紧凑屏、6.2 寸 / 7 寸宽屏及未来任意分辨率与异形遮挡新车型）
 
-本文档说明 NinebotDash 仪表盘主题的**硬件与安全边界、原生遮挡与全屏扩散动效分层规范、5 寸小屏实车可读性建议、去网页化无框设计原则、胎压优显与实车档位接入、功率 ↔ 纵向 G 值共用建议、单文件零样板自动注册机制与可调用参数清单**。除明确的跨平台编译约束、BLE 安全红线、原生遮挡读数避让与 CI 自动化门禁项外，其余视觉与排版条款以**推荐实践（尽量避免反模式，而非一刀切禁止）**为主；创作者可在保证实车可读性的前提下自由发挥视觉风格、配色美学、创意动效与版式构图。
+本文档说明 NinebotDash 仪表盘主题的**硬件与安全边界、原生遮挡与全屏扩散动效分层规范、5 寸小屏实车可读性建议、去网页化无框设计原则、胎压优显与实车档位接入、可插拔氮气加速特效（默认兜底 & 主题专属 `nitroEntry`）、功率 ↔ 纵向 G 值共用建议、单文件零样板自动注册机制与可调用参数清单**。除明确的跨平台编译约束、BLE 安全红线、原生遮挡读数避让与 CI 自动化门禁项外，其余视觉与排版条款以**推荐实践（尽量避免反模式，而非一刀切禁止）**为主；创作者可在保证实车可读性的前提下自由发挥视觉风格、配色美学、创意动效与版式构图。
 
 ---
 
@@ -61,7 +61,7 @@
 
 ---
 
-## 3. 5 寸小屏实车人因、无框设计、胎压优显与实车档位规范（v3.4）
+## 3. 5 寸小屏实车人因、无框设计、胎压优显、实车档位与氮气特效规范（v3.5）
 
 `848 × 480 px` 落在 **5.0 寸实体屏** 上仅有约 **`11.1 cm × 6.3 cm`**（`~195 PPI`，`1 px ≈ 0.13 mm`）。骑行时人眼距仪表约 **`55–75 cm`**，伴随头盔滤光、路面颠簸与户外强光直射，单次低头扫视安全时间仅 **`≤ 0.5 s`**。
 
@@ -126,12 +126,51 @@
 7. **模拟骑行**：开启「下雨天气提醒」时，模拟骑行模式注入一条示例提醒（`今天白天有小雨 · 记得带雨具`），进入模拟后 12 秒内可直接预览横幅效果；关闭开关则不注入。
 8. **停车降帧**：横幅显示与淡入淡出期间（`WeatherReading.bannerActive`），`DashboardFrameGate` 视同动效进行中，不降到 2 FPS；提醒级别/文案变化也会立即触发一帧。
 
+### 3.5 可插拔氮气加速特效规范（默认特效抽离 & 主题自定义 `nitroEntry`）
+
+自 v3.5 起，氮气加速的**触发引擎（`NitroBoostEngine` → `s.nitro: NitroReading`）**与**氮气视觉特效层（`NitroEffectCore.swift` + `NitroWarpOverlay.swift` + 自动生成分发器 `dispatchRegisteredNitroEffect` / `dispatchGeneratedNitroEffect`）**彻底解耦，每个主题均可按需声明自己的专属氮气特效：
+
+1. **默认兜底（零成本继承官方特效）**：
+   - 未在 `// @ninebot-theme` 文件头声明 `nitroEntry` 的主题，触发氮气后自动走官方内置默认特效 `drawDefaultNitroEffect`（位于 `NitroWarpOverlay.swift`：支持 8 套配色与 `0.0–3.0 s` 爆闪延迟的三段式「左右先爆闪 → 96 束 3D 径向星流穿梭 → 纯氮气稳态大车速/功率 HUD」）。
+2. **主题声明专属氮气特效（`nitroEntry`）**：
+   - 主题可在 `// @ninebot-theme` 文件头新增 `// nitroEntry: <funcName>`，并在同文件内实现顶层公开函数：
+     ```swift
+     public func drawMyThemeNitro(
+         canvas: DashCanvas,
+         ctx: NitroEffectContext
+     )
+     ```
+   - `Tools/sync_themes.py` 会自动校验签名、将 `capabilities.hasCustomNitroEffect` 置为 `true`、同步生成 iOS/Android 双端氮气分发逻辑，并在 App 主题画廊详情中标注「专属氮气特效」。
+   - **一旦声明 `nitroEntry`，触发氮气后只会执行该主题自己的氮气特效，不再叠加官方默认氮气画面**；氮气未触发且淡出完成后（`!isNitroOverlayFXVisible(nitroFX)`），分发器自动跳过调用，零闲置开销、零像素泄露。
+3. **两种分层形态与 `nitroOpaqueTakeover` 契约**：
+   - **叠加 / 渐进融合型（默认，`nitroOpaqueTakeover: false`）**：底层主主题（`entry`）持续正常渲染，主题专属氮气特效以完整物理屏画布（`0..ctx.screen.width × 0..ctx.screen.height`）绘制在最上层（如火焰光翼、能量光晕、速度线、边缘脉动、角色觉醒叠加等）；底层主题还可同步读取 `ctx.signals.isNitroActive` 与 `ctx.fx.nitroMix`（`0.0...1.0`）配合隐退或变色。
+   - **三段式全屏不透明接管型（可选优化，`nitroOpaqueTakeover: true`）**：若自定义氮气在 `ctx.fx.takeoverMix >= 0.645` 时已以 100% 不透明底色完全覆盖全屏，可在声明 `nitroEntry` 的同时追加 `// nitroOpaqueTakeover: true`（未声明 `nitroEntry` 时禁止单独声明该项），使双端渲染器在完全接管阶段自动跳过底层主题与天气横幅绘制以节省 CPU（未声明时即使自行画满不透明背景亦视觉正常，默认安全不黑屏）。
+4. **`NitroEffectContext` 与状态机通道（双模式自由编排）**：
+   - 渲染器每帧先调用 `stepNitroOverlayFX(fx:s:themeKey:)`，再将 `NitroEffectContext` 传入 `nitroEntry`：
+
+| 上下文成员 | 类型 | 说明 |
+| :--- | :--- | :--- |
+| `ctx.screen` / `ctx.metrics` | `DashScreenProfile` / `DashScaleMetrics` | 当前物理屏幕完整画布尺寸与自适应缩放度量（`mPx` / `mWx` / `mHy` / `mSp` / `mLine`） |
+| `ctx.fx.activeMix` | `Double` (`0...1`) | **即时响应通道**：无视用户 `strobeDelaySec` 滑块，触发即平滑 `0→1`、结束平滑 `1→0`（`0.0s` 延迟或静态截图直达 `1.0`），适合一段式即时氮气特效 |
+| `ctx.fx.strobeMix` / `edgeSteadyMix` / `shuttleMix` / `takeoverMix` | `Double` (`0...1`) | **三段式标准通道**：完整遵循用户 `0.0–3.0 s` 爆闪延迟滑块（Stage 1 预爆闪 → Stage 2 穿梭融合 → Stage 3 稳态接管） |
+| `ctx.fx.ignitionFlash` / `entryElapsed` / `effectTime` | `Double` | 点火瞬间闪光脉冲（`1→0`）、本次点火已持续秒数、完整可见期累计秒数 |
+| `ctx.fx.strobePhase` / `shuttlePhase` / `smoothedIntensity` | `Double` | `dt` 积分防混叠闪烁相位、高速流光相位、`[0.75, 1.0]` 平滑爆发强度 |
+| `ctx.fx.dt` / `ctx.fx.didSnap` | `Double` / `Bool` | 本帧真实步长与静态快照标记（静态截图/首帧 `didSnap == true` 时 `activeMix == 1.0`、`takeoverMix == 1.0`、`strobeMix == 0.0`） |
+| `ctx.scheme` | `NitroColorScheme` | 根据用户所选 8 套氮气配色（`s.nitro.colorId`，含 `isPrism` 幻彩光）解析好的色板；主题既可直接继承，也可完全使用主题自有专属色系 |
+| `ctx.s` / `ctx.isLightTheme` / `ctx.powerFX` / `ctx.reactiveFX` / `ctx.now` | — | 完整遥测快照、浅/深底标记、共享状态机与快照时钟（注：`nitroOpaqueTakeover: true` 跳过底层主题帧期间 `reactiveFX` 不再推进，自定义氮气主动画请优先依赖 `ctx.fx` 与 `ctx.s`） |
+
+5. **可复用内置原语与实车安全约定**：
+   - 自定义氮气可按需复用 `NitroEffectCore.swift` / `NitroWarpOverlay.swift` 提供的公开辅助函数：`resolveNitroColorScheme(colorId:)`、`nitroPrismColor(hueTurn:sat:bri:)`、`nitroStrobePulseWave(phase:)`、`drawDefaultNitroEdgeStrobes(canvas:ctx:)`（复用官方左右边灯爆闪）、`drawDefaultNitroEffect(canvas:ctx:)` 以及无框 3 态气罐条 `hasNitroTankWidget(s:)` / `drawNitroGaugeWidget(...)`。
+   - **全屏动效 + 读数避让**：氮气函数入口默认处于**未裁剪完整物理屏**（以便边缘光带、冲击波、火焰、星流贯穿全屏及极核 6.2 寸无黑边铺满）；若自定义氮气内额外绘制车速/功率/提示文字，须注意避开原生遮挡区（使用 `canvas.save() + canvas.clipOutKeepouts()` 或置于安全居中区），并基于 `ctx.metrics` 适配 4.3" / 5" / 6.2" / 7" 多屏。
+   - **静态截图兼容与驻车保帧**：请确保 `ctx.fx.didSnap == true`（`activeMix == 1.0`、`takeoverMix == 1.0`、`strobeMix == 0.0`）能稳定渲染出清晰的高潮态氮气画面；`DashboardFrameGate` 在氮气激活期间及结束后 `0.85 s` 淡出尾段会自动保持满帧率，无需为此将主题设为 `continuousDynamic: true`。
+   - **单文件与跨平台约束**：社区主题的 `nitroEntry` 必须定义在自身 `Themes/Community/<Theme>Theme.swift` 单文件内，且严格遵循跨平台 Swift 子集，确保 `Tools/sync_themes.py` 自动转译 Android Kotlin 零报错。
+
 ---
 
 ## 4. 动效平滑过渡、切档动效总线与功率 ↔ 纵向 G 值共用建议
 
 ### 4.1 帧率解耦、切档动效总线与首帧直达（`ReactiveThemeState`）
-1. 所有响应式主题统一在帧首调用 `beginReactiveThemeFrame(themeKey:canvas:state:powerFX:s:)`，由内核统一按真实 `dt` 推进一阶指数阻尼通道：`navMix`、`powerMix`、`bleMix`、`batteryMix`、`tireMix`、`gearMix`、`speedFrac`、`loadOutFrac`、`loadRegenFrac`、`loadHoldFrac`、`redlineGlow` 及 3D 连续穿梭相位 `warpPhase` / `starPhase` / `rollOffset`。
+1. 所有响应式主题统一在帧首调用 `beginReactiveThemeFrame(themeKey:canvas:state:powerFX:s:)`，由内核统一按真实 `dt` 推进一阶指数阻尼通道：`navMix`、`powerMix`、`bleMix`、`batteryMix`、`tireMix`、`gearMix`、`nitroMix`、`speedFrac`、`loadOutFrac`、`loadRegenFrac`、`loadHoldFrac`、`redlineGlow` 及 3D 连续穿梭相位 `warpPhase` / `starPhase` / `rollOffset`。
 2. **实车切档动效总线与驻车保帧**：内置 `activeGearLabel` / `previousGearLabel`（旧档滑出 / 新档滑入）、`gearShiftDirection`（`+1` 升档 / `-1` 降档 / `0` 静止）、`gearShiftProgress`（切档后 `0.55 s` 线性推进 `0.0 → 1.0`）、`gearShiftPulse`（`1.0 → 0.0` 指数爆发高光脉冲）及 `gearShiftElapsedSec`；驻车 `0 km/h` 切档时 `DashboardFrameGate` 会自动维持 `0.90 s` 全帧率，确保等红灯/静止切档动效同样丝滑。
 3. 当 `dt <= 0`、`dt > 2.0`、切换主题或切换屏幕画像时，自动 **Snap-to-Target（零延迟到位）**，确保离线截图与后台唤醒无半透明残影；在导航结束、功率断开、胎压过期或档位失效的淡出窗口内，自动保留最后一次有效快照（`lastActiveNav` / `lastValidPowerWatts` / `lastValidTires` / `lastValidGear`）防止闪烁 `0W` 或 `--`。
 
@@ -143,7 +182,7 @@
 
 ---
 
-## 5. 原厂实车数据源与参数清单（`TelemetrySnapshot` v3.4）
+## 5. 原厂实车数据源与参数清单（`TelemetrySnapshot` v3.5）
 
 ### 5.1 实车 BLE 寄存器、防呆过滤与跨源解耦规则
 
@@ -182,6 +221,21 @@
 
 实现：Swift `Sources/NinebotDashCore/Weather/AmapWeather.swift` 与 Kotlin `core/weather/AmapWeather.kt` 为逐行孪生，单测分别为 `AmapWeatherTests.swift` / `AmapWeatherTest.kt`。主题如需常驻显示温度，可读 `s.weather.hasData` / `conditionText` / `temperatureC`，无数据时 0 像素隐藏。
 
+### 5.3 氮气加速数据源（双通道引擎，`NitroReading`）
+
+氮气状态由跨平台双通道引擎 `NitroBoostEngine`（Swift / Kotlin 孪生）统一计算并写入 `s.nitro`：支持**九号原厂 BLE 氮气寄存器 `DIS 0x01:0x5E`（`rNos`）直读**与**跨功率自适应算法模拟（兼容外接控制器与纯 GPS+IMU 车型）**，并受设置页「氮气加速特效」总开关、触发方式、灵敏度、虚拟气罐冷却、8 套配色与 `0.0–3.0 s` 爆闪延迟控制。
+
+| `NitroReading` 字段 | 类型 | 含义 |
+| :--- | :--- | :--- |
+| `isEnabled` | `Bool` | 用户是否在设置页开启氮气加速特效 |
+| `hasTank` / `isOpen` | `Bool` | 是否有可用气罐（原厂或虚拟冷却气罐）及当前是否处于就绪/开启态 |
+| `isActive` | `Bool` | 当前是否处于氮气爆发加速中（驱动 `NitroOverlayFXState` 与主题专属 `nitroEntry`） |
+| `levelPercent` | `Double` (`0...100`) | 气罐剩余百分比（可配合 `drawNitroGaugeWidget` 展示） |
+| `intensity` | `Double` (`0...1`) | 爆发强度归一化值 |
+| `isFactorySource` | `Bool` | `true` 表示原厂 `0x01:0x5E` 直读，`false` 表示算法模拟 |
+| `colorId` | `String` | 用户所选配色键（`purple`/`cyan`/`crimson`/`gold`/`emerald`/`pink`/`ice`/`prism`） |
+| `strobeDelaySec` | `Double` (`0...3`) | 用户配置的预爆闪时长（`0.0` 表示触发即直接进入主氮气态） |
+
 ---
 
 ## 6. 单文件零样板主题开发与自动注册规范（v3.1）
@@ -204,6 +258,8 @@ import Foundation
 // shortTag: 四字短标
 // subtitle: 核心视觉卖点一 · 卖点二 · 卖点三
 // entry: drawMyTheme
+// nitroEntry: drawMyThemeNitro         // 可选：声明专属氮气特效；省略则自动使用官方默认氮气特效
+// nitroOpaqueTakeover: false           // 可选（仅与 nitroEntry 同用）：三段式完全不透明接管时可置 true 跳过底层绘制
 // reactive: true
 // navigation: true
 // mapBackdrop: true
@@ -250,6 +306,24 @@ public func drawMyTheme(
     // 3. 使用 mPx / mWx / mHy / mSp / mLine 绘制自适应主车速与功率/G值共用组件
     canvas.restore()
 }
+
+// 可选：若头部声明了 `// nitroEntry: drawMyThemeNitro`，触发氮气后将执行此函数替代默认氮气特效
+public func drawMyThemeNitro(
+    canvas: DashCanvas,
+    ctx: NitroEffectContext
+) {
+    let mix = dClamp(ctx.fx.activeMix, 0.0, 1.0)
+    if mix <= 0.01 { return }
+    let sp = ctx.screen
+    // 全屏扩散氮气动效（0..sp.width × 0..sp.height）；若需在氮气内绘制可读数字，请套用 clipOutKeepouts() 或避开原生遮挡区
+    canvas.drawRadialGlow(
+        cx: sp.width * 0.5,
+        cy: sp.height * 0.5,
+        radius: dMax(sp.width, sp.height) * 0.55,
+        innerColor: withAlpha(ctx.scheme.speedGlow, 0.28 * mix),
+        outerColor: withAlpha(ctx.scheme.speedGlow, 0.0)
+    )
+}
 ```
 
 ### 6.2 一键同步与上线前验收命令
@@ -266,6 +340,7 @@ swift test && swift run NinebotDashPreview --self-test
 # 3. 运行 Android :core 与 :app 单元测试及 Debug APK 构建（Gradle 亦会自动触发 syncThemes）
 cd AndroidApp && ./gradlew :core:test :app:testDebugUnitTest :app:assembleDebug
 
-# 4. 导出多车型屏幕画像 × 巡航/导航/胎压矩阵核验图（确认红框遮挡区 0 重叠、5 寸实寸一眼可读）
+# 4. 导出多车型屏幕画像 × 巡航/导航/胎压矩阵核验图（确认红框遮挡区 0 重叠、5 寸实寸一眼可读；加 --nitro 可静态核验氮气态）
 swift run NinebotDashPreview --dump-screens ./screen_matrix --theme mytheme --keepout-overlay
+swift run NinebotDashPreview --dump-screens ./screen_nitro --theme mytheme --nitro --keepout-overlay
 ```

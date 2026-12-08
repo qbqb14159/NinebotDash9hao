@@ -11,7 +11,7 @@ import Foundation
 // name: 明日香 · 贰号机
 // shortTag: 插入栓座舱
 // subtitle: 中央驾驶员 · 同步率光带 · 双模导航
-// description: 红色作战服与双层八角光环保留在画面中央，独立发梢随风摆动。左翼显示车速与功率或纵向 G，巡航显示车电；小屏用转向提示，大屏可展开地图。
+// description: 明日香的头肩和胸口随呼吸起伏，发梢随风摆动，双眼自然眨动。身后双层八角环交替外扩，流焰与火星升起。左翼显示车速与功率或纵向 G，巡航显示车电；小屏用转向提示，大屏可展开地图。
 // author: SilenceXSJ
 // authorUrl: https://github.com/SilenceXSJ
 // tier: community
@@ -63,7 +63,8 @@ public func drawAsukaTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX
         let cx = toDouble(roundInt(work.midX + work.width * 0.0125))
         portrait = DashRect(x: cx - w * 0.5, y: toDouble(roundInt(footerY)) - h, width: w, height: h)
     }
-    asukaCockpit(canvas, ctx, portrait)
+    let rings = asukaRingPulses(ctx.now)
+    asukaCockpit(canvas, ctx, portrait, rings)
 
     canvas.save()
     canvas.clipOutKeepouts()
@@ -96,7 +97,12 @@ public func drawAsukaTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX
                               ctx: ctx, pal: asukaPalette, frameStyle: NavFrameStyle.seamlessVignette)
     }
     let speedBox = DashRect(x: speedX, y: speedTop, width: speedEnd - speedX, height: footerY - speedTop)
-    asukaSpeed(canvas, ctx, speedBox, mapMix, stage.navDockedLeft)
+    // Dim the fixed rails gently as one pair of octagons hands over to the next.
+    var railLight = 0.55
+    for ring in rings {
+        railLight += 0.45 * ring.light * ring.light
+    }
+    asukaSpeed(canvas, ctx, speedBox, mapMix, stage.navDockedLeft, railLight)
 
     var pocketY = work.minY + panelH * 0.33
     if let native = ctx.screen.floatingKeepout {
@@ -212,53 +218,224 @@ private let asukaBloomInks = [
     asukaEmber(0.01), asukaEmber(0.0),
 ]
 
-private func asukaCockpit(_ c: DashCanvas, _ ctx: DashThemeContext, _ pilot: DashRect) {
+// The octagons and power rails share the same white-hot core and diffuse amber halo.
+private func asukaLitEdge(_ c: DashCanvas, _ path: DashPath, _ intensity: Double, _ inner: Bool, _ scale: Double) {
+    let light = intensity * (inner ? 0.86 : 1.0)
+    c.save()
+    c.setShadow(blur: 4.5 * scale, color: rgba(255.0, 101.0, 39.0, 0.88 * light))
+    c.strokePath(path: path, color: rgba(255.0, 118.0, 43.0, 0.53 * light), lineWidth: 3.8 * scale, join: DashLineJoin.round)
+    c.clearShadow()
+    c.strokePath(path: path, color: rgba(255.0, 169.0, 73.0, 0.75 * light), lineWidth: 2.55 * scale, join: DashLineJoin.round)
+    c.strokePath(path: path, color: rgba(255.0, 224.0, 152.0, 0.96 * light), lineWidth: 1.65 * scale, join: DashLineJoin.round)
+    c.strokePath(path: path, color: rgba(255.0, 250.0, 232.0, 0.94 * light), lineWidth: 0.85 * scale, join: DashLineJoin.round)
+    c.restore()
+}
+
+private func asukaCycle(_ now: Double, _ period: Double) -> Double {
+    let elapsed = dRem(now, period)
+    return (elapsed < 0.0 ? elapsed + period : elapsed) / period
+}
+
+private struct AsukaRingPulse {
+    let scale: Double
+    let light: Double
+}
+
+private func asukaRingPulse(_ age: Double, _ interval: Double) -> AsukaRingPulse {
+    let fade = 0.46
+    let u = dClamp(age / (interval + fade), 0.0, 1.0)
+    let travel = u + 0.075 * dSin(2.0 * DASH_PI * u)
+    let alpha = smoothstep(age / fade) * (1.0 - smoothstep((age - interval) / fade))
+    return AsukaRingPulse(scale: dLerp(0.952, 1.048, travel), light: alpha * (0.86 + 0.14 * dSin(DASH_PI * u)))
+}
+
+private func asukaRingPulses(_ now: Double) -> [AsukaRingPulse] {
+    // A long expansion and a short one alternate. During the handoff both pairs
+    // travel outwards, so the old outline never appears to jump back in.
+    let slow = 2.9
+    let fast = 1.5
+    let period = slow + fast
+    let t = asukaCycle(now + 1.25, period) * period
+    return [asukaRingPulse(t, slow), asukaRingPulse(dRem(t + fast, period), fast)]
+}
+
+// Overlapping soft ellipses follow the plume. Their centres drift with the wind
+// and their widths taper towards the tip, without a hard outline around the fire.
+private let asukaFlameStops = [0.0, 0.24, 0.55, 0.80, 1.0]
+
+private func asukaFlameEdge(_ path: DashPath, _ points: [DashPoint], _ reverse: Bool) {
+    let last = points.count - 1
+    var prev = reverse ? points[last] : points[0]
+    for i in 1...last {
+        let index = reverse ? last - i : i
+        let next = points[index]
+        path.quadTo(prev.x, prev.y, (prev.x + next.x) * 0.5, (prev.y + next.y) * 0.5)
+        prev = next
+    }
+    path.lineTo(prev.x, prev.y)
+}
+
+private func asukaFlame(_ c: DashCanvas, _ height: Double, _ width: Double, _ curl: Double, _ heat: Double) {
+    if heat < 0.025 {
+        return
+    }
+    let steps = 20
+    var left: [DashPoint] = []
+    var right: [DashPoint] = []
+    for i in 0...steps {
+        let u = toDouble(i) / toDouble(steps)
+        let taper = dSin(DASH_PI * u)
+        let wave = curl - u * 6.4
+        let curlX = (0.20 + 0.92 * u) * dSin(wave) + 0.21 * u * dSin(2.0 * wave - 0.8)
+        let x = width * (u * 0.65 + curlX)
+        let radius = width * taper * (1.60 - 0.78 * u) * (0.90 + 0.24 * dSin(wave - 0.65))
+        let alpha = heat * taper
+        let lip = x + radius * (0.18 + 0.33 * dSin(wave - 1.1))
+        let hotWidth = radius * (0.18 + 0.11 * dCos(1.35 * wave))
+        left.append(DashPoint(x: lip - hotWidth, y: -u * height))
+        right.append(DashPoint(x: lip + hotWidth, y: -u * height))
+        if i == 0 || i == steps {
+            continue
+        }
+        c.save()
+        c.translate(dx: x, dy: -u * height)
+        c.scale(sx: radius, sy: height * (0.095 + 0.055 * taper))
+        c.drawRadialGradient(cx: 0.0, cy: 0.0, radius: 1.0,
+                             colors: [rgba(255.0, 239.0, 156.0, 0.68 * alpha), rgba(255.0, 197.0, 74.0, 0.53 * alpha),
+                                      rgba(255.0, 122.0, 29.0, 0.27 * alpha), rgba(248.0, 77.0, 20.0, 0.08 * alpha),
+                                      rgba(248.0, 77.0, 20.0, 0.0)], locations: asukaFlameStops)
+        c.restore()
+    }
+    let filament = DashPath()
+    filament.moveTo(left[0].x, left[0].y)
+    asukaFlameEdge(filament, left, false)
+    asukaFlameEdge(filament, right, true)
+    filament.close()
+    c.save()
+    c.clipPath(path: filament)
+    c.fillLinearGradient(rect: DashRect(x: -width * 3.0, y: -height, width: width * 6.0, height: height),
+                         x1: 0.0, y1: 0.0, x2: 0.0, y2: -height,
+                         colors: [rgba(255.0, 137.0, 40.0, 0.0), rgba(255.0, 188.0, 70.0, 0.42 * heat),
+                                  rgba(255.0, 233.0, 143.0, 0.83 * heat), rgba(255.0, 204.0, 95.0, 0.53 * heat),
+                                  rgba(255.0, 158.0, 55.0, 0.0)], locations: [0.0, 0.23, 0.55, 0.77, 1.0])
+    c.restore()
+}
+
+private func asukaFirelight(_ c: DashCanvas, _ now: Double) {
+    let gust = asukaCycle(now, 5.6) * 2.0 * DASH_PI
+    for i in 0..<6 {
+        let lane = toDouble(i / 2)
+        let side = i % 2 == 0 ? -1.0 : 1.0
+        let life = 3.9 + 0.38 * lane + (side + 1.0) * 0.24
+        let age = dRem(asukaCycle(now, life) + toDouble(i) * 0.371, 1.0)
+        let arc = dSin(age * DASH_PI)
+        let curl = age * 2.0 * DASH_PI + toDouble(i) * 1.72
+        let x = side * (38.0 + lane * 11.0 + 20.0 * arc + 5.5 * dSin(curl))
+        let y = 118.0 - age * 177.0
+        let height = (66.0 + 31.0 * arc + 7.0 * lane) * (0.94 + 0.16 * dSin(curl + 0.4))
+        let width = 13.0 + 6.5 * arc + 2.5 * lane
+        let heat = arc * arc * (0.82 + 0.28 * dSin(gust + side * 0.85))
+        c.save()
+        c.translate(dx: x, dy: y)
+        c.scale(sx: side, sy: 1.0)
+        c.drawRadialGlow(cx: 0.0, cy: -height * 0.44, radius: width * 2.05,
+                         innerColor: rgba(255.0, 119.0, 34.0, 0.38 * heat), outerColor: rgba(255.0, 102.0, 28.0, 0.0))
+        asukaFlame(c, height, width, curl, heat)
+        c.restore()
+    }
+
+    for i in 0..<26 {
+        let seed = toDouble((i * 17) % 29) / 29.0
+        let life = 4.4 + 2.2 * seed
+        let age = dRem(asukaCycle(now, life) + toDouble((i * 13) % 31) / 31.0, 1.0)
+        let side = i % 2 == 0 ? -1.0 : 1.0
+        let x = side * (18.0 + 125.0 * seed + 21.0 * age) + 7.0 * dSin(age * 6.0 + toDouble(i))
+        let y = 112.0 - age * 252.0
+        let light = dSin(age * DASH_PI) * (0.48 + 0.40 * seed)
+        let dx = side * (0.3 + 1.35 * seed)
+        let dy = 1.1 + 2.8 * seed
+        c.drawLine(x1: x, y1: y, x2: x + dx, y2: y - dy, color: rgba(255.0, 116.0, 35.0, light * 0.25), width: 2.7, cap: DashLineCap.round)
+        c.drawLine(x1: x, y1: y, x2: x + dx, y2: y - dy, color: rgba(255.0, 203.0, 120.0, light), width: 0.65 + seed * 0.45, cap: DashLineCap.round)
+    }
+}
+
+private func asukaCockpit(_ c: DashCanvas, _ ctx: DashThemeContext, _ pilot: DashRect, _ rings: [AsukaRingPulse]) {
     let screen = ctx.screen
     let bounds = DashRect(x: 0.0, y: 0.0, width: screen.width, height: screen.height)
     // The same edge colour fills the screen and ends the glow, including under the OEM overlays.
     let breath = dSin(dRem(ctx.now, 6.0) * DASH_PI / 3.0)
-    let edge = rgba(16.0 + 4.0 * breath, 10.0 + 2.0 * breath, 14.0 + 1.5 * breath)
+    let edge = rgba(8.0 + 2.0 * breath, 7.0 + 1.5 * breath, 13.0 + 1.5 * breath)
     c.fillRect(rect: bounds, color: edge)
     let k = pilot.height / 204.0
     c.save()
     c.translate(dx: pilot.midX - k * 7.0, dy: pilot.minY + k * 97.3)
     c.scale(sx: k, sy: k)
     c.drawRadialGradient(cx: 0.0, cy: 0.0, radius: 238.0 + 7.0 * breath,
-                         colors: [rgba(162.0, 62.0, 34.0), rgba(106.0, 36.0, 30.0), rgba(50.0, 19.0, 24.0), edge],
+                         colors: [rgba(145.0, 51.0, 29.0), rgba(94.0, 29.0, 25.0), rgba(40.0, 15.0, 22.0), edge],
                          locations: [0.0, 0.40, 0.72, 1.0])
     for i in 0..<6 {
         c.strokePath(path: asukaCells[i], color: rgba(211.0, 78.0, 55.0, 0.21 * toDouble(i + 1) / 6.0), lineWidth: 0.55)
+    }
+    asukaFirelight(c, ctx.now)
+    for ring in rings {
+        if ring.light > 0.001 {
+            asukaDrawRings(c, ring)
+        }
+    }
+    c.restore()
+}
+
+private func asukaDrawRings(_ c: DashCanvas, _ ring: AsukaRingPulse) {
+    c.save()
+    c.scale(sx: ring.scale, sy: ring.scale)
+    var halo: [DashColor] = []
+    for ink in asukaBloomInks {
+        halo.append(withAlpha(ink, ink.a * ring.light))
     }
     for face in asukaBloom {
         c.save()
         c.clipPath(path: face.sector)
         c.fillLinearGradient(rect: asukaBloomBounds, x1: 60.0 * face.nx, y1: 60.0 * face.ny,
-                             x2: 124.0 * face.nx, y2: 124.0 * face.ny, colors: asukaBloomInks, locations: asukaBloomStops)
+                             x2: 124.0 * face.nx, y2: 124.0 * face.ny, colors: halo, locations: asukaBloomStops)
         c.restore()
     }
-    for i in 0..<2 {
-        let ring = i == 0 ? asukaOuterRing : asukaInnerRing
-        let strength = i == 0 ? 1.0 : 0.78
-        c.strokePath(path: ring, color: rgba(255.0, 114.0, 38.0, 0.28 * strength), lineWidth: 6.4, join: DashLineJoin.round)
-        c.strokePath(path: ring, color: rgba(255.0, 162.0, 66.0, 0.58 * strength), lineWidth: 3.4, join: DashLineJoin.round)
-        c.strokePath(path: ring, color: rgba(255.0, 224.0, 152.0, 0.96 * strength), lineWidth: 1.65, join: DashLineJoin.round)
-        c.strokePath(path: ring, color: rgba(255.0, 250.0, 232.0, 0.90 * strength), lineWidth: 0.85, join: DashLineJoin.round)
-    }
+    asukaLitEdge(c, asukaOuterRing, ring.light, false, 1.0)
+    asukaLitEdge(c, asukaInnerRing, ring.light, true, 1.0)
     c.restore()
 }
 
-private func asukaPowerArc(_ c: DashCanvas, _ ctx: DashThemeContext, _ box: DashRect, _ cy: Double, _ faceH: Double) {
+// At 100 design units the quadratic controls meet on each pair of arc tangents.
+private func asukaRailPath(_ radius: Double) -> DashPath {
+    let path = DashPath()
+    let start = 148.3 * DASH_PI / 180.0
+    let step = (211.7 - 148.3) * DASH_PI / 180.0 / 6.0
+    let controlRadius = radius / dCos(step * 0.5)
+    path.moveTo(radius * dCos(start), radius * dSin(start))
+    for i in 0..<6 {
+        let mid = start + (toDouble(i) + 0.5) * step
+        let end = mid + step * 0.5
+        path.quadTo(controlRadius * dCos(mid), controlRadius * dSin(mid), radius * dCos(end), radius * dSin(end))
+    }
+    return path
+}
+
+private let asukaOuterRail = asukaRailPath(100.0)
+private let asukaInnerRail = asukaRailPath(87.9)
+
+private func asukaPowerArc(_ c: DashCanvas, _ ctx: DashThemeContext, _ box: DashRect, _ cy: Double, _ faceH: Double, _ light: Double) {
     let radius = dMin(box.width * 0.94, faceH * 0.736)
     let cx = box.minX + radius + dMin(box.width * 0.060, radius * 0.070)
     let railY = cy + faceH * 0.007
-    let stroke = dMax(0.7, radius * 0.0078)
-    for i in 0..<2 {
-        let railR = i == 0 ? radius : radius * 0.879
-        c.drawArc(cx: cx, cy: railY, radius: railR, startDeg: 148.3, endDeg: 211.7,
-                  color: rgba(243.0, 97.0, 60.0, 0.18), lineWidth: stroke * 2.3, cap: DashLineCap.butt)
-        c.drawArc(cx: cx, cy: railY, radius: railR, startDeg: 148.3, endDeg: 211.7,
-                  color: rgba(250.0, 151.0, 117.0, i == 0 ? 0.90 : 0.82), lineWidth: stroke, cap: DashLineCap.butt)
+    if radius <= 0.0 {
+        return
     }
+    c.save()
+    c.translate(dx: cx, dy: railY)
+    c.scale(sx: radius / 100.0, sy: radius / 100.0)
+    let stroke = dMax(0.75 * 100.0 / radius, 0.84)
+    asukaLitEdge(c, asukaOuterRail, light, false, stroke)
+    asukaLitEdge(c, asukaInnerRail, light, true, stroke)
+    c.restore()
     let fraction = dMax(ctx.fx.loadOutFrac, ctx.fx.loadRegenFrac)
     let braking = ctx.fx.loadRegenFrac > ctx.fx.loadOutFrac
     let pitch = 62.6 / 17.0
@@ -317,6 +494,8 @@ private func asukaSpeedRail(_ c: DashCanvas, _ ctx: DashThemeContext, _ box: Das
     // Native 4.3-inch blade artwork, fitted under the current screen's status bar.
     let k = dMin(box.width / 140.0, box.height / 216.0)
     let left = speedOnLeft ? box.minX + 5.0 * k : box.maxX - 177.3 * k
+    // Round once so easing back to 0.0% also turns off the last lit segment.
+    let syncPercent = toDouble(roundInt(ctx.fx.speedFrac * 1000.0)) / 10.0
     c.save()
     c.translate(dx: left, dy: box.minY - 2.0 * k)
     c.scale(sx: k, sy: k)
@@ -339,16 +518,16 @@ private func asukaSpeedRail(_ c: DashCanvas, _ ctx: DashThemeContext, _ box: Das
         } else {
             color = mixColor(rgba(255.0, 132.0, 55.0), rgba(242.0, 68.0, 65.0), (t - 0.76) / 0.24)
         }
-        c.fillPath(path: p, color: withAlpha(color, toDouble(i) < ctx.fx.speedFrac * 20.0 ? 1.0 : 0.36))
+        c.fillPath(path: p, color: withAlpha(color, toDouble(i) * 5.0 < syncPercent ? 1.0 : 0.36))
     }
     c.drawLine(x1: 4.7, y1: 11.2, x2: 177.0, y2: 5.1, color: rgba(233.0, 144.0, 107.0, 0.58), width: 1.0)
     c.restore()
-    let sync = fmt1(80.0 + 20.0 * ctx.fx.speedFrac)
+    let sync = fmt1(syncPercent)
     asukaLabel(c, "EVA-02  //  SYNC \(sync)%", left + k, box.minY + 32.0 * k, 9.5 * k,
                asukaPalette.textSecondary, DashTextAlign.left, DashFontWeight.bold)
 }
 
-private func asukaSpeed(_ c: DashCanvas, _ ctx: DashThemeContext, _ box: DashRect, _ mapMix: Double, _ speedOnLeft: Bool) {
+private func asukaSpeed(_ c: DashCanvas, _ ctx: DashThemeContext, _ box: DashRect, _ mapMix: Double, _ speedOnLeft: Bool, _ railLight: Double) {
     let pal = asukaPalette
     let m = ctx.metrics
     let showRail = mapMix < 0.5
@@ -358,7 +537,7 @@ private func asukaSpeed(_ c: DashCanvas, _ ctx: DashThemeContext, _ box: DashRec
     }
     let faceH = box.height - railH
     let cy = box.minY + railH + faceH * 0.44
-    asukaPowerArc(c, ctx, box, cy, faceH)
+    asukaPowerArc(c, ctx, box, cy, faceH, railLight)
     let speed = fmt0(dMax(0.0, ctx.s.speedKmh))
     let nudge = dMin(mWx(m, 7.0), box.width * 0.031)
     let speedX = box.minX + box.width * 0.59 + (speedOnLeft ? -nudge : nudge)
@@ -843,13 +1022,13 @@ private func asukaCompactWheel(_ c: DashCanvas, _ label: String, _ pressure: Dou
 
 // Paths follow the original 583 × 592 illustration. The integers in each outline
 // are quarter-pixel coordinates, preserving thin seams and catchlights when scaled.
-// The three loose locks have independent poses. The face and suit use fixed paths.
+// The three loose locks have independent poses. The full portrait shares the torso's breathing motion.
 private struct AsukaInk {
     let color: DashColor
     let poses: [DashPath]
 }
 
-private let asukaPoseCount = 64
+private let asukaPoseCount = 96
 
 private func asukaDigit(_ mark: String) -> Int {
     switch mark {
@@ -874,22 +1053,24 @@ private func asukaHairPoint(_ lock: Int, _ x: Double, _ y: Double, _ phase: Doub
     if lock == 1 {
         bend = smoothstep((145.0 - x) / 131.0)
         delay = 0.3
-        dx = -1.8
-        dy = 10.5
+        dx = -8.0
+        dy = 25.0
     } else if lock == 2 {
         bend = smoothstep((x - 430.0) / 144.0)
         delay = 1.35
-        dx = -1.4
-        dy = 12.2
+        dx = 12.0
+        dy = 31.0
     } else {
         let root = dMax(449.0, 445.0 + (y - 276.0) * 0.095)
         bend = smoothstep((y - 300.0) / 128.0) * smoothstep((x - root) / 12.0)
         delay = 2.45
-        dx = 8.0
-        dy = 3.4
+        dx = 19.0
+        dy = 8.0
     }
-    let wave = bend * (0.84 * dSin(phase - 1.3 * bend + delay) + 0.16 * dSin(2.0 * phase - 1.9 * bend + delay))
-    return DashPoint(x: x + dx * wave, y: y + dy * wave)
+    let wave = phase - 1.6 * bend + delay
+    let lift = bend * (0.82 * dSin(wave) + 0.18 * dSin(2.0 * wave - 0.4))
+    let sway = bend * (0.78 * dSin(wave - 0.75) + 0.22 * dSin(2.0 * wave - 1.4))
+    return DashPoint(x: x + dx * sway, y: y + dy * lift)
 }
 
 private func asukaOutlines(_ lock: Int, _ contours: [String]) -> [DashPath] {
@@ -946,22 +1127,102 @@ private func asukaPaint(_ c: DashCanvas, _ inks: [AsukaInk], _ pose: Int) {
     }
 }
 
+private func asukaBlink(_ now: Double) -> Double {
+    let t = asukaCycle(now, 10.0) * 10.0
+    let elapsed = t - (t < 4.9 ? 1.0 : 4.9)
+    let release = t < 4.9 ? 0.30 : 0.24
+    return smoothstep(elapsed / 0.105) * (1.0 - smoothstep((elapsed - release) / 0.16))
+}
+
+// The signed span follows each eye from its outer corner towards the nose.
+// Both lids meet on the same curve. The iris keeps its shape behind the aperture.
+private func asukaLids(_ opening: DashPath, _ lashes: DashPath, _ crease: DashPath, _ blink: Double,
+                       _ x: Double, _ y: Double, _ span: Double, _ slant: Double) {
+    let innerX = x + span
+    let midX = x + span * 0.46
+    let outerY = y + blink * 7.4
+    let innerY = y + slant + blink * 4.2
+    let upperY = y + slant * 0.46 + dLerp(-30.0, 16.0, blink)
+    let lowerY = y + slant * 0.46 + dLerp(37.0, 16.0, blink)
+    opening.moveTo(x, outerY)
+    opening.quadTo(midX, upperY, innerX, innerY)
+    opening.quadTo(midX, lowerY, x, outerY)
+    opening.close()
+
+    lashes.moveTo(x - span * 0.055, outerY + 0.35)
+    lashes.quadTo(x + span * 0.05, outerY - 1.0, x + span * 0.08, outerY - 2.1)
+    lashes.quadTo(midX, upperY - 3.7, innerX, innerY - 0.55)
+    lashes.quadTo(midX, upperY + 3.8, x + span * 0.07, outerY + 1.4)
+    lashes.close()
+    crease.moveTo(x + span * 0.26, outerY - 5.5)
+    crease.quadTo(midX, upperY - 5.0, innerX - span * 0.07, innerY - 4.0)
+}
+
+private func asukaPaintOpenEyes(_ c: DashCanvas) {
+    let compact = c.screen.id == "4.3inch"
+    for eye in asukaEyes {
+        c.fillPath(path: eye.path, color: compact ? eye.compactColor : eye.color)
+    }
+}
+
+private func asukaDrawEyes(_ c: DashCanvas, _ now: Double) {
+    let blink = asukaBlink(now)
+    if blink < 0.001 {
+        asukaPaintOpenEyes(c)
+        return
+    }
+    let opening = DashPath()
+    let lashes = DashPath()
+    let crease = DashPath()
+    asukaLids(opening, lashes, crease, blink, 214.8, 179.6, 40.0, -1.0)
+    asukaLids(opening, lashes, crease, blink, 342.7, 160.3, -44.0, 8.0)
+
+    // The first pigment is the traced silhouette of both eyes, including the sclera.
+    let sockets = asukaEyes[0].path
+    let skin = rgba(252.0, 215.0, 197.0)
+    c.strokePath(path: sockets, color: skin, lineWidth: 3.4, join: DashLineJoin.round)
+    c.fillPath(path: sockets, color: skin)
+    if blink < 0.999 {
+        c.save()
+        c.clipPath(path: opening)
+        asukaPaintOpenEyes(c)
+        c.restore()
+    }
+    c.strokePath(path: crease, color: rgba(142.0, 79.0, 71.0, 0.45 * blink), lineWidth: 1.15, cap: DashLineCap.round)
+    c.fillPath(path: lashes, color: rgba(32.0, 18.0, 21.0))
+}
+
+private func asukaPilotBreath(_ now: Double) -> Double {
+    // One deeper breath and one shallower breath, with slightly longer exhales.
+    let cycle = asukaCycle(now - 0.65, 7.6) * 7.6
+    let deep = cycle < 4.5
+    let t = deep ? cycle : cycle - 4.5
+    let inhale = deep ? 2.1 : 1.5
+    let exhale = deep ? 2.4 : 1.6
+    let air = t < inhale ? smoothstep(t / inhale) : 1.0 - smoothstep((t - inhale) / exhale)
+    return -1.0 + (deep ? 2.0 : 1.24) * air
+}
+
 private func asukaDrawPilot(_ c: DashCanvas, _ rect: DashRect, _ now: Double) {
-    let period = toDouble(asukaPoseCount) / 24.0
-    let progress = dRem(now, period) / period
+    let gust = asukaCycle(now, 12.0)
+    let progress = 3.0 * gust + 0.08 * dSin(2.0 * DASH_PI * gust)
     let pose = (roundInt(progress * toDouble(asukaPoseCount)) + asukaPoseCount) % asukaPoseCount
     c.save()
     c.translate(dx: rect.x, dy: rect.y)
     c.scale(sx: rect.width / 583.0, sy: rect.height / 592.0)
+    // The waist rises a little. Above it the torso opens, carrying the collar,
+    // jaw, eyes and hair roots together while the loose ends keep their own motion.
+    let breath = asukaPilotBreath(now)
+    let expand = 0.0036 * breath
+    let stretch = 0.0056 * breath
+    c.translate(dx: -291.5 * expand - 1.0 * breath, dy: -592.0 * stretch - 1.20 * breath)
+    c.scale(sx: 1.0 + expand, sy: 1.0 + stretch)
     asukaPaint(c, asukaLeftLock, pose)
     asukaPaint(c, asukaUpperLock, pose)
     asukaPaint(c, asukaLowerLock, pose)
     asukaPaint(c, asukaPilot, 0)
     asukaDrawComplexion(c)
-    let compact = c.screen.id == "4.3inch"
-    for eye in asukaEyes {
-        c.fillPath(path: eye.path, color: compact ? eye.compactColor : eye.color)
-    }
+    asukaDrawEyes(c, now)
     c.fillPath(path: asukaSmile, color: rgba(26.0, 12.0, 9.0))
 
     // The suit in the original artwork fades into the cockpit at the footer.

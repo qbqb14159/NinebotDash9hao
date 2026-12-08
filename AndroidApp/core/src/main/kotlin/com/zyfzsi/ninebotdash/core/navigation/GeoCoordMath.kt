@@ -52,14 +52,15 @@ object GeoCoordMath {
     fun isOutOfChina(lat: Double, lng: Double): Boolean {
         if (lng < 73.5 || lng > 135.1) return true
         if (lat < 18.0 || lat > 53.6) return true
-        // Exclude Korean peninsula & Japanese islands (e.g. Seoul 37.56, 126.97)
-        if (lng > 124.2 && lat < 40.0) return true
+        // Exclude Korean peninsula & Japanese islands (e.g. Seoul 37.56, 126.97) while preserving Dandong (39.85..40.13, 124.15..124.40)
+        if (lng > 124.5 && lat < 39.8) return true
         if (lng > 122.9 && lat < 37.2) return true
         // Exclude Taiwan island & surrounding sea
         if (lng > 119.8 && lng < 122.4 && lat > 21.8 && lat < 25.5) return true
-        // Exclude Northern Vietnam / Laos / Myanmar south-west of Yunnan/Guangxi (e.g. Hanoi 21.02, 105.83)
-        if (lat < 21.6 && lng < 108.1) return true
-        if (lat < 22.4 && lng < 103.5) return true
+        // Exclude Northern Vietnam / Laos / Myanmar south of Yunnan/Guangxi (e.g. Hanoi 21.03, 105.85)
+        // while preserving Xishuangbanna / Mengla (21.48..22.01, 100.79..101.56) and Dongxing (21.54, 107.97)
+        if (lat < 21.1 && lng < 108.2) return true
+        if (lat < 22.0 && lng > 103.0 && lng < 107.5) return true
         return false
     }
 

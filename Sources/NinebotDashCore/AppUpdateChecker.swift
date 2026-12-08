@@ -4,11 +4,12 @@
 
 import Foundation
 
-/// Parsed semantic version (e.g. `v1.3.5`, `1.3.1-beta.5`) with SemVer 2.0 ordering.
+/// Parsed semantic version (e.g. `v1.3.5`, `v1.6.7.1`, `1.3.1-beta.5`) with SemVer 2.0 + 4-part ordering.
 public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
     public let major: Int
     public let minor: Int
     public let patch: Int
+    public let revision: Int
     public let prereleaseIdentifiers: [String]
 
     public var isPrerelease: Bool {
@@ -16,24 +17,25 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
     }
 
     public var coreString: String {
-        "\(major).\(minor).\(patch)"
+        revision > 0 ? "\(major).\(minor).\(patch).\(revision)" : "\(major).\(minor).\(patch)"
     }
 
     public var normalizedTag: String {
         if prereleaseIdentifiers.isEmpty {
-            return "v\(major).\(minor).\(patch)"
+            return "v\(coreString)"
         }
-        return "v\(major).\(minor).\(patch)-\(prereleaseIdentifiers.joined(separator: "."))"
+        return "v\(coreString)-\(prereleaseIdentifiers.joined(separator: "."))"
     }
 
-    public init(major: Int, minor: Int, patch: Int, prereleaseIdentifiers: [String] = []) {
+    public init(major: Int, minor: Int, patch: Int, revision: Int = 0, prereleaseIdentifiers: [String] = []) {
         self.major = max(0, major)
         self.minor = max(0, minor)
         self.patch = max(0, patch)
+        self.revision = max(0, revision)
         self.prereleaseIdentifiers = prereleaseIdentifiers
     }
 
-    /// Parses strings like `"v1.3.5"`, `"1.3.5"`, `"1.3"`, `"v1.3.1-beta.5"`, `"1.3.5+14"`.
+    /// Parses strings like `"v1.3.5"`, `"1.6.7.1"`, `"1.3"`, `"v1.3.1-beta.5"`, `"1.3.5+14"`.
     /// Requires at least `major.minor` numeric parts so HTTP codes like `"404"` are rejected.
     public static func parse(_ raw: String) -> AppSemanticVersion? {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -83,6 +85,7 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
             major: nums[0],
             minor: nums[1],
             patch: nums.count >= 3 ? nums[2] : 0,
+            revision: nums.count >= 4 ? nums[3] : 0,
             prereleaseIdentifiers: preIDs
         )
     }
@@ -91,6 +94,7 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
         if lhs.major != rhs.major { return lhs.major < rhs.major }
         if lhs.minor != rhs.minor { return lhs.minor < rhs.minor }
         if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
+        if lhs.revision != rhs.revision { return lhs.revision < rhs.revision }
 
         if lhs.prereleaseIdentifiers.isEmpty && rhs.prereleaseIdentifiers.isEmpty {
             return false

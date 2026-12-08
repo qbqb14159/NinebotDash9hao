@@ -109,7 +109,9 @@ data class ThemeCapabilities(
     val isContinuousDynamic: Boolean = false,
     val usesFullScreenMap: Boolean = false,
     val requiresNinebotBLE: Boolean = false,
-    val usesGear: Boolean = false
+    val usesGear: Boolean = false,
+    val hasCustomNitroEffect: Boolean = false,
+    val nitroOpaqueTakeover: Boolean = false
 )
 
 // NOTE: `DashboardTheme` is auto-generated in `GeneratedThemeRegistry.kt` by `Tools/sync_themes.py`.

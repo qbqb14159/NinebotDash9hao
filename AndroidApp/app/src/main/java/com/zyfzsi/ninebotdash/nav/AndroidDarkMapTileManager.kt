@@ -298,7 +298,8 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
                 inFlight.remove(key)
                 failedCooldownUntil.remove(key)
                 val tok = nextToken++
-                val entry = CachedTile(cell, bmp, tok, sizePx, styleMode)
+                val actualTilePx = if (bmp.width == bmp.height && bmp.width >= 256) bmp.width else sizePx
+                val entry = CachedTile(cell, bmp, tok, actualTilePx, styleMode)
                 cache[key] = entry
                 while (cache.size > MAX_CACHED_TILES) {
                     val eldestKey = cache.entries.firstOrNull()?.key ?: break

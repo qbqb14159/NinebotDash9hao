@@ -2006,13 +2006,28 @@ class NinebotDashCoreTest {
         val v1310 = AppSemanticVersion.parse("1.3.10")
         val v135Beta2 = AppSemanticVersion.parse("v1.3.5-beta.2")
         val v135Beta10 = AppSemanticVersion.parse("v1.3.5-beta.10")
+        val v167 = AppSemanticVersion.parse("1.6.7")
+        val v1671 = AppSemanticVersion.parse("v1.6.7.1")
+        val v1672 = AppSemanticVersion.parse("1.6.7.2")
+        val v168 = AppSemanticVersion.parse("1.6.8")
         assertNotNull(v135)
         assertNotNull(v1310)
         assertNotNull(v135Beta2)
         assertNotNull(v135Beta10)
+        assertNotNull(v167)
+        assertNotNull(v1671)
+        assertNotNull(v1672)
+        assertNotNull(v168)
         assertTrue(v1310!! > v135!!)
         assertTrue(v135 > v135Beta10!!)
         assertTrue(v135Beta10 > v135Beta2!!)
+        assertTrue(v1671!! > v167!!)
+        assertTrue(v1672!! > v1671)
+        assertTrue(v168!! > v1672)
+        assertEquals("1.6.7.1", v1671.coreString)
+        assertEquals("v1.6.7.1", v1671.normalizedTag)
+        assertTrue(AppUpdateChecker.isNewer(v1671, "1.6.7"))
+        assertFalse(AppUpdateChecker.isNewer(v1671, "1.6.7.1"))
         assertFalse(AppUpdateChecker.isNewer(v135, "1.3.5"))
         assertTrue(AppUpdateChecker.isNewer(v1310, "1.3.5"))
         assertNull(AppSemanticVersion.parse("404"))
@@ -2428,6 +2443,112 @@ class NinebotDashCoreTest {
 
         val offOut = hiEngine.update(NavigationGeoPoint(53.4505, 139.00041), 4.0, 0.0, 20.0, 14.0, align, fixUptime = 14.0)
         assertTrue(offOut.hudState.upcomingPoints.first().x < -10.0)
+    }
+
+    @Test
+    fun testNavigationLaneAccuracyHeadingGuardAndBorderBounds() {
+        // 1. Border cities inside mainland China MUST still receive GCJ-02 offset (while excluding Seoul/Hanoi/Taipei)
+        assertFalse(GeoCoordMath.isOutOfChina(22.01, 100.79)) // Xishuangbanna / Jinghong
+        assertFalse(GeoCoordMath.isOutOfChina(21.48, 101.56)) // Mengla
+        assertFalse(GeoCoordMath.isOutOfChina(21.54, 107.97)) // Dongxing
+        assertFalse(GeoCoordMath.isOutOfChina(39.95, 124.35)) // Dandong
+        assertTrue(GeoCoordMath.isOutOfChina(37.5665, 126.9780)) // Seoul
+        assertTrue(GeoCoordMath.isOutOfChina(21.0285, 105.8542)) // Hanoi
+        assertTrue(GeoCoordMath.isOutOfChina(25.0330, 121.5654)) // Taipei
+
+        // 2. Lane-faithful positioning on a wide road (route runs North along right carriageway; rider is 14 m West on left side)
+        val rStart = NavigationGeoPoint(35.0000, 139.0000)
+        val rEnd = NavigationGeoPoint(35.0040, 139.0000)
+        val northRoute = NavigationRoute(
+            travelMode = NavigationTravelMode.ELECTROBIKE,
+            origin = rStart,
+            destination = rEnd,
+            destinationName = "北向主干道",
+            totalDistanceMeters = 444.0,
+            totalDurationSeconds = 80.0,
+            steps = listOf(NavigationRouteStep("向北直行", "主干道", "北", 444.0, 80.0, NavigationManeuver.STRAIGHT, "直行", listOf(rStart, rEnd)))
+        )
+        val engine = CyclingNavigationEngine()
+        engine.startRoute(northRoute, uptime = 10.0)
+
+        val metersPerDegLng = 111_319.49 * kotlin.math.cos(35.0010 * kotlin.math.PI / 180.0)
+        val leftSide14m = NavigationGeoPoint(35.0010, 139.0000 - 14.0 / metersPerDegLng)
+
+        // 2a. Stationary on left side: must NOT teleport rider across road onto right-side route centerline
+        val parkedLeft = engine.update(
+            wgs84Point = leftSide14m,
+            gpsAccuracyMeters = 4.0,
+            headingDegrees = 0.0,
+            speedKmh = 0.0,
+            uptime = 11.0,
+            fixUptime = 11.0,
+            hasValidCourse = false
+        )
+        assertTrue(parkedLeft.hudState.upcomingPoints.first().x > 5.0)
+        assertFalse(parkedLeft.shouldRequestReroute)
+
+        // 2b. Moving North at 25 km/h on left side (14 m >= 7.5 m): must preserve true left-side lane position
+        val movingLeft = engine.update(
+            wgs84Point = leftSide14m,
+            gpsAccuracyMeters = 4.0,
+            headingDegrees = 0.0,
+            speedKmh = 25.0,
+            uptime = 12.0,
+            fixUptime = 12.0,
+            hasValidCourse = true
+        )
+        assertTrue(movingLeft.hudState.upcomingPoints.first().x > 5.0)
+        assertTrue(movingLeft.hudState.offRouteMeters < 20.0)
+
+        // 2c. Moving North inside planned lane (2.5 m <= 3.5 m): soft snap absorbs minor single-lane GPS jitter
+        val sameLane2_5m = NavigationGeoPoint(35.0015, 139.0000 - 2.5 / metersPerDegLng)
+        var lastInLane = movingLeft
+        for (step in 0 until 8) {
+            val t = 13.0 + step * 0.5
+            lastInLane = engine.update(
+                wgs84Point = sameLane2_5m,
+                gpsAccuracyMeters = 4.0,
+                headingDegrees = 0.0,
+                speedKmh = 25.0,
+                uptime = t,
+                fixUptime = t,
+                hasValidCourse = true
+            )
+        }
+        assertEquals(0.0, lastInLane.hudState.upcomingPoints.first().x, 0.5)
+
+        // 3. BLE wheel speed without valid GNSS course must NOT latch default 0° North on a Southbound route
+        val southRoute = NavigationRoute(
+            travelMode = NavigationTravelMode.ELECTROBIKE,
+            origin = rEnd,
+            destination = rStart,
+            destinationName = "南向主干道",
+            totalDistanceMeters = 444.0,
+            totalDurationSeconds = 80.0,
+            steps = listOf(NavigationRouteStep("向南直行", "主干道", "南", 444.0, 80.0, NavigationManeuver.STRAIGHT, "直行", listOf(rEnd, rStart)))
+        )
+        engine.startRoute(southRoute, uptime = 30.0, isReroute = false)
+        val bleOnlySouth = engine.update(
+            wgs84Point = NavigationGeoPoint(35.0030, 139.0000),
+            gpsAccuracyMeters = 5.0,
+            headingDegrees = 0.0,
+            speedKmh = 18.0,
+            uptime = 31.0,
+            fixUptime = 31.0,
+            hasValidCourse = false
+        )
+        assertEquals(180.0, bleOnlySouth.hudState.mapHeadingDeg, 2.0)
+
+        val gnssLockedSouth = engine.update(
+            wgs84Point = NavigationGeoPoint(35.0025, 139.0000),
+            gpsAccuracyMeters = 5.0,
+            headingDegrees = 182.0,
+            speedKmh = 18.0,
+            uptime = 32.0,
+            fixUptime = 32.0,
+            hasValidCourse = true
+        )
+        assertEquals(182.0, gnssLockedSouth.hudState.mapHeadingDeg, 0.5)
     }
 
     @Test
@@ -5096,15 +5217,18 @@ class NinebotDashCoreTest {
         // 1. Declarative `usesGear` theme capability contract: only gear-aware themes opt into DIS 0x01:0x09 polling
         assertTrue(DashboardTheme.GEAR_SHIFT.capabilities.usesGear)
         assertTrue(DashboardTheme.GEAR_SHIFT.capabilities.requiresNinebotBLE)
+        assertTrue(DashboardTheme.MOTO_SPORT.capabilities.usesGear)
+        assertFalse(DashboardTheme.MOTO_SPORT.capabilities.requiresNinebotBLE)
+        val gearAwareThemes = setOf(DashboardTheme.GEAR_SHIFT, DashboardTheme.MOTO_SPORT)
         for (theme in DashboardTheme.entries) {
-            if (theme != DashboardTheme.GEAR_SHIFT) {
+            if (theme !in gearAwareThemes) {
                 assertFalse("${theme.rawValue} does not render gear and must stay usesGear=false", theme.capabilities.usesGear)
             }
         }
 
         // 2. Policy truth table
         val nonGearCaps = DashboardTheme.CYBER_SPORT.capabilities
-        val gearBadgeCaps = ThemeCapabilities(isReactiveLayout = true, requiresNinebotBLE = false, usesGear = true)
+        val gearBadgeCaps = DashboardTheme.MOTO_SPORT.capabilities
         val gearCinemaCaps = DashboardTheme.GEAR_SHIFT.capabilities
 
         assertEquals(NinebotGearPollingMode.OFF, NinebotBLETelemetryClient.resolveGearPollingMode(nonGearCaps, false, false))

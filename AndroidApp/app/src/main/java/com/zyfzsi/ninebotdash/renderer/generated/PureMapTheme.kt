@@ -100,21 +100,22 @@ private fun resolvePureMapLayout(ctx: DashThemeContext, stage: ResponsiveStage):
     val m = ctx.metrics
     val work = stage.workRect
     val mirrored = (sp.floatingAnchor == KeepoutAnchor.TOP_LEFT)
-    val padX = mWx(m, 18.0)
-    val hudW = dClamp(work.width * 0.296, mWx(m, 206.0), mWx(m, 274.0))
+    val padX = mWx(m, 14.0)
+    val widthRatio = if (m.isCompactScreen) 0.270 else 0.244
+    val hudW = dClamp(work.width * widthRatio, mWx(m, 200.0), mWx(m, 234.0))
 
     var hudX = if (mirrored) (work.maxX - padX - hudW) else (work.minX + padX)
     if (!mirrored && sp.floatingAnchor == KeepoutAnchor.BOTTOM_LEFT) {
         val _opt1 = sp.floatingKeepout
         if (_opt1 != null) {
             val fk = _opt1
-            hudX = dMax(hudX, fk.maxX + mWx(m, 12.0))
+            hudX = dMax(hudX, fk.maxX + mWx(m, 10.0))
         }
     } else if (mirrored && sp.floatingAnchor == KeepoutAnchor.BOTTOM_RIGHT) {
         val _opt2 = sp.floatingKeepout
         if (_opt2 != null) {
             val fk = _opt2
-            hudX = dMin(hudX, fk.minX - mWx(m, 12.0) - hudW)
+            hudX = dMin(hudX, fk.minX - mWx(m, 10.0) - hudW)
         }
     }
 
@@ -122,8 +123,8 @@ private fun resolvePureMapLayout(ctx: DashThemeContext, stage: ResponsiveStage):
     val hudBot = work.maxY - mHy(m, 6.0)
     val hudRect = DashRect( x = hudX, y = hudTop, width = hudW, height = dMax(90.0, hudBot - hudTop) )
 
-    var corridorLeft = if (mirrored) (work.minX + padX) else (hudRect.maxX + mWx(m, 16.0))
-    var corridorRight = if (mirrored) (hudRect.minX - mWx(m, 16.0)) else (work.maxX - padX)
+    var corridorLeft = if (mirrored) (work.minX + padX) else (hudRect.maxX + mWx(m, 14.0))
+    var corridorRight = if (mirrored) (hudRect.minX - mWx(m, 14.0)) else (work.maxX - padX)
     if (!mirrored && sp.floatingAnchor == KeepoutAnchor.TOP_RIGHT) {
         val _opt3 = sp.floatingKeepout
         if (_opt3 != null) {
@@ -139,7 +140,7 @@ private fun resolvePureMapLayout(ctx: DashThemeContext, stage: ResponsiveStage):
     }
 
     val rawRiderX = (corridorLeft + corridorRight) * 0.5
-    val riderX = if (mirrored) dClamp(rawRiderX, sp.width * 0.34, sp.width * 0.50) else dClamp(rawRiderX, sp.width * 0.50, sp.width * 0.63)
+    val riderX = if (mirrored) dClamp(rawRiderX, sp.width * 0.36, sp.width * 0.52) else dClamp(rawRiderX, sp.width * 0.48, sp.width * 0.62)
     val riderY = work.minY + work.height * 0.655
 
     val coverScale = dMax(sp.width / 848.0, sp.height / 480.0)
@@ -492,13 +493,13 @@ private fun drawPureMapFullScreenBackdrop(canvas: DashCanvas, ctx: DashThemeCont
     drawPureMapRiderPuck(canvas = canvas, layout = layout, motion = motion, pal = pal)
 
     // Seamless frameless frosted-daylight edge feather behind the left (or mirrored right) HUD column
-    // so dark ink typography stays 100% legible over bright streets with ZERO rectangular card box!
-    val featherW = dMin(sp.width * 0.46, layout.hudRect.width + mWx(ctx.metrics, 96.0))
+    // tightly hugged to the slimmed HUD width so maximum crisp street map remains unobstructed!
+    val featherW = dMin(sp.width * 0.34, layout.hudRect.width + mWx(ctx.metrics, 56.0))
     if (layout.mirrored) {
         val fx0 = sp.width - featherW
-        canvas.fillLinearGradient( rect = DashRect(x = fx0, y = 0.0, width = featherW, height = sp.height), x1 = sp.width, y1 = sp.height * 0.5, x2 = fx0, y2 = sp.height * 0.5, colors = listOf(rgba(250.0, 251.0, 253.0, 0.94), rgba(250.0, 251.0, 253.0, 0.84), rgba(250.0, 251.0, 253.0, 0.42), rgba(250.0, 251.0, 253.0, 0.0)), locations = listOf(0.0, 0.55, 0.80, 1.0) )
+        canvas.fillLinearGradient( rect = DashRect(x = fx0, y = 0.0, width = featherW, height = sp.height), x1 = sp.width, y1 = sp.height * 0.5, x2 = fx0, y2 = sp.height * 0.5, colors = listOf(rgba(250.0, 251.0, 253.0, 0.93), rgba(250.0, 251.0, 253.0, 0.84), rgba(250.0, 251.0, 253.0, 0.36), rgba(250.0, 251.0, 253.0, 0.0)), locations = listOf(0.0, 0.72, 0.89, 1.0) )
     } else {
-        canvas.fillLinearGradient( rect = DashRect(x = 0.0, y = 0.0, width = featherW, height = sp.height), x1 = 0.0, y1 = sp.height * 0.5, x2 = featherW, y2 = sp.height * 0.5, colors = listOf(rgba(250.0, 251.0, 253.0, 0.94), rgba(250.0, 251.0, 253.0, 0.84), rgba(250.0, 251.0, 253.0, 0.42), rgba(250.0, 251.0, 253.0, 0.0)), locations = listOf(0.0, 0.55, 0.80, 1.0) )
+        canvas.fillLinearGradient( rect = DashRect(x = 0.0, y = 0.0, width = featherW, height = sp.height), x1 = 0.0, y1 = sp.height * 0.5, x2 = featherW, y2 = sp.height * 0.5, colors = listOf(rgba(250.0, 251.0, 253.0, 0.93), rgba(250.0, 251.0, 253.0, 0.84), rgba(250.0, 251.0, 253.0, 0.36), rgba(250.0, 251.0, 253.0, 0.0)), locations = listOf(0.0, 0.72, 0.89, 1.0) )
     }
 }
 
@@ -517,30 +518,30 @@ private fun drawPureMapSpeedAndHeader(canvas: DashCanvas, ctx: DashThemeContext,
 
     // 1. Top Row: Mandatory HH:mm Clock + Live Source Status (+ Weather Temp if available)
     val row1Y = hud.minY + hud.height * 0.044
-    val clockPt = dClamp(dMin(mSp(m, 20.5), hud.height * 0.056),if (m.isCompactScreen) 11.0 else 17.5, mSp(m, 23.0))
+    val clockPt = dClamp(dMin(mSp(m, 19.5), hud.height * 0.054),if (m.isCompactScreen) 10.5 else 17.5, mSp(m, 22.0))
     canvas.drawText( text = snapshotClockText(s), x = hud.minX, y = row1Y, size = clockPt, weight = DashFontWeight.HEAVY, color = pal.textPrimary, align = DashTextAlign.LEFT, monoDigits = true, glowColor = textHalo )
 
     val src = sourceIndicator(s = s, darkStyle = false)
-    val metaPt = dMin(mSp(m, 12.5), hud.height * 0.036)
+    val metaPt = dMin(mSp(m, 11.8), hud.height * 0.034)
     var rightTag = src.label
     val _opt6 = s.weather.temperatureC
     if (_opt6 != null) {
         val tempC = _opt6
         rightTag = "${src.label} · ${roundInt(tempC)}°C"
     }
-    val dotR = mPx(m, 3.4)
+    val dotR = mPx(m, 3.2)
     val dotX = hud.maxX - dotR
-    val tagRightX = dotX - dotR - mWx(m, 6.0)
+    val tagRightX = dotX - dotR - mWx(m, 5.0)
     canvas.fillCircle(cx = dotX, cy = row1Y, radius = dotR, color = src.color)
-    canvas.drawText( text = truncateLabel(rightTag, 11), x = tagRightX, y = row1Y, size = metaPt, weight = DashFontWeight.BOLD, color = pal.textSecondary, align = DashTextAlign.RIGHT, monoDigits = true, glowColor = textHalo )
+    canvas.drawText( text = truncateLabel(rightTag, 10), x = tagRightX, y = row1Y, size = metaPt, weight = DashFontWeight.BOLD, color = pal.textSecondary, align = DashTextAlign.RIGHT, monoDigits = true, glowColor = textHalo )
 
     // 2. Permanent Upper-Left Hero Speed ("左边本来放车速的地方显示速度")
     val speedInt = iMax(0, roundInt(s.speedKmh))
     val speedStr = "${speedInt}"
     val isThreeDigit = strLen(speedStr) >= 3
-    val baseHeroPt = if (isThreeDigit) 98.0 else 118.0
-    val maxByWidth = hud.width / (if (isThreeDigit) 2.02 else 1.52)
-    val heroPt = dMin(mSp(m, baseHeroPt), dMin(hud.height * 0.285, maxByWidth))
+    val baseHeroPt = if (isThreeDigit) 88.0 else 112.0
+    val maxByWidth = hud.width / (if (isThreeDigit) 2.28 else 1.56)
+    val heroPt = dMin(mSp(m, baseHeroPt), dMin(hud.height * 0.275, maxByWidth))
     val speedCy = hud.minY + hud.height * 0.222
 
     val isRegen = motion.regFrac > 0.03 && motion.regFrac > motion.outFrac
@@ -557,10 +558,10 @@ private fun drawPureMapSpeedAndHeader(canvas: DashCanvas, ctx: DashThemeContext,
         barAccent = pal.accentPrimary
     }
 
-    canvas.drawText( text = speedStr, x = hud.minX, y = speedCy, size = heroPt, weight = DashFontWeight.HEAVY, color = speedCol, align = DashTextAlign.LEFT, monoDigits = true, glowColor = textHalo, kern = if (isThreeDigit) -2.2 else -1.6)
+    canvas.drawText( text = speedStr, x = hud.minX, y = speedCy, size = heroPt, weight = DashFontWeight.HEAVY, color = speedCol, align = DashTextAlign.LEFT, monoDigits = true, glowColor = textHalo, kern = if (isThreeDigit) -3.4 else -1.6)
 
-    val unitPt = dMin(mSp(m, 14.5), hud.height * 0.040)
-    canvas.drawText( text = "km/h", x = hud.maxX, y = speedCy + heroPt * 0.26, size = unitPt, weight = DashFontWeight.HEAVY, color = pal.textSecondary, align = DashTextAlign.RIGHT, glowColor = textHalo )
+    val unitPt = dMin(mSp(m, 13.5), hud.height * 0.038)
+    canvas.drawText( text = "km/h", x = hud.maxX, y = speedCy + heroPt * 0.27, size = unitPt, weight = DashFontWeight.HEAVY, color = pal.textSecondary, align = DashTextAlign.RIGHT, glowColor = textHalo )
 
     // 3. Sleek frameless speed progress hairline beneath hero speed
     val barY = hud.minY + hud.height * 0.374
@@ -593,25 +594,25 @@ private fun drawPureMapGuidanceAndLoad(canvas: DashCanvas, ctx: DashThemeContext
             badgeCol = pal.accentPrimary
         }
 
-        val iconBoxSz = dClamp(bandH * 0.58, mPx(m, 30.0), mPx(m, 48.0))
+        val iconBoxSz = dClamp(bandH * 0.54, mPx(m, 28.0), mPx(m, 42.0))
         val iconRect = DashRect(x = hud.minX, y = bandTop + mHy(m, 2.0), width = iconBoxSz, height = iconBoxSz)
-        fillRoundedBadge(canvas = canvas, rect = iconRect, radius = mPx(m, 10.0), color = withAlpha(badgeCol, navA))
+        fillRoundedBadge(canvas = canvas, rect = iconRect, radius = mPx(m, 9.0), color = withAlpha(badgeCol, navA))
 
-        val glyphScale = dMax(0.72, iconBoxSz / 31.0)
+        val glyphScale = dMax(0.68, iconBoxSz / 31.0)
         drawNavTurnGlyph( canvas = canvas, cx = iconRect.midX, cy = iconRect.midY + mHy(m, 1.0), scale = glyphScale, maneuver = nav.maneuver, color = rgba(255.0, 255.0, 255.0, navA) )
 
-        val textX = iconRect.maxX + mWx(m, 10.0)
+        val textX = iconRect.maxX + mWx(m, 8.0)
         val primaryText: String
         val secondaryText: String
         if (nav.status == NavigationStatus.PLANNING) {
             primaryText = "规划中"
-            secondaryText = truncateLabel(if (nav.destinationName.isEmpty()) "计算导航路线" else nav.destinationName, 8)
+            secondaryText = truncateLabel(if (nav.destinationName.isEmpty()) "计算导航路线" else nav.destinationName, 7)
         } else if (nav.status == NavigationStatus.ARRIVED) {
             primaryText = "已到达"
-            secondaryText = truncateLabel(if (nav.destinationName.isEmpty()) "导航结束" else nav.destinationName, 8)
+            secondaryText = truncateLabel(if (nav.destinationName.isEmpty()) "导航结束" else nav.destinationName, 7)
         } else if (nav.status == NavigationStatus.REROUTING) {
             primaryText = "偏航重算"
-            secondaryText = truncateLabel(if (nav.destinationName.isEmpty()) "重新规划路线" else nav.destinationName, 8)
+            secondaryText = truncateLabel(if (nav.destinationName.isEmpty()) "重新规划路线" else nav.destinationName, 7)
         } else {
             val distM = dClamp(nav.nextTurnDistanceMeters, 0.0, 100_000_000.0)
             primaryText = navFormatLargeTurnDist(distM)
@@ -620,8 +621,8 @@ private fun drawPureMapGuidanceAndLoad(canvas: DashCanvas, ctx: DashThemeContext
             secondaryText = truncateLabel(if (road.isEmpty()) action else "${action} ${road}", 8)
         }
 
-        val distPt = dMin(mSp(m, 28.0), bandH * 0.36)
-        val roadPt = dMin(mSp(m, 15.5), bandH * 0.21)
+        val distPt = dMin(mSp(m, 25.0), bandH * 0.34)
+        val roadPt = dMin(mSp(m, 14.5), bandH * 0.20)
         canvas.drawText( text = primaryText, x = textX, y = iconRect.minY + iconBoxSz * 0.36, size = distPt, weight = DashFontWeight.HEAVY, color = withAlpha(pal.textPrimary, navA), align = DashTextAlign.LEFT, monoDigits = true, glowColor = withAlpha(textHalo, navA) )
         canvas.drawText( text = secondaryText, x = textX, y = iconRect.minY + iconBoxSz * 0.84, size = roadPt, weight = DashFontWeight.BOLD, color = withAlpha(pal.textSecondary, navA), align = DashTextAlign.LEFT, glowColor = withAlpha(textHalo, navA) )
 
@@ -652,9 +653,9 @@ private fun drawPureMapGuidanceAndLoad(canvas: DashCanvas, ctx: DashThemeContext
     val pm = dClamp(ctx.fx.powerMix, 0.0, 1.0)
     val gm = dClamp(1.0 - ctx.fx.powerMix, 0.0, 1.0)
 
-    val labelPt = dMin(mSp(m, 12.8), loadH * 0.28)
-    val valPt = dClamp(dMin(mSp(m, 25.0), loadH * 0.54),if (m.isCompactScreen) 11.0 else 18.0, mSp(m, 27.0))
-    val unitPt = dMin(mSp(m, 14.0), loadH * 0.32)
+    val labelPt = dMin(mSp(m, 11.8), loadH * 0.26)
+    val valPt = dClamp(dMin(mSp(m, 23.0), loadH * 0.52),if (m.isCompactScreen) 11.0 else 18.0, mSp(m, 25.0))
+    val unitPt = dMin(mSp(m, 13.0), loadH * 0.30)
 
     if (pm > 0.02) {
         val liveW = ctx.s.vehiclePowerWatts ?: ctx.fx.lastValidPowerWatts
@@ -663,7 +664,7 @@ private fun drawPureMapGuidanceAndLoad(canvas: DashCanvas, ctx: DashThemeContext
         val redHot = if (isRegenW) 0.0 else dClamp((motion.outFrac - 0.70) / 0.30, 0.0, 1.0)
         val wCol = if (isRegenW) pal.accentRegen else mixColor(mixColor(pal.textPrimary, pal.accentWarn, dClamp((motion.outFrac - 0.48) / 0.30, 0.0, 1.0)), pal.accentDanger, redHot)
         val peakW = roundInt(dMax(ctx.s.peakPowerWatts, dMax(0.0, liveW)))
-        val wLabel = if (isRegenW) "动能回收" else (if (peakW >= 50) "功率 · 峰${peakW}W" else "实时功率")
+        val wLabel = if (isRegenW) "动能回收" else (if (peakW >= 50) "功率·峰${peakW}W" else "实时功率")
 
         canvas.drawText( text = wLabel, x = hud.minX, y = valY + mHy(m, 2.0), size = labelPt, weight = DashFontWeight.BOLD, color = withAlpha(pal.textMuted, pm), align = DashTextAlign.LEFT, monoDigits = true, glowColor = withAlpha(textHalo, pm) )
         canvas.drawText( text = "${rw}", x = hud.maxX - unitPt * 1.22, y = valY, size = valPt, weight = DashFontWeight.HEAVY, color = withAlpha(wCol, pm), align = DashTextAlign.RIGHT, monoDigits = true, glowColor = withAlpha(textHalo, pm) )
@@ -718,8 +719,8 @@ private fun drawPureMapBottomTelemetry(canvas: DashCanvas, ctx: DashThemeContext
     }
 
     val rowY = if (tm > 0.02) (hud.minY + hud.height * 0.942) else (hud.minY + hud.height * 0.895)
-    val valPt = dClamp(dMin(mSp(m, 19.5), hud.height * 0.052),if (m.isCompactScreen) 10.5 else 17.5, mSp(m, 21.5))
-    val subPt = dMin(mSp(m, 12.5), hud.height * 0.035)
+    val valPt = dClamp(dMin(mSp(m, 18.5), hud.height * 0.050),if (m.isCompactScreen) 10.5 else 17.5, mSp(m, 20.5))
+    val subPt = dMin(mSp(m, 11.8), hud.height * 0.034)
 
     if (bat.hasData) {
         // Vehicle Battery % + Mandatory Live Voltage ("73.9V" when present) + Range/Trip
@@ -731,7 +732,7 @@ private fun drawPureMapBottomTelemetry(canvas: DashCanvas, ctx: DashThemeContext
             val pctStr = "${pct}%"
             canvas.drawText( text = pctStr, x = leftCurX, y = rowY, size = valPt, weight = DashFontWeight.HEAVY, color = batCol, align = DashTextAlign.LEFT, monoDigits = true, glowColor = textHalo )
             val digitCount = dMax(1.0, toDouble(strLen(pctStr) - 1))
-            leftCurX += valPt * (digitCount * 0.64 + 0.98) + mWx(m, 8.0)
+            leftCurX += valPt * (digitCount * 0.65 + 1.02) + mWx(m, 8.0)
             val _opt8 = bat.voltageText
             if (_opt8 != null) {
                 val vt = _opt8

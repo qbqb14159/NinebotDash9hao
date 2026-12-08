@@ -105,17 +105,18 @@ private func resolvePureMapLayout(ctx: DashThemeContext, stage: ResponsiveStage)
     let m = ctx.metrics
     let work = stage.workRect
     let mirrored = (sp.floatingAnchor == KeepoutAnchor.topLeft)
-    let padX = mWx(m, 18.0)
-    let hudW = dClamp(work.width * 0.296, mWx(m, 206.0), mWx(m, 274.0))
+    let padX = mWx(m, 14.0)
+    let widthRatio = m.isCompactScreen ? 0.270 : 0.244
+    let hudW = dClamp(work.width * widthRatio, mWx(m, 200.0), mWx(m, 234.0))
 
     var hudX = mirrored ? (work.maxX - padX - hudW) : (work.minX + padX)
     if !mirrored && sp.floatingAnchor == KeepoutAnchor.bottomLeft {
         if let fk = sp.floatingKeepout {
-            hudX = dMax(hudX, fk.maxX + mWx(m, 12.0))
+            hudX = dMax(hudX, fk.maxX + mWx(m, 10.0))
         }
     } else if mirrored && sp.floatingAnchor == KeepoutAnchor.bottomRight {
         if let fk = sp.floatingKeepout {
-            hudX = dMin(hudX, fk.minX - mWx(m, 12.0) - hudW)
+            hudX = dMin(hudX, fk.minX - mWx(m, 10.0) - hudW)
         }
     }
 
@@ -128,8 +129,8 @@ private func resolvePureMapLayout(ctx: DashThemeContext, stage: ResponsiveStage)
         height: dMax(90.0, hudBot - hudTop)
     )
 
-    var corridorLeft = mirrored ? (work.minX + padX) : (hudRect.maxX + mWx(m, 16.0))
-    var corridorRight = mirrored ? (hudRect.minX - mWx(m, 16.0)) : (work.maxX - padX)
+    var corridorLeft = mirrored ? (work.minX + padX) : (hudRect.maxX + mWx(m, 14.0))
+    var corridorRight = mirrored ? (hudRect.minX - mWx(m, 14.0)) : (work.maxX - padX)
     if !mirrored && sp.floatingAnchor == KeepoutAnchor.topRight {
         if let fk = sp.floatingKeepout {
             corridorRight = dLerp(fk.minX, work.maxX, 0.34)
@@ -142,8 +143,8 @@ private func resolvePureMapLayout(ctx: DashThemeContext, stage: ResponsiveStage)
 
     let rawRiderX = (corridorLeft + corridorRight) * 0.5
     let riderX = mirrored
-        ? dClamp(rawRiderX, sp.width * 0.34, sp.width * 0.50)
-        : dClamp(rawRiderX, sp.width * 0.50, sp.width * 0.63)
+        ? dClamp(rawRiderX, sp.width * 0.36, sp.width * 0.52)
+        : dClamp(rawRiderX, sp.width * 0.48, sp.width * 0.62)
     let riderY = work.minY + work.height * 0.655
 
     let coverScale = dMax(sp.width / 848.0, sp.height / 480.0)
@@ -729,8 +730,8 @@ private func drawPureMapFullScreenBackdrop(
     drawPureMapRiderPuck(canvas: canvas, layout: layout, motion: motion, pal: pal)
 
     // Seamless frameless frosted-daylight edge feather behind the left (or mirrored right) HUD column
-    // so dark ink typography stays 100% legible over bright streets with ZERO rectangular card box!
-    let featherW = dMin(sp.width * 0.46, layout.hudRect.width + mWx(ctx.metrics, 96.0))
+    // tightly hugged to the slimmed HUD width so maximum crisp street map remains unobstructed!
+    let featherW = dMin(sp.width * 0.34, layout.hudRect.width + mWx(ctx.metrics, 56.0))
     if layout.mirrored {
         let fx0 = sp.width - featherW
         canvas.fillLinearGradient(
@@ -740,12 +741,12 @@ private func drawPureMapFullScreenBackdrop(
             x2: fx0,
             y2: sp.height * 0.5,
             colors: [
-                rgba(250.0, 251.0, 253.0, 0.94),
+                rgba(250.0, 251.0, 253.0, 0.93),
                 rgba(250.0, 251.0, 253.0, 0.84),
-                rgba(250.0, 251.0, 253.0, 0.42),
+                rgba(250.0, 251.0, 253.0, 0.36),
                 rgba(250.0, 251.0, 253.0, 0.0)
             ],
-            locations: [0.0, 0.55, 0.80, 1.0]
+            locations: [0.0, 0.72, 0.89, 1.0]
         )
     } else {
         canvas.fillLinearGradient(
@@ -755,12 +756,12 @@ private func drawPureMapFullScreenBackdrop(
             x2: featherW,
             y2: sp.height * 0.5,
             colors: [
-                rgba(250.0, 251.0, 253.0, 0.94),
+                rgba(250.0, 251.0, 253.0, 0.93),
                 rgba(250.0, 251.0, 253.0, 0.84),
-                rgba(250.0, 251.0, 253.0, 0.42),
+                rgba(250.0, 251.0, 253.0, 0.36),
                 rgba(250.0, 251.0, 253.0, 0.0)
             ],
-            locations: [0.0, 0.55, 0.80, 1.0]
+            locations: [0.0, 0.72, 0.89, 1.0]
         )
     }
 }
@@ -786,7 +787,7 @@ private func drawPureMapSpeedAndHeader(
 
     // 1. Top Row: Mandatory HH:mm Clock + Live Source Status (+ Weather Temp if available)
     let row1Y = hud.minY + hud.height * 0.044
-    let clockPt = dClamp(dMin(mSp(m, 20.5), hud.height * 0.056), m.isCompactScreen ? 11.0 : 17.5, mSp(m, 23.0))
+    let clockPt = dClamp(dMin(mSp(m, 19.5), hud.height * 0.054), m.isCompactScreen ? 10.5 : 17.5, mSp(m, 22.0))
     canvas.drawText(
         text: snapshotClockText(s),
         x: hud.minX,
@@ -800,17 +801,17 @@ private func drawPureMapSpeedAndHeader(
     )
 
     let src = sourceIndicator(s: s, darkStyle: false)
-    let metaPt = dMin(mSp(m, 12.5), hud.height * 0.036)
+    let metaPt = dMin(mSp(m, 11.8), hud.height * 0.034)
     var rightTag = src.label
     if let tempC = s.weather.temperatureC {
         rightTag = "\(src.label) · \(roundInt(tempC))°C"
     }
-    let dotR = mPx(m, 3.4)
+    let dotR = mPx(m, 3.2)
     let dotX = hud.maxX - dotR
-    let tagRightX = dotX - dotR - mWx(m, 6.0)
+    let tagRightX = dotX - dotR - mWx(m, 5.0)
     canvas.fillCircle(cx: dotX, cy: row1Y, radius: dotR, color: src.color)
     canvas.drawText(
-        text: truncateLabel(rightTag, 11),
+        text: truncateLabel(rightTag, 10),
         x: tagRightX,
         y: row1Y,
         size: metaPt,
@@ -825,9 +826,9 @@ private func drawPureMapSpeedAndHeader(
     let speedInt = iMax(0, roundInt(s.speedKmh))
     let speedStr = "\(speedInt)"
     let isThreeDigit = strLen(speedStr) >= 3
-    let baseHeroPt = isThreeDigit ? 98.0 : 118.0
-    let maxByWidth = hud.width / (isThreeDigit ? 2.02 : 1.52)
-    let heroPt = dMin(mSp(m, baseHeroPt), dMin(hud.height * 0.285, maxByWidth))
+    let baseHeroPt = isThreeDigit ? 88.0 : 112.0
+    let maxByWidth = hud.width / (isThreeDigit ? 2.28 : 1.56)
+    let heroPt = dMin(mSp(m, baseHeroPt), dMin(hud.height * 0.275, maxByWidth))
     let speedCy = hud.minY + hud.height * 0.222
 
     let isRegen = motion.regFrac > 0.03 && motion.regFrac > motion.outFrac
@@ -854,14 +855,14 @@ private func drawPureMapSpeedAndHeader(
         align: DashTextAlign.left,
         monoDigits: true,
         glowColor: textHalo,
-        kern: isThreeDigit ? -2.2 : -1.6
+        kern: isThreeDigit ? -3.4 : -1.6
     )
 
-    let unitPt = dMin(mSp(m, 14.5), hud.height * 0.040)
+    let unitPt = dMin(mSp(m, 13.5), hud.height * 0.038)
     canvas.drawText(
         text: "km/h",
         x: hud.maxX,
-        y: speedCy + heroPt * 0.26,
+        y: speedCy + heroPt * 0.27,
         size: unitPt,
         weight: DashFontWeight.heavy,
         color: pal.textSecondary,
@@ -923,11 +924,11 @@ private func drawPureMapGuidanceAndLoad(
             badgeCol = pal.accentPrimary
         }
 
-        let iconBoxSz = dClamp(bandH * 0.58, mPx(m, 30.0), mPx(m, 48.0))
+        let iconBoxSz = dClamp(bandH * 0.54, mPx(m, 28.0), mPx(m, 42.0))
         let iconRect = DashRect(x: hud.minX, y: bandTop + mHy(m, 2.0), width: iconBoxSz, height: iconBoxSz)
-        fillRoundedBadge(canvas: canvas, rect: iconRect, radius: mPx(m, 10.0), color: withAlpha(badgeCol, navA))
+        fillRoundedBadge(canvas: canvas, rect: iconRect, radius: mPx(m, 9.0), color: withAlpha(badgeCol, navA))
 
-        let glyphScale = dMax(0.72, iconBoxSz / 31.0)
+        let glyphScale = dMax(0.68, iconBoxSz / 31.0)
         drawNavTurnGlyph(
             canvas: canvas,
             cx: iconRect.midX,
@@ -937,18 +938,18 @@ private func drawPureMapGuidanceAndLoad(
             color: rgba(255.0, 255.0, 255.0, navA)
         )
 
-        let textX = iconRect.maxX + mWx(m, 10.0)
+        let textX = iconRect.maxX + mWx(m, 8.0)
         let primaryText: String
         let secondaryText: String
         if nav.status == NavigationStatus.planning {
             primaryText = "规划中"
-            secondaryText = truncateLabel(nav.destinationName.isEmpty ? "计算导航路线" : nav.destinationName, 8)
+            secondaryText = truncateLabel(nav.destinationName.isEmpty ? "计算导航路线" : nav.destinationName, 7)
         } else if nav.status == NavigationStatus.arrived {
             primaryText = "已到达"
-            secondaryText = truncateLabel(nav.destinationName.isEmpty ? "导航结束" : nav.destinationName, 8)
+            secondaryText = truncateLabel(nav.destinationName.isEmpty ? "导航结束" : nav.destinationName, 7)
         } else if nav.status == NavigationStatus.rerouting {
             primaryText = "偏航重算"
-            secondaryText = truncateLabel(nav.destinationName.isEmpty ? "重新规划路线" : nav.destinationName, 8)
+            secondaryText = truncateLabel(nav.destinationName.isEmpty ? "重新规划路线" : nav.destinationName, 7)
         } else {
             let distM = dClamp(nav.nextTurnDistanceMeters, 0.0, 100_000_000.0)
             primaryText = navFormatLargeTurnDist(distM)
@@ -957,8 +958,8 @@ private func drawPureMapGuidanceAndLoad(
             secondaryText = truncateLabel(road.isEmpty ? action : "\(action) \(road)", 8)
         }
 
-        let distPt = dMin(mSp(m, 28.0), bandH * 0.36)
-        let roadPt = dMin(mSp(m, 15.5), bandH * 0.21)
+        let distPt = dMin(mSp(m, 25.0), bandH * 0.34)
+        let roadPt = dMin(mSp(m, 14.5), bandH * 0.20)
         canvas.drawText(
             text: primaryText,
             x: textX,
@@ -1037,9 +1038,9 @@ private func drawPureMapGuidanceAndLoad(
     let pm = dClamp(ctx.fx.powerMix, 0.0, 1.0)
     let gm = dClamp(1.0 - ctx.fx.powerMix, 0.0, 1.0)
 
-    let labelPt = dMin(mSp(m, 12.8), loadH * 0.28)
-    let valPt = dClamp(dMin(mSp(m, 25.0), loadH * 0.54), m.isCompactScreen ? 11.0 : 18.0, mSp(m, 27.0))
-    let unitPt = dMin(mSp(m, 14.0), loadH * 0.32)
+    let labelPt = dMin(mSp(m, 11.8), loadH * 0.26)
+    let valPt = dClamp(dMin(mSp(m, 23.0), loadH * 0.52), m.isCompactScreen ? 11.0 : 18.0, mSp(m, 25.0))
+    let unitPt = dMin(mSp(m, 13.0), loadH * 0.30)
 
     if pm > 0.02 {
         let liveW = ctx.s.vehiclePowerWatts ?? ctx.fx.lastValidPowerWatts
@@ -1050,7 +1051,7 @@ private func drawPureMapGuidanceAndLoad(
             ? pal.accentRegen
             : mixColor(mixColor(pal.textPrimary, pal.accentWarn, dClamp((motion.outFrac - 0.48) / 0.30, 0.0, 1.0)), pal.accentDanger, redHot)
         let peakW = roundInt(dMax(ctx.s.peakPowerWatts, dMax(0.0, liveW)))
-        let wLabel = isRegenW ? "动能回收" : (peakW >= 50 ? "功率 · 峰\(peakW)W" : "实时功率")
+        let wLabel = isRegenW ? "动能回收" : (peakW >= 50 ? "功率·峰\(peakW)W" : "实时功率")
 
         canvas.drawText(
             text: wLabel,
@@ -1196,8 +1197,8 @@ private func drawPureMapBottomTelemetry(
     }
 
     let rowY = tm > 0.02 ? (hud.minY + hud.height * 0.942) : (hud.minY + hud.height * 0.895)
-    let valPt = dClamp(dMin(mSp(m, 19.5), hud.height * 0.052), m.isCompactScreen ? 10.5 : 17.5, mSp(m, 21.5))
-    let subPt = dMin(mSp(m, 12.5), hud.height * 0.035)
+    let valPt = dClamp(dMin(mSp(m, 18.5), hud.height * 0.050), m.isCompactScreen ? 10.5 : 17.5, mSp(m, 20.5))
+    let subPt = dMin(mSp(m, 11.8), hud.height * 0.034)
 
     if bat.hasData {
         // Vehicle Battery % + Mandatory Live Voltage ("73.9V" when present) + Range/Trip
@@ -1217,7 +1218,7 @@ private func drawPureMapBottomTelemetry(
                 glowColor: textHalo
             )
             let digitCount = dMax(1.0, toDouble(strLen(pctStr) - 1))
-            leftCurX += valPt * (digitCount * 0.64 + 0.98) + mWx(m, 8.0)
+            leftCurX += valPt * (digitCount * 0.65 + 1.02) + mWx(m, 8.0)
             if let vt = bat.voltageText {
                 canvas.drawText(
                     text: vt,

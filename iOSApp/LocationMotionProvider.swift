@@ -40,6 +40,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var tripDistanceMeters: Double = 0
     private var tripStartedAt: Date?
     private var lastValidLocation: CLLocation?
+    private var lastCourseAnchorLocation: CLLocation?
     private var latestValidCoordinate: LiveGPSCoordinate?
     private var altitudeMeters: Double = 0
     private var headingDegrees: Double = 0
@@ -89,10 +90,11 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     override init() {
         super.init()
         locationManager.delegate = self
-        // `.automotiveNavigation` + `BestForNavigation` enables Apple's high-responsiveness
-        // vehicular GNSS Doppler tracking mode; remaining ~1.4s OS filter lag is removed by Smith Predictor.
+        // `.otherNavigation` + `BestForNavigation` retains Apple's high-frequency GNSS Doppler tracking
+        // for two-wheelers while disabling `.automotiveNavigation`'s car-lane road-snapping that pulls
+        // riders in non-motorized / left-side lanes onto motorized carriageways.
         locationManager.desiredAccuracy = kCLLocationAccuracyBestForNavigation
-        locationManager.activityType = .automotiveNavigation
+        locationManager.activityType = .otherNavigation
         locationManager.distanceFilter = kCLDistanceFilterNone
         locationManager.pausesLocationUpdatesAutomatically = false
         // Keep background location OFF by default; only enabled while Ninebot projection is active.
@@ -207,6 +209,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             tripDistanceMeters = 0
             tripStartedAt = Date()
             lastValidLocation = nil
+            lastCourseAnchorLocation = nil
             maxLeftLeanDeg = 0
             maxRightLeanDeg = 0
             speedHistory.removeAll()
@@ -278,7 +281,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             }
             if !hasLoggedAuthReady {
                 hasLoggedAuthReady = true
-                onLog?("GPS 定位权限已就绪（车载高敏模式 + 50Hz Smith Predictor 延迟补偿）")
+                onLog?("GPS 定位权限已就绪（骑行高精度定位 + 50Hz Smith Predictor 延迟补偿）")
             }
         } else if status == .denied || status == .restricted {
             hasLoggedAuthReady = false
@@ -343,8 +346,38 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             if loc.verticalAccuracy >= 0 {
                 altitudeMeters = loc.altitude
             }
-            if loc.course >= 0 && fusedKmh >= 4.0 {
-                headingDegrees = loc.course
+
+            // Only emit a movement course when GNSS reports a valid, accurate heading while actually moving,
+            // falling back to verified displacement bearing (>= 4.5 m) so stale standstill courses never skew the map.
+            let gnssSpeedMps = measuredSpeedMps ?? 0.0
+            let courseAccOk = loc.courseAccuracy >= 0.0 && loc.courseAccuracy <= 45.0
+            var reliableCourseDeg: Double?
+            if loc.course >= 0.0 && courseAccOk && gnssSpeedMps >= 1.2 {
+                reliableCourseDeg = loc.course
+                if acc <= 25.0 {
+                    lastCourseAnchorLocation = loc
+                }
+            } else if acc <= 25.0 {
+                if let anchor = lastCourseAnchorLocation {
+                    let dt = loc.timestamp.timeIntervalSince(anchor.timestamp)
+                    if dt < 0.0 || dt > 6.0 {
+                        lastCourseAnchorLocation = loc
+                    } else if dt >= 0.4 {
+                        let disp = loc.distance(from: anchor)
+                        if disp >= 4.5 && (disp / dt) >= 1.2 {
+                            reliableCourseDeg = GeoCoordMath.initialBearingDeg(
+                                from: NavigationGeoPoint(latitude: anchor.coordinate.latitude, longitude: anchor.coordinate.longitude),
+                                to: NavigationGeoPoint(latitude: loc.coordinate.latitude, longitude: loc.coordinate.longitude)
+                            )
+                            lastCourseAnchorLocation = loc
+                        }
+                    }
+                } else {
+                    lastCourseAnchorLocation = loc
+                }
+            }
+            if let reliableCourseDeg {
+                headingDegrees = reliableCourseDeg
             }
 
             if let prev = lastValidLocation, acc <= 35 {
@@ -358,7 +391,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 latitude: loc.coordinate.latitude,
                 longitude: loc.coordinate.longitude,
                 accuracyMeters: acc,
-                courseDegrees: loc.course >= 0 ? loc.course : nil,
+                courseDegrees: reliableCourseDeg,
                 fixUptime: max(0.0, uptime - max(0.0, fixAge))
             )
 
@@ -402,7 +435,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
 
     func locationManager(_ manager: CLLocationManager, didUpdateHeading newHeading: CLHeading) {
         guard !isPausedForBackground || backgroundLocationEnabled else { return }
-        guard newHeading.headingAccuracy >= 0 else { return }
+        guard newHeading.headingAccuracy >= 0 && newHeading.headingAccuracy <= 35.0 else { return }
         let deg = newHeading.trueHeading >= 0 ? newHeading.trueHeading : newHeading.magneticHeading
         lock.withLock {
             if fusion.speedKmh < 4.0 {
@@ -444,6 +477,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         }
         lock.withLock {
             lastValidLocation = nil
+            lastCourseAnchorLocation = nil
             imuRateWindowStart = 0
             imuRateWindowCount = 0
             measuredIMUHZ = 0

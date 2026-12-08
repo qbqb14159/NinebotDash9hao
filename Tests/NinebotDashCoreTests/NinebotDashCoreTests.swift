@@ -1400,6 +1400,7 @@ final class NinebotDashCoreTests: XCTestCase {
             func clipPath(path: DashPath, evenOdd: Bool) {}
             func clipStrokedPath(path: DashPath, lineWidth: Double, cap: DashLineCap, join: DashLineJoin) {}
             func clipOutKeepouts() {}
+            func clipOutNinebotKeepouts() {}
             func setShadow(blur: Double, color: DashColor) {}
             func clearShadow() {}
             func fillRect(rect: DashRect, color: DashColor) {}
@@ -2973,13 +2974,28 @@ final class NinebotDashCoreTests: XCTestCase {
         let v1310 = AppSemanticVersion.parse("1.3.10")
         let v135Beta2 = AppSemanticVersion.parse("v1.3.5-beta.2")
         let v135Beta10 = AppSemanticVersion.parse("v1.3.5-beta.10")
+        let v167 = AppSemanticVersion.parse("1.6.7")
+        let v1671 = AppSemanticVersion.parse("v1.6.7.1")
+        let v1672 = AppSemanticVersion.parse("1.6.7.2")
+        let v168 = AppSemanticVersion.parse("1.6.8")
         XCTAssertNotNil(v135)
         XCTAssertNotNil(v1310)
         XCTAssertNotNil(v135Beta2)
         XCTAssertNotNil(v135Beta10)
+        XCTAssertNotNil(v167)
+        XCTAssertNotNil(v1671)
+        XCTAssertNotNil(v1672)
+        XCTAssertNotNil(v168)
         XCTAssertTrue(v1310! > v135!)
         XCTAssertTrue(v135! > v135Beta10!)
         XCTAssertTrue(v135Beta10! > v135Beta2!)
+        XCTAssertTrue(v1671! > v167!)
+        XCTAssertTrue(v1672! > v1671!)
+        XCTAssertTrue(v168! > v1672!)
+        XCTAssertEqual(v1671?.coreString, "1.6.7.1")
+        XCTAssertEqual(v1671?.normalizedTag, "v1.6.7.1")
+        XCTAssertTrue(AppUpdateChecker.isNewer(remote: v1671!, thanCurrent: "1.6.7"))
+        XCTAssertFalse(AppUpdateChecker.isNewer(remote: v1671!, thanCurrent: "1.6.7.1"))
         XCTAssertFalse(AppUpdateChecker.isNewer(remote: v135!, thanCurrent: "1.3.5"))
         XCTAssertTrue(AppUpdateChecker.isNewer(remote: v1310!, thanCurrent: "1.3.5"))
         XCTAssertNil(AppSemanticVersion.parse("404"))
@@ -3572,6 +3588,109 @@ final class NinebotDashCoreTests: XCTestCase {
         let offOut = hiEngine.update(wgs84Point: off27m, gpsAccuracyMeters: 4.0, headingDegrees: 0.0, speedKmh: 20.0, uptime: 14.0, tileAlignment: align, fixUptime: 14.0)
         let firstUpcoming = try XCTUnwrap(offOut.hudState.upcomingPoints.first)
         XCTAssertLessThan(firstUpcoming.x, -10.0, "Off-route polyline must split on the projected road, not at raw rider (0,0)")
+    }
+
+    func testNavigationLaneAccuracyHeadingGuardAndBorderBounds() throws {
+        // 1. Border cities inside mainland China MUST still receive GCJ-02 offset (while excluding Seoul/Hanoi/Taipei)
+        XCTAssertFalse(GeoCoordMath.isOutOfChina(lat: 22.01, lng: 100.79), "Xishuangbanna / Jinghong must use GCJ-02")
+        XCTAssertFalse(GeoCoordMath.isOutOfChina(lat: 21.48, lng: 101.56), "Mengla must use GCJ-02")
+        XCTAssertFalse(GeoCoordMath.isOutOfChina(lat: 21.54, lng: 107.97), "Dongxing must use GCJ-02")
+        XCTAssertFalse(GeoCoordMath.isOutOfChina(lat: 39.95, lng: 124.35), "Dandong must use GCJ-02")
+        XCTAssertTrue(GeoCoordMath.isOutOfChina(lat: 37.5665, lng: 126.9780), "Seoul must stay WGS-84")
+        XCTAssertTrue(GeoCoordMath.isOutOfChina(lat: 21.0285, lng: 105.8542), "Hanoi must stay WGS-84")
+        XCTAssertTrue(GeoCoordMath.isOutOfChina(lat: 25.0330, lng: 121.5654), "Taipei must stay WGS-84")
+
+        // 2. Lane-faithful positioning on a wide road (route runs North along right carriageway; rider is 14 m West on left side)
+        // Use coordinates outside China so WGS-84 == GCJ-02 for exact geometric assertions.
+        let rStart = NavigationGeoPoint(latitude: 35.0000, longitude: 139.0000)
+        let rEnd = NavigationGeoPoint(latitude: 35.0040, longitude: 139.0000)
+        let northRoute = NavigationRoute(
+            travelMode: .electrobike, origin: rStart, destination: rEnd, destinationName: "北向主干道",
+            totalDistanceMeters: 444.0, totalDurationSeconds: 80.0,
+            steps: [NavigationRouteStep(instruction: "向北直行", roadName: "主干道", orientation: "北", distanceMeters: 444.0, durationSeconds: 80.0, maneuver: .straight, rawAction: "直行", polyline: [rStart, rEnd])]
+        )
+        let engine = CyclingNavigationEngine()
+        engine.startRoute(northRoute, at: 10.0)
+
+        let metersPerDegLng = 111_319.49 * cos(35.0010 * .pi / 180.0)
+        let leftSide14m = NavigationGeoPoint(latitude: 35.0010, longitude: 139.0000 - 14.0 / metersPerDegLng)
+
+        // 2a. Stationary on the left side of the road: must NOT teleport rider across road onto right-side route centerline
+        let parkedLeft = engine.update(
+            wgs84Point: leftSide14m,
+            gpsAccuracyMeters: 4.0,
+            headingDegrees: 0.0,
+            speedKmh: 0.0,
+            uptime: 11.0,
+            fixUptime: 11.0,
+            hasValidCourse: false
+        )
+        let parkedFirst = try XCTUnwrap(parkedLeft.hudState.upcomingPoints.first)
+        XCTAssertGreaterThan(parkedFirst.x, 5.0, "Stationary rider on left side of road must see right-side route to their right (+X), not snapped onto route")
+        XCTAssertFalse(parkedLeft.shouldRequestReroute)
+
+        // 2b. Moving North at 25 km/h on the left side (14 m >= 7.5 m): must preserve true left-side lane position
+        let movingLeft = engine.update(
+            wgs84Point: leftSide14m,
+            gpsAccuracyMeters: 4.0,
+            headingDegrees: 0.0,
+            speedKmh: 25.0,
+            uptime: 12.0,
+            fixUptime: 12.0,
+            hasValidCourse: true
+        )
+        let movingLeftFirst = try XCTUnwrap(movingLeft.hudState.upcomingPoints.first)
+        XCTAssertGreaterThan(movingLeftFirst.x, 5.0, "Rider moving on left side of wide road must NOT be hard-snapped onto right carriageway")
+        XCTAssertLessThan(movingLeft.hudState.offRouteMeters, 20.0)
+
+        // 2c. Moving North right inside the planned lane (2.5 m <= 3.5 m): gentle soft snap absorbs minor single-lane GPS jitter
+        let sameLane2_5m = NavigationGeoPoint(latitude: 35.0015, longitude: 139.0000 - 2.5 / metersPerDegLng)
+        var lastInLane = movingLeft
+        for step in 0..<8 {
+            let t = 13.0 + Double(step) * 0.5
+            lastInLane = engine.update(
+                wgs84Point: sameLane2_5m,
+                gpsAccuracyMeters: 4.0,
+                headingDegrees: 0.0,
+                speedKmh: 25.0,
+                uptime: t,
+                fixUptime: t,
+                hasValidCourse: true
+            )
+        }
+        let inLaneFirst = try XCTUnwrap(lastInLane.hudState.upcomingPoints.first)
+        XCTAssertEqual(inLaneFirst.x, 0.0, accuracy: 0.5, "Minor single-lane GPS jitter (<= 3.5 m) while moving along route should smoothly center on lane")
+
+        // 3. BLE wheel speed without valid GNSS course (`hasValidCourse == false`) must NOT latch default 0° North on a Southbound route
+        let southRoute = NavigationRoute(
+            travelMode: .electrobike, origin: rEnd, destination: rStart, destinationName: "南向主干道",
+            totalDistanceMeters: 444.0, totalDurationSeconds: 80.0,
+            steps: [NavigationRouteStep(instruction: "向南直行", roadName: "主干道", orientation: "南", distanceMeters: 444.0, durationSeconds: 80.0, maneuver: .straight, rawAction: "直行", polyline: [rEnd, rStart])]
+        )
+        engine.startRoute(southRoute, at: 30.0, isReroute: false)
+        // Fresh route start must also clear previous trip's Northbound (0°) heading and follow the Southbound (180°) route!
+        let bleOnlySouth = engine.update(
+            wgs84Point: NavigationGeoPoint(latitude: 35.0030, longitude: 139.0000),
+            gpsAccuracyMeters: 5.0,
+            headingDegrees: 0.0, // fallback 0° North (Android default / pocket compass)
+            speedKmh: 18.0,      // BLE wheel speed > 3 km/h
+            uptime: 31.0,
+            fixUptime: 31.0,
+            hasValidCourse: false
+        )
+        XCTAssertEqual(bleOnlySouth.hudState.mapHeadingDeg, 180.0, accuracy: 2.0, "Fallback heading with hasValidCourse=false must never flip a Southbound route to North-up")
+
+        // Once valid GNSS course arrives (180°), engine immediately snaps to it without slow 180° spin
+        let gnssLockedSouth = engine.update(
+            wgs84Point: NavigationGeoPoint(latitude: 35.0025, longitude: 139.0000),
+            gpsAccuracyMeters: 5.0,
+            headingDegrees: 182.0,
+            speedKmh: 18.0,
+            uptime: 32.0,
+            fixUptime: 32.0,
+            hasValidCourse: true
+        )
+        XCTAssertEqual(gnssLockedSouth.hudState.mapHeadingDeg, 182.0, accuracy: 0.5)
     }
 
     func testAmapLongDistanceFallbackAndMotorcycleRouting() async throws {
@@ -4568,6 +4687,7 @@ final class NinebotDashCoreTests: XCTestCase {
             func clipPath(path: DashPath, evenOdd: Bool) {}
             func clipStrokedPath(path: DashPath, lineWidth: Double, cap: DashLineCap, join: DashLineJoin) {}
             func clipOutKeepouts() {}
+            func clipOutNinebotKeepouts() {}
             func setShadow(blur: Double, color: DashColor) {}
             func clearShadow() {}
             func fillRect(rect: DashRect, color: DashColor) {}
@@ -6062,6 +6182,198 @@ final class NinebotDashCoreTests: XCTestCase {
         XCTAssertEqual(fxLong.strobeMix, 0.0, accuracy: 1e-6)
     }
 
+    func testPluggableNitroEffectDispatchDefaultAndCustomOverride() throws {
+        // 1. Themes without `// nitroEntry:` default to Fancy's built-in Nitro effect and opaque Stage-3 skip
+        for theme in DashboardTheme.allCases {
+            XCTAssertFalse(theme.capabilities.hasCustomNitroEffect, "\(theme.rawValue) has no nitroEntry and must use default Nitro")
+            XCTAssertFalse(theme.capabilities.nitroOpaqueTakeover)
+        }
+
+        let fx = NitroOverlayFXState()
+        XCTAssertFalse(isNitroOverlayFXVisible(fx))
+        XCTAssertFalse(shouldSkipBaseThemeForNitro(theme: .cyberSport, nitroFX: fx))
+
+        // 2. Verify new immediate `activeMix`, `effectTime`, `dt`, and `didSnap` channels alongside 3-stage state machine
+        let baseT = 1_700_004_000.0
+        var snap = TelemetrySnapshot(
+            speedKmh: 58.0, maxSpeedKmh: 68.0, avgSpeedKmh: 40.0, tripDistanceKm: 9.2,
+            hasGPSFix: true, longitudinalG: 0.34,
+            telemetrySource: .vehicleBLE, vehiclePowerWatts: 2400.0, peakPowerWatts: 3000.0,
+            vehicleBatteryPercent: 80, vehicleBatteryVoltage: 76.0,
+            batterySourceKind: .vehicleBLE, batteryNominalVoltage: 72,
+            vehicleRangeKm: 52.0, vehicleMainPowerOn: true, bleConnected: true,
+            timestamp: Date(timeIntervalSince1970: baseT), isSimulated: false, dashboardConnected: true, maxScaleKmh: 80
+        )
+        stepNitroOverlayFX(fx: fx, s: snap, themeKey: "cyber")
+        XCTAssertTrue(fx.didSnap)
+        XCTAssertEqual(fx.activeMix, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(fx.effectTime, 0.0, accuracy: 1e-6)
+        XCTAssertFalse(isNitroOverlayFXVisible(fx))
+
+        // Trigger with default 2.0s strobeDelaySec: Stage 1 has takeoverMix == 0, yet activeMix ramps up immediately!
+        snap.nitro = NitroReading(
+            isEnabled: true, hasTank: true, isOpen: true, isActive: true,
+            levelPercent: 88.0, intensity: 1.0, isFactorySource: false,
+            colorId: "gold", strobeDelaySec: 2.0
+        )
+        for step in 1...6 { // 0.30s into Stage 1
+            snap.timestamp = Date(timeIntervalSince1970: baseT + Double(step) * 0.05)
+            stepNitroOverlayFX(fx: fx, s: snap, themeKey: "cyber")
+        }
+        XCTAssertFalse(fx.didSnap)
+        XCTAssertEqual(fx.dt, 0.05, accuracy: 1e-6)
+        XCTAssertEqual(fx.strobeMix, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(fx.takeoverMix, 0.0, accuracy: 1e-6)
+        XCTAssertGreaterThan(fx.activeMix, 0.85, "Immediate activeMix must ramp up promptly during Stage 1 for 1-stage custom Nitro effects")
+        XCTAssertEqual(fx.effectTime, 0.30, accuracy: 1e-4)
+        XCTAssertTrue(isNitroOverlayFXVisible(fx))
+        XCTAssertFalse(shouldSkipBaseThemeForNitro(theme: .cyberSport, nitroFX: fx))
+
+        // Fade out cleanly back to 0
+        snap.nitro.isActive = false
+        for step in 7...50 { // +2.20s
+            snap.timestamp = Date(timeIntervalSince1970: baseT + Double(step) * 0.05)
+            stepNitroOverlayFX(fx: fx, s: snap, themeKey: "cyber")
+        }
+        XCTAssertEqual(fx.activeMix, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(fx.effectTime, 0.0, accuracy: 1e-6)
+        XCTAssertFalse(isNitroOverlayFXVisible(fx))
+
+        // 3. ReactiveThemeState.nitroMix & DashReactiveSignals.isNitroActive stay in sync for base-theme coordination
+        let rState = ReactiveThemeState()
+        let pState = PowerFXState()
+        var reactiveSnap = snap
+        reactiveSnap.nitro = NitroReading(isEnabled: true, hasTank: true, isOpen: true, isActive: true, levelPercent: 90.0, intensity: 1.0)
+        final class DummyCanvas: DashCanvas {
+            var screen: DashScreenProfile = .fiveInch
+            func save() {}
+            func restore() {}
+            func translate(dx: Double, dy: Double) {}
+            func scale(sx: Double, sy: Double) {}
+            func clipRect(rect: DashRect) {}
+            func clipPath(path: DashPath, evenOdd: Bool) {}
+            func clipStrokedPath(path: DashPath, lineWidth: Double, cap: DashLineCap, join: DashLineJoin) {}
+            func clipOutKeepouts() {}
+            func clipOutNinebotKeepouts() {}
+            func setShadow(blur: Double, color: DashColor) {}
+            func clearShadow() {}
+            func fillRect(rect: DashRect, color: DashColor) {}
+            func fillPath(path: DashPath, color: DashColor) {}
+            func strokePath(path: DashPath, color: DashColor, lineWidth: Double, cap: DashLineCap, join: DashLineJoin, dash: [Double]?) {}
+            func fillCircle(cx: Double, cy: Double, radius: Double, color: DashColor) {}
+            func drawLine(x1: Double, y1: Double, x2: Double, y2: Double, color: DashColor, width: Double, cap: DashLineCap) {}
+            func drawArc(cx: Double, cy: Double, radius: Double, startDeg: Double, endDeg: Double, color: DashColor, lineWidth: Double, cap: DashLineCap) {}
+            func drawPill(rect: DashRect, fill: DashColor, stroke: DashColor, radius: Double) {}
+            func drawSolidCard(rect: DashRect, fill: DashColor, stroke: DashColor, radius: Double) {}
+            func drawGlassCard(rect: DashRect) {}
+            func fillLinearGradient(rect: DashRect, x1: Double, y1: Double, x2: Double, y2: Double, colors: [DashColor], locations: [Double]?) {}
+            func drawRadialGlow(cx: Double, cy: Double, radius: Double, innerColor: DashColor, outerColor: DashColor) {}
+            func drawRadialGradient(cx: Double, cy: Double, radius: Double, colors: [DashColor], locations: [Double]) {}
+            func drawText(text: String, x: Double, y: Double, size: Double, weight: DashFontWeight, color: DashColor, align: DashTextAlign, monoDigits: Bool, glowColor: DashColor?, skew: Double, kern: Double, strokeColor: DashColor?, strokeWidthPercent: Double) {}
+            func drawGradientText(text: String, x: Double, y: Double, size: Double, colors: [DashColor], glowColor: DashColor, skew: Double, align: DashTextAlign, kern: Double, horizontal: Bool) {}
+            func drawImage(name: String, cx: Double, cy: Double, width: Double, height: Double, anchorX: Double, anchorY: Double, rotationDeg: Double, scaleX: Double, scaleY: Double, alpha: Double, additive: Bool) {}
+        }
+        let rCtxOn = beginReactiveThemeFrame(themeKey: "cyber", canvas: DummyCanvas(), state: rState, powerFX: pState, s: reactiveSnap)
+        XCTAssertTrue(rCtxOn.signals.isNitroActive)
+        XCTAssertEqual(rCtxOn.fx.nitroMix, 1.0, accuracy: 1e-6)
+
+        // 4. Custom Layered Nitro (`opaqueTakeover: false`): skips when inactive, replaces default when active, preserves base theme underneath
+        let layeredA = DashboardRenderer()
+        let layeredB = DashboardRenderer()
+        var layeredCalls = 0
+        var lastSchemeWasGold = false
+        let layeredHook = NitroEffectOverride(opaqueTakeover: false) { canvas, ctx in
+            layeredCalls += 1
+            lastSchemeWasGold = (!ctx.scheme.isPrism && ctx.scheme.voidR == 11.0)
+            // Paint only a crisp green signature strip along the top-left corner, leaving rest of base theme visible
+            canvas.fillRect(
+                rect: DashRect(x: 0.0, y: 0.0, width: 120.0, height: 60.0),
+                color: rgba(16.0, 232.0, 128.0, 1.0)
+            )
+        }
+        layeredA.nitroEffectOverride = layeredHook
+        layeredB.nitroEffectOverride = layeredHook
+
+        var idleSnap = snap
+        idleSnap.nitro = NitroReading(isEnabled: true, hasTank: true, isOpen: true, isActive: false, colorId: "gold")
+        _ = layeredA.renderPixelBuffer(snapshot: idleSnap, theme: .cyberSport, screenProfile: .fiveInch, drawKeepoutGuides: false)
+        XCTAssertEqual(layeredCalls, 0, "Custom Nitro hook must not run while Nitro is inactive")
+
+        var activeSnap = snap
+        activeSnap.timestamp = Date(timeIntervalSince1970: baseT + 100.0)
+        activeSnap.nitro = NitroReading(
+            isEnabled: true, hasTank: true, isOpen: true, isActive: true,
+            levelPercent: 85.0, intensity: 1.0, isFactorySource: true, colorId: "gold"
+        )
+        let pbLayerDark = try XCTUnwrap(layeredA.renderPixelBuffer(snapshot: activeSnap, theme: .cyberSport, screenProfile: .fiveInch, drawKeepoutGuides: false))
+        let pbLayerLight = try XCTUnwrap(layeredB.renderPixelBuffer(snapshot: activeSnap, theme: .daylightClean, screenProfile: .fiveInch, drawKeepoutGuides: false))
+        XCTAssertEqual(layeredCalls, 2, "Custom Nitro hook must run once per active Nitro frame")
+        XCTAssertTrue(lastSchemeWasGold, "NitroEffectContext must resolve user's colorId into ctx.scheme")
+
+        CVPixelBufferLockBaseAddress(pbLayerDark, .readOnly)
+        CVPixelBufferLockBaseAddress(pbLayerLight, .readOnly)
+        let ptrLD = CVPixelBufferGetBaseAddress(pbLayerDark)!.assumingMemoryBound(to: UInt8.self)
+        let ptrLL = CVPixelBufferGetBaseAddress(pbLayerLight)!.assumingMemoryBound(to: UInt8.self)
+        let bprL = CVPixelBufferGetBytesPerRow(pbLayerDark)
+
+        // Top-left signature green strip must match our custom Nitro effect (BGRA)
+        let stripOffset = 20 * bprL + 40 * 4
+        XCTAssertGreaterThan(ptrLD[stripOffset + 1], 215, "Custom Nitro green strip must be rendered")
+        XCTAssertLessThan(ptrLD[stripOffset + 2], 40, "Custom Nitro must replace default purple/gold overlay")
+
+        // Outside the strip, base theme MUST remain visible (daylightClean white != cyberSport dark!)
+        var layerDiff = 0
+        for y in stride(from: 80, to: 460, by: 8) {
+            for x in stride(from: 160, to: 700, by: 8) {
+                let o = y * bprL + x * 4
+                if ptrLD[o] != ptrLL[o] || ptrLD[o + 1] != ptrLL[o + 1] || ptrLD[o + 2] != ptrLL[o + 2] {
+                    layerDiff += 1
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(pbLayerLight, .readOnly)
+        CVPixelBufferUnlockBaseAddress(pbLayerDark, .readOnly)
+        XCTAssertGreaterThan(layerDiff, 1000, "Layered custom Nitro (opaqueTakeover=false) must keep underlying base theme rendered")
+
+        // 5. Custom Opaque Takeover Nitro (`opaqueTakeover: true`): skips base theme at Stage 3 (dark == light 100% identical)
+        let takeoverA = DashboardRenderer()
+        let takeoverB = DashboardRenderer()
+        let takeoverHook = NitroEffectOverride(opaqueTakeover: true) { canvas, ctx in
+            canvas.fillRect(
+                rect: DashRect(x: 0.0, y: 0.0, width: ctx.screen.width, height: ctx.screen.height),
+                color: rgba(12.0, 96.0, 188.0, 1.0)
+            )
+        }
+        takeoverA.nitroEffectOverride = takeoverHook
+        takeoverB.nitroEffectOverride = takeoverHook
+        let pbTakeDark = try XCTUnwrap(takeoverA.renderPixelBuffer(snapshot: activeSnap, theme: .cyberSport, screenProfile: .fiveInch, drawKeepoutGuides: false))
+        let pbTakeLight = try XCTUnwrap(takeoverB.renderPixelBuffer(snapshot: activeSnap, theme: .daylightClean, screenProfile: .fiveInch, drawKeepoutGuides: false))
+        CVPixelBufferLockBaseAddress(pbTakeDark, .readOnly)
+        CVPixelBufferLockBaseAddress(pbTakeLight, .readOnly)
+        let ptrTD = CVPixelBufferGetBaseAddress(pbTakeDark)!.assumingMemoryBound(to: UInt8.self)
+        let ptrTL = CVPixelBufferGetBaseAddress(pbTakeLight)!.assumingMemoryBound(to: UInt8.self)
+        let bprT = CVPixelBufferGetBytesPerRow(pbTakeDark)
+        var takeDiff = 0
+        for y in stride(from: 0, to: 480, by: 8) {
+            for x in stride(from: 0, to: 848, by: 8) {
+                let o = y * bprT + x * 4
+                if ptrTD[o] != ptrTL[o] || ptrTD[o + 1] != ptrTL[o + 1] || ptrTD[o + 2] != ptrTL[o + 2] {
+                    takeDiff += 1
+                }
+            }
+        }
+        let midOff = 240 * bprT + 424 * 4
+        let midB = ptrTD[midOff]
+        let midG = ptrTD[midOff + 1]
+        let midR = ptrTD[midOff + 2]
+        CVPixelBufferUnlockBaseAddress(pbTakeLight, .readOnly)
+        CVPixelBufferUnlockBaseAddress(pbTakeDark, .readOnly)
+        XCTAssertEqual(takeDiff, 0, "Opaque takeover custom Nitro must replace underlying theme identically across dark/light themes")
+        XCTAssertGreaterThan(midB, 175, "Custom takeover color must be drawn instead of Fancy's default Nitro")
+        XCTAssertGreaterThan(midG, 85)
+        XCTAssertLessThan(midR, 25)
+    }
+
     func testLingBoControllerProtocolBondingAdaptivePollAndReverseSpeed() throws {
         // 1. Checksum & request frame byte-exact verification
         XCTAssertTrue(LingBoChecksum.isValidFrame(Array(LingBoBLEConstants.readParamSlotPacket)))
@@ -7516,13 +7828,16 @@ final class NinebotDashCoreTests: XCTestCase {
         // 1. Declarative `usesGear` theme capability contract: only gear-aware themes opt into DIS 0x01:0x09 polling
         XCTAssertTrue(DashboardTheme.gearShift.capabilities.usesGear)
         XCTAssertTrue(DashboardTheme.gearShift.capabilities.requiresNinebotBLE)
-        for theme in DashboardTheme.allCases where theme != .gearShift {
+        XCTAssertTrue(DashboardTheme.motoSport.capabilities.usesGear)
+        XCTAssertFalse(DashboardTheme.motoSport.capabilities.requiresNinebotBLE)
+        let gearAwareThemes: Set<DashboardTheme> = [.gearShift, .motoSport]
+        for theme in DashboardTheme.allCases where !gearAwareThemes.contains(theme) {
             XCTAssertFalse(theme.capabilities.usesGear, "\(theme.rawValue) does not render gear and must stay usesGear=false")
         }
 
-        // 2. Policy truth table: non-gear themes & external-controller gear -> .off; BLE advanced diagnostics -> .standard; gearShift -> .fast
+        // 2. Policy truth table: non-gear themes & external-controller gear -> .off; BLE advanced diagnostics -> .standard; motoSport -> .standard; gearShift -> .fast
         let nonGearCaps = DashboardTheme.cyberSport.capabilities
-        let gearBadgeCaps = ThemeCapabilities(isReactiveLayout: true, requiresNinebotBLE: false, usesGear: true)
+        let gearBadgeCaps = DashboardTheme.motoSport.capabilities
         let gearCinemaCaps = DashboardTheme.gearShift.capabilities
 
         XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: nonGearCaps, diagnosticProbeActive: false, externalControllerSuppliesGear: false), .off)
@@ -8038,6 +8353,126 @@ final class NinebotDashCoreTests: XCTestCase {
         renderer.clearSpriteCache()
         XCTAssertEqual(renderer.spriteCacheByteCount, 0)
         XCTAssertEqual(renderer.spriteCacheEntryCount, 0)
+    }
+
+    func testMotoSportGearBadgeAllGearsParkHiddenAndShiftAnimation() throws {
+        // 1. Verify all 7 Ninebot/Park gear labels (P/A/E/D/S/X1/X2) and external controller labels render cleanly
+        let probe = StubGearDashCanvas()
+        let pfx = PowerFXState()
+        let rfx = ReactiveThemeState()
+        var t = Date(timeIntervalSinceReferenceDate: 750_000_000)
+
+        // 1a. Pure GPS-only mode (no gear, no BLE lock) MUST hide badge cleanly (zero gear letters)
+        let gpsSnap = TelemetrySnapshot(
+            speedKmh: 48.0,
+            telemetrySource: .gpsIMU,
+            bleConnected: false,
+            timestamp: t,
+            maxScaleKmh: 80.0
+        )
+        probe.recordedTexts.removeAll()
+        drawMotoSportTheme(canvas: probe, powerFX: pfx, reactiveFX: rfx, s: gpsSnap)
+        for gearToken in ["P", "A", "E", "D", "S", "X1", "X2"] {
+            XCTAssertFalse(probe.recordedTexts.contains(gearToken), "GPS-only MotoSport must hide gear badge (found \(gearToken))")
+        }
+
+        // 1b. Locked/powered-off vehicle at 0 km/h shows Park badge "P"
+        t = t.addingTimeInterval(3.0)
+        let parkSnap = TelemetrySnapshot(
+            speedKmh: 0.0,
+            telemetrySource: .vehicleBLE,
+            vehiclePowerWatts: 0.0,
+            vehicleBatteryPercent: 86,
+            vehicleMainPowerOn: false,
+            bleConnected: true,
+            timestamp: t,
+            maxScaleKmh: 80.0,
+            vehicleGear: VehicleGearReading.fromNinebotRaw(2)
+        )
+        probe.recordedTexts.removeAll()
+        drawMotoSportTheme(canvas: probe, powerFX: pfx, reactiveFX: rfx, s: parkSnap)
+        XCTAssertTrue(probe.recordedTexts.contains("P"), "Locked vehicle at 0 km/h should render Park badge P, got \(probe.recordedTexts)")
+
+        // 1c. All Ninebot live gears A / E / D / S / X1 / X2 render their exact label
+        let ninebotGears: [(Int, String)] = [(0, "A"), (1, "E"), (2, "D"), (3, "S"), (5, "X1"), (6, "X2")]
+        for (raw, expected) in ninebotGears {
+            t = t.addingTimeInterval(3.0) // snap steady state
+            let snap = TelemetrySnapshot(
+                speedKmh: 48.0,
+                telemetrySource: .vehicleBLE,
+                vehiclePowerWatts: 1200.0,
+                vehicleBatteryPercent: 84,
+                vehicleMainPowerOn: true,
+                bleConnected: true,
+                timestamp: t,
+                maxScaleKmh: 80.0,
+                vehicleGear: VehicleGearReading.fromNinebotRaw(raw)
+            )
+            probe.recordedTexts.removeAll()
+            drawMotoSportTheme(canvas: probe, powerFX: pfx, reactiveFX: rfx, s: snap)
+            XCTAssertTrue(probe.recordedTexts.contains(expected), "Expected MotoSport gear \(expected), got \(probe.recordedTexts)")
+        }
+
+        // 1d. External controller gears (R / N / 1 / 2 / 3) render cleanly
+        for (raw, expected) in [(-1, "R"), (0, "N"), (1, "1"), (2, "2"), (3, "3")] {
+            t = t.addingTimeInterval(3.0)
+            let snap = TelemetrySnapshot(
+                speedKmh: 36.0,
+                telemetrySource: .externalController,
+                vehiclePowerWatts: 950.0,
+                vehicleBatteryPercent: 80,
+                vehicleMainPowerOn: true,
+                bleConnected: true,
+                timestamp: t,
+                maxScaleKmh: 80.0,
+                vehicleGear: VehicleGearReading.fromExternalControllerRaw(raw)
+            )
+            probe.recordedTexts.removeAll()
+            drawMotoSportTheme(canvas: probe, powerFX: pfx, reactiveFX: rfx, s: snap)
+            XCTAssertTrue(probe.recordedTexts.contains(expected), "Expected external gear \(expected), got \(probe.recordedTexts)")
+        }
+
+        // 2. Live upshift D -> S animation emits both outgoing "D" and incoming "S" during slot-roll window (t=0.066s), then settles cleanly to "S"
+        t = t.addingTimeInterval(3.0)
+        let dSnap = TelemetrySnapshot(
+            speedKmh: 48.0,
+            telemetrySource: .vehicleBLE,
+            vehiclePowerWatts: 1200.0,
+            vehicleBatteryPercent: 84,
+            vehicleMainPowerOn: true,
+            bleConnected: true,
+            timestamp: t,
+            maxScaleKmh: 80.0,
+            vehicleGear: VehicleGearReading.fromNinebotRaw(2)
+        )
+        drawMotoSportTheme(canvas: probe, powerFX: pfx, reactiveFX: rfx, s: dSnap)
+
+        var shiftSnap = dSnap
+        shiftSnap.vehicleGear = VehicleGearReading.fromNinebotRaw(3)
+        for step in 1...2 {
+            t = t.addingTimeInterval(0.033)
+            shiftSnap.timestamp = t
+            probe.recordedTexts.removeAll()
+            drawMotoSportTheme(canvas: probe, powerFX: pfx, reactiveFX: rfx, s: shiftSnap)
+            if step == 2 {
+                XCTAssertEqual(rfx.gearShiftDirection, 1)
+                XCTAssertTrue(probe.recordedTexts.contains("D"), "Outgoing gear D should roll out during early shift, got \(probe.recordedTexts)")
+                XCTAssertTrue(probe.recordedTexts.contains("S"), "Incoming gear S should roll in during early shift, got \(probe.recordedTexts)")
+            }
+        }
+        t = t.addingTimeInterval(0.75)
+        shiftSnap.timestamp = t
+        probe.recordedTexts.removeAll()
+        drawMotoSportTheme(canvas: probe, powerFX: pfx, reactiveFX: rfx, s: shiftSnap)
+        XCTAssertTrue(probe.recordedTexts.contains("S"))
+        XCTAssertFalse(probe.recordedTexts.contains("D"))
+
+        // 3. Offscreen pixel-buffer render sanity across Park, D, and S shift frames
+        let renderer = DashboardRenderer()
+        for snap in [parkSnap, dSnap, shiftSnap] {
+            let pb = try XCTUnwrap(renderer.renderPixelBuffer(snapshot: snap, theme: .motoSport))
+            XCTAssertEqual(CVPixelBufferGetWidth(pb), DashboardRenderer.width)
+        }
     }
 }
 

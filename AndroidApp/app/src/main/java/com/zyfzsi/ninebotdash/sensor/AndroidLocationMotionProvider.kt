@@ -20,6 +20,8 @@ import android.os.Bundle
 import android.os.HandlerThread
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath
+import com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint
 import com.zyfzsi.ninebotdash.core.telemetry.SpeedFusionEngine
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
@@ -121,6 +123,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
     private var tripDistanceMeters = 0.0
     private var tripStartedMs: Long? = null
     private var lastValidLocation: Location? = null
+    private var lastCourseAnchorLocation: Location? = null
     private var latestValidCoordinate: LiveGpsCoordinate? = null
     private var altitudeMeters = 0.0
     private var headingDegrees = 0.0
@@ -240,6 +243,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
         synchronized(lock) {
             fusion.reset()
             lastValidLocation = null
+            lastCourseAnchorLocation = null
             hasGpsFix = false
             gpsAccuracyMeters = -1.0
             hasRotationMatrix = false
@@ -310,6 +314,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             tripDistanceMeters = 0.0
             tripStartedMs = System.currentTimeMillis()
             lastValidLocation = null
+            lastCourseAnchorLocation = null
             maxLeftLeanDeg = 0.0
             maxRightLeanDeg = 0.0
             speedHistory.clear()
@@ -551,7 +556,44 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             val fusedKmh = fusion.speedKmh
             maxSpeedKmh = max(maxSpeedKmh, fusedKmh)
             if (loc.hasAltitude()) altitudeMeters = loc.altitude
-            if (loc.hasBearing() && fusedKmh >= 4.0) headingDegrees = loc.bearing.toDouble()
+
+            // Only emit a movement bearing when GNSS reports a valid, accurate bearing while actually moving,
+            // falling back to verified displacement bearing (>= 4.5 m) so stale standstill 0° bearings never skew the map.
+            val gnssSpeedMps = measuredSpeedMps ?: 0.0
+            val bearingAccOk = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasBearingAccuracy()) {
+                loc.bearingAccuracyDegrees in 0f..45f
+            } else {
+                true
+            }
+            var reliableBearingDeg: Double? = null
+            if (loc.hasBearing() && bearingAccOk && gnssSpeedMps >= 1.2) {
+                reliableBearingDeg = loc.bearing.toDouble()
+                if (acc <= 25.0) {
+                    lastCourseAnchorLocation = loc
+                }
+            } else if (acc <= 25.0) {
+                val anchor = lastCourseAnchorLocation
+                if (anchor != null) {
+                    val dt = (loc.elapsedRealtimeNanos - anchor.elapsedRealtimeNanos) / 1_000_000_000.0
+                    if (dt < 0.0 || dt > 6.0) {
+                        lastCourseAnchorLocation = loc
+                    } else if (dt >= 0.4) {
+                        val disp = loc.distanceTo(anchor).toDouble()
+                        if (disp >= 4.5 && (disp / dt) >= 1.2) {
+                            reliableBearingDeg = GeoCoordMath.initialBearingDeg(
+                                from = NavigationGeoPoint(anchor.latitude, anchor.longitude),
+                                to = NavigationGeoPoint(loc.latitude, loc.longitude)
+                            )
+                            lastCourseAnchorLocation = loc
+                        }
+                    }
+                } else {
+                    lastCourseAnchorLocation = loc
+                }
+            }
+            if (reliableBearingDeg != null) {
+                headingDegrees = reliableBearingDeg
+            }
 
             val prev = lastValidLocation
             if (prev != null && acc <= 35.0) {
@@ -563,7 +605,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 latitude = loc.latitude,
                 longitude = loc.longitude,
                 accuracyMeters = acc,
-                bearingDegrees = if (loc.hasBearing()) loc.bearing.toDouble() else null,
+                bearingDegrees = reliableBearingDeg,
                 fixUptimeSec = max(0.0, uptimeSec - max(0.0, fixAgeSec))
             )
 

@@ -1,76 +1,37 @@
 {
-  "version": "1.6.7",
+  "version": "1.6.7.1",
   "title": "版本更新",
-  "subtitle": "来看看这次社区创作者们带来的新主题和新功能",
+  "subtitle": "一次小版本打磨，带来社区主题动效升级和几处实用优化",
   "authorWorks": [
     {
       "author": "SilenceXSJ",
       "authorUrl": "https://github.com/SilenceXSJ",
-      "thanks": "非常感谢 SilenceXSJ 连投两套高完成度社区主题，细节和全尺寸适配都很到位！",
+      "thanks": "非常感谢 SilenceXSJ 为「明日香 · 贰号机」补齐了整套座舱动态和光效，画面鲜活多了！",
       "works": [
         {
           "title": "明日香 · 贰号机",
-          "summary": "纯矢量绘制的插入栓座舱与双层八角光框，发梢随风轻摆，小屏给转向指引、大屏能展开无框地图。",
+          "summary": "新增角色呼吸、发梢随风飘动、自然眨眼与座舱火焰星火光效，同步率光轨也修准了从零起跳。",
           "themeId": "asuka"
-        },
-        {
-          "title": "流光速域",
-          "summary": "透视光轨配 26 格渐变斜刻度与双侧功率弧，给油松油层次分明，巡航读数清爽利落。",
-          "themeId": "chromaflux"
-        }
-      ]
-    },
-    {
-      "author": "JZSTAR01",
-      "authorUrl": "https://github.com/JZSTAR01",
-      "thanks": "非常感谢 JZSTAR01 带来三套会随车速进化的二次元三挡变阻器动态主题！",
-      "works": [
-        {
-          "title": "哈吉喵",
-          "summary": "随着车速和油门从猫娘一路进化到星穹神女，眨眼摇尾动效很灵动。",
-          "themeId": "hajimiao"
-        },
-        {
-          "title": "蓝色大肥鱼",
-          "summary": "深海鲸鱼娘随车速三段变身，搭配温润变色光影与导航同屏。",
-          "themeId": "bigfish"
-        },
-        {
-          "title": "傲娇大小姐",
-          "summary": "暖橘贵族风大小姐三段形态平滑过渡，歪头流苏和圣光权杖细节满满。",
-          "themeId": "claudenoble"
-        }
-      ]
-    },
-    {
-      "author": "chang797",
-      "authorUrl": "https://github.com/chang797",
-      "thanks": "非常感谢 chang797 贡献经典黄底机械功率表主题，指针回弹手感十足！",
-      "works": [
-        {
-          "title": "Ferrari Giallo",
-          "summary": "金色机械大表盘搭配每 1000 W 进一虚拟挡与阻尼指针，无蓝牙时自动切为加减速 G 值表。",
-          "themeId": "studio4580012345"
         }
       ]
     }
   ],
   "features": [
     {
-      "icon": "bolt",
-      "title": "新增「脉冲档域」九号蓝牙换挡主题",
-      "summary": "九号连蓝牙后读取实车档位，每次切档都会居中弹出大字档位并全屏斜切变色。"
+      "icon": "navigation",
+      "title": "全屏地图留出更大地图视野",
+      "summary": "把全屏地图主题左侧信息栏和渐变边都收窄了些，地图能看得更宽更清爽。"
     },
     {
-      "icon": "navigation",
-      "title": "导航支持多路线挑选、摩托车模式与长途规划",
-      "summary": "出发前可挑最多 3 条备选路线，并支持摩托车导航与跨城长距离骑行规划。"
+      "icon": "bolt",
+      "title": "Moto Sport 恢复右上角档位显示",
+      "summary": "右上角斜切档位徽章回归，九号连蓝牙或外接控制器切档时带流畅换挡动效。"
     },
     {
       "icon": "sparkles",
-      "title": "氮气爆发支持延迟与实时灵敏度调节",
-      "summary": "可在设置里自由调整频闪延迟（0–3 秒）和触发灵敏度，大油门提速的视觉节奏更跟手。"
+      "title": "氮气特效支持主题自定义",
+      "summary": "现在各个主题都可以自带专属氮气特效，没单独声明的主题会继续用默认特效。"
     }
   ],
-  "bugfixSummary": "修复了若干 bug（笑），顺手优化了切档读取和立绘主题内存占用，用起来更稳了。"
+  "bugfixSummary": "顺手修掉了导航路线偶发偏移和小米机型投屏闪退等若干 bug（笑），用起来更稳了。"
 }

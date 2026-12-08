@@ -25,7 +25,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // name: Moto Sport
 // shortTag: 机车 TFT 运动
 // subtitle: 机车运动 TFT · 172pt 主车速 · 动态能量梯尺
-// description: 机车全彩 TFT 座舱风格：高挑斜体超大车速搭配经典弧形拐角三色渐升速度带与 20 段锥形功率/纵向 G 量程弧，左侧配备可随导航热插拔动态折叠的 9 阶斜切电量阶梯柱与紧凑胎压栏。
+// description: 机车全彩 TFT 座舱风格：高挑斜体超大车速搭配经典弧形拐角三色渐升速度带、右上角斜切实车档位徽章（支持切档动效）与 20 段锥形功率/纵向 G 量程弧，左侧配备可随导航热插拔动态折叠的 9 阶斜切电量阶梯柱与紧凑胎压栏。
 // author: @Fancy
 // authorUrl: https://github.com/zyfzsi
 // appearance: dark
@@ -37,6 +37,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// usesGear: true
 // legacyAliases: bmw
 
 // MARK: - Theme 4: Moto Sport TFT (Enlarged Center Gauges + Collapsible Left Energy Ladder + Original Speed Band)
@@ -102,14 +103,15 @@ fun drawMotoSportTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Re
     //    - Center: Enlarged `172pt` (`skew: 0.19`) Hero Speed + bottom-right `km/h`
     //    - Right: Enlarged `63px` radius `drawPowerArc` Power / G Gauge
     val isCompactHero = heroR.width < mWx(m, 450.0)
+    val isSmallScreen = sp.width <= 520.0
     val gaugeR = mPx(m,if (isCompactHero) 49.0 else 63.0)
     val gaugeCx = heroR.maxX - gaugeR - mWx(m,if (isCompactHero) 24.0 else 18.0)
     val gaugeCy = divY + mHy(m,if (isCompactHero) 88.0 else 94.0)
 
-    val speedRightX = if (isCompactHero) dMin(heroR.minX + heroR.width * 0.44, gaugeCx - gaugeR - mWx(m, 54.0)) else dMin(heroR.minX + heroR.width * 0.638, gaugeCx - gaugeR - mWx(m, 76.0))
+    val speedRightX = if (isCompactHero) dMin(heroR.minX + heroR.width * 0.44, gaugeCx - gaugeR - mWx(m, 64.0)) else dMin(heroR.minX + heroR.width * (if (isSmallScreen) 0.632 else 0.618), gaugeCx - gaugeR - mWx(m,if (isSmallScreen) 78.0 else 88.0))
     val speedCy = divY + mHy(m,if (isCompactHero) 82.0 else 91.0)
     val speedText = "${iMax(0, roundInt(s.speedKmh))}"
-    val speedBasePt = if (isCompactHero) (if (strLen(speedText) >= 3) 108.0 else 138.0) else (if (strLen(speedText) >= 3) 134.0 else 172.0)
+    val speedBasePt = if (isCompactHero) (if (strLen(speedText) >= 3) 108.0 else 138.0) else (if (isSmallScreen) (if (strLen(speedText) >= 3) 116.0 else 148.0) else (if (strLen(speedText) >= 3) 134.0 else 172.0))
     val speedBottomY = speedCy + mSp(m, speedBasePt) * 0.3524
 
     if (leftWingAlpha > 0.02) {
@@ -117,7 +119,7 @@ fun drawMotoSportTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Re
         drawMotoCollapsibleEnergyWing( canvas = canvas, x0 = heroR.minX + mWx(m, 14.0) + slideX, topY = divY + mHy(m, 17.0), bottomY = speedBottomY, alpha = leftWingAlpha, maxScale = maxScale, ctx = ctx, pal = pal )
     }
 
-    drawMotoHeroSpeed( canvas = canvas, rightX = speedRightX, cy = speedCy, compact = isCompactHero, ctx = ctx, orangeSpeed = orangeSpeed, redSpeed = redSpeed, pal = pal )
+    drawMotoHeroSpeed( canvas = canvas, rightX = speedRightX, cy = speedCy, gaugeLeftX = gaugeCx - gaugeR, compact = isCompactHero, ctx = ctx, orangeSpeed = orangeSpeed, redSpeed = redSpeed, pal = pal )
 
     drawMotoPowerGauge( canvas = canvas, cx = gaugeCx, cy = gaugeCy, radius = gaugeR, compact = isCompactHero, ctx = ctx, pal = pal )
 
@@ -374,13 +376,180 @@ private fun drawMotoCollapsibleEnergyWing(canvas: DashCanvas, x0: Double, topY: 
     }
 }
 
-/// Vertically expanded original Moto Sport center speed numerals (`172pt`, `skew: 0.19`, right-aligned, bottom-right `km/h`).
-private fun drawMotoHeroSpeed(canvas: DashCanvas, rightX: Double, cy: Double, compact: Boolean, ctx: DashThemeContext, orangeSpeed: Double, redSpeed: Double, pal: MotoPalette) {
+private data class MotoGearStyle(
+    val border: DashColor,
+    val fillEdge: DashColor,
+    val fillCenter: DashColor,
+    val glow: DashColor
+)
+
+private fun motoEaseOutCubic(t: Double): Double {
+    val u = 1.0 - dClamp(t, 0.0, 1.0)
+    return 1.0 - u * u * u
+}
+
+private fun resolveMotoGearStyle(label: String): MotoGearStyle {
+    if (label == "A" || label == "E" || label == "1") {
+        return MotoGearStyle( border = rgba(62.0, 224.0, 78.0), fillEdge = rgba(14.0, 92.0, 32.0, 0.90), fillCenter = rgba(38.0, 154.0, 58.0, 0.96), glow = rgba(56.0, 228.0, 82.0) )
+    } else if (label == "D" || label == "2") {
+        return MotoGearStyle( border = rgba(40.0, 138.0, 232.0), fillEdge = rgba(10.0, 58.0, 122.0, 0.90), fillCenter = rgba(24.0, 98.0, 182.0, 0.96), glow = rgba(48.0, 152.0, 248.0) )
+    } else if (label == "S" || label == "3" || label == "4" || label == "R") {
+        return MotoGearStyle( border = rgba(226.0, 48.0, 60.0), fillEdge = rgba(98.0, 20.0, 32.0, 0.90), fillCenter = rgba(160.0, 38.0, 52.0, 0.96), glow = rgba(242.0, 56.0, 68.0) )
+    }
+    // P, X1, X2, N, and extended gears: crisp white-silver border + cool slate luminous fill
+    return MotoGearStyle( border = rgba(240.0, 248.0, 255.0), fillEdge = rgba(66.0, 76.0, 89.0, 0.88), fillCenter = rgba(124.0, 136.0, 150.0, 0.94), glow = rgba(210.0, 228.0, 248.0) )
+}
+
+private fun blendMotoGearStyle(a: MotoGearStyle, b: MotoGearStyle, k: Double): MotoGearStyle {
+    val t = dClamp(k, 0.0, 1.0)
+    return MotoGearStyle( border = mixColor(a.border, b.border, t), fillEdge = mixColor(a.fillEdge, b.fillEdge, t), fillCenter = mixColor(a.fillCenter, b.fillCenter, t), glow = mixColor(a.glow, b.glow, t) )
+}
+
+private fun drawMotoGearGlyph(canvas: DashCanvas, label: String, centerX: Double, centerY: Double, badgeH: Double, alpha: Double, glow: DashColor) {
+    if (!(alpha > 0.01 && strLen(label) > 0)) { return }
+    val isMultiChar = strLen(label) >= 2
+    val fontSize = badgeH * (if (isMultiChar) 0.50 else 0.62)
+    val skew = 0.14
+    // Compensate horizontal optical center for right-leaning italic text skew
+    val drawX = centerX - fontSize * 0.36 * skew
+    canvas.drawText( text = label, x = drawX, y = centerY, size = fontSize, weight = DashFontWeight.HEAVY, color = rgba(248.0, 252.0, 255.0, alpha), align = DashTextAlign.CENTER, monoDigits = true, glowColor = withAlpha(glow, 0.42 * alpha), skew = skew )
+}
+
+/// Slanted parallelogram Moto TFT gear badge placed at the upper-right of the speed numerals
+/// (above `km/h`), matching P / A / E / D / S / X1 / X2 colors with tactile shift animations.
+private fun drawMotoGearBadge(canvas: DashCanvas, badgeX: Double, badgeY: Double, badgeW: Double, badgeH: Double, compact: Boolean, ctx: DashThemeContext) {
+    val m = ctx.metrics
+    val s = ctx.s
+    val isLockedPark = (s.vehicleMainPowerOn == false && s.speedKmh < 0.5 && (s.bleConnected || ctx.signals.hasVehicleGear))
+    val rawLabel = if (strLen(ctx.fx.activeGearLabel) > 0) ctx.fx.activeGearLabel else ctx.effectiveGear.label
+    val label = if (isLockedPark) "P" else rawLabel
+    val alpha = if (isLockedPark) 1.0 else dClamp(ctx.fx.gearMix, 0.0, 1.0)
+    if (!(alpha > 0.02 && strLen(label) > 0)) { return }
+
+    val prevLabel = ctx.fx.previousGearLabel
+    val t = ctx.fx.gearShiftElapsedSec
+    val isShifting = !isLockedPark && t < 0.68 && strLen(prevLabel) > 0 && prevLabel != label
+    val pulse = if (isShifting) dClamp(ctx.fx.gearShiftPulse, 0.0, 1.0) else 0.0
+    val shiftDir = ctx.fx.gearShiftDirection
+
+    val targetStyle = resolveMotoGearStyle(label = label)
+    val curStyle: MotoGearStyle
+    if (isShifting) {
+        val prevStyle = resolveMotoGearStyle(label = prevLabel)
+        curStyle = blendMotoGearStyle(prevStyle, targetStyle, motoEaseOutCubic(t / 0.24))
+    } else {
+        curStyle = targetStyle
+    }
+
+    val slantDx = badgeH * 0.165
+    val centerX = badgeX + (badgeW + slantDx) * 0.5
+    val centerY = badgeY + badgeH * 0.5
+    val flashK = if (isShifting) dClamp(1.0 - t / 0.22, 0.0, 1.0) else 0.0
+    val flashSq = flashK * flashK
+
+    // Tight mechanical pop scale on gear change (peaks ~1.10 at t=0.09s, settles by t=0.34s)
+    var popScale = 1.0
+    if (isShifting && t < 0.34) {
+        if (t < 0.09) {
+            popScale = 1.0 + 0.10 * dSin((t / 0.09) * DASH_PI * 0.5)
+        } else {
+            popScale = 1.0 + 0.10 * (1.0 - motoEaseOutCubic((t - 0.09) / 0.25))
+        }
+    }
+
+    // 1. Subtle ambient backlight bloom behind the badge (flares briefly on gear shift)
+    val bloomR = dMax(badgeW, badgeH) * (0.86 + 0.34 * pulse)
+    val bloomAlpha = (0.16 + 0.42 * pulse) * alpha
+    canvas.drawRadialGlow( cx = centerX, cy = centerY, radius = bloomR, innerColor = withAlpha(curStyle.glow, bloomAlpha), outerColor = rgba(0.0, 0.0, 0.0, 0.0) )
+
+    // 2. Expanding slanted parallelogram shockwave echo on gear shift (t = 0.00..0.42s)
+    if (isShifting && t < 0.42) {
+        val echoP = motoEaseOutCubic(t / 0.42)
+        val expand = mPx(m,if (compact) 7.5 else 10.0) * echoP
+        val echoW = badgeW + expand * 2.0
+        val echoH = badgeH + expand * 2.0
+        val echoSlant = echoH * 0.165
+        val echoX = centerX - (echoW + echoSlant) * 0.5
+        val echoY = centerY - echoH * 0.5
+        val echoAlpha = (1.0 - echoP) * (1.0 - echoP * 0.30) * 0.85 * alpha
+        val echoPath = makeMotoSlantedRectPath(x = echoX, y = echoY, width = echoW, height = echoH, slantDx = echoSlant)
+        canvas.save()
+        canvas.setShadow(blur = mPx(m, 6.0), color = withAlpha(targetStyle.glow, echoAlpha * 0.75))
+        canvas.strokePath( path = echoPath, color = withAlpha(targetStyle.border, echoAlpha), lineWidth = mLine(m, (if (compact) 1.8 else 2.2) * (1.0 - 0.45 * echoP)), cap = DashLineCap.BUTT, join = DashLineJoin.MITER, dash = null )
+        canvas.restore()
+    }
+
+    val boxPath = makeMotoSlantedRectPath(x = badgeX, y = badgeY, width = badgeW, height = badgeH, slantDx = slantDx)
+
+    canvas.save()
+    if (popScale > 1.0005) {
+        canvas.translate(dx = centerX, dy = centerY)
+        canvas.scale(sx = popScale, sy = popScale)
+        canvas.translate(dx = -centerX, dy = -centerY)
+    }
+
+    // 3. Clipped interior: luminous radial core + edge depth + specular sweep + rolling glyph
+    canvas.save()
+    canvas.clipPath(path = boxPath, evenOdd = false)
+
+    val boundsRect = DashRect(x = badgeX - 2.0, y = badgeY - 2.0, width = badgeW + slantDx + 4.0, height = badgeH + 4.0)
+    canvas.fillLinearGradient( rect = boundsRect, x1 = centerX, y1 = badgeY, x2 = centerX, y2 = badgeY + badgeH, colors = listOf(withAlpha(curStyle.fillEdge, curStyle.fillEdge.a * alpha), withAlpha(mixColor(curStyle.fillEdge, rgba(6.0, 9.0, 14.0), 0.18), curStyle.fillEdge.a * alpha)) )
+    canvas.drawRadialGlow( cx = centerX, cy = centerY, radius = dMax(badgeW, badgeH) * 0.64, innerColor = withAlpha(curStyle.fillCenter, curStyle.fillCenter.a * alpha), outerColor = withAlpha(curStyle.fillEdge, 0.0) )
+    if (flashSq > 0.01) {
+        canvas.fillRect(rect = boundsRect, color = withAlpha(targetStyle.border, 0.26 * flashSq * alpha))
+    }
+
+    // Feathered diagonal specular glass sheen sweeping left-to-right across the newly engaged badge
+    if (isShifting && t >= 0.04 && t < 0.40) {
+        val sweepP = (t - 0.04) / 0.36
+        val sweepAlpha = dSin(sweepP * DASH_PI) * 0.34 * alpha
+        val ribbonW = badgeW * 0.48
+        val ribbonX = badgeX - ribbonW + (badgeW + slantDx + ribbonW * 1.4) * sweepP
+        val ribbonPath = makeMotoSlantedRectPath( x = ribbonX, y = badgeY - 2.0, width = ribbonW, height = badgeH + 4.0, slantDx = slantDx * 1.15 )
+        canvas.save()
+        canvas.clipPath(path = ribbonPath, evenOdd = false)
+        canvas.fillLinearGradient( rect = boundsRect, x1 = ribbonX, y1 = centerY, x2 = ribbonX + ribbonW, y2 = centerY, colors = listOf(rgba(255.0, 255.0, 255.0, 0.0), rgba(255.0, 255.0, 255.0, sweepAlpha), rgba(255.0, 255.0, 255.0, 0.0)), locations = listOf(0.0, 0.5, 1.0) )
+        canvas.restore()
+    }
+
+    // Directional vertical glyph roll (upshift rises from below; downshift drops from above)
+    if (isShifting && t < 0.26) {
+        val dirSign = if (shiftDir >= 0) 1.0 else -1.0
+        if (t < 0.14) {
+            val outP = motoEaseOutCubic(t / 0.14)
+            val outY = centerY - dirSign * badgeH * 0.50 * outP
+            val outAlpha = (1.0 - outP) * alpha
+            drawMotoGearGlyph( canvas = canvas, label = prevLabel, centerX = centerX, centerY = outY, badgeH = badgeH, alpha = outAlpha, glow = curStyle.glow )
+        }
+        if (t >= 0.03) {
+            val inP = motoEaseOutCubic((t - 0.03) / 0.23)
+            val inY = centerY + dirSign * badgeH * 0.54 * (1.0 - inP)
+            val inAlpha = dClamp(inP * 1.15, 0.0, 1.0) * alpha
+            drawMotoGearGlyph( canvas = canvas, label = label, centerX = centerX, centerY = inY, badgeH = badgeH, alpha = inAlpha, glow = targetStyle.glow )
+        }
+    } else {
+        drawMotoGearGlyph( canvas = canvas, label = label, centerX = centerX, centerY = centerY, badgeH = badgeH, alpha = alpha, glow = curStyle.glow )
+    }
+    canvas.restore()
+
+    // 4. Crisp miter-joined slanted parallelogram border with subtle neon bloom
+    val borderCol = mixColor(curStyle.border, rgba(255.0, 255.0, 255.0), 0.35 * flashSq)
+    canvas.save()
+    canvas.setShadow( blur = mPx(m, (if (compact) 4.0 else 5.5) + 6.5 * flashK), color = withAlpha(curStyle.glow, (0.36 + 0.44 * flashK) * alpha) )
+    canvas.strokePath( path = boxPath, color = withAlpha(borderCol, alpha), lineWidth = mLine(m,if (compact) 1.9 else 2.3), cap = DashLineCap.BUTT, join = DashLineJoin.MITER, dash = null )
+    canvas.restore()
+
+    canvas.restore()
+}
+
+/// Vertically expanded original Moto Sport center speed numerals (`172pt`, `skew: 0.19`, right-aligned, bottom-right `km/h` + upper-right gear badge).
+private fun drawMotoHeroSpeed(canvas: DashCanvas, rightX: Double, cy: Double, gaugeLeftX: Double, compact: Boolean, ctx: DashThemeContext, orangeSpeed: Double, redSpeed: Double, pal: MotoPalette) {
     val m = ctx.metrics
     val s = ctx.s
     val displaySpeed = iMax(0, roundInt(s.speedKmh))
     val text = "${displaySpeed}"
-    val basePt = if (compact) (if (strLen(text) >= 3) 108.0 else 138.0) else (if (strLen(text) >= 3) 134.0 else 172.0)
+    val isSmallScreen = ctx.screen.width <= 520.0
+    val basePt = if (compact) (if (strLen(text) >= 3) 108.0 else 138.0) else (if (isSmallScreen) (if (strLen(text) >= 3) 116.0 else 148.0) else (if (strLen(text) >= 3) 134.0 else 172.0))
     val size = mSp(m, basePt)
 
     val glow: DashColor
@@ -398,6 +567,20 @@ private fun drawMotoHeroSpeed(canvas: DashCanvas, rightX: Double, cy: Double, co
 
     canvas.drawText( text = text, x = rightX, y = cy, size = size, weight = DashFontWeight.HEAVY, color = digitColor, align = DashTextAlign.RIGHT, monoDigits = true, glowColor = glow, skew = 0.19 )
     canvas.drawText( text = "km/h", x = rightX + mWx(m, 10.0), y = cy + mHy(m,if (compact) 40.0 else 50.0), size = mSp(m,if (compact) 16.5 else 19.5), weight = DashFontWeight.HEAVY, color = pal.label, align = DashTextAlign.LEFT, skew = 0.10 )
+
+    // Upper-right slanted parallelogram gear badge anchored cleanly to the hero speed top height
+    // (zero vertical jump across 99<->100 km/h) and snug above `km/h` with generous power-gauge clearance.
+    val idealH = mHy(m,if (compact) 34.0 else 42.0)
+    val idealW = idealH * 1.20
+    val idealSlant = idealH * 0.165
+    val heroCapH = mSp(m,if (compact) 138.0 else (if (isSmallScreen) 148.0 else 172.0)) * 0.71
+    val badgeX = dMax( rightX + mWx(m,if (compact) 11.0 else 14.0), rightX + (size * 0.71) * 0.155 + mWx(m,if (compact) 3.0 else 5.0) - idealSlant )
+    val maxBadgeW = dMax(mWx(m, 26.0), (gaugeLeftX - mWx(m,if (compact) 7.0 else 11.0)) - badgeX)
+    val badgeW = dMin(idealW, maxBadgeW)
+    val badgeH = dMin(idealH, badgeW / 1.12)
+    val badgeY = dMax(cy - mHy(m,if (compact) 50.0 else 61.0), cy - heroCapH * 0.5 - mHy(m, 1.0))
+
+    drawMotoGearBadge( canvas = canvas, badgeX = badgeX, badgeY = badgeY, badgeW = badgeW, badgeH = badgeH, compact = compact, ctx = ctx )
 }
 
 /// Enlarged original Moto Sport circular `drawPowerArc` gauge (`radius = 63px` on cruise, `lineWidth = 12.5px`),

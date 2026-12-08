@@ -135,7 +135,7 @@ private func drawMapNavContent(
     )
 
     if nav.hasMapBackdrop {
-        let tilePx = 512.0
+        let tilePx = dMax(256.0, nav.mapBackdropTilePx)
         // Lockstep `vpScale` keeps raster streets aligned 1:1 with projected vector route points!
         let drawSize = tilePx * dMax(0.25, nav.mapBackdropScale) * vpScale
         let anchorX = 0.5 + (nav.mapBackdropOffsetX / tilePx)

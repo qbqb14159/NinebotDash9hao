@@ -91,7 +91,8 @@ data class DashReactiveSignals(
     val hasRange: Boolean,
     val hasVoltage: Boolean,
     val hasTirePressure: Boolean,
-    val hasVehicleGear: Boolean
+    val hasVehicleGear: Boolean,
+    val isNitroActive: Boolean
 )
 
 fun isNavigationSessionActive(nav: NavigationHUDState?): Boolean {
@@ -104,7 +105,7 @@ fun evaluateReactiveSignals(s: TelemetrySnapshot, bat: BatteryPresentation): Das
     val navActive = isNavigationSessionActive(s.navigation)
     val hasPower = s.vehiclePowerWatts != null
     val hasBLE = s.bleConnected || (s.isSimulated && hasPower)
-    return DashReactiveSignals( isNavActive = navActive, isSimpleNav = nav.simpleMode, hasMapBackdrop = navActive && !nav.simpleMode && nav.hasMapBackdrop, hasPower = hasPower, hasBLEMode = hasBLE, hasVehicleBattery = bat.hasData, hasRange = s.vehicleRangeKm != null, hasVoltage = bat.voltageText != null, hasTirePressure = s.tirePressure.hasSamples, hasVehicleGear = s.vehicleGear.hasData )
+    return DashReactiveSignals( isNavActive = navActive, isSimpleNav = nav.simpleMode, hasMapBackdrop = navActive && !nav.simpleMode && nav.hasMapBackdrop, hasPower = hasPower, hasBLEMode = hasBLE, hasVehicleBattery = bat.hasData, hasRange = s.vehicleRangeKm != null, hasVoltage = bat.voltageText != null, hasTirePressure = s.tirePressure.hasSamples, hasVehicleGear = s.vehicleGear.hasData, isNitroActive = s.nitro.isEnabled && s.nitro.isActive )
 }
 
 /// Shared per-renderer stateful animation bus. Automatically snaps on first frame, long gaps,
@@ -123,6 +124,7 @@ class ReactiveThemeState {
     var batteryMix: Double = 0.0
     var tireMix: Double = 0.0
     var gearMix: Double = 0.0
+    var nitroMix: Double = 0.0
 
     // Gear-shift animation bus (dt-decoupled, ready for slide/pop/glow/color-morph theme effects)
     var activeGearLabel: String = ""
@@ -261,6 +263,7 @@ fun beginReactiveThemeFrame(themeKey: String, canvas: DashCanvas, state: Reactiv
     val targetBatMix = if (sig.hasVehicleBattery) 1.0 else 0.0
     val targetTireMix = if (sig.hasTirePressure) 1.0 else 0.0
     val targetGearMix = if (sig.hasVehicleGear) 1.0 else 0.0
+    val targetNitroMix = if (sig.isNitroActive) 1.0 else 0.0
 
     val maxScale = dMax(40.0, s.maxScaleKmh)
     val speed = dMax(0.0, s.speedKmh)
@@ -318,6 +321,7 @@ fun beginReactiveThemeFrame(themeKey: String, canvas: DashCanvas, state: Reactiv
         state.batteryMix = targetBatMix
         state.tireMix = targetTireMix
         state.gearMix = targetGearMix
+        state.nitroMix = targetNitroMix
         if (sig.hasVehicleGear) {
             state.activeGearLabel = s.vehicleGear.label
             state.activeGearRaw = s.vehicleGear.rawValue ?: -99
@@ -392,6 +396,10 @@ fun beginReactiveThemeFrame(themeKey: String, canvas: DashCanvas, state: Reactiv
         state.batteryMix = reactiveExpEase(state.batteryMix, targetBatMix, dt, 0.22)
         state.tireMix = reactiveExpEase(state.tireMix, targetTireMix, dt, 0.20)
         state.gearMix = reactiveExpEase(state.gearMix, targetGearMix, dt, 0.18)
+        state.nitroMix = reactiveExpEase(state.nitroMix, targetNitroMix, dt,if (sig.isNitroActive) 0.12 else 0.16)
+        if (!sig.isNitroActive && state.nitroMix < 0.006) {
+            state.nitroMix = 0.0
+        }
         if (sig.hasVehicleGear) {
             val curGearLabel = s.vehicleGear.label
             val curGearRaw = s.vehicleGear.rawValue ?: -99

@@ -93,6 +93,7 @@
 		93F7A4F04FC684DF7BAE8A2D /* MotoSportTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6967B2667DF2FC308FCEF508 /* MotoSportTheme.swift */; };
 		2EEB974D3A0A86370506B0F1 /* NavHudTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2D9B2C55D5C478374F4FAC68 /* NavHudTheme.swift */; };
 		6464F76D48FA55BC30F2CC85 /* NavViewportWidget.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5589D438A9FA799EBBA5F0A6 /* NavViewportWidget.swift */; };
+		2CBB1429356D4B7FE82C6107 /* NitroEffectCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F5009D3121D165769D46D8D3 /* NitroEffectCore.swift */; };
 		37942B38428EAB21DE91B0FC /* NitroWarpOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0BFC6236BEF7F8904C7D8FC4 /* NitroWarpOverlay.swift */; };
 		0ED04A02FF65854213D05D7C /* PowerFXTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = A2206549FED07D1628B56307 /* PowerFXTheme.swift */; };
 		5D8D45E013F973DAEE2D0E22 /* PureMapTheme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6CCA47174FCF0A7910F10C40 /* PureMapTheme.swift */; };
@@ -314,6 +315,7 @@
 		6967B2667DF2FC308FCEF508 /* MotoSportTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "MotoSportTheme.swift"; path = "Sources/NinebotDashCore/Themes/MotoSportTheme.swift"; sourceTree = "<group>"; };
 		2D9B2C55D5C478374F4FAC68 /* NavHudTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NavHudTheme.swift"; path = "Sources/NinebotDashCore/Themes/NavHudTheme.swift"; sourceTree = "<group>"; };
 		5589D438A9FA799EBBA5F0A6 /* NavViewportWidget.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NavViewportWidget.swift"; path = "Sources/NinebotDashCore/Themes/NavViewportWidget.swift"; sourceTree = "<group>"; };
+		F5009D3121D165769D46D8D3 /* NitroEffectCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NitroEffectCore.swift"; path = "Sources/NinebotDashCore/Themes/NitroEffectCore.swift"; sourceTree = "<group>"; };
 		0BFC6236BEF7F8904C7D8FC4 /* NitroWarpOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NitroWarpOverlay.swift"; path = "Sources/NinebotDashCore/Themes/NitroWarpOverlay.swift"; sourceTree = "<group>"; };
 		A2206549FED07D1628B56307 /* PowerFXTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PowerFXTheme.swift"; path = "Sources/NinebotDashCore/Themes/PowerFXTheme.swift"; sourceTree = "<group>"; };
 		6CCA47174FCF0A7910F10C40 /* PureMapTheme.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PureMapTheme.swift"; path = "Sources/NinebotDashCore/Themes/PureMapTheme.swift"; sourceTree = "<group>"; };
@@ -556,6 +558,7 @@
 				6967B2667DF2FC308FCEF508 /* MotoSportTheme.swift */,
 				2D9B2C55D5C478374F4FAC68 /* NavHudTheme.swift */,
 				5589D438A9FA799EBBA5F0A6 /* NavViewportWidget.swift */,
+				F5009D3121D165769D46D8D3 /* NitroEffectCore.swift */,
 				0BFC6236BEF7F8904C7D8FC4 /* NitroWarpOverlay.swift */,
 				A2206549FED07D1628B56307 /* PowerFXTheme.swift */,
 				6CCA47174FCF0A7910F10C40 /* PureMapTheme.swift */,
@@ -957,6 +960,7 @@
 				93F7A4F04FC684DF7BAE8A2D /* MotoSportTheme.swift in Sources */,
 				2EEB974D3A0A86370506B0F1 /* NavHudTheme.swift in Sources */,
 				6464F76D48FA55BC30F2CC85 /* NavViewportWidget.swift in Sources */,
+				2CBB1429356D4B7FE82C6107 /* NitroEffectCore.swift in Sources */,
 				37942B38428EAB21DE91B0FC /* NitroWarpOverlay.swift in Sources */,
 				0ED04A02FF65854213D05D7C /* PowerFXTheme.swift in Sources */,
 				5D8D45E013F973DAEE2D0E22 /* PureMapTheme.swift in Sources */,
@@ -1039,7 +1043,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = iOSApp/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -1047,7 +1051,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.6.7;
+				MARKETING_VERSION = 1.6.7.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zyfzsi.ninebotdash;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;
@@ -1061,7 +1065,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 30;
+				CURRENT_PROJECT_VERSION = 31;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = iOSApp/Info.plist;
 				IPHONEOS_DEPLOYMENT_TARGET = 16.0;
@@ -1069,7 +1073,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 1.6.7;
+				MARKETING_VERSION = 1.6.7.1;
 				PRODUCT_BUNDLE_IDENTIFIER = com.zyfzsi.ninebotdash;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SWIFT_EMIT_LOC_STRINGS = YES;

@@ -47,3 +47,61 @@ fun dispatchGeneratedTheme(
         DashboardTheme.CLAUDE_NOBLE -> drawClaudeNobleTheme(canvas = canvas, powerFX = powerFX, reactiveFX = reactiveFX, s = s)
     }
 }
+
+fun shouldSkipBaseThemeForNitro(
+    theme: DashboardTheme,
+    nitroFX: NitroOverlayFXState
+): Boolean {
+    if (!theme.capabilities.hasCustomNitroEffect) {
+        return defaultNitroEffectIsFullyOpaque(nitroFX)
+    }
+    return theme.capabilities.nitroOpaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
+}
+
+fun dispatchGeneratedNitroEffect(
+    theme: DashboardTheme,
+    canvas: DashCanvas,
+    nitroFX: NitroOverlayFXState,
+    powerFX: PowerFXState,
+    reactiveFX: ReactiveThemeState,
+    s: TelemetrySnapshot
+) {
+    if (!isNitroOverlayFXVisible(nitroFX)) return
+    val ctx = makeNitroEffectContext(
+        canvas = canvas,
+        nitroFX = nitroFX,
+        powerFX = powerFX,
+        reactiveFX = reactiveFX,
+        s = s,
+        isLightTheme = theme.isLightAppearance
+    )
+    when (theme) {
+        DashboardTheme.CYBER_SPORT -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.TRACK_PRO -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.DAYLIGHT_CLEAN -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.MOTO_SPORT -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.HYPERDRIVE -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.FIREFLY -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.BLADE_SPORT -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.KINETIK_RACE -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.VIRTUAL_COCKPIT -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.NAV_HUD -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.WARP_TUNNEL -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.APEX_DIAL -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.AURORA_CHORD -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.PURE_MAP -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.GEAR_SHIFT -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.WINDLINE -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.ORBITAL_POST -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.MOON -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.LIGHT_DOTS -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.POCKET_ARCADE -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.COIN_OP -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.CHROMA_FLUX -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.STUDIO_4580012345 -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.ASUKA -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.HAJIMIAO -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.BIG_FISH -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+        DashboardTheme.CLAUDE_NOBLE -> drawDefaultNitroEffect(canvas = canvas, ctx = ctx)
+    }
+}

@@ -59,7 +59,6 @@ class AndroidH264Encoder(
     private val srcRect = Rect()
     private val dstRectF = RectF()
 
-    private var useSoftwareSurfaceCanvas: Boolean = false
     private var yuvScaledBitmap: Bitmap? = null
     private var yuvScaledCanvas: Canvas? = null
     private var argbPixels: IntArray? = null
@@ -127,7 +126,6 @@ class AndroidH264Encoder(
         codec = chosenCodec
         inputSurface = chosenSurface
         activePlan = chosenPlan
-        useSoftwareSurfaceCanvas = chosenPlan.isSoftware
         activeCodecName = chosenActualName
         activeCandidateKey = chosenPlan.candidateKey
         activeCodecDescription = "$chosenActualName [${chosenPlan.shortTag} · ${width}x${height}]"
@@ -267,7 +265,7 @@ class AndroidH264Encoder(
 
     /**
      * Push-mode encoder entry (`NinebotStreamer` 5-inch UDP / 7-inch KCP): drains ready output buffers
-     * BEFORE touching `inputSurface` so transient background stalls can never deadlock `lockHardwareCanvas`,
+     * BEFORE touching `inputSurface` so transient background stalls can never deadlock `lockCanvas`,
      * and returns up to 2 contiguous frames on a 1-frame catch-up without dropping a valid P-frame.
      */
     fun encodeFrames(bitmap: Bitmap, ptsUs: Long, forceKeyframe: Boolean): List<EncodedH264Frame> {
@@ -352,16 +350,15 @@ class AndroidH264Encoder(
 
     private fun submitBitmapToSurface(bitmap: Bitmap) {
         val surface = inputSurface ?: throw IllegalStateException("MediaCodec input surface missing")
-        val canvas = if (useSoftwareSurfaceCanvas) {
-            surface.lockCanvas(null)
-        } else {
-            try {
-                surface.lockHardwareCanvas()
-            } catch (_: Throwable) {
-                useSoftwareSurfaceCanvas = true
-                surface.lockCanvas(null)
-            }
-        }
+        // Always lock the MediaCodec input Surface with a CPU software Canvas instead of
+        // lockHardwareCanvas(). On Xiaomi / HyperOS / Android 14 devices (e.g. M2102K1C),
+        // lockHardwareCanvas() routes through HWUI RenderThread -> Surface::enableFrameTimestamps(),
+        // where the vendor bufferqueue HIDL returns DEAD_OBJECT and aborts natively with SIGABRT
+        // (crashing both the app and media.codec right as casting starts, uncatchable in Kotlin).
+        // Blitting a single pre-rendered dashboard Bitmap on CPU takes <1 ms, and any vendor
+        // gralloc rejecting CPU lock throws a catchable exception so the existing candidate
+        // exclusion fallback (SW Surface / YUV420 ByteBuffer) takes over cleanly.
+        val canvas = surface.lockCanvas(null)
         try {
             drawFittedBitmap(canvas, bitmap)
         } finally {

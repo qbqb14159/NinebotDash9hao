@@ -574,6 +574,9 @@ struct CustomSettingsTabView: View {
     @ObservedObject var customStore: CustomFeatureStore
     @Binding var colorSchemeRaw: String
     @State private var showBLESettings = false
+    @State private var showDiagnosticLogs = false
+    @State private var copiedLogHint = false
+    @State private var exportedShareItem: CustomShareableURL?
 
     var body: some View {
         NavigationStack {
@@ -683,6 +686,114 @@ struct CustomSettingsTabView: View {
                     Toggle("天气预警横幅", isOn: $controller.weatherAlertEnabled)
                 }
 
+                Section {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showDiagnosticLogs.toggle()
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "doc.text.magnifyingglass")
+                                .foregroundStyle(.blue)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("诊断日志")
+                                    .foregroundStyle(.primary)
+                                Text("\(controller.logs.count) 条记录，\(controller.redactDiagnosticLogs ? "已默认脱敏，可直接导出提交" : "已关闭脱敏，请勿公开分享")")
+                                    .font(.caption2)
+                                    .foregroundStyle(controller.redactDiagnosticLogs ? Color.secondary : Color.orange)
+                            }
+                            Spacer()
+                            Image(systemName: "chevron.down")
+                                .font(.footnote.weight(.semibold))
+                                .foregroundStyle(.tertiary)
+                                .rotationEffect(.degrees(showDiagnosticLogs ? 180 : 0))
+                        }
+                    }
+
+                    if showDiagnosticLogs {
+                        Toggle(isOn: $controller.redactDiagnosticLogs) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("隐私脱敏（默认开启）")
+                                Text(controller.redactDiagnosticLogs ? "自动隐藏 SN / MAC / 目的地 / IP，方便直接提交反馈" : "已关闭脱敏，请勿直接公开分享或提交")
+                                    .font(.caption2)
+                                    .foregroundStyle(controller.redactDiagnosticLogs ? Color.secondary : Color.orange)
+                            }
+                        }
+
+                        HStack(spacing: 10) {
+                            Button {
+                                guard exportedShareItem == nil,
+                                      let url = controller.exportDiagnosticFileURL() else { return }
+                                exportedShareItem = CustomShareableURL(url: url)
+                            } label: {
+                                Label("导出分享", systemImage: "square.and.arrow.up")
+                                    .font(.subheadline.weight(.semibold))
+                                    .frame(maxWidth: .infinity)
+                            }
+                            .buttonStyle(.borderedProminent)
+
+                            Button {
+                                UIPasteboard.general.string = controller.exportDiagnosticText()
+                                copiedLogHint = true
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                                    copiedLogHint = false
+                                }
+                            } label: {
+                                Label(copiedLogHint ? "已复制" : "复制", systemImage: "doc.on.doc")
+                                    .font(.subheadline)
+                            }
+                            .buttonStyle(.bordered)
+
+                            Button(role: .destructive) {
+                                controller.clearLogs()
+                            } label: {
+                                Label("清空", systemImage: "trash")
+                                    .font(.subheadline)
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                        .padding(.vertical, 2)
+
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 4) {
+                                    if controller.logs.isEmpty {
+                                        Text("暂无诊断日志")
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    ForEach(Array(controller.logs.enumerated()), id: \.offset) { idx, line in
+                                        Text(line)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.primary)
+                                            .textSelection(.enabled)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .id(idx)
+                                    }
+                                }
+                            }
+                            .frame(height: 200)
+                            .padding(10)
+                            .background(Color(.secondarySystemGroupedBackground))
+                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            .onAppear {
+                                if !controller.logs.isEmpty {
+                                    proxy.scrollTo(controller.logs.count - 1, anchor: .bottom)
+                                }
+                            }
+                            .onChange(of: controller.logs.count) { count in
+                                if count > 0 {
+                                    withAnimation(.easeOut(duration: 0.15)) {
+                                        proxy.scrollTo(count - 1, anchor: .bottom)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("诊断与反馈")
+                }
+
                 Section("关于与开源声明") {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("基于 zyfzsi/NinebotDash (GPL-3.0) 二次定制")
@@ -698,8 +809,26 @@ struct CustomSettingsTabView: View {
             .sheet(isPresented: $showBLESettings) {
                 BLESettingsView(controller: controller, initialPage: .settings)
             }
+            .sheet(item: $exportedShareItem) { item in
+                CustomActivityShareSheet(items: [item.url])
+            }
         }
     }
+}
+
+private struct CustomShareableURL: Identifiable, Equatable {
+    let id = UUID()
+    let url: URL
+}
+
+private struct CustomActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - 4. 全屏横屏 HUD 预览

@@ -100,7 +100,7 @@ private fun drawMapNavContent(canvas: DashCanvas, box: DashRect, vpScale: Double
     drawNavHorizonGrid( canvas = canvas, riderX = riderX, riderY = riderY, vpScale = vpScale, headingDeg = heading, accent = accent, alpha = alpha )
 
     if (nav.hasMapBackdrop) {
-        val tilePx = 512.0
+        val tilePx = dMax(256.0, nav.mapBackdropTilePx)
         // Lockstep `vpScale` keeps raster streets aligned 1:1 with projected vector route points!
         val drawSize = tilePx * dMax(0.25, nav.mapBackdropScale) * vpScale
         val anchorX = 0.5 + (nav.mapBackdropOffsetX / tilePx)
