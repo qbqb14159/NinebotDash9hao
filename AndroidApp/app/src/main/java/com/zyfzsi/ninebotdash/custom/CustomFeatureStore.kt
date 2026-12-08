@@ -34,6 +34,7 @@ data class CustomFeatureUiState(
     val mapTileProvider: MapTileProviderMode = MapTileProviderMode.AMAP_HD,
     val colorSchemePreference: CustomColorSchemePreference = CustomColorSchemePreference.SYSTEM,
     val dashboardLightModeEnabled: Boolean = false,
+    val powerWaveformOverlayEnabled: Boolean = false,
     val pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = null
 )
 
@@ -85,6 +86,8 @@ class CustomFeatureStore private constructor(context: Context) {
         val savedScheme = CustomColorSchemePreference.fromRaw(prefs.getString(KEY_COLOR_SCHEME, null))
         val savedLightMode = prefs.getBoolean(KEY_DASHBOARD_LIGHT_MODE, false)
         GlobalDashboardLightMode.isEnabled = savedLightMode
+        val savedWaveformOverlay = prefs.getBoolean(KEY_POWER_WAVEFORM_OVERLAY, false)
+        GlobalPowerWaveformOverlay.isEnabled = savedWaveformOverlay
 
         liveParams = LiveCalibrationParams(
             multiplier = savedMult,
@@ -102,7 +105,8 @@ class CustomFeatureStore private constructor(context: Context) {
                 hallLeadSeconds = savedLeadSec,
                 mapTileProvider = savedProvider,
                 colorSchemePreference = savedScheme,
-                dashboardLightModeEnabled = savedLightMode
+                dashboardLightModeEnabled = savedLightMode,
+                powerWaveformOverlayEnabled = savedWaveformOverlay
             )
         )
         uiState = _uiState.asStateFlow()
@@ -175,6 +179,12 @@ class CustomFeatureStore private constructor(context: Context) {
         GlobalDashboardLightMode.isEnabled = enabled
         _uiState.update { it.copy(dashboardLightModeEnabled = enabled) }
         onDashboardLightModeChanged?.invoke(enabled)
+    }
+
+    fun setPowerWaveformOverlayEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_POWER_WAVEFORM_OVERLAY, enabled).apply()
+        GlobalPowerWaveformOverlay.isEnabled = enabled
+        _uiState.update { it.copy(powerWaveformOverlayEnabled = enabled) }
     }
 
     fun bind(tileManager: AndroidDarkMapTileManager) {
@@ -281,6 +291,7 @@ class CustomFeatureStore private constructor(context: Context) {
         private const val KEY_MAP_TILE_PROVIDER = "custom.mapTileProvider"
         private const val KEY_COLOR_SCHEME = "custom.colorSchemePreference"
         private const val KEY_DASHBOARD_LIGHT_MODE = "custom.dashboardLightModeEnabled"
+        private const val KEY_POWER_WAVEFORM_OVERLAY = "custom.powerWaveformOverlayEnabled"
 
         @Volatile
         private var instance: CustomFeatureStore? = null

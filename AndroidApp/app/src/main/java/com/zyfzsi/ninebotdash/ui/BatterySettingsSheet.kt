@@ -35,6 +35,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -81,10 +82,17 @@ fun BatterySettingsSheet(
     onToggleBmsConnection: () -> Unit,
     onDisconnectBms: () -> Unit,
     onStartBmsScan: () -> Unit,
-    onStopBmsScan: () -> Unit
+    onStopBmsScan: () -> Unit,
+    lockedBmsKind: BMSKind? = null
 ) {
     val cfg = state.batterySettings
     val bmsCfg = state.bmsConfig
+    val effectiveBmsKind = lockedBmsKind ?: bmsCfg.kind
+    LaunchedEffect(lockedBmsKind, bmsCfg.kind) {
+        if (lockedBmsKind != null && bmsCfg.kind != lockedBmsKind) {
+            onUpdateBmsConfig(bmsCfg.copy(kind = lockedBmsKind))
+        }
+    }
     var capDraft by remember(cfg.batteryCapacityAh) {
         val rounded = cfg.batteryCapacityAh.roundToInt().toDouble()
         mutableStateOf(
@@ -95,9 +103,11 @@ fun BatterySettingsSheet(
     var lanbaoMatchDraft by remember(bmsCfg.lanbaoMatchCode) {
         mutableStateOf(bmsCfg.lanbaoMatchCode)
     }
-    val shouldShowLanbaoMatchCode = bmsCfg.kind == BMSKind.LANBAO ||
-        state.bmsTelemetry.detectedKind == BMSKind.LANBAO ||
-        LanbaoBMSDriver.looksLikeLanbaoDeviceName(bmsCfg.deviceNameHint)
+    val shouldShowLanbaoMatchCode = (lockedBmsKind == null || lockedBmsKind == BMSKind.LANBAO) && (
+        effectiveBmsKind == BMSKind.LANBAO ||
+            state.bmsTelemetry.detectedKind == BMSKind.LANBAO ||
+            LanbaoBMSDriver.looksLikeLanbaoDeviceName(bmsCfg.deviceNameHint)
+        )
     var showBmsPicker by remember { mutableStateOf(false) }
     var showAllBmsDevices by remember { mutableStateOf(false) }
     var showXiaohaPicker by remember { mutableStateOf(false) }
@@ -176,50 +186,86 @@ fun BatterySettingsSheet(
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("启用蓝牙 BMS / 计量模块直连", color = DashColors.TextPrimary, fontSize = 14.sp)
-                        Text("极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝 / 陆行电量计", color = DashColors.TextSecondary, fontSize = 11.5.sp)
+                        Text(
+                            if (lockedBmsKind == BMSKind.YANYANG) "启用彦阳 BMS 蓝牙直连" else "启用蓝牙 BMS / 计量模块直连",
+                            color = DashColors.TextPrimary,
+                            fontSize = 14.sp
+                        )
+                        Text(
+                            if (lockedBmsKind == BMSKind.YANYANG) {
+                                "彦阳智能 BMS 专用（实时电量、电压、电流、电芯与功率回退）"
+                            } else {
+                                "极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝 / 陆行电量计"
+                            },
+                            color = DashColors.TextSecondary,
+                            fontSize = 11.5.sp
+                        )
                     }
                     Switch(
                         checked = bmsCfg.enabled,
-                        onCheckedChange = { onUpdateBmsConfig(bmsCfg.copy(enabled = it)) }
+                        onCheckedChange = {
+                            onUpdateBmsConfig(
+                                bmsCfg.copy(
+                                    enabled = it,
+                                    kind = lockedBmsKind ?: bmsCfg.kind
+                                )
+                            )
+                        }
                     )
                 }
 
                 if (bmsCfg.enabled) {
                     Spacer(Modifier.height(10.dp))
-                    Text("BMS / 计量模块协议", color = DashColors.TextPrimary, fontSize = 12.5.sp)
-                    Spacer(Modifier.height(4.dp))
-                    BatteryChipRow(
-                        options = listOf(
-                            BMSKind.AUTO to "自动★",
-                            BMSKind.JIKONG to "极空",
-                            BMSKind.JBD to "嘉佰达"
-                        ),
-                        selected = bmsCfg.kind,
-                        onSelect = { onUpdateBmsConfig(bmsCfg.copy(kind = it)) }
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    BatteryChipRow(
-                        options = listOf(
-                            BMSKind.ANT to "蚂蚁",
-                            BMSKind.DALY to "达锂",
-                            BMSKind.TIANPOWER to "天邦达"
-                        ),
-                        selected = bmsCfg.kind,
-                        onSelect = { onUpdateBmsConfig(bmsCfg.copy(kind = it)) }
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    BatteryChipRow(
-                        options = listOf(
-                            BMSKind.YANYANG to "彦阳",
-                            BMSKind.LANBAO to "蓝宝",
-                            BMSKind.LUXING to "陆行"
-                        ),
-                        selected = bmsCfg.kind,
-                        onSelect = { onUpdateBmsConfig(bmsCfg.copy(kind = it)) }
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(bmsCfg.kind.subtitle, color = DashColors.TextSecondary, fontSize = 11.sp, lineHeight = 15.sp)
+                    if (lockedBmsKind != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("BMS 协议", color = DashColors.TextPrimary, fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+                            Text(
+                                text = if (lockedBmsKind == BMSKind.YANYANG) "彦阳" else lockedBmsKind.displayName,
+                                color = DashColors.Cyan,
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 12.5.sp
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(lockedBmsKind.subtitle, color = DashColors.TextSecondary, fontSize = 11.sp, lineHeight = 15.sp)
+                    } else {
+                        Text("BMS / 计量模块协议", color = DashColors.TextPrimary, fontSize = 12.5.sp)
+                        Spacer(Modifier.height(4.dp))
+                        BatteryChipRow(
+                            options = listOf(
+                                BMSKind.AUTO to "自动★",
+                                BMSKind.JIKONG to "极空",
+                                BMSKind.JBD to "嘉佰达"
+                            ),
+                            selected = bmsCfg.kind,
+                            onSelect = { onUpdateBmsConfig(bmsCfg.copy(kind = it)) }
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        BatteryChipRow(
+                            options = listOf(
+                                BMSKind.ANT to "蚂蚁",
+                                BMSKind.DALY to "达锂",
+                                BMSKind.TIANPOWER to "天邦达"
+                            ),
+                            selected = bmsCfg.kind,
+                            onSelect = { onUpdateBmsConfig(bmsCfg.copy(kind = it)) }
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        BatteryChipRow(
+                            options = listOf(
+                                BMSKind.YANYANG to "彦阳",
+                                BMSKind.LANBAO to "蓝宝",
+                                BMSKind.LUXING to "陆行"
+                            ),
+                            selected = bmsCfg.kind,
+                            onSelect = { onUpdateBmsConfig(bmsCfg.copy(kind = it)) }
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(bmsCfg.kind.subtitle, color = DashColors.TextSecondary, fontSize = 11.sp, lineHeight = 15.sp)
+                    }
 
                     if (shouldShowLanbaoMatchCode) {
                         val isMatchCodeValid = LanbaoBMSDriver.isValidMatchCodeInput(lanbaoMatchDraft)

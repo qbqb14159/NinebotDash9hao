@@ -11,6 +11,7 @@ import com.zyfzsi.ninebotdash.core.controller.TelemetrySourceArbiter
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.renderer.DashColor
+import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -126,5 +127,36 @@ class CustomCalibrationTests {
             LightAppearanceColorMapper.Role.FOREGROUND
         )
         assertTrue("Red accent should preserve dominant red hue", redAccent.r > redAccent.g * 2.0 && redAccent.r > redAccent.b * 2.0)
+    }
+
+    @Test
+    fun powerWaveformThrottlesCapsAt60AndResetsAfter4sStale() {
+        val fx = PowerWaveformOverlayState()
+
+        // 4 Hz throttling: 0.00 accepted, 0.10 & 0.20 ignored, 0.25 accepted
+        assertEquals(1, fx.ingest(powerWatts = 800.0, atTimestampSec = 10.00).size)
+        assertEquals(1, fx.ingest(powerWatts = 900.0, atTimestampSec = 10.10).size)
+        assertEquals(1, fx.ingest(powerWatts = 950.0, atTimestampSec = 10.20).size)
+        assertEquals(2, fx.ingest(powerWatts = 1000.0, atTimestampSec = 10.25).size)
+
+        // Cap at 60 rolling samples (~15 s @ 4 Hz)
+        var t = 10.50
+        for (i in 0 until 80) {
+            fx.ingest(powerWatts = 500.0 + i * 10.0, atTimestampSec = t)
+            t += 0.25
+        }
+        assertEquals(PowerWaveformOverlayState.MAX_SAMPLES, fx.sampleCount)
+
+        // Missing power for < 4.0 s preserves samples; >= 4.0 s clears history
+        assertEquals(PowerWaveformOverlayState.MAX_SAMPLES, fx.ingest(powerWatts = null, atTimestampSec = t + 3.0).size)
+        assertEquals(0, fx.ingest(powerWatts = null, atTimestampSec = t + 4.0).size)
+        assertEquals(0, fx.sampleCount)
+
+        // Responsive card rect on 848x480 5" screen matches 604,282,230,100
+        val rect = PowerWaveformOverlayState.cardRect(DashScreenProfile.FIVE_INCH)
+        assertEquals(604.0, rect.x, 1e-6)
+        assertEquals(282.0, rect.y, 1e-6)
+        assertEquals(230.0, rect.width, 1e-6)
+        assertEquals(100.0, rect.height, 1e-6)
     }
 }

@@ -105,6 +105,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.zyfzsi.ninebotdash.ble.AndroidBleTransport
+import com.zyfzsi.ninebotdash.core.bms.BMSKind
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
 import com.zyfzsi.ninebotdash.core.navigation.NavigationStatus
 import com.zyfzsi.ninebotdash.core.navigation.NavigationTravelMode
@@ -169,6 +170,13 @@ fun CustomRootScreen(
 
     val selectedTab = CustomTab.entries[selectedTabIndex.coerceIn(0, CustomTab.entries.lastIndex)]
     val isZeeho = state.dashboardModel.brand == DashboardBrand.ZEEHO
+
+    // 启动即锁定彦阳 BMS 协议，避免旧配置残留其他协议导致扫描/解析不匹配
+    LaunchedEffect(state.bmsConfig.kind) {
+        if (state.bmsConfig.kind != BMSKind.YANYANG) {
+            runtime.updateBmsConfig(state.bmsConfig.copy(kind = BMSKind.YANYANG))
+        }
+    }
 
     BackHandler(enabled = showThemeGallery || showFullScreenHud) {
         if (showFullScreenHud) showFullScreenHud = false
@@ -545,7 +553,8 @@ fun CustomRootScreen(
                         runtime.startBmsScan()
                     }
                 },
-                onStopBmsScan = { runtime.stopBmsScan() }
+                onStopBmsScan = { runtime.stopBmsScan() },
+                lockedBmsKind = BMSKind.YANYANG
             )
         }
 
@@ -1236,7 +1245,7 @@ private fun ConnectTabContent(
                 val currStr = bmsTel.currentAmps?.let { String.format(Locale.US, "%.1fA", it) } ?: "--A"
                 "电量 $socStr · 电压 $voltStr · 电流 $currStr"
             } else {
-                "支持彦阳 BMS 蓝牙直连（实时电量、电压、电流、电芯温差与功率回退）"
+                "协议已锁定：彦阳 BMS · 支持蓝牙直连读取实时电量、电压、电流、电芯温差与功率回退"
             }
             Text(
                 text = bmsSummary,
@@ -1318,6 +1327,18 @@ private fun SettingsTabContent(
             )
             Text(
                 text = "开启后 27 套暗色主题自动切换高对比度日间白底，并同步切换九号 TFT 状态栏字体为深色。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            CustomToggleRow(
+                title = "实时功率波形浮窗（全部主题通用）",
+                checked = customState.powerWaveformOverlayEnabled,
+                onCheckedChange = { customStore.setPowerWaveformOverlayEnabled(it) }
+            )
+            Text(
+                text = "在任意主题右下角叠加最近 15 秒实时输出/回充功率波形卡片，自动避让状态栏与悬浮避让区。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
