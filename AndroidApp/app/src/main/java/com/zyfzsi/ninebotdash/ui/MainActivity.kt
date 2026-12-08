@@ -115,6 +115,21 @@ class MainActivity : ComponentActivity() {
         setContent {
             NinebotDashTheme {
                 val state by runtime.uiState.collectAsState()
+                val isLightMode = DashColors.isLightMode
+                LaunchedEffect(isLightMode) {
+                    val barStyle = if (isLightMode) {
+                        SystemBarStyle.light(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT
+                        )
+                    } else {
+                        SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                    }
+                    enableEdgeToEdge(
+                        statusBarStyle = barStyle,
+                        navigationBarStyle = barStyle
+                    )
+                }
                 LaunchedEffect(state.isStreamingToNinebot) {
                     if (state.isStreamingToNinebot) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)

@@ -59,10 +59,10 @@ fun P2pScannerSheet(
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("扫描附近九号仪表", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
+                Text("扫描附近九号仪表", color = DashColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 16.sp, modifier = Modifier.weight(1f))
                 Button(
                     onClick = onStartScan,
-                    colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = Color.Black)
+                    colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = DashColors.OnCyan)
                 ) {
                     Text("重新扫描", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
@@ -75,7 +75,7 @@ fun P2pScannerSheet(
             )
 
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("显示全部附近直连设备（含未识别名称）", color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                Text("显示全部附近直连设备（含未识别名称）", color = DashColors.TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
                 Switch(checked = p2pState.showAllDevices, onCheckedChange = onToggleShowAll)
             }
 
@@ -118,7 +118,7 @@ fun P2pScannerSheet(
                             ) {
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
-                                        Text(peer.deviceName, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.sp)
+                                        Text(peer.deviceName, color = DashColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.sp)
                                         if (peer.matchedVehicleBleMac) {
                                             Surface(color = DashColors.Green.copy(alpha = 0.22f), shape = RoundedCornerShape(99.dp)) {
                                                 Text("本车", color = DashColors.Green, fontSize = 10.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp))

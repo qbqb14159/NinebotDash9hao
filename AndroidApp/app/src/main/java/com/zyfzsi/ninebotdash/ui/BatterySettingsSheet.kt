@@ -117,7 +117,7 @@ fun BatterySettingsSheet(
                 .padding(horizontal = 16.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Text("电量源与 BMS / 计量模块设置", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp)
+            Text("电量源与 BMS / 计量模块设置", color = DashColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp)
 
             // Live resolved battery summary
             DashCard {
@@ -176,7 +176,7 @@ fun BatterySettingsSheet(
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("启用蓝牙 BMS / 计量模块直连", color = Color.White, fontSize = 14.sp)
+                        Text("启用蓝牙 BMS / 计量模块直连", color = DashColors.TextPrimary, fontSize = 14.sp)
                         Text("极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝 / 陆行电量计", color = DashColors.TextSecondary, fontSize = 11.5.sp)
                     }
                     Switch(
@@ -187,7 +187,7 @@ fun BatterySettingsSheet(
 
                 if (bmsCfg.enabled) {
                     Spacer(Modifier.height(10.dp))
-                    Text("BMS / 计量模块协议", color = Color.White, fontSize = 12.5.sp)
+                    Text("BMS / 计量模块协议", color = DashColors.TextPrimary, fontSize = 12.5.sp)
                     Spacer(Modifier.height(4.dp))
                     BatteryChipRow(
                         options = listOf(
@@ -246,7 +246,7 @@ fun BatterySettingsSheet(
                                     }
                                 },
                                 enabled = isMatchCodeValid,
-                                colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = Color.Black)
+                                colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = DashColors.OnCyan)
                             ) {
                                 Text("应用", fontWeight = FontWeight.Bold)
                             }
@@ -273,7 +273,7 @@ fun BatterySettingsSheet(
                         Box(Modifier.size(10.dp).clip(CircleShape).background(bmsDotColor))
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(state.bmsState.statusText, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                            Text(state.bmsState.statusText, color = DashColors.TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
                             if (bmsCfg.deviceNameHint.isNotEmpty()) {
                                 Text(
                                     "目标：${bmsCfg.deviceNameHint}",
@@ -288,7 +288,7 @@ fun BatterySettingsSheet(
                             enabled = bmsCfg.isDeviceConfigured || state.isBmsActive,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (state.isBmsActive) DashColors.Red else DashColors.Cyan,
-                                contentColor = if (state.isBmsActive) Color.White else Color.Black
+                                contentColor = if (state.isBmsActive) Color.White else DashColors.OnCyan
                             )
                         ) {
                             Text(if (state.isBmsActive) "断开" else "连接", fontWeight = FontWeight.Bold, fontSize = 12.sp)
@@ -322,7 +322,7 @@ fun BatterySettingsSheet(
                     }
 
                     Spacer(Modifier.height(10.dp))
-                    Text("轮询刷新周期", color = Color.White, fontSize = 12.5.sp)
+                    Text("轮询刷新周期", color = DashColors.TextPrimary, fontSize = 12.5.sp)
                     Spacer(Modifier.height(4.dp))
                     BatteryChipRow(
                         options = listOf(2.0 to "2s", 3.0 to "3s★", 5.0 to "5s", 10.0 to "10s"),
@@ -333,7 +333,7 @@ fun BatterySettingsSheet(
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("投屏时自动连接 BMS / 计量模块", color = Color.White, fontSize = 13.sp)
+                            Text("投屏时自动连接 BMS / 计量模块", color = DashColors.TextPrimary, fontSize = 13.sp)
                             Text("与九号车机及远驱控制器蓝牙独立共存", color = DashColors.TextSecondary, fontSize = 11.sp)
                         }
                         Switch(
@@ -345,7 +345,7 @@ fun BatterySettingsSheet(
                     Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("无车机/控制器时用 BMS / 计量电流算功率", color = Color.White, fontSize = 13.sp)
+                            Text("无车机/控制器时用 BMS / 计量电流算功率", color = DashColors.TextPrimary, fontSize = 13.sp)
                             Text("已连远驱或九号车机时保持原高帧率功率", color = DashColors.TextSecondary, fontSize = 11.sp)
                         }
                         Switch(
@@ -357,7 +357,7 @@ fun BatterySettingsSheet(
                     Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("反转电流 / 功率方向", color = Color.White, fontSize = 13.sp)
+                            Text("反转电流 / 功率方向", color = DashColors.TextPrimary, fontSize = 13.sp)
                             Text("若加速显示回收或回收显示输出可开启", color = DashColors.TextSecondary, fontSize = 11.sp)
                         }
                         Switch(
@@ -369,7 +369,7 @@ fun BatterySettingsSheet(
                     Spacer(Modifier.height(4.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("用 App 能量积分估算电量", color = Color.White, fontSize = 13.sp)
+                            Text("用 App 能量积分估算电量", color = DashColors.TextPrimary, fontSize = 13.sp)
                             Text(
                                 "仅适合 BMS 电量靠电压查表易跳变时开启（如铁锂平台区）；保留 BMS 单体/温度/电流，库仑计型 BMS 请保持关闭",
                                 color = DashColors.TextSecondary,
@@ -474,7 +474,7 @@ fun BatterySettingsSheet(
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("启用小哈锂电定时蓝牙扫描", color = Color.White, fontSize = 14.sp)
+                        Text("启用小哈锂电定时蓝牙扫描", color = DashColors.TextPrimary, fontSize = 14.sp)
                         Text("自动识别附近小哈锂电的实时电量信号", color = DashColors.TextSecondary, fontSize = 11.5.sp)
                     }
                     Switch(
@@ -485,7 +485,7 @@ fun BatterySettingsSheet(
 
                 if (cfg.xiaohaEnabled) {
                     Spacer(Modifier.height(8.dp))
-                    Text("定时扫描周期", color = Color.White, fontSize = 12.5.sp)
+                    Text("定时扫描周期", color = DashColors.TextPrimary, fontSize = 12.5.sp)
                     Spacer(Modifier.height(4.dp))
                     BatteryChipRow(
                         options = listOf(15.0 to "15s", 20.0 to "20s★", 30.0 to "30s", 60.0 to "60s"),
@@ -520,7 +520,7 @@ fun BatterySettingsSheet(
                             Text("扫描绑定小哈", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
                         }
                         OutlinedButton(onClick = onTriggerXiaohaScanNow) {
-                            Text("立即扫一次", color = Color.White, fontSize = 12.5.sp)
+                            Text("立即扫一次", color = DashColors.TextPrimary, fontSize = 12.5.sp)
                         }
                     }
                 }
@@ -538,7 +538,7 @@ fun BatterySettingsSheet(
                 )
                 Spacer(Modifier.height(10.dp))
 
-                Text("电压平台", color = Color.White, fontSize = 12.5.sp)
+                Text("电压平台", color = DashColors.TextPrimary, fontSize = 12.5.sp)
                 Spacer(Modifier.height(4.dp))
                 BatteryChipRow(
                     options = listOf(
@@ -552,7 +552,7 @@ fun BatterySettingsSheet(
                 )
 
                 Spacer(Modifier.height(10.dp))
-                Text("电池化学曲线", color = Color.White, fontSize = 12.5.sp)
+                Text("电池化学曲线", color = DashColors.TextPrimary, fontSize = 12.5.sp)
                 Spacer(Modifier.height(4.dp))
                 BatteryChipRow(
                     options = listOf(
@@ -598,7 +598,7 @@ fun BatterySettingsSheet(
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("始终优先使用电压估算电量", color = Color.White, fontSize = 13.5.sp)
+                        Text("始终优先使用电压估算电量", color = DashColors.TextPrimary, fontSize = 13.5.sp)
                         Text("关闭时仅在车辆无原厂电量显示时自动启用", color = DashColors.TextSecondary, fontSize = 11.5.sp)
                     }
                     Switch(
@@ -782,7 +782,7 @@ private fun <T> BatteryChipRow(
             ) {
                 Text(
                     label,
-                    color = if (isSel) DashColors.Cyan else Color.White,
+                    color = if (isSel) DashColors.Cyan else DashColors.TextPrimary,
                     fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                     fontSize = 11.sp,
                     modifier = Modifier.padding(vertical = 7.dp, horizontal = 2.dp),

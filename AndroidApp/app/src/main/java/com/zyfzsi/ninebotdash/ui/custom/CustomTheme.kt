@@ -10,6 +10,7 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 import com.zyfzsi.ninebotdash.custom.CustomColorSchemePreference
+import com.zyfzsi.ninebotdash.ui.DashColors
 
 private val CustomLightColors = lightColorScheme(
     primary = Color(0xFF007AFF),
@@ -59,6 +60,7 @@ fun CustomAppTheme(
         CustomColorSchemePreference.LIGHT -> false
         CustomColorSchemePreference.DARK -> true
     }
+    DashColors.isLightMode = !darkTheme
     MaterialTheme(
         colorScheme = if (darkTheme) CustomDarkColors else CustomLightColors,
         content = content

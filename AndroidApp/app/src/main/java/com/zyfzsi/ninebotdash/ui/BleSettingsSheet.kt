@@ -158,7 +158,7 @@ fun BleSettingsSheet(
         ) {
             Text(
                 "九号蓝牙连接",
-                color = Color.White,
+                color = DashColors.TextPrimary,
                 fontWeight = FontWeight.Bold,
                 fontSize = 18.sp
             )
@@ -167,7 +167,7 @@ fun BleSettingsSheet(
             DashCard {
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(state.bleState.statusText, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                        Text(state.bleState.statusText, color = DashColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                         Text(
                             run {
                                 val proj = state.hasEverConnectedBle && state.bleProjectionTriggerEnabled
@@ -196,7 +196,7 @@ fun BleSettingsSheet(
                         enabled = !state.isBlePairingActive,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = if (state.isBleActive) DashColors.Red else DashColors.Cyan,
-                            contentColor = if (state.isBleActive) Color.White else Color.Black
+                            contentColor = if (state.isBleActive) Color.White else DashColors.OnCyan
                         )
                     ) {
                         Text(
@@ -211,7 +211,7 @@ fun BleSettingsSheet(
                 }
                 Spacer(Modifier.height(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                    Text("优先使用车辆蓝牙数据（断连自动改用手机测速）", color = Color.White, fontSize = 13.sp, modifier = Modifier.weight(1f))
+                    Text("优先使用车辆蓝牙数据（断连自动改用手机测速）", color = DashColors.TextPrimary, fontSize = 13.sp, modifier = Modifier.weight(1f))
                     Switch(checked = state.preferBleTelemetry, onCheckedChange = onPreferBleChange)
                 }
                 val candidates = state.orderedBleCandidates
@@ -286,7 +286,7 @@ fun BleSettingsSheet(
                             }
                             Text(
                                 pairingState.statusText,
-                                color = if (isReady) DashColors.Green else Color.White,
+                                color = if (isReady) DashColors.Green else DashColors.TextPrimary,
                                 fontWeight = if (isReady) FontWeight.Bold else FontWeight.Medium,
                                 fontSize = if (isReady) 13.sp else 12.sp,
                                 lineHeight = 18.sp
@@ -380,7 +380,7 @@ fun BleSettingsSheet(
                                     ) {
                                         Text(
                                             "本机配对密钥",
-                                            color = Color.White,
+                                            color = DashColors.TextPrimary,
                                             fontWeight = FontWeight.SemiBold,
                                             fontSize = 13.sp
                                         )
@@ -418,7 +418,7 @@ fun BleSettingsSheet(
                     },
                     enabled = !state.isBlePairingActive,
                     modifier = Modifier.fillMaxWidth(),
-                    colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = Color.Black)
+                    colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = DashColors.OnCyan)
                 ) {
                     Text("扫描附近九号车辆并一键配对", fontWeight = FontWeight.Bold)
                 }
@@ -458,7 +458,7 @@ fun BleSettingsSheet(
                 Spacer(Modifier.height(6.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("投屏时自动开启仪表画面", color = Color.White, fontSize = 13.5.sp)
+                        Text("投屏时自动开启仪表画面", color = DashColors.TextPrimary, fontSize = 13.5.sp)
                         Text(
                             "免开官方 App：开始投屏时自动唤醒仪表，仪表退出时自动停止投屏；停止投屏后保留蓝牙连接",
                             color = DashColors.TextSecondary,
@@ -480,7 +480,7 @@ fun BleSettingsSheet(
                                 ) {
                                     Text(
                                         mode.shortName,
-                                        color = if (selected) DashColors.Cyan else Color.White,
+                                        color = if (selected) DashColors.Cyan else DashColors.TextPrimary,
                                         fontSize = 12.sp,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                     )
@@ -497,7 +497,7 @@ fun BleSettingsSheet(
                                 Button(
                                     onClick = onManualTftStart,
                                     modifier = Modifier.weight(1f),
-                                    colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = Color.Black)
+                                    colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = DashColors.OnCyan)
                                 ) {
                                     Text("手动测试开屏", fontWeight = FontWeight.Bold, fontSize = 12.sp)
                                 }
@@ -561,7 +561,7 @@ fun BleSettingsSheet(
                                     ) {
                                         Text(
                                             label,
-                                            color = if (selected && isStandardScreenBoard) DashColors.Cyan else if (isStandardScreenBoard) Color.White else DashColors.TextSecondary,
+                                            color = if (selected && isStandardScreenBoard) DashColors.Cyan else if (isStandardScreenBoard) DashColors.TextPrimary else DashColors.TextSecondary,
                                             fontSize = 12.sp,
                                             fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
                                         )
@@ -603,7 +603,7 @@ fun BleSettingsSheet(
 
             // Credentials input card
             DashCard {
-                Text("手动离线凭证（优先读取 · 仅加密存于本机）", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text("手动离线凭证（优先读取 · 仅加密存于本机）", color = DashColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Spacer(Modifier.height(4.dp))
                 Text(
                     "若同时存在本机配对密钥，连接车辆时始终优先使用此处保存的离线凭证，仅在验证不通过时自动回退至本机配对密钥。",
@@ -701,7 +701,7 @@ fun BleSettingsSheet(
                             }
                         },
                         modifier = Modifier.weight(1f),
-                        colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = Color.Black)
+                        colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = DashColors.OnCyan)
                     ) {
                         Text("保存到本机", fontWeight = FontWeight.Bold)
                     }
@@ -723,7 +723,7 @@ fun BleSettingsSheet(
 
             // Vehicle board profile card
             DashCard {
-                Text("车型配置", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                Text("车型配置", color = DashColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                 Spacer(Modifier.height(8.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                     val is2w = state.vehicleProfile.preset == NinebotVehicleProfile.Preset.MAINSTREAM_TWO_WHEELER
@@ -739,7 +739,7 @@ fun BleSettingsSheet(
                         modifier = Modifier.weight(1f),
                         border = BorderStroke(1.dp, if (is2w) DashColors.Cyan else DashColors.CardBorder)
                     ) {
-                        Text("二轮默认", color = if (is2w) DashColors.Cyan else Color.White, fontSize = 12.sp)
+                        Text("二轮默认", color = if (is2w) DashColors.Cyan else DashColors.TextPrimary, fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = {
@@ -752,13 +752,13 @@ fun BleSettingsSheet(
                         modifier = Modifier.weight(1f),
                         border = BorderStroke(1.dp, if (isGt3) DashColors.Cyan else DashColors.CardBorder)
                     ) {
-                        Text("滑板车系列", color = if (isGt3) DashColors.Cyan else Color.White, fontSize = 12.sp)
+                        Text("滑板车系列", color = if (isGt3) DashColors.Cyan else DashColors.TextPrimary, fontSize = 12.sp)
                     }
                 }
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("第三方控制器功率兼容（SPD 等）", color = Color.White, fontSize = 13.5.sp)
+                        Text("第三方控制器功率兼容（SPD 等）", color = DashColors.TextPrimary, fontSize = 13.5.sp)
                         Text(
                             "原厂车辆请保持关闭；改装 SPD 等控制器后若功率偏大或加速显示负数再开启",
                             color = DashColors.TextSecondary,
@@ -810,7 +810,7 @@ fun BleSettingsSheet(
                             Text("当前读取档位：${liveGear.label}（原始值 ${liveGear.rawValue}）", color = DashColors.Cyan, fontSize = 11.5.sp)
                         }
                         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                            Text("自动匹配车辆电压读取方式", color = Color.White, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                            Text("自动匹配车辆电压读取方式", color = DashColors.TextPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
                             Switch(checked = autoProbeVoltage, onCheckedChange = { autoProbeVoltage = it })
                         }
                         if (state.bleTelemetry.activeVoltageSourceDesc != null) {
@@ -932,7 +932,7 @@ fun BleSettingsSheet(
                                             fontWeight = FontWeight.Bold,
                                             fontFamily = FontFamily.Monospace,
                                             fontSize = 13.sp,
-                                            color = if (eligible) Color.White else DashColors.TextSecondary
+                                            color = if (eligible) DashColors.TextPrimary else DashColors.TextSecondary
                                         )
                                         Text(detail, fontSize = 11.sp, color = DashColors.TextSecondary)
                                     }

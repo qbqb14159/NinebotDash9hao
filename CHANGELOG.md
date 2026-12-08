@@ -1,5 +1,13 @@
 # 版本更新日志（Changelog）
 
+## v1.6.7.1 (Build 31 · NinebotDash9hao 定制移植版) - 2026-12-08
+- **同步上游 v1.6.7.1 (Build 31)**：
+  - `PureMap` 主题优化：收窄左侧 HUD 信息栏并优化磨砂渐变羽化，进一步拓宽地图可视区域。
+  - 支持 4 段式版本号（SemVer）与新版特性弹窗。
+- **双端定制同步与修复**：
+  - 补回 iOS 设置页诊断日志与分享入口。
+  - 优化 Android 端自定义 4-Tab UI 与主题配色（`CustomRootScreen`、`CustomTheme`、`NinebotDashTheme` 及各设置/连接弹窗）。
+
 ## v1.6.7 (Build 30 · NinebotDash9hao 定制移植版) - 2026-12-07
 基于上游 `zyfzsi/NinebotDash` v1.6.7 (Build 30, commit `b0044cc`)，保留上游 GPL-3.0 LICENSE 与 NOTICE 署名，双端（iOS + Android）完成以下 6 项定制（0 行改动上游 27 套仪表主题源码）：
 

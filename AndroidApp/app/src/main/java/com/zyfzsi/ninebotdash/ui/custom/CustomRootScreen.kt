@@ -22,11 +22,15 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
@@ -34,7 +38,12 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Map
@@ -72,6 +81,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -307,6 +317,7 @@ fun CustomRootScreen(
                         onOpenBleSettings = { showBleSettings = true },
                         onRequestBackgroundLocation = onRequestBackgroundLocation,
                         onOpenBatteryOptimization = onOpenBatteryOptimization,
+                        onCopyText = onCopyText,
                         onShareLogsFile = onShareLogsFile
                     )
                 }
@@ -1285,8 +1296,10 @@ private fun SettingsTabContent(
     onOpenBleSettings: () -> Unit,
     onRequestBackgroundLocation: () -> Unit,
     onOpenBatteryOptimization: () -> Unit,
+    onCopyText: (String, String) -> Unit,
     onShareLogsFile: () -> Unit
 ) {
+    var showDiagnosticLogs by rememberSaveable { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1499,19 +1512,150 @@ private fun SettingsTabContent(
                     Text(if (state.ignoringBatteryOptimizations) "无限制已开" else "省电策略", fontSize = 12.sp)
                 }
             }
-            Spacer(Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = onShareLogsFile,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(10.dp)
+        }
+
+        // 5. 诊断与反馈（对照原版：可折叠诊断日志 + 隐私脱敏 + 导出分享 + 复制 + 清空 + 日志预览）
+        CustomSectionCard {
+            Text("诊断与反馈", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showDiagnosticLogs = !showDiagnosticLogs }
+                    .padding(vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("导出诊断日志 (.txt)", fontSize = 13.sp)
+                Icon(
+                    imageVector = Icons.Default.Description,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(20.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("诊断日志", fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                    Text(
+                        text = "${state.logs.size} 条记录，${if (state.redactDiagnosticLogs) "已默认脱敏，可直接导出提交" else "已关闭脱敏，请勿公开分享"}",
+                        fontSize = 11.5.sp,
+                        color = if (state.redactDiagnosticLogs) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFF9500)
+                    )
+                }
+                Icon(
+                    imageVector = if (showDiagnosticLogs) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = if (showDiagnosticLogs) "收起诊断日志" else "展开诊断日志",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (showDiagnosticLogs) {
+                HorizontalDivider(
+                    modifier = Modifier.padding(vertical = 8.dp),
+                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("隐私脱敏（默认开启）", fontSize = 14.sp)
+                        Text(
+                            text = if (state.redactDiagnosticLogs) {
+                                "自动隐藏 SN / MAC / 目的地 / IP，方便直接提交反馈"
+                            } else {
+                                "已关闭脱敏，请勿直接公开分享或提交"
+                            },
+                            fontSize = 11.5.sp,
+                            color = if (state.redactDiagnosticLogs) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFF9500)
+                        )
+                    }
+                    Switch(
+                        checked = state.redactDiagnosticLogs,
+                        onCheckedChange = { runtime.setRedactDiagnosticLogs(it) }
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Button(
+                        onClick = onShareLogsFile,
+                        modifier = Modifier.weight(1.25f),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("导出分享", fontSize = 13.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { onCopyText("完整诊断日志", runtime.exportDiagnosticText()) },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("复制", fontSize = 13.sp, maxLines = 1)
+                    }
+                    OutlinedButton(
+                        onClick = { runtime.clearLogs() },
+                        modifier = Modifier.weight(0.95f),
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("清空", fontSize = 13.sp, maxLines = 1)
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                val logListState = rememberLazyListState()
+                LaunchedEffect(state.logs.size) {
+                    if (state.logs.isNotEmpty()) {
+                        logListState.scrollToItem(state.logs.lastIndex)
+                    }
+                }
+                SelectionContainer {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(200.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+                            .padding(10.dp)
+                    ) {
+                        if (state.logs.isEmpty()) {
+                            Text(
+                                text = "暂无诊断日志",
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        } else {
+                            LazyColumn(
+                                state = logListState,
+                                modifier = Modifier.fillMaxSize(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                itemsIndexed(state.logs) { _, line ->
+                                    Text(
+                                        text = line,
+                                        fontSize = 10.5.sp,
+                                        lineHeight = 14.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
-        // 5. 关于与开源声明
+        // 6. 关于与开源声明
         CustomSectionCard {
             Text("关于与开源声明", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
             Spacer(Modifier.height(6.dp))

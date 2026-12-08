@@ -161,7 +161,7 @@ fun NavigationSheet(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Text("高德骑行导航", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
+                Text("高德骑行导航", color = DashColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 18.sp, modifier = Modifier.weight(1f))
                 TextButton(onClick = onDismiss) {
                     Text("完成", color = DashColors.Cyan, fontWeight = FontWeight.Bold)
                 }
@@ -188,7 +188,7 @@ fun NavigationSheet(
                     Spacer(Modifier.height(6.dp))
                     Text(
                         state.navHudState.destinationName.ifEmpty { "目的地" },
-                        color = Color.White,
+                        color = DashColors.TextPrimary,
                         fontWeight = FontWeight.Bold,
                         fontSize = 15.sp
                     )
@@ -207,7 +207,7 @@ fun NavigationSheet(
                                     onSwitchToNavTheme()
                                     onDismiss()
                                 },
-                                colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = Color.Black),
+                                colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = DashColors.OnCyan),
                                 modifier = Modifier.weight(1f)
                             ) {
                                 Icon(Icons.Default.Map, contentDescription = null, modifier = Modifier.size(16.dp))
@@ -249,7 +249,7 @@ fun NavigationSheet(
                         Icon(Icons.Default.Flag, contentDescription = null, tint = DashColors.Cyan, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(dest.name, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(dest.name, color = DashColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(dest.subtitle, color = DashColors.TextSecondary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Spacer(Modifier.width(8.dp))
@@ -315,11 +315,11 @@ fun NavigationSheet(
                                             .padding(top = 1.dp)
                                             .size(22.dp)
                                             .clip(CircleShape)
-                                            .background(if (isSel) DashColors.Cyan else Color.White.copy(alpha = 0.14f))
+                                            .background(if (isSel) DashColors.Cyan else DashColors.CardSurfaceHigh)
                                     ) {
                                         Text(
                                             "${idx + 1}",
-                                            color = if (isSel) Color.Black else Color.White,
+                                            color = if (isSel) DashColors.OnCyan else DashColors.TextPrimary,
                                             fontWeight = FontWeight.Bold,
                                             fontSize = 11.5.sp,
                                             fontFamily = FontFamily.Monospace
@@ -336,7 +336,7 @@ fun NavigationSheet(
                                                     .clip(RoundedCornerShape(5.dp))
                                                     .background(
                                                         if (isSel) DashColors.Cyan.copy(alpha = 0.20f)
-                                                        else Color.White.copy(alpha = 0.10f)
+                                                        else DashColors.CardSurfaceHigh
                                                     )
                                                     .padding(horizontal = 6.dp, vertical = 2.dp)
                                             ) {
@@ -349,7 +349,7 @@ fun NavigationSheet(
                                             }
                                             Text(
                                                 formatNavDuration(route.totalDurationSeconds),
-                                                color = Color.White,
+                                                color = DashColors.TextPrimary,
                                                 fontWeight = FontWeight.Bold,
                                                 fontSize = 14.sp,
                                                 fontFamily = FontFamily.Monospace
@@ -457,7 +457,7 @@ fun NavigationSheet(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     if (state.isSearchingNavPoi || state.isPlanningNavRoute || state.isLoadingCandidateRoutes) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Color.Black)
+                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = DashColors.OnCyan)
                         Spacer(Modifier.width(8.dp))
                     }
                     Text(
@@ -484,7 +484,7 @@ fun NavigationSheet(
                     Text("搜索结果（点击查看路线方案）", color = DashColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     Spacer(Modifier.height(4.dp))
                     state.navSearchResults.forEachIndexed { idx, poi ->
-                        if (idx > 0) HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                        if (idx > 0) HorizontalDivider(color = DashColors.Separator)
                         PoiResultRow(
                             poi = poi,
                             enabled = !state.isPlanningNavRoute && !state.isLoadingCandidateRoutes,
@@ -501,7 +501,7 @@ fun NavigationSheet(
                         }
                     }
                     state.navRecentDestinations.forEachIndexed { idx, poi ->
-                        if (idx > 0) HorizontalDivider(color = Color.White.copy(alpha = 0.08f))
+                        if (idx > 0) HorizontalDivider(color = DashColors.Separator)
                         PoiResultRow(
                             poi = poi,
                             enabled = state.amapKeyConfigured && !state.isPlanningNavRoute && !state.isLoadingCandidateRoutes,
@@ -516,7 +516,7 @@ fun NavigationSheet(
             DashCard {
                 Text("路线与显示偏好", color = DashColors.Cyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                 Spacer(Modifier.height(8.dp))
-                Text("导航路线档位", color = Color.White, fontSize = 13.sp)
+                Text("导航路线档位", color = DashColors.TextPrimary, fontSize = 13.sp)
                 Spacer(Modifier.height(6.dp))
                 ChipRow(
                     options = listOf(
@@ -531,7 +531,7 @@ fun NavigationSheet(
                     Spacer(Modifier.height(10.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("摩托车避开高速", color = Color.White, fontSize = 13.5.sp)
+                            Text("摩托车避开高速", color = DashColors.TextPrimary, fontSize = 13.5.sp)
                             Text(
                                 "默认不走高速公路、优先国道/省道并支持长途跨城算路；使用高德机动车道规划，请注意当地禁摩与限行标志",
                                 color = DashColors.TextSecondary,
@@ -554,7 +554,7 @@ fun NavigationSheet(
                 Spacer(Modifier.height(10.dp))
                 Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("简易导航模式", color = Color.White, fontSize = 13.5.sp)
+                        Text("简易导航模式", color = DashColors.TextPrimary, fontSize = 13.5.sp)
                         Text("仅显示超大转向箭头与剩余距离，适合小屏或强光下快速查看", color = DashColors.TextSecondary, fontSize = 11.5.sp)
                     }
                     Switch(checked = state.navSimpleModeEnabled, onCheckedChange = onSimpleModeChange)
@@ -564,7 +564,7 @@ fun NavigationSheet(
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             "显示暗黑街道底图",
-                            color = if (state.navSimpleModeEnabled) DashColors.TextSecondary else Color.White,
+                            color = if (state.navSimpleModeEnabled) DashColors.TextSecondary else DashColors.TextPrimary,
                             fontSize = 13.5.sp
                         )
                         Text(
@@ -592,7 +592,7 @@ fun NavigationSheet(
                     Icon(Icons.Default.Key, contentDescription = null, tint = DashColors.Cyan, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(8.dp))
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("高德地图 Key 配置", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                        Text("高德地图 Key 配置", color = DashColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
                         Text(
                             if (state.amapKeyConfigured) "已配置（${state.amapKeyMasked}）" else "尚未配置，点击展开填写",
                             color = if (state.amapKeyConfigured) DashColors.Green else DashColors.Amber,
@@ -643,7 +643,7 @@ fun NavigationSheet(
                             modifier = Modifier.weight(1f)
                         ) {
                             if (state.isValidatingAmapKey) {
-                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = Color.Black)
+                                CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = DashColors.OnCyan)
                                 Spacer(Modifier.width(6.dp))
                             }
                             Text(if (state.isValidatingAmapKey) "验证中…" else "保存并验证 Key", fontWeight = FontWeight.Bold, fontSize = 12.5.sp)
@@ -659,7 +659,7 @@ fun NavigationSheet(
                     }
 
                     Spacer(Modifier.height(10.dp))
-                    Text("如何准备自己的高德地图 Key（免费）：", color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    Text("如何准备自己的高德地图 Key（免费）：", color = DashColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                     Spacer(Modifier.height(4.dp))
                     Text(
                         "1. 前往高德开放平台控制台，完成个人实名认证并创建应用；\n" +
@@ -703,7 +703,7 @@ private fun PoiResultRow(
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text(poi.name, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Text(poi.name, color = DashColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
             Text(poi.subtitle, color = DashColors.TextSecondary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         poi.distanceMeters?.let { d ->
