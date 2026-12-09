@@ -6,6 +6,49 @@
 import AppIntents
 import Darwin
 import SwiftUI
+import UIKit
+
+final class AppOrientationDelegate: NSObject, UIApplicationDelegate {
+    static var orientationMask: UIInterfaceOrientationMask = .allButUpsideDown
+
+    func application(
+        _ application: UIApplication,
+        supportedInterfaceOrientationsFor window: UIWindow?
+    ) -> UIInterfaceOrientationMask {
+        Self.orientationMask
+    }
+}
+
+@MainActor
+enum OrientationController {
+    static func lockLandscape() {
+        AppOrientationDelegate.orientationMask = .landscape
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+            if !windowScene.interfaceOrientation.isLandscape {
+                let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: .landscapeRight)
+                windowScene.requestGeometryUpdate(prefs) { _ in }
+            }
+        }
+    }
+
+    static func unlockToDefault() {
+        AppOrientationDelegate.orientationMask = .allButUpsideDown
+        for scene in UIApplication.shared.connectedScenes {
+            guard let windowScene = scene as? UIWindowScene else { continue }
+            for window in windowScene.windows {
+                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            }
+            if windowScene.interfaceOrientation.isLandscape {
+                let prefs = UIWindowScene.GeometryPreferences.iOS(interfaceOrientations: .portrait)
+                windowScene.requestGeometryUpdate(prefs) { _ in }
+            }
+        }
+    }
+}
 
 struct OpenNinebotDashIntent: AppIntent {
     static var title: LocalizedStringResource = "打开 NinebotDash"
@@ -24,6 +67,8 @@ struct OpenNinebotDashIntent: AppIntent {
 
 @main
 struct NinebotDashApp: App {
+    @UIApplicationDelegateAdaptor(AppOrientationDelegate.self) private var appDelegate
+
     init() {
         // Prevent sudden process termination if a dashboard/HTTP peer resets a socket mid-write.
         signal(SIGPIPE, SIG_IGN)

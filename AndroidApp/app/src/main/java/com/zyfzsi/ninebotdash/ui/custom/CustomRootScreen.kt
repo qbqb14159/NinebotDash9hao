@@ -123,6 +123,7 @@ import com.zyfzsi.ninebotdash.stream.NinebotP2pManager
 import com.zyfzsi.ninebotdash.ui.BatterySettingsSheet
 import com.zyfzsi.ninebotdash.ui.BleSettingsSheet
 import com.zyfzsi.ninebotdash.ui.NavigationSheet
+import com.zyfzsi.ninebotdash.ui.PhoneFullScreenDashboard
 import com.zyfzsi.ninebotdash.ui.P2pScannerSheet
 import com.zyfzsi.ninebotdash.ui.ThemeGalleryPage
 import java.util.Locale
@@ -178,8 +179,15 @@ fun CustomRootScreen(
         }
     }
 
-    BackHandler(enabled = showThemeGallery || showFullScreenHud) {
-        if (showFullScreenHud) showFullScreenHud = false
+    val onOpenPhoneFullScreen: () -> Unit = {
+        if (!state.isDemoMode && !state.hasFineLocationPermission) {
+            onRequestLocationPermissions()
+        }
+        runtime.setPhoneDashboardActive(true)
+    }
+
+    BackHandler(enabled = showThemeGallery || state.isPhoneDashboardActive) {
+        if (state.isPhoneDashboardActive) runtime.setPhoneDashboardActive(false)
         else if (showThemeGallery) showThemeGallery = false
     }
 
@@ -233,10 +241,10 @@ fun CustomRootScreen(
                                     )
                                 }
                             }
-                            IconButton(onClick = { showFullScreenHud = true }) {
+                            IconButton(onClick = onOpenPhoneFullScreen) {
                                 Icon(
                                     imageVector = Icons.Default.Fullscreen,
-                                    contentDescription = "全屏预览",
+                                    contentDescription = "横屏全屏仪表",
                                     tint = MaterialTheme.colorScheme.onBackground
                                 )
                             }
@@ -271,7 +279,7 @@ fun CustomRootScreen(
                         customState = customState,
                         customStore = customStore,
                         isZeeho = isZeeho,
-                        onOpenFullScreen = { showFullScreenHud = true },
+                        onOpenFullScreen = onOpenPhoneFullScreen,
                         onOpenThemeGallery = { showThemeGallery = true },
                         onOpenBleSettings = { showBleSettings = true },
                         onOpenP2pScanner = {
@@ -395,12 +403,14 @@ fun CustomRootScreen(
             )
         }
 
-        // 全屏 HUD 预览弹窗
-        if (showFullScreenHud) {
-            FullScreenHudDialog(
+        // 横屏手机全屏仪表（复用上游 v1.6.8 PhoneFullScreenDashboard）
+        if (state.isPhoneDashboardActive) {
+            PhoneFullScreenDashboard(
                 runtime = runtime,
-                model = state.dashboardModel,
-                onDismiss = { showFullScreenHud = false }
+                state = state,
+                navigationSheetOpen = showNavigationSheet,
+                onOpenNavigation = { showNavigationSheet = true },
+                onExit = { runtime.setPhoneDashboardActive(false) }
             )
         }
 
@@ -572,6 +582,7 @@ fun CustomRootScreen(
                 onMotorcycleAvoidHighwayChange = { runtime.setNavMotorcycleAvoidHighway(it) },
                 onSimpleModeChange = { runtime.setNavSimpleModeEnabled(it) },
                 onDarkMapBackdropChange = { runtime.setNavDarkMapBackdropEnabled(it) },
+                onNorthUpChange = { runtime.setNavNorthUpEnabled(it) },
                 onDemoNavigationChange = { runtime.setDemoNavigationEnabled(it) },
                 onSearchSuggestions = { runtime.searchNavigationSuggestions(it) },
                 onSearchPlaces = { runtime.searchNavigationPlaces(it) },
@@ -592,6 +603,11 @@ fun CustomRootScreen(
                 },
                 onStopNavigation = { runtime.stopNavigation() },
                 onClearRecentDestinations = { runtime.clearRecentNavDestinations() },
+                onVoiceEnabledChange = { runtime.setNavVoiceEnabled(it) },
+                onVoiceVolumeChange = { runtime.setNavVoiceVolume(it) },
+                onVoiceRateChange = { runtime.setNavVoiceRate(it) },
+                onVoiceDensityChange = { runtime.setNavVoiceDensity(it) },
+                onPlayVoiceSample = { runtime.playNavVoiceSample() },
                 onSwitchToNavTheme = { runtime.selectTheme(DashboardTheme.NAV_HUD) },
                 onOpenAmapConsole = { onOpenUrl("https://console.amap.com/dev/key/app") }
             )

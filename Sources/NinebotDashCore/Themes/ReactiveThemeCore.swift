@@ -45,6 +45,11 @@ public func computeScaleMetrics(screen: DashScreenProfile) -> DashScaleMetrics {
     )
 }
 
+/// Current speed for the main dashboard readout, in whole km/h.
+public func dashboardSpeedText(_ snapshot: TelemetrySnapshot) -> String {
+    return "\(iMax(0, roundInt(snapshot.speedKmh)))"
+}
+
 /// Scales a reference 848x480 geometric dimension proportionally without aspect distortion.
 public func mPx(_ m: DashScaleMetrics, _ v: Double) -> Double {
     return v * m.geomScale
@@ -173,6 +178,9 @@ public final class ReactiveThemeState {
 
     // Dedicated Live2D animation bus for FireflyTheme
     public var fireflyFX: FireflyFXState = FireflyFXState()
+
+    // Dedicated ZAFT boot / HiMAT wing / Full Burst / Hex wave animation bus for FreedomGundamTheme
+    public var freedomFX: FreedomFXState = FreedomFXState()
 
     // Per-renderer damped power/G dial & mechanical virtual-gear tachometer kinematics
     public var powerDialWattsSmooth: Double = 0.0

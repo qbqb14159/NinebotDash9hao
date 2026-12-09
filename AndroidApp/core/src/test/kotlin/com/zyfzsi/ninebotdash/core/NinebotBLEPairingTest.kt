@@ -7,6 +7,7 @@ package com.zyfzsi.ninebotdash.core
 import com.zyfzsi.ninebotdash.core.ble.BLEDiscoveredDevice
 import com.zyfzsi.ninebotdash.core.ble.InMemoryNinebotCredentialStore
 import com.zyfzsi.ninebotdash.core.ble.MockBLETransport
+import com.zyfzsi.ninebotdash.core.ble.MockNinebotShortFrameVehicleResponder
 import com.zyfzsi.ninebotdash.core.ble.MockNinebotV2VehicleResponder
 import com.zyfzsi.ninebotdash.core.ble.NinebotBLEAdvertisement
 import com.zyfzsi.ninebotdash.core.ble.NinebotBLEConnectionState
@@ -16,6 +17,7 @@ import com.zyfzsi.ninebotdash.core.ble.NinebotBLECredentials
 import com.zyfzsi.ninebotdash.core.ble.NinebotBLEPairingClient
 import com.zyfzsi.ninebotdash.core.ble.NinebotBLEPairingState
 import com.zyfzsi.ninebotdash.core.ble.NinebotBLEPairingTarget
+import com.zyfzsi.ninebotdash.core.ble.NinebotBLEProtocolKind
 import com.zyfzsi.ninebotdash.core.ble.NinebotBLETelemetryClient
 import com.zyfzsi.ninebotdash.core.ble.NinebotBLETransportSwitch
 import com.zyfzsi.ninebotdash.core.ble.NinebotDiscoveryEvidence
@@ -715,6 +717,104 @@ class NinebotBLEPairingTest {
         client.syncBarrier()
         assertEquals(NinebotBLEPairingState.Idle, client.state)
         client.shutdown()
+    }
+
+    @Test
+    fun retriesSilentV2FallbackOnFreshLink() {
+        val manual = NinebotBLECredentials.manualOffline(VEC_SN, VEC_OLD_KEY_16)
+        val transport = MockBLETransport()
+        val short = MockNinebotShortFrameVehicleResponder(VEC_SN, VEC_OLD_KEY_16).apply {
+            keyStateToReturn = 3
+            includeTLV18InResponse = false
+        }
+        val v2 = MockNinebotV2VehicleResponder(VEC_SN, VEC_OLD_KEY_16)
+        short.attach(transport, fallbackV2Responder = v2)
+        val respond = checkNotNull(transport.onWriteHook)
+        var probedLink = 0
+        var ignoredWrites = 0
+        transport.onWriteHook = { frame ->
+            // The vehicle ignores V2 for the rest of a link after rejecting the short probe.
+            if (probedLink == transport.connectCount) {
+                ignoredWrites++
+            } else {
+                val before = short.auditedRequests.size
+                respond(frame)
+                if (short.auditedRequests.size > before && short.auditedRequests.last().isShortHandshake) {
+                    probedLink = transport.connectCount
+                }
+            }
+        }
+
+        val timing = NinebotBLETelemetryClient.TimingConfig(authTimeoutSec = 0.15, reconnectBaseDelaySec = 0.05)
+        val client = NinebotBLETelemetryClient(transport, timing)
+        try {
+            val resolvedOnLinks = mutableListOf<Int>()
+            client.onCredentialProtocolResolved = { source, kind ->
+                assertEquals(NinebotBLECredentialSource.MANUAL_OFFLINE, source)
+                assertEquals(NinebotBLEProtocolKind.V2_AUTH, kind)
+                resolvedOnLinks.add(transport.connectCount)
+            }
+            val connected = CountDownLatch(1)
+            client.onStateChanged = { if (it.isConnected) connected.countDown() }
+            client.connect(manual, NinebotVehicleProfile.DEFAULT_TWO_WHEELER)
+            assertTrue(connected.await(3, TimeUnit.SECONDS))
+            client.syncBarrier()
+
+            assertEquals(2, transport.connectCount)
+            assertEquals(1, probedLink)
+            assertEquals(1, ignoredWrites)
+            assertEquals(listOf(0x5B, 0x5D), v2.auditedRequests.filter { it.isHandshake }.map { it.command })
+
+            val reconnected = CountDownLatch(1)
+            client.onStateChanged = { if (it.isConnected) reconnected.countDown() }
+            transport.simulateUnexpectedDisconnect()
+            assertTrue(reconnected.await(3, TimeUnit.SECONDS))
+            client.syncBarrier()
+            assertEquals(3, transport.connectCount)
+            assertEquals(1, probedLink)
+            assertEquals(listOf(0x5B, 0x5D, 0x5B, 0x5D), v2.auditedRequests.filter { it.isHandshake }.map { it.command })
+            assertEquals(listOf(2), resolvedOnLinks)
+        } finally {
+            client.shutdown()
+        }
+    }
+
+    @Test
+    fun unconfirmedV2RetryReturnsToShortFrame() {
+        fun checkRecovery(rejectShort: Boolean, refreshWindow: Double? = null, shortRecoversOnLink: Int) {
+            val manual = NinebotBLECredentials.manualOffline(VEC_SN, VEC_OLD_KEY_16, refreshWindowMinutes = refreshWindow)
+            val transport = MockBLETransport()
+            val short = MockNinebotShortFrameVehicleResponder(VEC_SN, VEC_OLD_KEY_16)
+            short.attach(transport) // V2 remains silent on every link.
+            val timing = NinebotBLETelemetryClient.TimingConfig(authTimeoutSec = 0.15, reconnectBaseDelaySec = 0.05)
+            val client = NinebotBLETelemetryClient(transport, timing)
+            try {
+                val onConnected = transport.onConnected
+                transport.onConnected = {
+                    val recovering = transport.connectCount >= shortRecoversOnLink
+                    short.keyStateToReturn = if (recovering) 0 else 3
+                    short.dropAllShortHandshakes = !recovering && !rejectShort
+                    onConnected?.invoke()
+                }
+                val resolved = AtomicBoolean(false)
+                client.onCredentialProtocolResolved = { _, _ -> resolved.set(true) }
+                val connected = CountDownLatch(1)
+                client.onStateChanged = { if (it.isConnected) connected.countDown() }
+                client.connect(manual, NinebotVehicleProfile.DEFAULT_TWO_WHEELER)
+                assertTrue(connected.await(3, TimeUnit.SECONDS))
+                client.syncBarrier()
+                assertEquals(shortRecoversOnLink, transport.connectCount)
+                assertEquals(2, short.auditedRequests.count { it.isShortHandshake })
+                assertEquals(NinebotBLEProtocolKind.SHORT_FRAME_AUTH, client.activeProtocolKind)
+                assertFalse("Unconfirmed V2 was persisted", resolved.get())
+            } finally {
+                client.shutdown()
+            }
+        }
+
+        checkRecovery(rejectShort = true, shortRecoversOnLink = 3)
+        checkRecovery(rejectShort = false, shortRecoversOnLink = 2)
+        checkRecovery(rejectShort = true, refreshWindow = 5.0, shortRecoversOnLink = 2)
     }
 
     @Test

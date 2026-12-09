@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.Navigation
 import androidx.compose.material.icons.filled.Palette
@@ -202,6 +203,13 @@ fun MainScreen(
         showNavigationSheet = true
     }
 
+    val onOpenPhoneFullScreen: () -> Unit = {
+        if (!state.isDemoMode && !state.hasFineLocationPermission) {
+            onRequestLocationPermissions()
+        }
+        runtime.setPhoneDashboardActive(true)
+    }
+
     Scaffold(
         containerColor = DashColors.BgObsidian,
         topBar = {
@@ -253,7 +261,8 @@ fun MainScreen(
                 HeroCard(
                     runtime = runtime,
                     state = state,
-                    onOpenThemesTab = { primaryTab = MainPrimaryTab.THEMES }
+                    onOpenThemesTab = { primaryTab = MainPrimaryTab.THEMES },
+                    onOpenPhoneFullScreen = onOpenPhoneFullScreen
                 )
 
                 StreamAlerts(
@@ -418,6 +427,16 @@ fun MainScreen(
         }
     }
 
+    if (state.isPhoneDashboardActive) {
+        PhoneFullScreenDashboard(
+            runtime = runtime,
+            state = state,
+            navigationSheetOpen = showNavigationSheet,
+            onOpenNavigation = onOpenNavigation,
+            onExit = { runtime.setPhoneDashboardActive(false) }
+        )
+    }
+
     if (confirmResetTrip) {
         AlertDialog(
             onDismissRequest = { confirmResetTrip = false },
@@ -580,6 +599,7 @@ fun MainScreen(
             onMotorcycleAvoidHighwayChange = { runtime.setNavMotorcycleAvoidHighway(it) },
             onSimpleModeChange = { runtime.setNavSimpleModeEnabled(it) },
             onDarkMapBackdropChange = { runtime.setNavDarkMapBackdropEnabled(it) },
+            onNorthUpChange = { runtime.setNavNorthUpEnabled(it) },
             onDemoNavigationChange = { runtime.setDemoNavigationEnabled(it) },
             onSearchSuggestions = { runtime.searchNavigationSuggestions(it) },
             onSearchPlaces = { runtime.searchNavigationPlaces(it) },
@@ -600,6 +620,11 @@ fun MainScreen(
             },
             onStopNavigation = { runtime.stopNavigation() },
             onClearRecentDestinations = { runtime.clearRecentNavDestinations() },
+            onVoiceEnabledChange = { runtime.setNavVoiceEnabled(it) },
+            onVoiceVolumeChange = { runtime.setNavVoiceVolume(it) },
+            onVoiceRateChange = { runtime.setNavVoiceRate(it) },
+            onVoiceDensityChange = { runtime.setNavVoiceDensity(it) },
+            onPlayVoiceSample = { runtime.playNavVoiceSample() },
             onSwitchToNavTheme = { runtime.selectTheme(DashboardTheme.NAV_HUD) },
             onOpenAmapConsole = { onOpenUrl("https://console.amap.com/dev/key/app") }
         )
@@ -891,7 +916,8 @@ private fun MainPrimaryTopBar(
 private fun HeroCard(
     runtime: DashboardRuntime,
     state: DashboardUiState,
-    onOpenThemesTab: () -> Unit
+    onOpenThemesTab: () -> Unit,
+    onOpenPhoneFullScreen: () -> Unit
 ) {
     // Only this composable subscribes to the live previewBitmap flow!
     val bmp by runtime.previewBitmap.collectAsState()
@@ -920,7 +946,8 @@ private fun HeroCard(
                     .heightIn(max = maxPreviewHeight)
                     .aspectRatio(previewRatio)
                     .clip(DashShapes.Inner)
-                    .background(Color.Black),
+                    .background(Color.Black)
+                    .clickable(onClick = onOpenPhoneFullScreen),
                 contentAlignment = Alignment.Center
             ) {
                 val current = bmp
@@ -948,6 +975,31 @@ private fun HeroCard(
                     dotColor = sourceColor,
                     modifier = Modifier.align(Alignment.TopEnd).padding(8.dp)
                 )
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .clip(DashShapes.Pill)
+                        .background(Color.Black.copy(alpha = 0.62f))
+                        .border(0.8.dp, Color.White.copy(alpha = 0.20f), DashShapes.Pill)
+                        .clickable(onClick = onOpenPhoneFullScreen)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Fullscreen,
+                        contentDescription = "进入手机全屏仪表",
+                        tint = Color.White.copy(alpha = 0.95f),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        "全屏仪表",
+                        color = Color.White.copy(alpha = 0.95f),
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
             }
 
             Row(

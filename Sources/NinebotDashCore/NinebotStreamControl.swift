@@ -332,7 +332,7 @@ public final class DashboardFrameGate {
             navTurnDistBucket: navSessionActive ? Int(((s.navigation?.nextTurnDistanceMeters ?? -1.0) / 5.0).rounded()) : -1,
             navRemDistBucket: navSessionActive ? Int(((s.navigation?.remainingDistanceMeters ?? -1.0) / 10.0).rounded()) : -1,
             navBackdropToken: navSessionActive ? (s.navigation?.mapBackdropToken ?? 0) : 0,
-            navHeadingBucket: navSessionActive ? Int(((s.navigation?.mapHeadingDeg ?? 0.0) / 3.0).rounded()) : 0,
+            navHeadingBucket: navSessionActive ? Int((((s.navigation?.isNorthUp == true) ? (s.navigation?.riderHeadingDeg ?? 0.0) : (s.navigation?.mapHeadingDeg ?? 0.0)) / 3.0).rounded()) : 0,
             navRoadKey: navSessionActive ? "\(s.navigation?.nextRoadName ?? "")|\(s.navigation?.destinationName ?? "")" : "",
             navSimpleMode: navSessionActive ? (s.navigation?.simpleMode ?? false) : false,
             weatherKey: "\(s.weather.rainAlert)|\(s.weather.alertText)",

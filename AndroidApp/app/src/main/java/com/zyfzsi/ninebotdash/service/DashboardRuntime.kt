@@ -70,6 +70,7 @@ import com.zyfzsi.ninebotdash.core.navigation.CyclingNavigationEngine
 import com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath
 import com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint
 import com.zyfzsi.ninebotdash.core.navigation.NavigationHUDState
+import com.zyfzsi.ninebotdash.core.navigation.VoiceAnnounceDensity
 import com.zyfzsi.ninebotdash.core.navigation.NavigationPOI
 import com.zyfzsi.ninebotdash.core.navigation.NavigationRoute
 import com.zyfzsi.ninebotdash.core.navigation.NavigationStatus
@@ -108,6 +109,7 @@ import com.zyfzsi.ninebotdash.http.AndroidHttpPreviewServer
 import com.zyfzsi.ninebotdash.http.PreviewStatusPayload
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
 import com.zyfzsi.ninebotdash.renderer.AndroidDashboardRenderer
+import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
 import com.zyfzsi.ninebotdash.renderer.screenProfile
 import com.zyfzsi.ninebotdash.sensor.AndroidLocationMotionProvider
 import com.zyfzsi.ninebotdash.stream.AndroidH264Encoder
@@ -192,6 +194,7 @@ data class DashboardUiState(
     val drawKeepoutGuides: Boolean = false,
     val demoNitroState: String = "auto",
     val isStreamingToNinebot: Boolean = false,
+    val isPhoneDashboardActive: Boolean = false,
     val isAutoConnectingP2p: Boolean = false,
     val httpPreviewEnabled: Boolean = false,
     val isPreviewServerRunning: Boolean = false,
@@ -224,7 +227,12 @@ data class DashboardUiState(
     val navTravelMode: NavigationTravelMode = NavigationTravelMode.ELECTROBIKE,
     val navMotorcycleAvoidHighway: Boolean = true,
     val navDarkMapBackdropEnabled: Boolean = true,
+    val navNorthUp: Boolean = false,
     val navSimpleModeEnabled: Boolean = false,
+    val navVoiceEnabled: Boolean = false,
+    val navVoiceVolume: Float = 0.8f,
+    val navVoiceRate: Float = 0.51f,
+    val navVoiceDensity: VoiceAnnounceDensity = VoiceAnnounceDensity.STANDARD,
     val navHudState: NavigationHUDState = NavigationHUDState(),
     val navSearchResults: List<NavigationPOI> = emptyList(),
     val navRecentDestinations: List<NavigationPOI> = emptyList(),
@@ -440,6 +448,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     @Volatile
     private var wasStreamerReady = false
     private var configuredRenderFps = 15
+    @Volatile
+    private var phoneDashboardProfile: DashScreenProfile? = null
     private var lastTickUptime = uptimeSec()
     private var lastNotifStatusText: String? = null
     private var lastNotifModelTitle: String? = null
@@ -538,6 +548,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         connectionOpener = { url -> AndroidDarkMapTileManager.openInternetConnection(appContext, url) }
     )
     private val navEngine = CyclingNavigationEngine()
+    private val voiceCoach = NavigationVoiceCoach(appContext)
     private val weatherExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "NinebotDash-Weather").apply { isDaemon = true }
     }
@@ -578,6 +589,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
         loadStoredBleConfig()
         loadStoredNavigationConfig()
+        navEngine.setNorthUp(_uiState.value.navNorthUp)
+        voiceCoach.isEnabled = _uiState.value.navVoiceEnabled
+        voiceCoach.volume = _uiState.value.navVoiceVolume
+        voiceCoach.speechRate = _uiState.value.navVoiceRate
+        voiceCoach.density = _uiState.value.navVoiceDensity
         darkMapTiles.onLog = { msg -> appendLog(msg, "NAV") }
         val customStore = CustomFeatureStore.get(appContext)
         customStore.bind(darkMapTiles)
@@ -671,7 +687,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         val navMode = NavigationTravelMode.fromRaw(prefs.getString("nd_nav_travel_mode", NavigationTravelMode.ELECTROBIKE.rawValue))
         val navMotoAvoidHighway = prefs.getBoolean("nd_nav_moto_avoid_highway", true)
         val navDarkMap = prefs.getBoolean("nd_nav_dark_map", true)
+        val navNorthUp = prefs.getBoolean("nd_nav_north_up", false)
         val navSimpleMode = prefs.getBoolean("nd_nav_simple_mode", false)
+        val navVoiceEnabled = prefs.getBoolean("nd_nav_voice_enabled", false)
+        val navVoiceVolume = prefs.getFloat("nd_nav_voice_volume", 0.8f).coerceIn(0.3f, 1.0f)
+        val navVoiceRate = prefs.getFloat("nd_nav_voice_rate", 0.51f).coerceIn(0.42f, 0.60f)
+        val navVoiceDensity = VoiceAnnounceDensity.fromRaw(prefs.getString("nd_nav_voice_density", null))
         val extCtrlCfg = loadStoredExternalControllerConfig()
         val bmsCfg = loadStoredBmsConfig()
         return DashboardUiState(
@@ -714,7 +735,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             navTravelMode = navMode,
             navMotorcycleAvoidHighway = navMotoAvoidHighway,
             navDarkMapBackdropEnabled = navDarkMap,
+            navNorthUp = navNorthUp,
             navSimpleModeEnabled = navSimpleMode,
+            navVoiceEnabled = navVoiceEnabled,
+            navVoiceVolume = navVoiceVolume,
+            navVoiceRate = navVoiceRate,
+            navVoiceDensity = navVoiceDensity,
             showWelcomeNotice = showWelcome,
             showWhatsNew = showWhatsNew,
             hasFineLocationPermission = sensorProvider.hasLocationPermission(),
@@ -1327,10 +1353,48 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         val clamped = fps.coerceIn(12, maxSelectableFps)
         prefs.edit().putInt("nd_fps", clamped).apply()
         _uiState.update { it.copy(targetFps = clamped) }
-        startRenderTimer(clamped)
+        startRenderTimer(effectiveRenderFps())
         if (_uiState.value.isStreamingToNinebot) {
             streamer.updateFps(clamped)
         }
+    }
+
+    private fun effectiveRenderFps(state: DashboardUiState = _uiState.value): Int =
+        if (state.isPhoneDashboardActive && !state.isStreamingToNinebot) {
+            maxOf(state.targetFps, 30)
+        } else {
+            state.targetFps
+        }
+
+    fun setPhoneDashboardActive(active: Boolean, profile: DashScreenProfile? = null) {
+        if (active) {
+            val resolved = profile ?: phoneDashboardProfile ?: DashScreenProfile.phoneFullScreen()
+            val wasActive = _uiState.value.isPhoneDashboardActive
+            phoneDashboardProfile = resolved
+            if (!wasActive) {
+                _uiState.update { it.copy(isPhoneDashboardActive = true) }
+                sensorProvider.start()
+                val fps = effectiveRenderFps()
+                startRenderTimer(fps)
+                appendLog(
+                    "进入手机全屏仪表（${resolved.width.toInt()}×${resolved.height.toInt()}，$fps FPS）",
+                    "SYS"
+                )
+            }
+        } else {
+            val wasActive = _uiState.value.isPhoneDashboardActive
+            phoneDashboardProfile = null
+            if (wasActive) {
+                _uiState.update { it.copy(isPhoneDashboardActive = false) }
+                startRenderTimer(effectiveRenderFps())
+                appendLog("退出手机全屏仪表", "SYS")
+            }
+        }
+    }
+
+    fun updatePhoneDashboardProfile(profile: DashScreenProfile) {
+        if (!_uiState.value.isPhoneDashboardActive || phoneDashboardProfile == profile) return
+        phoneDashboardProfile = profile
     }
 
     fun setImuFusionEnabled(enabled: Boolean) {
@@ -1686,6 +1750,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 fps = _uiState.value.targetFps,
                 sessionGeneration = startGen
             )
+            startRenderTimer(effectiveRenderFps())
         }
         if (fgsRejectedInBg) {
             appendLog("⚠️ 后台启动保活服务被系统拒绝，锁屏后系统可能休眠投屏，请先切回前台点一次开始投屏", "SYS")
@@ -1740,6 +1805,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             }
             activeStreamStartGen = streamStartGenCounter.incrementAndGet()
             _uiState.update { it.copy(isStreamingToNinebot = false) }
+            startRenderTimer(effectiveRenderFps())
             streamer.stop()
             DashboardForegroundService.stop(appContext)
             // Decision #1: Cancel any queued 0x23:0x71 start (even while tftProjectionState is still Idle)
@@ -3047,7 +3113,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 tileAlignment = tileAlign,
                 fixUptime = liveCoord?.fixUptimeSec,
                 simpleMode = effectiveSimpleNav,
-                hasValidCourse = liveCoord?.bearingDegrees != null
+                hasValidCourse = liveCoord?.bearingDegrees != null,
+                northUp = state.navNorthUp
             )
             if (navOut.hudState.status == NavigationStatus.ARRIVED) {
                 val arrivedDestination = navOut.hudState.destinationName
@@ -3066,7 +3133,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     tileAlignment = if (fullScreenMap) tileAlign else null,
                     fixUptime = liveCoord?.fixUptimeSec,
                     simpleMode = effectiveSimpleNav,
-                    hasValidCourse = liveCoord?.bearingDegrees != null
+                    hasValidCourse = liveCoord?.bearingDegrees != null,
+                    northUp = state.navNorthUp
                 ).hudState
                 snap = snap.copy(navigation = if (fullScreenMap) idleHud else NavigationHUDState(travelMode = travelMode))
                 lastReportedNavStatus = NavigationStatus.IDLE
@@ -3083,6 +3151,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     lastReportedNavUptime = now
                     _uiState.update { it.copy(navHudState = navOut.hudState) }
                 }
+                voiceCoach.consume(navOut.hudState)
             }
 
             // Amap weather + rain alert (Spec §5.2): background refresh every 15 min, same Key as navigation.
@@ -3175,11 +3244,14 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         var jpegBytes: ByteArray? = null
         if (needRender) {
             synchronized(renderLock) {
+                val activePhoneProfile = if (!state.isStreamingToNinebot) phoneDashboardProfile else null
+                val renderProfile = activePhoneProfile ?: state.dashboardModel.screenProfile
+                val drawKeepouts = if (activePhoneProfile != null) false else state.drawKeepoutGuides
                 val bmp = renderer.renderFrame(
                     snap,
                     state.selectedTheme,
-                    state.dashboardModel.screenProfile,
-                    state.drawKeepoutGuides
+                    renderProfile,
+                    drawKeepouts
                 )
                 if (shouldSendNinebot) {
                     streamer.submitFrame(bmp)
@@ -4026,11 +4098,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val snap = resolveOnDemandSnapshot(state, streamer.stats)
             val theme = reqTheme ?: state.selectedTheme
             val local = AndroidDashboardRenderer(appContext)
+            val activePhoneProfile = if (!state.isStreamingToNinebot) phoneDashboardProfile else null
+            val renderProfile = activePhoneProfile ?: state.dashboardModel.screenProfile
             val bmp = local.renderStandaloneBitmap(
                 snap,
                 theme,
-                state.dashboardModel.screenProfile,
-                keepout
+                renderProfile,
+                if (activePhoneProfile != null) false else keepout
             )
             local.encodeJpeg(bmp, 88)
         }
@@ -4579,6 +4653,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
     }
 
+    fun setNavNorthUpEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("nd_nav_north_up", enabled).apply()
+        navEngine.setNorthUp(enabled)
+        _uiState.update { it.copy(navNorthUp = enabled) }
+    }
+
     fun setNavSimpleModeEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("nd_nav_simple_mode", enabled).apply()
         _uiState.update { it.copy(navSimpleModeEnabled = enabled) }
@@ -4586,6 +4666,39 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             darkMapTiles.clearCache()
             renderer.setDynamicMapBackdrop(null)
         }
+    }
+
+    fun setNavVoiceEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean("nd_nav_voice_enabled", enabled).apply()
+        voiceCoach.isEnabled = enabled
+        _uiState.update { it.copy(navVoiceEnabled = enabled) }
+        if (!enabled) {
+            voiceCoach.endSession(keepSpeaking = false)
+        }
+    }
+
+    fun setNavVoiceVolume(volume: Float) {
+        val clamped = volume.coerceIn(0.3f, 1.0f)
+        prefs.edit().putFloat("nd_nav_voice_volume", clamped).apply()
+        voiceCoach.volume = clamped
+        _uiState.update { it.copy(navVoiceVolume = clamped) }
+    }
+
+    fun setNavVoiceRate(rate: Float) {
+        val clamped = rate.coerceIn(0.42f, 0.60f)
+        prefs.edit().putFloat("nd_nav_voice_rate", clamped).apply()
+        voiceCoach.speechRate = clamped
+        _uiState.update { it.copy(navVoiceRate = clamped) }
+    }
+
+    fun setNavVoiceDensity(density: VoiceAnnounceDensity) {
+        prefs.edit().putString("nd_nav_voice_density", density.rawValue).apply()
+        voiceCoach.density = density
+        _uiState.update { it.copy(navVoiceDensity = density) }
+    }
+
+    fun playNavVoiceSample() {
+        voiceCoach.playSample()
     }
 
     fun clearNavigationMessages() {
@@ -4886,6 +4999,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         isReroutingInFlight = false
 
         navEngine.startRoute(route, uptimeSec(), isReroute = false)
+        voiceCoach.isEnabled = _uiState.value.navVoiceEnabled
+        voiceCoach.beginSession(route.destinationName, route.totalDistanceMeters, isReroute = false)
         recordRecentDestination(poi)
         clearNavigationCandidates()
 
@@ -4986,6 +5101,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     return@submit
                 }
                 navEngine.startRoute(route, uptimeSec(), isReroute = false)
+                voiceCoach.isEnabled = _uiState.value.navVoiceEnabled
+                voiceCoach.beginSession(route.destinationName, route.totalDistanceMeters, isReroute = false)
                 recordRecentDestination(poi)
                 val readyMsg = if (route.usedLongDistanceFallback) {
                     "路线已就绪：${poi.name}（超出${mode.shortLabel}单次距离上限，已自动切换不走高速远距离路线，请注意限行标志）"
@@ -5044,6 +5161,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         activeRouteFuture = null
         activeDestinationPoi = null
         navEngine.stopNavigation()
+        voiceCoach.endSession(keepSpeaking = false)
         darkMapTiles.clearCache()
         renderer.setDynamicMapBackdrop(null)
         renderExecutor.execute { frameGate.reset() }
@@ -5073,6 +5191,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         activeRouteFuture = null
         activeDestinationPoi = null
         navEngine.stopNavigation()
+        voiceCoach.announceArrival(destinationName)
+        voiceCoach.endSession(keepSpeaking = true)
         if (!keepMapBackdrop) {
             darkMapTiles.clearCache()
             renderer.setDynamicMapBackdrop(null)
@@ -5123,6 +5243,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     return@submit
                 }
                 navEngine.startRoute(route, uptimeSec(), isReroute = true)
+                voiceCoach.beginSession(route.destinationName, route.totalDistanceMeters, isReroute = true)
                 appendLog(String.format(Locale.US, "偏航重算成功：新距离=%.0fm", route.totalDistanceMeters), "NAV")
             } catch (t: Throwable) {
                 if (t is InterruptedException || Thread.currentThread().isInterrupted) return@submit

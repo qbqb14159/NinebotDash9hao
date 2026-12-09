@@ -63,6 +63,9 @@ class DisplayTelemetryAnimator {
 
         val prevSource = lastTelemetrySource
         if (prevSource != null && prevSource != target.telemetrySource) {
+            // The previous source's rate of change does not describe the new sample.
+            // Keep the displayed speed continuous and start blending toward the new reading.
+            speedVelocityKmhPerSec = 0.0
             sourceBlendRemaining = if (abs(targetSpeed - displayedSpeedKmh) > 2.5) 0.22 else 0.0
         }
         lastTelemetrySource = target.telemetrySource

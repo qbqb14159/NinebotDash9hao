@@ -95,7 +95,9 @@ private fun drawMapNavContent(canvas: DashCanvas, box: DashRect, vpScale: Double
     val mapRect = DashRect(x = box.x, y = box.y + headerReserved, width = box.width, height = dMax(20.0, box.height - headerReserved))
     val riderX = box.midX
     val riderY = box.y + box.height * 0.718
-    val heading = if ((nav.hasMapBackdrop || isActive)) nav.mapHeadingDeg else s.headingDegrees
+    val heading = if (nav.isNorthUp) 0.0 else (if ((nav.hasMapBackdrop || isActive)) nav.mapHeadingDeg else s.headingDegrees)
+    val riderHeading = if ((nav.hasMapBackdrop || isActive)) nav.riderHeadingDeg else s.headingDegrees
+    val arrowRotDeg = if (nav.isNorthUp) riderHeading else 0.0
 
     drawNavHorizonGrid( canvas = canvas, riderX = riderX, riderY = riderY, vpScale = vpScale, headingDeg = heading, accent = accent, alpha = alpha )
 
@@ -113,7 +115,7 @@ private fun drawMapNavContent(canvas: DashCanvas, box: DashRect, vpScale: Double
         drawNavRouteRibbon( canvas = canvas, nav = nav, riderX = riderX, riderY = riderY, vpScale = vpScale, alpha = alpha, accent = accent, pal = pal )
     }
 
-    drawNavRiderDelta(canvas = canvas, x = riderX, y = riderY, vpScale = vpScale, alpha = alpha, accent = accent)
+    drawNavRiderDelta(canvas = canvas, x = riderX, y = riderY, vpScale = vpScale, alpha = alpha, accent = accent, headingDeg = arrowRotDeg)
     drawNavNorthMarker( canvas = canvas, mapRect = mapRect, riderX = riderX, riderY = riderY, vpScale = vpScale, alpha = alpha, headingDeg = heading, pal = pal )
 
     // 4-edge OLED/Cluster scrims so map edges melt seamlessly into `pal.bgPrimary` with ZERO web box frame!
@@ -266,23 +268,29 @@ private fun drawNavRouteRibbon(canvas: DashCanvas, nav: NavigationHUDState, ride
     }
 }
 
-private fun drawNavRiderDelta(canvas: DashCanvas, x: Double, y: Double, vpScale: Double, alpha: Double, accent: DashColor) {
+private fun drawNavRiderDelta(canvas: DashCanvas, x: Double, y: Double, vpScale: Double, alpha: Double, accent: DashColor, headingDeg: Double) {
     val s = dMax(0.65, vpScale)
+    val rad = (headingDeg - 90.0) * DASH_PI / 180.0
+    val fx = dCos(rad)
+    val fy = dSin(rad)
+    val rx = -fy
+    val ry = fx
+
     val cone = DashPath()
-    cone.moveTo(x, y - 4.0 * s)
-    cone.lineTo(x - 19.0 * s, y - 46.0 * s)
-    cone.lineTo(x + 19.0 * s, y - 46.0 * s)
+    cone.moveTo(x + fx * 4.0 * s, y + fy * 4.0 * s)
+    cone.lineTo(x - rx * 19.0 * s + fx * 46.0 * s, y - ry * 19.0 * s + fy * 46.0 * s)
+    cone.lineTo(x + rx * 19.0 * s + fx * 46.0 * s, y + ry * 19.0 * s + fy * 46.0 * s)
     cone.close()
     canvas.save()
     canvas.clipPath(path = cone, evenOdd = false)
-    canvas.fillLinearGradient( rect = DashRect(x = x - 20.0 * s, y = y - 48.0 * s, width = 40.0 * s, height = 46.0 * s), x1 = x, y1 = y - 4.0 * s, x2 = x, y2 = y - 48.0 * s, colors = listOf(withAlpha(accent, 0.30 * alpha), withAlpha(accent, 0.0)), locations = listOf(0.0, 1.0) )
+    canvas.fillLinearGradient( rect = DashRect(x = x - 52.0 * s, y = y - 52.0 * s, width = 104.0 * s, height = 104.0 * s), x1 = x + fx * 4.0 * s, y1 = y + fy * 4.0 * s, x2 = x + fx * 48.0 * s, y2 = y + fy * 48.0 * s, colors = listOf(withAlpha(accent, 0.30 * alpha), withAlpha(accent, 0.0)), locations = listOf(0.0, 1.0) )
     canvas.restore()
 
     val ship = DashPath()
-    ship.moveTo(x, y - 11.5 * s)
-    ship.lineTo(x + 8.5 * s, y + 7.5 * s)
-    ship.lineTo(x, y + 3.5 * s)
-    ship.lineTo(x - 8.5 * s, y + 7.5 * s)
+    ship.moveTo(x + fx * 11.5 * s, y + fy * 11.5 * s)
+    ship.lineTo(x + rx * 8.5 * s - fx * 7.5 * s, y + ry * 8.5 * s - fy * 7.5 * s)
+    ship.lineTo(x - fx * 3.5 * s, y - fy * 3.5 * s)
+    ship.lineTo(x - rx * 8.5 * s - fx * 7.5 * s, y - ry * 8.5 * s - fy * 7.5 * s)
     ship.close()
     canvas.fillPath(path = ship, color = rgba(248.0, 251.0, 255.0, alpha))
     canvas.strokePath(path = ship, color = withAlpha(accent, alpha), lineWidth = dMax(1.4, 1.8 * s), cap = DashLineCap.ROUND, join = DashLineJoin.ROUND, dash = null)

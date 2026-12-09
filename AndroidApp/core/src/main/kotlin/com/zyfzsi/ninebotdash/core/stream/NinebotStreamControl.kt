@@ -321,7 +321,14 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
             navTurnDistBucket = if (navSessionActive) ((snapshot.navigation?.nextTurnDistanceMeters ?: -1.0) / 5.0).roundToInt() else -1,
             navRemDistBucket = if (navSessionActive) ((snapshot.navigation?.remainingDistanceMeters ?: -1.0) / 10.0).roundToInt() else -1,
             navBackdropToken = if (navSessionActive) (snapshot.navigation?.mapBackdropToken ?: 0) else 0,
-            navHeadingBucket = if (navSessionActive) (((snapshot.navigation?.mapHeadingDeg ?: 0.0) / 3.0).roundToInt()) else 0,
+            navHeadingBucket = if (navSessionActive) {
+                val trackHeading = if (snapshot.navigation?.isNorthUp == true) {
+                    snapshot.navigation.riderHeadingDeg
+                } else {
+                    snapshot.navigation?.mapHeadingDeg ?: 0.0
+                }
+                (trackHeading / 3.0).roundToInt()
+            } else 0,
             navRoadKey = if (navSessionActive) "${snapshot.navigation?.nextRoadName.orEmpty()}|${snapshot.navigation?.destinationName.orEmpty()}" else "",
             navSimpleMode = if (navSessionActive) (snapshot.navigation?.simpleMode ?: false) else false,
             weatherKey = "${snapshot.weather.rainAlert}|${snapshot.weather.alertText}",

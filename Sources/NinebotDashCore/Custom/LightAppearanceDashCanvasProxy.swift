@@ -148,6 +148,7 @@ public final class LightAppearanceDashCanvasProxy: DashCanvas {
     }
 
     public func clearShadow() { base.clearShadow() }
+    public func setFontDesign(design: DashFontDesign) { base.setFontDesign(design: design) }
 
     public func fillRect(rect: DashRect, color: DashColor) {
         let isLargeSurface = rect.width * rect.height >= 2400.0

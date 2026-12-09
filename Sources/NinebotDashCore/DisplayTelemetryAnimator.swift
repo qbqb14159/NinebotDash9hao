@@ -76,6 +76,9 @@ public final class DisplayTelemetryAnimator {
         let prevDisplayed = displayedSpeedKmh
 
         if let prevSource = lastTelemetrySource, prevSource != target.telemetrySource {
+            // The previous source's rate of change does not describe the new sample.
+            // Keep the displayed speed continuous and start blending toward the new reading.
+            speedVelocityKmhPerSec = 0
             // Brief blend only when switching sources with a noticeable jump (e.g. GPS <-> BLE mid-ride).
             if abs(targetSpeed - displayedSpeedKmh) > 2.5 {
                 sourceBlendRemaining = 0.22

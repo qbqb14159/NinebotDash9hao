@@ -124,6 +124,10 @@ class NinebotBLETelemetryClient(
         }
     }
 
+    private enum class V2Fallback {
+        AFTER_SHORT_REJECTION, AFTER_SHORT_TIMEOUT, RETRY_ON_NEXT_LINK, ON_FRESH_LINK
+    }
+
     private enum class HandshakePhase {
         IDLE,
         AWAITING_SHORT_HANDSHAKE,
@@ -211,7 +215,7 @@ class NinebotBLETelemetryClient(
     private var consecutivePreCommMACErrors = 0
     private var consecutiveAuthMACErrors = 0
     private var consecutiveAuthTimeouts = 0
-    private var shortHandshakeFallbackActive = false
+    private var v2Fallback: V2Fallback? = null
     private var shortHandshakeExplicitlyRejected = false
     private var shortHandshakeKeyExpired = false
     private var consecutiveShortHandshakeTimeouts = 0
@@ -473,7 +477,7 @@ class NinebotBLETelemetryClient(
             consecutivePreCommMACErrors = 0
             consecutiveAuthMACErrors = 0
             consecutiveAuthTimeouts = 0
-            shortHandshakeFallbackActive = false
+            v2Fallback = null
             shortHandshakeExplicitlyRejected = false
             shortHandshakeKeyExpired = false
             consecutiveShortHandshakeTimeouts = 0
@@ -563,7 +567,7 @@ class NinebotBLETelemetryClient(
             consecutivePreCommMACErrors = 0
             consecutiveAuthMACErrors = 0
             consecutiveAuthTimeouts = 0
-            shortHandshakeFallbackActive = false
+            v2Fallback = null
             shortHandshakeExplicitlyRejected = false
             shortHandshakeKeyExpired = false
             consecutiveShortHandshakeTimeouts = 0
@@ -795,26 +799,29 @@ class NinebotBLETelemetryClient(
         } else {
             creds
         }
-        if (effectiveCreds != creds) {
-            try {
-                val rebuilt = sessionFactory(effectiveCreds)
-                session = rebuilt
-                setActiveProtocolKind(rebuilt.kind)
-            } catch (_: Exception) {
-            }
-        } else if (session?.kind != creds.protocolKind) {
-            try {
-                val restored = sessionFactory(creds)
-                session = restored
-                setActiveProtocolKind(restored.kind)
-            } catch (_: Exception) {
+        val retryV2 = v2Fallback == V2Fallback.RETRY_ON_NEXT_LINK
+        if (!retryV2) {
+            if (effectiveCreds != creds) {
+                try {
+                    val rebuilt = sessionFactory(effectiveCreds)
+                    session = rebuilt
+                    setActiveProtocolKind(rebuilt.kind)
+                } catch (_: Exception) {
+                }
+            } else if (session?.kind != creds.protocolKind) {
+                try {
+                    val restored = sessionFactory(creds)
+                    session = restored
+                    setActiveProtocolKind(restored.kind)
+                } catch (_: Exception) {
+                }
             }
         }
         val s = session ?: return
         framer.reset(isEncryptedMode = s.usesEncryptedFramingDuringHandshake)
         s.reset()
         inFlight = null
-        shortHandshakeFallbackActive = false
+        v2Fallback = if (retryV2) V2Fallback.ON_FRESH_LINK else null
         isReconnectingDisconnect = false
         consecutiveTimeouts = 0
         consecutiveMACErrors = 0
@@ -930,7 +937,7 @@ class NinebotBLETelemetryClient(
             consecutivePreCommMACErrors = 0
             consecutiveAuthMACErrors = 0
             consecutiveAuthTimeouts = 0
-            shortHandshakeFallbackActive = false
+            v2Fallback = null
             shortHandshakeExplicitlyRejected = false
             shortHandshakeKeyExpired = false
             consecutiveShortHandshakeTimeouts = 0
@@ -951,7 +958,7 @@ class NinebotBLETelemetryClient(
             val diagSuffix = s.lastAuthDiagnosticSummary?.let { " | 0x60/0x06摘要：$it" } ?: ""
             shortHandshakeExplicitlyRejected = true
             shortHandshakeKeyExpired = true
-            if (beginSameLinkV2Fallback("0x60/0x06 未通过，尝试 0x5B/0x5D 兼容握手", diagSuffix)) {
+            if (beginSameLinkV2Fallback(V2Fallback.AFTER_SHORT_REJECTION, "0x60/0x06 未通过，尝试 0x5B/0x5D 兼容握手", diagSuffix)) {
                 return
             }
             emitLog("0x60/0x06 握手校验失败：${e.message}$diagSuffix")
@@ -963,7 +970,7 @@ class NinebotBLETelemetryClient(
                 e is NinebotV2CryptoException.HandshakeSignatureMismatch
             ) {
                 shortHandshakeExplicitlyRejected = true
-                if (beginSameLinkV2Fallback("0x60/0x06 未匹配，尝试 0x5B/0x5D 兼容握手", diagSuffix)) {
+                if (beginSameLinkV2Fallback(V2Fallback.AFTER_SHORT_REJECTION, "0x60/0x06 未匹配，尝试 0x5B/0x5D 兼容握手", diagSuffix)) {
                     return
                 }
             }
@@ -976,8 +983,8 @@ class NinebotBLETelemetryClient(
         }
     }
 
-    private fun beginSameLinkV2Fallback(reason: String, diagSuffix: String): Boolean {
-        if (shortHandshakeFallbackActive) return false
+    private fun beginSameLinkV2Fallback(fallback: V2Fallback, reason: String, diagSuffix: String): Boolean {
+        if (v2Fallback != null) return false
         val creds = activeCredentials ?: return false
         val bleKey = creds.bleKeyData ?: return false
         val resolvedBLEName = transport.connectedPeripheralName?.trim()?.takeIf { it.isNotEmpty() }
@@ -991,7 +998,7 @@ class NinebotBLETelemetryClient(
             val preComm5B = v2Session.makePreCommChallenge(activeProfile.bleBoard)
             session = v2Session
             setActiveProtocolKind(NinebotBLEProtocolKind.V2_AUTH)
-            shortHandshakeFallbackActive = true
+            v2Fallback = fallback
             framer.reset(isEncryptedMode = true)
             handshakePhase = HandshakePhase.AWAITING_PRE_COMM
             emitLog("$reason$diagSuffix，同链发送 0x5B 预通信请求帧（${preComm5B.size}B）")
@@ -1017,7 +1024,7 @@ class NinebotBLETelemetryClient(
             scheduleTimeout(timing.authTimeoutSec) { handleAuthTimeout() }
         } catch (e: NinebotV2CryptoException.VehicleNotPaired) {
             val diagSuffix = s.lastAuthDiagnosticSummary?.let { " | 0x5B摘要：$it" } ?: ""
-            if (shortHandshakeFallbackActive) {
+            if (v2Fallback != null) {
                 if (!shortHandshakeExplicitlyRejected && consecutiveShortHandshakeTimeouts < 2) {
                     emitLog("0x60/0x05 首轮无应答且 0x5B 未配对$diagSuffix，重连重试短帧验证")
                     forceReconnect("重试连接验证", min(0.35, timing.reconnectBaseDelaySec))
@@ -1086,8 +1093,8 @@ class NinebotBLETelemetryClient(
             consecutivePreCommMACErrors = 0
             consecutiveAuthMACErrors = 0
             consecutiveAuthTimeouts = 0
-            val resolvedFromFallback = shortHandshakeFallbackActive
-            shortHandshakeFallbackActive = false
+            val resolvedFromFallback = v2Fallback != null
+            v2Fallback = null
             shortHandshakeExplicitlyRejected = false
             shortHandshakeKeyExpired = false
             consecutiveShortHandshakeTimeouts = 0
@@ -1118,7 +1125,7 @@ class NinebotBLETelemetryClient(
             sendNextPollIfIdle()
         } catch (e: NinebotV2CryptoException.AuthRejected) {
             val diagSuffix = s.lastAuthDiagnosticSummary?.let { " | 0x5D摘要：$it" } ?: ""
-            if (shortHandshakeFallbackActive && !shortHandshakeExplicitlyRejected && consecutiveShortHandshakeTimeouts < 2) {
+            if (v2Fallback != null && !shortHandshakeExplicitlyRejected && consecutiveShortHandshakeTimeouts < 2) {
                 emitLog("0x60/0x05 首轮无应答且 0x5D 未匹配$diagSuffix，重连重试短帧验证")
                 forceReconnect("重试连接验证", min(0.35, timing.reconnectBaseDelaySec))
                 return
@@ -1987,7 +1994,7 @@ class NinebotBLETelemetryClient(
         if (timedOutPhase == HandshakePhase.AWAITING_SHORT_HANDSHAKE) {
             handshakePhase = HandshakePhase.IDLE
             consecutiveShortHandshakeTimeouts += 1
-            if (beginSameLinkV2Fallback("0x60/0x05 握手无应答，尝试 0x5B/0x5D 兼容握手", "")) {
+            if (beginSameLinkV2Fallback(V2Fallback.AFTER_SHORT_TIMEOUT, "0x60/0x05 握手无应答，尝试 0x5B/0x5D 兼容握手", "")) {
                 return
             }
             emitLog("0x60/0x05 握手应答超时，准备断连重连")
@@ -1996,6 +2003,16 @@ class NinebotBLETelemetryClient(
         }
         val stage = if (timedOutPhase == HandshakePhase.AWAITING_PRE_COMM) "0x5B 预通信" else "0x5D 认证"
         handshakePhase = HandshakePhase.IDLE
+
+        // Some dashboards only answer V2 on a link that has not seen a short-frame probe.
+        val creds = activeCredentials
+        if (timedOutPhase == HandshakePhase.AWAITING_PRE_COMM && v2Fallback == V2Fallback.AFTER_SHORT_REJECTION &&
+            activeCredentialSource == NinebotBLECredentialSource.MANUAL_OFFLINE && creds != null &&
+            creds.issuedAtEpochSec == null && creds.validityDurationRaw == null && creds.refreshWindowMinutes == null
+        ) {
+            v2Fallback = V2Fallback.RETRY_ON_NEXT_LINK
+            emitLog("短帧未通过且同链 0x5B 无应答，下一条连接将直接重试 V2")
+        }
 
         if (timedOutPhase == HandshakePhase.AWAITING_AUTH && (credentialCandidates.size > 1 || shortHandshakeExplicitlyRejected)) {
             consecutiveAuthTimeouts += 1
@@ -2122,7 +2139,7 @@ class NinebotBLETelemetryClient(
                 consecutivePreCommMACErrors = 0
                 consecutiveAuthMACErrors = 0
                 consecutiveAuthTimeouts = 0
-                shortHandshakeFallbackActive = false
+                v2Fallback = null
                 shortHandshakeExplicitlyRejected = false
                 shortHandshakeKeyExpired = false
                 consecutiveShortHandshakeTimeouts = 0

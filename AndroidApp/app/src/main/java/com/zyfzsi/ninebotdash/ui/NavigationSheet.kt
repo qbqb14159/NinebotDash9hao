@@ -79,11 +79,13 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.material3.Slider
 import com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint
 import com.zyfzsi.ninebotdash.core.navigation.NavigationPOI
 import com.zyfzsi.ninebotdash.core.navigation.NavigationRoute
 import com.zyfzsi.ninebotdash.core.navigation.NavigationStatus
 import com.zyfzsi.ninebotdash.core.navigation.NavigationTravelMode
+import com.zyfzsi.ninebotdash.core.navigation.VoiceAnnounceDensity
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
 import com.zyfzsi.ninebotdash.service.DashboardUiState
 import kotlinx.coroutines.delay
@@ -106,6 +108,7 @@ fun NavigationSheet(
     onMotorcycleAvoidHighwayChange: (Boolean) -> Unit = {},
     onSimpleModeChange: (Boolean) -> Unit,
     onDarkMapBackdropChange: (Boolean) -> Unit,
+    onNorthUpChange: (Boolean) -> Unit = {},
     onDemoNavigationChange: (Boolean) -> Unit = {},
     onSearchSuggestions: (String) -> Unit,
     onSearchPlaces: (String) -> Unit,
@@ -117,6 +120,11 @@ fun NavigationSheet(
     onStartNavigation: (NavigationPOI, Boolean) -> Unit,
     onStopNavigation: () -> Unit,
     onClearRecentDestinations: () -> Unit,
+    onVoiceEnabledChange: (Boolean) -> Unit = {},
+    onVoiceVolumeChange: (Float) -> Unit = {},
+    onVoiceRateChange: (Float) -> Unit = {},
+    onVoiceDensityChange: (VoiceAnnounceDensity) -> Unit = {},
+    onPlayVoiceSample: () -> Unit = {},
     onSwitchToNavTheme: () -> Unit,
     onOpenAmapConsole: () -> Unit
 ) {
@@ -578,6 +586,114 @@ fun NavigationSheet(
                         onCheckedChange = onDarkMapBackdropChange,
                         enabled = !state.navSimpleModeEnabled
                     )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("北向朝上", color = Color.White, fontSize = 13.5.sp)
+                        Text(
+                            if (state.navNorthUp) "地图固定正北朝上，自车箭头随实际骑行方向旋转" else "车头朝上（默认）：地图随骑行方向旋转，前进方向始终朝上",
+                            color = DashColors.TextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Switch(
+                        checked = state.navNorthUp,
+                        onCheckedChange = onNorthUpChange
+                    )
+                }
+            }
+
+            // Navigation Voice Settings
+            DashCard {
+                Text("导航语音播报", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.5.sp)
+                Spacer(Modifier.height(8.dp))
+
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("语音播报", color = Color.White, fontSize = 13.5.sp)
+                        Text(
+                            "转向与到达提示，默认关闭",
+                            color = DashColors.TextSecondary,
+                            fontSize = 11.5.sp
+                        )
+                    }
+                    Switch(checked = state.navVoiceEnabled, onCheckedChange = onVoiceEnabledChange)
+                }
+
+                if (state.navVoiceEnabled) {
+                    Spacer(Modifier.height(12.dp))
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("播报音量", color = DashColors.TextSecondary, fontSize = 12.sp)
+                            Spacer(Modifier.weight(1f))
+                            Text("${(state.navVoiceVolume * 100).toInt()}%",
+                                color = DashColors.Cyan, fontSize = 12.sp)
+                        }
+                        Slider(
+                            value = state.navVoiceVolume,
+                            onValueChange = onVoiceVolumeChange,
+                            valueRange = 0.3f..1.0f
+                        )
+                    }
+
+                    Spacer(Modifier.height(6.dp))
+                    Column {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("播报语速", color = DashColors.TextSecondary, fontSize = 12.sp)
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                String.format(Locale.US, "%.2fx", state.navVoiceRate * 2f),
+                                color = DashColors.Cyan,
+                                fontSize = 12.sp
+                            )
+                        }
+                        Slider(
+                            value = state.navVoiceRate,
+                            onValueChange = onVoiceRateChange,
+                            valueRange = 0.42f..0.60f
+                        )
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    Text("播报密度", color = DashColors.TextSecondary, fontSize = 12.sp)
+                    Spacer(Modifier.height(4.dp))
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        VoiceAnnounceDensity.entries.forEach { density ->
+                            val selected = state.navVoiceDensity == density
+                            val bg = if (selected) DashColors.Cyan.copy(alpha = 0.18f) else Color.Transparent
+                            val border = if (selected) DashColors.Cyan else DashColors.TextSecondary.copy(alpha = 0.3f)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .background(bg, RoundedCornerShape(8.dp))
+                                    .border(1.dp, border, RoundedCornerShape(8.dp))
+                                    .clickable { onVoiceDensityChange(density) }
+                                    .padding(vertical = 8.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    density.displayName,
+                                    color = if (selected) DashColors.Cyan else DashColors.TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        state.navVoiceDensity.summary,
+                        color = DashColors.TextSecondary,
+                        fontSize = 11.5.sp
+                    )
+
+                    Spacer(Modifier.height(10.dp))
+                    TextButton(onClick = onPlayVoiceSample) {
+                        Text("试听播报", color = DashColors.Cyan, fontSize = 13.sp)
+                    }
                 }
             }
 

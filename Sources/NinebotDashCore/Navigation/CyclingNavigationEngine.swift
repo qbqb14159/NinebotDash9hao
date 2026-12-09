@@ -65,6 +65,8 @@ public final class CyclingNavigationEngine {
     private var matchedCumulativeMeters: Double = 0.0
     private var offRouteSinceUptime: Double?
     private var lastRerouteUptime: Double = -.infinity
+    /// North-up camera orientation flag (off = heading-up).
+    private var northUpEnabled: Bool = false
     private var smoothedHeadingDeg: Double = 0.0
     private var hasHeadingInit: Bool = false
     private var hasMovingHeading: Bool = false
@@ -96,6 +98,11 @@ public final class CyclingNavigationEngine {
 
     public func setTravelMode(_ mode: NavigationTravelMode) {
         lock.withLock { travelMode = mode }
+    }
+
+    /// Sets north-up camera orientation. Next update() honors it.
+    public func setNorthUp(_ enabled: Bool) {
+        lock.withLock { northUpEnabled = enabled }
     }
 
     public func markPlanning(destinationName: String, mode: NavigationTravelMode) {
@@ -199,7 +206,8 @@ public final class CyclingNavigationEngine {
         tileAlignment: NavigationTileAlignment? = nil,
         fixUptime: Double? = nil,
         simpleMode: Bool = false,
-        hasValidCourse: Bool = true
+        hasValidCourse: Bool = true,
+        northUp: Bool = false
     ) -> UpdateOutput {
         return lock.withLock {
             let dt = lastUpdateUptime.isFinite && uptime > lastUpdateUptime
@@ -260,6 +268,7 @@ public final class CyclingNavigationEngine {
             }
 
             // Planning before first route arrives (no fake route!)
+            let effectiveNorthUp = northUp || northUpEnabled
             if status == .planning && (activeRoute == nil || flattened.isEmpty) {
                 let hud = makeIdleOrFreeRideHUDLocked(
                     gcjPoint: gcjPoint,
@@ -268,7 +277,8 @@ public final class CyclingNavigationEngine {
                     tileAlignment: simpleMode ? nil : tileAlignment,
                     overrideStatus: .planning,
                     destinationName: pendingDestinationName,
-                    simpleMode: simpleMode
+                    simpleMode: simpleMode,
+                    northUp: effectiveNorthUp
                 )
                 return UpdateOutput(hudState: hud, shouldRequestReroute: false, currentGcj02: gcjPoint)
             }
@@ -281,7 +291,8 @@ public final class CyclingNavigationEngine {
                     tileAlignment: simpleMode ? nil : tileAlignment,
                     overrideStatus: status == .error ? .error : .idle,
                     destinationName: "",
-                    simpleMode: simpleMode
+                    simpleMode: simpleMode,
+                    northUp: effectiveNorthUp
                 )
                 return UpdateOutput(hudState: hud, shouldRequestReroute: false, currentGcj02: gcjPoint)
             }
@@ -528,12 +539,13 @@ public final class CyclingNavigationEngine {
                 smoothedMetersPerPx += (targetMpp - smoothedMetersPerPx) * zoomAlpha
             }
 
-            let cameraHeading: Double
+            let riderHeading: Double
             if hasMovingHeading {
-                cameraHeading = smoothedHeadingDeg
+                riderHeading = smoothedHeadingDeg
             } else {
-                cameraHeading = lookaheadRouteBearingLocked(fromIndex: bestSegIdx, fallback: smoothedHeadingDeg)
+                riderHeading = lookaheadRouteBearingLocked(fromIndex: bestSegIdx, fallback: smoothedHeadingDeg)
             }
+            let cameraHeading: Double = effectiveNorthUp ? 0.0 : riderHeading
 
             // Lane-faithful soft road snapping:
             // Only absorb small single-lane GPS jitter (<= 3.5 m full, tapering to 0 at 7.5 m) while moving along
@@ -546,7 +558,7 @@ public final class CyclingNavigationEngine {
                 gpsAccuracyMeters: gpsAccuracyMeters,
                 hasValidCurrentFix: hasValidCurrentFix,
                 hasReliableCourse: hasReliableCourse,
-                headingDegrees: cameraHeading,
+                headingDegrees: riderHeading,
                 segmentBearingDegrees: segBearing
             )
             if !hasSnapInit {
@@ -637,6 +649,8 @@ public final class CyclingNavigationEngine {
                 mapBackdropTilePx: tileProj.tilePx,
                 mapBackdropToken: tileProj.token,
                 mapHeadingDeg: cameraHeading,
+                riderHeadingDeg: riderHeading,
+                isNorthUp: effectiveNorthUp,
                 mapScaleMetersPerPx: effectiveMpp,
                 upcomingPoints: upcomingPts,
                 passedPoints: passedPts,
@@ -1001,7 +1015,8 @@ public final class CyclingNavigationEngine {
         tileAlignment: NavigationTileAlignment?,
         overrideStatus: NavigationStatus,
         destinationName: String,
-        simpleMode: Bool
+        simpleMode: Bool,
+        northUp: Bool
     ) -> NavigationHUDState {
         let targetMpp = speedKmh >= 35.0 ? 2.1 : 1.6
         if !hasZoomInit {
@@ -1041,7 +1056,9 @@ public final class CyclingNavigationEngine {
             mapBackdropScale: tileProj.scale,
             mapBackdropTilePx: tileProj.tilePx,
             mapBackdropToken: tileProj.token,
-            mapHeadingDeg: smoothedHeadingDeg,
+            mapHeadingDeg: northUp ? 0.0 : smoothedHeadingDeg,
+            riderHeadingDeg: smoothedHeadingDeg,
+            isNorthUp: northUp,
             mapScaleMetersPerPx: effectiveMpp,
             upcomingPoints: [],
             passedPoints: [],

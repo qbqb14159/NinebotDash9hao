@@ -242,6 +242,8 @@ data class NavigationHUDState(
     val mapBackdropTilePx: Double = 512.0,
     val mapBackdropToken: Int = 0,
     val mapHeadingDeg: Double = 0.0,
+    val riderHeadingDeg: Double = mapHeadingDeg,
+    val isNorthUp: Boolean = false,
     val mapScaleMetersPerPx: Double = 1.8,
     val upcomingPoints: List<NavigationMapPoint> = emptyList(),
     val passedPoints: List<NavigationMapPoint> = emptyList(),

@@ -61,6 +61,7 @@ struct NavigationSheetView: View {
             }
 
             travelPreferencesSection
+            voiceGuidanceSection
             keyConfigurationSection
         }
         .navigationTitle("高德骑行导航")
@@ -474,6 +475,76 @@ struct NavigationSheetView: View {
                 }
             }
             .disabled(controller.navSimpleModeEnabled)
+
+            Toggle(isOn: $controller.navNorthUpEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("北向朝上")
+                    Text(
+                        controller.navNorthUpEnabled
+                            ? "地图固定正北朝上，自车箭头随实际骑行方向旋转"
+                            : "车头朝上（默认）：地图随骑行方向旋转，前进方向始终朝上"
+                    )
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                }
+            }
+        }
+    }
+
+    private var voiceGuidanceSection: some View {
+        Section {
+            Toggle(isOn: $controller.voiceNavEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("语音播报")
+                    Text("转向与到达提示。默认关闭，开启后才会在导航时播报")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if controller.voiceNavEnabled {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("播报音量")
+                        Spacer()
+                        Text("\(Int(controller.voiceVolume * 100))%")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $controller.voiceVolume, in: 0.3...1.0)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack {
+                        Text("播报语速")
+                        Spacer()
+                        Text(String(format: "%.2fx", controller.voiceSpeechRate * 2.0))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(value: $controller.voiceSpeechRate, in: 0.42...0.60)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Picker("播报密度", selection: $controller.voiceDensity) {
+                        ForEach(VoiceAnnounceDensity.allCases) { d in
+                            Text(d.displayName).tag(d)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    Text(controller.voiceDensity.summary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Button {
+                    controller.playVoiceSample()
+                } label: {
+                    Label("试听播报", systemImage: "speaker.wave.2.fill")
+                }
+            }
+        } header: {
+            Text("语音导航")
         }
     }
 

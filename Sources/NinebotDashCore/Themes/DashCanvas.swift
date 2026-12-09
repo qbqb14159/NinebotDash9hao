@@ -268,6 +268,42 @@ public struct DashScreenProfile: Equatable, Sendable {
         floatingKeepout: nil
     )
 
+    /// Full-screen landscape phone dashboard preset (zero vehicle overlay keepouts;
+    /// dynamically adapts canvas width and safe-area margins to the mounted phone screen).
+    public static func phoneFullScreen(
+        aspectRatio: Double = 16.0 / 9.0,
+        leftSafeFraction: Double = 0.0,
+        rightSafeFraction: Double = 0.0,
+        topSafeFraction: Double = 0.0,
+        bottomSafeFraction: Double = 0.0
+    ) -> DashScreenProfile {
+        let safeAspect = aspectRatio.isFinite ? aspectRatio : (16.0 / 9.0)
+        let clampedAspect = min(2.25, max(1.55, safeAspect))
+        let baseH = 540.0
+        let evenW = max(840.0, floor((baseH * clampedAspect) / 2.0 + 0.5) * 2.0)
+        let lFrac = min(0.085, max(0.0, leftSafeFraction.isFinite ? leftSafeFraction : 0.0))
+        let rFrac = min(0.085, max(0.0, rightSafeFraction.isFinite ? rightSafeFraction : 0.0))
+        let tFrac = min(0.05, max(0.0, topSafeFraction.isFinite ? topSafeFraction : 0.0))
+        let bFrac = min(0.06, max(0.0, bottomSafeFraction.isFinite ? bottomSafeFraction : 0.0))
+        let leftInset = max(12.0, floor(evenW * lFrac + 0.5))
+        let rightInset = max(12.0, floor(evenW * rFrac + 0.5))
+        let topInset = max(8.0, floor(baseH * tFrac + 0.5))
+        let bottomInset = max(10.0, floor(baseH * bFrac + 0.5))
+        return DashScreenProfile(
+            id: "phone_full",
+            displayName: "手机全屏仪表 (\(Int(evenW))×\(Int(baseH)))",
+            width: evenW,
+            height: baseH,
+            physicalInches: 6.1,
+            topInset: topInset,
+            bottomInset: bottomInset,
+            leftInset: leftInset,
+            rightInset: rightInset,
+            floatingAnchor: .none,
+            floatingKeepout: nil
+        )
+    }
+
     public static let allPreviewProfiles: [DashScreenProfile] = [
         .fiveInch,
         .fourThreeInch,
@@ -291,6 +327,7 @@ public struct DashScreenProfile: Equatable, Sendable {
         case "zeeho6.2inch", "zeeho_6.2inch", "zeeho62", "6.2inch", "6.2", "1024x480": return .zeehoSixTwoInch
         case "zeehoae3", "zeeho_ae3", "ae3", "1600x770": return .zeehoAE3FiveInch
         case "clean", "clean_full", "fullscreen", "zeeho": return .cleanFullScreen
+        case "phone", "phone_full", "phone_fullscreen": return .phoneFullScreen()
         case "topleft", "top_left", "top_left_dock": return .topLeftKeepout
         case "bottomright", "bottom_right", "bottom_right_card": return .bottomRightKeepout
         case "wide", "wide_sidebar", "ultrawide": return .ultraWideSideBar
@@ -304,6 +341,12 @@ public enum DashFontWeight: String, Sendable, Hashable {
     case semibold
     case bold
     case heavy
+}
+
+public enum DashFontDesign: String, Sendable, Hashable {
+    case standard
+    case mecha
+    case serifOS
 }
 
 public enum DashTextAlign: String, Sendable, Hashable {
@@ -380,6 +423,7 @@ public protocol DashCanvas: AnyObject {
     func clipOutNinebotKeepouts()
     func setShadow(blur: Double, color: DashColor)
     func clearShadow()
+    func setFontDesign(design: DashFontDesign)
     func fillRect(rect: DashRect, color: DashColor)
     func fillPath(path: DashPath, color: DashColor)
     func strokePath(path: DashPath, color: DashColor, lineWidth: Double, cap: DashLineCap, join: DashLineJoin, dash: [Double]?)
@@ -439,6 +483,8 @@ public extension DashCanvas {
     func clipOutNinebotKeepouts() {
         clipOutKeepouts()
     }
+
+    func setFontDesign(design: DashFontDesign) {}
 
     func clipPath(path: DashPath) {
         clipPath(path: path, evenOdd: false)

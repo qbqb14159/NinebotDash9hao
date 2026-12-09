@@ -130,6 +130,7 @@ struct ContentView: View {
     @State private var showControllerSettings = false
     @State private var showBatterySettings = false
     @State private var showNavigationSheet = false
+    @State private var showPhoneFullScreenDashboard = false
     @State private var showLogs = false
     @State private var confirmResetTrip = false
     @State private var copiedLogHint = false
@@ -197,6 +198,9 @@ struct ContentView: View {
             }
             .sheet(isPresented: $showNavigationSheet) {
                 NavigationSheetView(controller: controller)
+            }
+            .fullScreenCover(isPresented: $showPhoneFullScreenDashboard) {
+                PhoneFullScreenDashboardView(controller: controller)
             }
             .sheet(item: $exportedShareItem) { item in
                 ActivityShareSheet(items: [item.url]) {
@@ -509,16 +513,45 @@ struct ContentView: View {
 
     private var heroCard: some View {
         VStack(alignment: .leading, spacing: 0) {
-            ZStack(alignment: .top) {
+            ZStack {
                 LiveDashboardPreviewCanvas(store: controller.previewStore, aspectRatio: previewAspectRatio)
                     .aspectRatio(previewAspectRatio, contentMode: .fit)
-                HStack(spacing: 6) {
-                    if controller.isStreamingToNinebot {
-                        OverlayBadge(text: "投屏中", dotColor: streamStatusColor)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        showPhoneFullScreenDashboard = true
                     }
-                    OverlayBadge(text: controller.dashboardModel.shortBadge)
+                VStack {
+                    HStack(spacing: 6) {
+                        if controller.isStreamingToNinebot {
+                            OverlayBadge(text: "投屏中", dotColor: streamStatusColor)
+                        }
+                        OverlayBadge(text: controller.dashboardModel.shortBadge)
+                        Spacer()
+                        OverlayBadge(text: sourceBadgeTitle, dotColor: sourceBadgeColor)
+                    }
                     Spacer()
-                    OverlayBadge(text: sourceBadgeTitle, dotColor: sourceBadgeColor)
+                    HStack {
+                        Spacer()
+                        Button {
+                            showPhoneFullScreenDashboard = true
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.up.left.and.arrow.down.right")
+                                    .font(.system(size: 10, weight: .bold))
+                                Text("全屏仪表")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(.white.opacity(0.95))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.62), in: Capsule())
+                            .overlay(
+                                Capsule().stroke(.white.opacity(0.20), lineWidth: 0.8)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("进入手机全屏仪表")
+                    }
                 }
                 .padding(8)
             }

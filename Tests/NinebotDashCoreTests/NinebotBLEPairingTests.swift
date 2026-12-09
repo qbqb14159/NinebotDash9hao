@@ -755,6 +755,101 @@ final class NinebotBLEPairingTests: XCTestCase {
 
     // MARK: - 11. Manual Offline 16-Byte Short-Frame Handshake, Same-Link Fallback & Dual-Slot Priority
 
+    func testRetriesSilentV2FallbackOnFreshLink() throws {
+        let manual = NinebotBLECredentials.manualOffline(sn: Self.vecSN, bleKeyHex: Self.vecOldKey16)
+        let transport = MockBLETransport()
+        let short = try MockNinebotShortFrameVehicleResponder(sn: manual.sn, bleKeyHex: manual.bleKeyHex)
+        short.keyStateToReturn = 3
+        short.includeTLV18InResponse = false
+        let v2 = try MockNinebotV2VehicleResponder(sn: manual.sn, bleKeyHex: manual.bleKeyHex)
+        short.attach(to: transport, fallbackV2Responder: v2)
+        let respond = try XCTUnwrap(transport.onWriteHook)
+        var probedLink = 0
+        var ignoredWrites = 0
+        transport.onWriteHook = { frame in
+            // The vehicle ignores V2 for the rest of a link after rejecting the short probe.
+            if probedLink == transport.connectCount {
+                ignoredWrites += 1
+                return
+            }
+            let before = short.auditedRequests.count
+            respond(frame)
+            if short.auditedRequests.count > before, short.auditedRequests.last?.isShortHandshake == true {
+                probedLink = transport.connectCount
+            }
+        }
+
+        let timing = NinebotBLETelemetryClient.TimingConfig(authTimeoutSec: 0.15, reconnectBaseDelaySec: 0.05)
+        let client = NinebotBLETelemetryClient(transport: transport, timing: timing)
+        defer {
+            client.disconnect()
+            client.syncBarrier()
+        }
+        var resolvedOnLinks: [Int] = []
+        client.onCredentialProtocolResolved = { source, kind in
+            XCTAssertEqual(source, .manualOffline)
+            XCTAssertEqual(kind, .v2Auth)
+            resolvedOnLinks.append(transport.connectCount)
+        }
+        let connected = expectation(description: "V2 authenticated on a fresh link")
+        client.onStateChanged = { if $0.isConnected { connected.fulfill() } }
+        client.connect(credentials: manual, profile: .defaultTwoWheeler)
+        wait(for: [connected], timeout: 3)
+        client.syncBarrier()
+
+        XCTAssertEqual(transport.connectCount, 2)
+        XCTAssertEqual(probedLink, 1)
+        XCTAssertEqual(ignoredWrites, 1)
+        XCTAssertEqual(v2.auditedRequests.filter(\.isHandshake).map(\.command), [0x5B, 0x5D])
+
+        let reconnected = expectation(description: "Reconnected using the verified V2 protocol")
+        client.onStateChanged = { if $0.isConnected { reconnected.fulfill() } }
+        transport.simulateUnexpectedDisconnect()
+        wait(for: [reconnected], timeout: 3)
+        client.syncBarrier()
+        XCTAssertEqual(transport.connectCount, 3)
+        XCTAssertEqual(probedLink, 1)
+        XCTAssertEqual(v2.auditedRequests.filter(\.isHandshake).map(\.command), [0x5B, 0x5D, 0x5B, 0x5D])
+        XCTAssertEqual(resolvedOnLinks, [2])
+    }
+
+    func testUnconfirmedV2RetryReturnsToShortFrame() throws {
+        func check(rejectShort: Bool, refreshWindow: Double? = nil, shortRecoversOnLink: Int) throws {
+            let manual = NinebotBLECredentials.manualOffline(
+                sn: Self.vecSN, bleKeyHex: Self.vecOldKey16, refreshWindowMinutes: refreshWindow
+            )
+            let transport = MockBLETransport()
+            let short = try MockNinebotShortFrameVehicleResponder(sn: manual.sn, bleKeyHex: manual.bleKeyHex)
+            short.attach(to: transport) // V2 remains silent on every link.
+            let timing = NinebotBLETelemetryClient.TimingConfig(authTimeoutSec: 0.15, reconnectBaseDelaySec: 0.05)
+            let client = NinebotBLETelemetryClient(transport: transport, timing: timing)
+            defer {
+                client.disconnect()
+                client.syncBarrier()
+            }
+            let onConnected = transport.onConnected
+            transport.onConnected = {
+                let recovering = transport.connectCount >= shortRecoversOnLink
+                short.keyStateToReturn = recovering ? 0 : 3
+                short.dropAllShortHandshakes = !recovering && !rejectShort
+                onConnected?()
+            }
+            client.onCredentialProtocolResolved = { _, _ in XCTFail("Unconfirmed V2 was persisted") }
+            let connected = expectation(description: "Short-frame authentication recovers")
+            client.onStateChanged = { if $0.isConnected { connected.fulfill() } }
+            client.connect(credentials: manual, profile: .defaultTwoWheeler)
+            wait(for: [connected], timeout: 3)
+            client.syncBarrier()
+            XCTAssertEqual(transport.connectCount, shortRecoversOnLink)
+            XCTAssertEqual(short.auditedRequests.filter(\.isShortHandshake).count, 2)
+            XCTAssertEqual(client.activeProtocolKind, .shortFrameAuth)
+        }
+
+        try check(rejectShort: true, shortRecoversOnLink: 3)
+        try check(rejectShort: false, shortRecoversOnLink: 2)
+        try check(rejectShort: true, refreshWindow: 5, shortRecoversOnLink: 2)
+    }
+
     func testManualOfflineShortFrameHandshakeAndSameLinkV2Fallback() throws {
         let shortKeyHex = "11223344556677889900aabbccddeeff"
         let v2KeyHex16 = "fedcba98765432100123456789abcdef"

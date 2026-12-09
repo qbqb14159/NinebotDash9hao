@@ -110,7 +110,7 @@ fun drawMotoSportTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Re
 
     val speedRightX = if (isCompactHero) dMin(heroR.minX + heroR.width * 0.44, gaugeCx - gaugeR - mWx(m, 64.0)) else dMin(heroR.minX + heroR.width * (if (isSmallScreen) 0.632 else 0.618), gaugeCx - gaugeR - mWx(m,if (isSmallScreen) 78.0 else 88.0))
     val speedCy = divY + mHy(m,if (isCompactHero) 82.0 else 91.0)
-    val speedText = "${iMax(0, roundInt(s.speedKmh))}"
+    val speedText = dashboardSpeedText(s)
     val speedBasePt = if (isCompactHero) (if (strLen(speedText) >= 3) 108.0 else 138.0) else (if (isSmallScreen) (if (strLen(speedText) >= 3) 116.0 else 148.0) else (if (strLen(speedText) >= 3) 134.0 else 172.0))
     val speedBottomY = speedCy + mSp(m, speedBasePt) * 0.3524
 
@@ -417,7 +417,7 @@ private fun drawMotoGearGlyph(canvas: DashCanvas, label: String, centerX: Double
 
 /// Slanted parallelogram Moto TFT gear badge placed at the upper-right of the speed numerals
 /// (above `km/h`), matching P / A / E / D / S / X1 / X2 colors with tactile shift animations.
-private fun drawMotoGearBadge(canvas: DashCanvas, badgeX: Double, badgeY: Double, badgeW: Double, badgeH: Double, compact: Boolean, ctx: DashThemeContext) {
+fun drawMotoGearBadge(canvas: DashCanvas, badgeX: Double, badgeY: Double, badgeW: Double, badgeH: Double, compact: Boolean, ctx: DashThemeContext) {
     val m = ctx.metrics
     val s = ctx.s
     val isLockedPark = (s.vehicleMainPowerOn == false && s.speedKmh < 0.5 && (s.bleConnected || ctx.signals.hasVehicleGear))
@@ -546,8 +546,7 @@ private fun drawMotoGearBadge(canvas: DashCanvas, badgeX: Double, badgeY: Double
 private fun drawMotoHeroSpeed(canvas: DashCanvas, rightX: Double, cy: Double, gaugeLeftX: Double, compact: Boolean, ctx: DashThemeContext, orangeSpeed: Double, redSpeed: Double, pal: MotoPalette) {
     val m = ctx.metrics
     val s = ctx.s
-    val displaySpeed = iMax(0, roundInt(s.speedKmh))
-    val text = "${displaySpeed}"
+    val text = dashboardSpeedText(s)
     val isSmallScreen = ctx.screen.width <= 520.0
     val basePt = if (compact) (if (strLen(text) >= 3) 108.0 else 138.0) else (if (isSmallScreen) (if (strLen(text) >= 3) 116.0 else 148.0) else (if (strLen(text) >= 3) 134.0 else 172.0))
     val size = mSp(m, basePt)

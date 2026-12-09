@@ -25,6 +25,7 @@
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// usesGear: true
 
 import Foundation
 
@@ -59,7 +60,7 @@ public func drawStudio4580012345Theme(canvas: DashCanvas, powerFX: PowerFXState,
             gearTextColor = rgba(182.0, 248.0, 212.0)
         }
     }
-    let speedValue = "\(iMax(0, roundInt(s.speedKmh)))"
+    let speedValue = dashboardSpeedText(s)
     let tripValue = fmt1(dMax(0.0, s.displayedTripDistanceKm)) + " km"
     let clockValue = snapshotClockText(s)
     let screen = DashRect(x: 0.0, y: 0.0, width: ctx.screen.width, height: ctx.screen.height)
@@ -519,7 +520,10 @@ public func drawStudio4580012345Theme(canvas: DashCanvas, powerFX: PowerFXState,
     canvas.fillLinearGradient(rect: DashRect(x: 186.0, y: 115.0, width: 115.0, height: 42.0), x1: 186.0, y1: 115.0, x2: 301.0, y2: 157.0, colors: [rgba(146.0, 145.0, 138.0, 0.953), rgba(98.0, 99.0, 97.0, 0.929), rgba(60.0, 62.0, 60.0, 0.929), rgba(135.0, 131.0, 112.0, 0.922)], locations: [0.0, 0.25, 0.58, 1.0])
     canvas.restore()
     canvas.drawLine(x1: 190.6, y1: 115.4, x2: 296.4, y2: 115.4, color: rgba(252.0, 244.0, 215.0, 0.341), width: 0.6, cap: DashLineCap.butt)
-    drawStudio4580012345ThemeDigits(canvas: canvas, value: speedValue, x: 189.5, y: 136.0, width: 81.5, height: 27.6, ratio: 1.22, color: rgba(249.0, 248.0, 238.0))
+    let speedSize = dMin(35.0, 78.0 / (toDouble(strLen(speedValue)) * 0.74))
+    canvas.drawText(text: speedValue, x: 269.0, y: 136.0, size: speedSize,
+                    weight: DashFontWeight.heavy, color: rgba(249.0, 248.0, 238.0),
+                    align: DashTextAlign.right, monoDigits: true, skew: 0.19)
     canvas.drawText(text: "km/h", x: 297.5, y: 144.2, size: 9.6, weight: DashFontWeight.bold, color: rgba(249.0, 248.0, 238.0), align: DashTextAlign.right, monoDigits: false)
     canvas.restore()
 
@@ -604,6 +608,8 @@ public func drawStudio4580012345Theme(canvas: DashCanvas, powerFX: PowerFXState,
     canvas.translate(dx: heroFrame.x, dy: heroFrame.y)
     canvas.scale(sx: widgetScale90, sy: widgetScale90)
     canvas.translate(dx: -heroSource.x, dy: -heroSource.y)
+    drawMotoGearBadge(canvas: canvas, badgeX: 269.0, badgeY: 90.0, badgeW: 28.0,
+                     badgeH: 20.0, compact: true, ctx: ctx)
     canvas.clipRect(rect: DashRect(x: 233.0, y: 160.0, width: 69.0, height: 27.0))
     let outline90 = DashPath()
     outline90.addRoundedRect(DashRect(x: 233.0, y: 160.0, width: 69.0, height: 27.0), 3.78)
@@ -636,144 +642,4 @@ private func drawStudio4580012345ThemeFit(_ source: DashRect, _ target: DashRect
 private func drawStudio4580012345ThemeIdle(_ frame: DashRect, _ source: DashRect) -> DashRect {
     let scale = frame.width / 348.0
     return DashRect(x: frame.x + source.x * scale, y: frame.y + (source.y - 28.0) * scale, width: source.width * scale, height: source.height * scale)
-}
-
-private func drawStudio4580012345ThemeDigitAdvance(_ character: String) -> Double {
-    if character == "1" {
-        return 0.36
-    }
-    return 1.0
-}
-
-private func drawStudio4580012345ThemeDigits(canvas: DashCanvas, value: String, x: Double, y: Double, width: Double, height: Double, ratio: Double, color: DashColor) {
-    var units = 0.0
-    var charCount = 0
-    for ch in value {
-        let character = "\(ch)"
-        if charCount > 0 {
-            units += 0.20
-        }
-        units += drawStudio4580012345ThemeDigitAdvance(character)
-        charCount += 1
-    }
-    if charCount < 1 {
-        return
-    }
-    let glyphHeight = dMin(height, width / (units * ratio + 0.18))
-    let glyphWidth = glyphHeight * ratio
-    var left = x + width - units * glyphWidth - glyphHeight * 0.09
-    for ch in value {
-        canvas.save()
-        canvas.translate(dx: left, dy: y - glyphHeight * 0.5)
-        canvas.scale(sx: glyphWidth, sy: glyphHeight)
-        let glyph = DashPath()
-        let character = "\(ch)"
-        if character == "0" {
-            glyph.moveTo(0.13, 0.03)
-            glyph.lineTo(0.86, 0.03)
-            glyph.lineTo(0.97, 0.16)
-            glyph.lineTo(0.97, 0.84)
-            glyph.lineTo(0.86, 0.97)
-            glyph.lineTo(0.13, 0.97)
-            glyph.lineTo(0.03, 0.84)
-            glyph.lineTo(0.03, 0.16)
-            glyph.lineTo(0.13, 0.03)
-        } else if character == "1" {
-            glyph.moveTo(0.18, 0.04)
-            glyph.lineTo(0.18, 0.96)
-        } else if character == "2" {
-            glyph.moveTo(0.05, 0.14)
-            glyph.lineTo(0.17, 0.04)
-            glyph.lineTo(0.86, 0.04)
-            glyph.lineTo(0.97, 0.16)
-            glyph.lineTo(0.97, 0.36)
-            glyph.lineTo(0.85, 0.47)
-            glyph.lineTo(0.15, 0.54)
-            glyph.lineTo(0.04, 0.66)
-            glyph.lineTo(0.04, 0.95)
-            glyph.lineTo(0.96, 0.95)
-        } else if character == "3" {
-            glyph.moveTo(0.05, 0.05)
-            glyph.lineTo(0.86, 0.05)
-            glyph.lineTo(0.96, 0.17)
-            glyph.lineTo(0.96, 0.36)
-            glyph.lineTo(0.83, 0.49)
-            glyph.lineTo(0.31, 0.49)
-            glyph.moveTo(0.81, 0.49)
-            glyph.lineTo(0.97, 0.61)
-            glyph.lineTo(0.97, 0.82)
-            glyph.lineTo(0.86, 0.95)
-            glyph.lineTo(0.06, 0.95)
-        } else if character == "4" {
-            glyph.moveTo(0.79, 0.96)
-            glyph.lineTo(0.79, 0.04)
-            glyph.lineTo(0.65, 0.04)
-            glyph.lineTo(0.04, 0.62)
-            glyph.lineTo(0.04, 0.68)
-            glyph.lineTo(0.98, 0.68)
-        } else if character == "5" {
-            glyph.moveTo(0.95, 0.05)
-            glyph.lineTo(0.07, 0.05)
-            glyph.lineTo(0.07, 0.49)
-            glyph.lineTo(0.81, 0.49)
-            glyph.lineTo(0.95, 0.61)
-            glyph.lineTo(0.95, 0.84)
-            glyph.lineTo(0.84, 0.95)
-            glyph.lineTo(0.16, 0.95)
-            glyph.lineTo(0.04, 0.85)
-        } else if character == "6" {
-            glyph.moveTo(0.95, 0.16)
-            glyph.lineTo(0.83, 0.05)
-            glyph.lineTo(0.2, 0.05)
-            glyph.lineTo(0.06, 0.18)
-            glyph.lineTo(0.06, 0.82)
-            glyph.lineTo(0.19, 0.95)
-            glyph.lineTo(0.83, 0.95)
-            glyph.lineTo(0.96, 0.82)
-            glyph.lineTo(0.96, 0.62)
-            glyph.lineTo(0.83, 0.49)
-            glyph.lineTo(0.09, 0.49)
-        } else if character == "7" {
-            glyph.moveTo(0.04, 0.06)
-            glyph.lineTo(0.96, 0.06)
-            glyph.lineTo(0.96, 0.19)
-            glyph.lineTo(0.26, 0.95)
-        } else if character == "8" {
-            glyph.moveTo(0.16, 0.05)
-            glyph.lineTo(0.83, 0.05)
-            glyph.lineTo(0.95, 0.17)
-            glyph.lineTo(0.95, 0.35)
-            glyph.lineTo(0.82, 0.49)
-            glyph.lineTo(0.16, 0.49)
-            glyph.lineTo(0.05, 0.36)
-            glyph.lineTo(0.05, 0.17)
-            glyph.lineTo(0.16, 0.05)
-            glyph.moveTo(0.16, 0.49)
-            glyph.lineTo(0.04, 0.61)
-            glyph.lineTo(0.04, 0.83)
-            glyph.lineTo(0.16, 0.95)
-            glyph.lineTo(0.85, 0.95)
-            glyph.lineTo(0.96, 0.82)
-            glyph.lineTo(0.96, 0.61)
-            glyph.lineTo(0.82, 0.49)
-        } else if character == "9" {
-            glyph.moveTo(0.94, 0.5)
-            glyph.lineTo(0.18, 0.5)
-            glyph.lineTo(0.05, 0.38)
-            glyph.lineTo(0.05, 0.17)
-            glyph.lineTo(0.18, 0.05)
-            glyph.lineTo(0.81, 0.05)
-            glyph.lineTo(0.94, 0.18)
-            glyph.lineTo(0.94, 0.82)
-            glyph.lineTo(0.81, 0.95)
-            glyph.lineTo(0.15, 0.95)
-            glyph.lineTo(0.05, 0.85)
-        } else {
-            glyph.moveTo(0.10, 0.50)
-            glyph.lineTo(0.90, 0.50)
-        }
-        canvas.strokePath(path: glyph, color: color, lineWidth: 0.16, cap: DashLineCap.round, join: DashLineJoin.round, dash: nil)
-        canvas.restore()
-        left += glyphWidth * (drawStudio4580012345ThemeDigitAdvance(character) + 0.20)
-    }
 }

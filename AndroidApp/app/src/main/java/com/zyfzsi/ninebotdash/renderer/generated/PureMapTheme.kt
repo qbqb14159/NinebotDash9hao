@@ -429,11 +429,16 @@ private fun drawPureMapRouteOverlay(canvas: DashCanvas, nav: NavigationHUDState,
     }
 }
 
-private fun drawPureMapRiderPuck(canvas: DashCanvas, layout: PureMapLayout, motion: PureMapMotion, pal: DashThemePalette) {
+private fun drawPureMapRiderPuck(canvas: DashCanvas, layout: PureMapLayout, motion: PureMapMotion, pal: DashThemePalette, headingDeg: Double) {
     val x = layout.riderX
     val y = layout.riderY
     val s = dMax(0.72, layout.mapVpScale * 0.82)
     val breath = 0.5 + 0.5 * dSin(motion.pulseRad)
+    val rad = (headingDeg - 90.0) * DASH_PI / 180.0
+    val fx = dCos(rad)
+    val fy = dSin(rad)
+    val rx = -fy
+    val ry = fx
 
     // 1. Continuous breathing GPS accuracy ring (keeps smooth alive motion even when parked at 0 km/h)
     val haloR = (28.0 + 7.5 * breath) * s
@@ -442,13 +447,13 @@ private fun drawPureMapRiderPuck(canvas: DashCanvas, layout: PureMapLayout, moti
 
     // 2. Forward Amap blue view-cone sector
     val cone = DashPath()
-    cone.moveTo(x, y - 4.0 * s)
-    cone.lineTo(x - 24.0 * s, y - 62.0 * s)
-    cone.lineTo(x + 24.0 * s, y - 62.0 * s)
+    cone.moveTo(x + fx * 4.0 * s, y + fy * 4.0 * s)
+    cone.lineTo(x - rx * 24.0 * s + fx * 62.0 * s, y - ry * 24.0 * s + fy * 62.0 * s)
+    cone.lineTo(x + rx * 24.0 * s + fx * 62.0 * s, y + ry * 24.0 * s + fy * 62.0 * s)
     cone.close()
     canvas.save()
     canvas.clipPath(path = cone, evenOdd = false)
-    canvas.fillLinearGradient( rect = DashRect(x = x - 26.0 * s, y = y - 64.0 * s, width = 52.0 * s, height = 62.0 * s), x1 = x, y1 = y - 4.0 * s, x2 = x, y2 = y - 64.0 * s, colors = listOf(withAlpha(pal.accentPrimary, 0.30), withAlpha(pal.accentPrimary, 0.0)), locations = listOf(0.0, 1.0) )
+    canvas.fillLinearGradient( rect = DashRect(x = x - 68.0 * s, y = y - 68.0 * s, width = 136.0 * s, height = 136.0 * s), x1 = x + fx * 4.0 * s, y1 = y + fy * 4.0 * s, x2 = x + fx * 64.0 * s, y2 = y + fy * 64.0 * s, colors = listOf(withAlpha(pal.accentPrimary, 0.30), withAlpha(pal.accentPrimary, 0.0)), locations = listOf(0.0, 1.0) )
     canvas.restore()
 
     // 3. Crisp white circular puck + vibrant Amap-blue navigation delta arrow
@@ -457,10 +462,10 @@ private fun drawPureMapRiderPuck(canvas: DashCanvas, layout: PureMapLayout, moti
     canvas.drawArc( cx = x, cy = y, radius = 15.5 * s, startDeg = 0.0, endDeg = 360.0, color = withAlpha(pal.accentPrimary, 0.32), lineWidth = dMax(1.4, 1.6 * s), cap = DashLineCap.ROUND )
 
     val arrow = DashPath()
-    arrow.moveTo(x, y - 10.2 * s)
-    arrow.lineTo(x + 7.6 * s, y + 7.2 * s)
-    arrow.lineTo(x, y + 3.4 * s)
-    arrow.lineTo(x - 7.6 * s, y + 7.2 * s)
+    arrow.moveTo(x + fx * 10.2 * s, y + fy * 10.2 * s)
+    arrow.lineTo(x + rx * 7.6 * s - fx * 7.2 * s, y + ry * 7.6 * s - fy * 7.2 * s)
+    arrow.lineTo(x - fx * 3.4 * s, y - fy * 3.4 * s)
+    arrow.lineTo(x - rx * 7.6 * s - fx * 7.2 * s, y - ry * 7.6 * s - fy * 7.2 * s)
     arrow.close()
     canvas.fillPath(path = arrow, color = pal.accentPrimary)
 }
@@ -472,7 +477,9 @@ private fun drawPureMapFullScreenBackdrop(canvas: DashCanvas, ctx: DashThemeCont
 
     val liveNav = ctx.s.navigation ?: NavigationHUDState()
     val hasLiveTile = liveNav.hasMapBackdrop
-    val mapHeading = if ((hasLiveTile || ctx.signals.isNavActive)) liveNav.mapHeadingDeg else ctx.fx.headingSmooth
+    val mapHeading = if (liveNav.isNorthUp) 0.0 else (if ((hasLiveTile || ctx.signals.isNavActive)) liveNav.mapHeadingDeg else ctx.fx.headingSmooth)
+    val riderHeading = if ((hasLiveTile || ctx.signals.isNavActive)) liveNav.riderHeadingDeg else ctx.fx.headingSmooth
+    val arrowRotDeg = if (liveNav.isNorthUp) riderHeading else 0.0
 
     if (hasLiveTile) {
         val tilePx = dMax(256.0, liveNav.mapBackdropTilePx)
@@ -490,7 +497,7 @@ private fun drawPureMapFullScreenBackdrop(canvas: DashCanvas, ctx: DashThemeCont
         drawPureMapRouteOverlay( canvas = canvas, nav = routeNav, layout = layout, alpha = stage.navMixEase, hasLiveTile = hasLiveTile, chevronPhase = motion.chevronPhase, pal = pal )
     }
 
-    drawPureMapRiderPuck(canvas = canvas, layout = layout, motion = motion, pal = pal)
+    drawPureMapRiderPuck(canvas = canvas, layout = layout, motion = motion, pal = pal, headingDeg = arrowRotDeg)
 
     // Seamless frameless frosted-daylight edge feather behind the left (or mirrored right) HUD column
     // tightly hugged to the slimmed HUD width so maximum crisp street map remains unobstructed!
@@ -769,7 +776,7 @@ private fun drawPureMapBottomTelemetry(canvas: DashCanvas, ctx: DashThemeContext
 private fun drawPureMapNorthCompassBadge(canvas: DashCanvas, ctx: DashThemeContext, layout: PureMapLayout, pal: DashThemePalette) {
     val m = ctx.metrics
     val liveNav = ctx.s.navigation ?: NavigationHUDState()
-    val heading = if ((liveNav.hasMapBackdrop || ctx.signals.isNavActive)) liveNav.mapHeadingDeg else ctx.fx.headingSmooth
+    val heading = if (liveNav.isNorthUp) 0.0 else (if ((liveNav.hasMapBackdrop || ctx.signals.isNavActive)) liveNav.mapHeadingDeg else ctx.fx.headingSmooth)
     val cx = layout.compassCx
     val cy = layout.compassCy
     val r = mPx(m, 16.5)

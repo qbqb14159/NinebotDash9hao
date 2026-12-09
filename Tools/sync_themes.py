@@ -97,6 +97,7 @@ SWIFT_IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 ENUM_CASE_MAP = {
     "DashFontWeight": {"medium": "MEDIUM", "semibold": "SEMIBOLD", "bold": "BOLD", "heavy": "HEAVY"},
+    "DashFontDesign": {"standard": "STANDARD", "mecha": "MECHA", "serifOS": "SERIF_OS"},
     "DashTextAlign": {"left": "LEFT", "center": "CENTER", "right": "RIGHT"},
     "DashLineCap": {"butt": "BUTT", "round": "ROUND", "square": "SQUARE"},
     "DashLineJoin": {"miter": "MITER", "round": "ROUND", "bevel": "BEVEL"},
@@ -1886,7 +1887,7 @@ def main() -> int:
             rel_sub = os.path.relpath(dirpath, SRC_RES_DIR)
             sub_lower = "" if rel_sub == "." else rel_sub.lower()
             for fname in sorted(filenames):
-                if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".ttf", ".otf")):
                     continue
                 src_asset = os.path.join(dirpath, fname)
                 dst_dir = os.path.join(DST_ASSETS_DIR, sub_lower) if sub_lower else DST_ASSETS_DIR
@@ -1908,7 +1909,7 @@ def main() -> int:
     if os.path.isdir(DST_ASSETS_DIR):
         for dirpath, _, filenames in os.walk(DST_ASSETS_DIR, topdown=False):
             for fname in sorted(filenames):
-                if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
+                if not fname.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".ttf", ".otf")):
                     continue
                 full_dst = os.path.normpath(os.path.join(dirpath, fname))
                 if full_dst not in expected_assets:

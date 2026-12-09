@@ -5,6 +5,7 @@ package com.zyfzsi.ninebotdash.custom
 
 import com.zyfzsi.ninebotdash.renderer.DashCanvas
 import com.zyfzsi.ninebotdash.renderer.DashColor
+import com.zyfzsi.ninebotdash.renderer.DashFontDesign
 import com.zyfzsi.ninebotdash.renderer.DashFontWeight
 import com.zyfzsi.ninebotdash.renderer.DashLineCap
 import com.zyfzsi.ninebotdash.renderer.DashLineJoin
@@ -195,6 +196,7 @@ class LightAppearanceDashCanvasProxy(private val base: DashCanvas) : DashCanvas 
     }
 
     override fun clearShadow() = base.clearShadow()
+    override fun setFontDesign(design: DashFontDesign) = base.setFontDesign(design)
 
     override fun fillRect(rect: DashRect, color: DashColor) {
         val role = if (rect.width * rect.height >= 2400.0) {

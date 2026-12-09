@@ -409,6 +409,8 @@ public struct NavigationHUDState: Equatable, Sendable {
     public let mapBackdropTilePx: Double
     public let mapBackdropToken: Int
     public let mapHeadingDeg: Double
+    public let riderHeadingDeg: Double
+    public let isNorthUp: Bool
     public let mapScaleMetersPerPx: Double
     public let upcomingPoints: [NavigationMapPoint]
     public let passedPoints: [NavigationMapPoint]
@@ -440,6 +442,8 @@ public struct NavigationHUDState: Equatable, Sendable {
         mapBackdropTilePx: Double = 512.0,
         mapBackdropToken: Int = 0,
         mapHeadingDeg: Double = 0,
+        riderHeadingDeg: Double? = nil,
+        isNorthUp: Bool = false,
         mapScaleMetersPerPx: Double = 1.8,
         upcomingPoints: [NavigationMapPoint] = [],
         passedPoints: [NavigationMapPoint] = [],
@@ -470,6 +474,8 @@ public struct NavigationHUDState: Equatable, Sendable {
         self.mapBackdropTilePx = mapBackdropTilePx
         self.mapBackdropToken = mapBackdropToken
         self.mapHeadingDeg = mapHeadingDeg
+        self.riderHeadingDeg = riderHeadingDeg ?? mapHeadingDeg
+        self.isNorthUp = isNorthUp
         self.mapScaleMetersPerPx = mapScaleMetersPerPx
         self.upcomingPoints = upcomingPoints
         self.passedPoints = passedPoints

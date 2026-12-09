@@ -64,6 +64,8 @@ public final class DashboardRenderer {
     private var pixelBufferPools: [PoolSizeKey: CVPixelBufferPool] = [:]
     private let fontCacheLock = NSLock()
     private var fontCache: [FontCacheKey: CTFont] = [:]
+    private var mechaCGFontLoaded: Bool = false
+    private var mechaCGFont: CGFont? = nil
     private let imageCacheLock = NSLock()
     private var imageCache: [String: CachedSprite] = [:]
     private var imageCacheBytes: Int = 0
@@ -377,44 +379,108 @@ public final class DashboardRenderer {
         let sizeTenths: Int
         let weight: DashFontWeight
         let monoDigits: Bool
+        let design: DashFontDesign
     }
 
-    fileprivate func makeFont(size: CGFloat, weight: DashFontWeight, monoDigits: Bool) -> CTFont {
-        let key = FontCacheKey(sizeTenths: Int((size * 10.0).rounded()), weight: weight, monoDigits: monoDigits)
+    private func loadMechaCGFontLocked() -> CGFont? {
+        if mechaCGFontLoaded {
+            return mechaCGFont
+        }
+        mechaCGFontLoaded = true
+        var candidateBundles: [Bundle] = []
+        #if SWIFT_PACKAGE
+        candidateBundles.append(Bundle.module)
+        #endif
+        candidateBundles.append(Bundle.main)
+        candidateBundles.append(Bundle(for: DashboardRenderer.self))
+
+        let fm = FileManager.default
+        var fontURL: URL? = nil
+        for bundle in candidateBundles {
+            if let resRoot = bundle.url(forResource: "Resources", withExtension: nil),
+               let enumerator = fm.enumerator(
+                   at: resRoot,
+                   includingPropertiesForKeys: [.isRegularFileKey],
+                   options: [.skipsHiddenFiles]
+               ) {
+                for case let url as URL in enumerator where url.lastPathComponent == "ChakraPetch-Bold.ttf" {
+                    fontURL = url
+                    break
+                }
+            }
+            if fontURL != nil { break }
+            if let direct = bundle.url(forResource: "ChakraPetch-Bold", withExtension: "ttf") {
+                fontURL = direct
+                break
+            }
+        }
+        if let url = fontURL,
+           let data = try? Data(contentsOf: url),
+           let provider = CGDataProvider(data: data as CFData),
+           let cgFont = CGFont(provider) {
+            mechaCGFont = cgFont
+        }
+        return mechaCGFont
+    }
+
+    fileprivate func makeFont(
+        size: CGFloat,
+        weight: DashFontWeight,
+        monoDigits: Bool,
+        design: DashFontDesign = .standard
+    ) -> CTFont {
+        let key = FontCacheKey(
+            sizeTenths: Int((size * 10.0).rounded()),
+            weight: weight,
+            monoDigits: monoDigits,
+            design: design
+        )
         if let cached = fontCacheLock.withLock({ fontCache[key] }) {
             return cached
         }
         let roundedSize = CGFloat(key.sizeTenths) / 10.0
         let created: CTFont
-        #if canImport(UIKit)
-        let uiWeight: UIFont.Weight
-        switch weight {
-        case .medium: uiWeight = .medium
-        case .semibold: uiWeight = .semibold
-        case .bold: uiWeight = .bold
-        case .heavy: uiWeight = .heavy
+        switch design {
+        case .mecha:
+            let cgFont = fontCacheLock.withLock { loadMechaCGFontLocked() }
+            if let cgFont {
+                created = CTFontCreateWithGraphicsFont(cgFont, roundedSize, nil, nil)
+            } else {
+                created = CTFontCreateWithName("DINCondensed-Bold" as CFString, roundedSize, nil)
+            }
+        case .serifOS:
+            created = CTFontCreateWithName("TimesNewRomanPS-BoldMT" as CFString, roundedSize, nil)
+        case .standard:
+            #if canImport(UIKit)
+            let uiWeight: UIFont.Weight
+            switch weight {
+            case .medium: uiWeight = .medium
+            case .semibold: uiWeight = .semibold
+            case .bold: uiWeight = .bold
+            case .heavy: uiWeight = .heavy
+            }
+            let font = monoDigits
+                ? UIFont.monospacedDigitSystemFont(ofSize: roundedSize, weight: uiWeight)
+                : UIFont.systemFont(ofSize: roundedSize, weight: uiWeight)
+            created = font as CTFont
+            #elseif canImport(AppKit)
+            let nsWeight: NSFont.Weight
+            switch weight {
+            case .medium: nsWeight = .medium
+            case .semibold: nsWeight = .semibold
+            case .bold: nsWeight = .bold
+            case .heavy: nsWeight = .heavy
+            }
+            let font = monoDigits
+                ? NSFont.monospacedDigitSystemFont(ofSize: roundedSize, weight: nsWeight)
+                : NSFont.systemFont(ofSize: roundedSize, weight: nsWeight)
+            created = font as CTFont
+            #else
+            created = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, roundedSize, nil)
+            #endif
         }
-        let font = monoDigits
-            ? UIFont.monospacedDigitSystemFont(ofSize: roundedSize, weight: uiWeight)
-            : UIFont.systemFont(ofSize: roundedSize, weight: uiWeight)
-        created = font as CTFont
-        #elseif canImport(AppKit)
-        let nsWeight: NSFont.Weight
-        switch weight {
-        case .medium: nsWeight = .medium
-        case .semibold: nsWeight = .semibold
-        case .bold: nsWeight = .bold
-        case .heavy: nsWeight = .heavy
-        }
-        let font = monoDigits
-            ? NSFont.monospacedDigitSystemFont(ofSize: roundedSize, weight: nsWeight)
-            : NSFont.systemFont(ofSize: roundedSize, weight: nsWeight)
-        created = font as CTFont
-        #else
-        created = CTFontCreateWithName("HelveticaNeue-Bold" as CFString, roundedSize, nil)
-        #endif
         fontCacheLock.withLock {
-            if fontCache.count > 256 { fontCache.removeAll(keepingCapacity: true) }
+            if fontCache.count > 384 { fontCache.removeAll(keepingCapacity: true) }
             fontCache[key] = created
         }
         return created
@@ -561,6 +627,8 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
     private let ctx: CGContext
     private let colorSpace: CGColorSpace
     private let fontProvider: DashboardRenderer
+    private var currentFontDesign: DashFontDesign = .standard
+    private var fontDesignStack: [DashFontDesign] = []
 
     init(ctx: CGContext, screen: DashScreenProfile, colorSpace: CGColorSpace, fontProvider: DashboardRenderer) {
         self.ctx = ctx
@@ -569,8 +637,21 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
         self.fontProvider = fontProvider
     }
 
-    func save() { ctx.saveGState() }
-    func restore() { ctx.restoreGState() }
+    func save() {
+        ctx.saveGState()
+        fontDesignStack.append(currentFontDesign)
+    }
+
+    func restore() {
+        ctx.restoreGState()
+        if let prev = fontDesignStack.popLast() {
+            currentFontDesign = prev
+        }
+    }
+
+    func setFontDesign(design: DashFontDesign) {
+        currentFontDesign = design
+    }
 
     func translate(dx: Double, dy: Double) {
         ctx.translateBy(x: CGFloat(dx), y: CGFloat(dy))
@@ -783,7 +864,7 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
         strokeColor: DashColor?,
         strokeWidthPercent: Double
     ) {
-        let font = fontProvider.makeFont(size: CGFloat(size), weight: weight, monoDigits: monoDigits)
+        let font = fontProvider.makeFont(size: CGFloat(size), weight: weight, monoDigits: monoDigits, design: currentFontDesign)
         var attrs: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,
             NSAttributedString.Key(kCTForegroundColorAttributeName as String): cgColor(color)
@@ -831,7 +912,7 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
         kern: Double,
         horizontal: Bool
     ) {
-        let font = fontProvider.makeFont(size: CGFloat(size), weight: .heavy, monoDigits: true)
+        let font = fontProvider.makeFont(size: CGFloat(size), weight: .heavy, monoDigits: true, design: currentFontDesign)
         let fallbackColor = colors.last ?? rgba(255.0, 255.0, 255.0)
         var attrs: [NSAttributedString.Key: Any] = [
             NSAttributedString.Key(kCTFontAttributeName as String): font,

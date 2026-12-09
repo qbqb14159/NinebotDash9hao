@@ -9,6 +9,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Typeface
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
@@ -77,8 +78,26 @@ class AndroidDashboardRenderer(
     private val missingSprites = HashSet<String>()
     private var bitmap: Bitmap = Bitmap.createBitmap(WIDTH, HEIGHT, Bitmap.Config.ARGB_8888)
     private var rawCanvas: Canvas = Canvas(bitmap)
-    private val dashCanvas = AndroidDashCanvas(rawCanvas, DashScreenProfile.FIVE_INCH) { name -> loadSprite(name) }
+    private var mechaTypefaceLoaded: Boolean = false
+    private var mechaTypeface: Typeface? = null
+    private val dashCanvas = AndroidDashCanvas(
+        canvas = rawCanvas,
+        screen = DashScreenProfile.FIVE_INCH,
+        imageProvider = { name -> loadSprite(name) },
+        typefaceProvider = { design -> loadTypeface(design) }
+    )
     private val jpegBuffer = ByteArrayOutputStream(65_536)
+
+    private fun loadTypeface(design: DashFontDesign): Typeface? {
+        if (design != DashFontDesign.MECHA) return null
+        if (mechaTypefaceLoaded) return mechaTypeface
+        mechaTypefaceLoaded = true
+        val assets = appContext?.assets ?: return null
+        mechaTypeface = runCatching {
+            Typeface.createFromAsset(assets, "$THEME_ASSETS_ROOT/fonts/ChakraPetch-Bold.ttf")
+        }.getOrNull()
+        return mechaTypeface
+    }
 
     val spriteCacheByteCount: Int
         get() = spriteCacheBytes

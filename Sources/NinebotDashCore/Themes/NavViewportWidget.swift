@@ -122,7 +122,9 @@ private func drawMapNavContent(
     let mapRect = DashRect(x: box.x, y: box.y + headerReserved, width: box.width, height: dMax(20.0, box.height - headerReserved))
     let riderX = box.midX
     let riderY = box.y + box.height * 0.718
-    let heading = (nav.hasMapBackdrop || isActive) ? nav.mapHeadingDeg : s.headingDegrees
+    let heading = nav.isNorthUp ? 0.0 : ((nav.hasMapBackdrop || isActive) ? nav.mapHeadingDeg : s.headingDegrees)
+    let riderHeading = (nav.hasMapBackdrop || isActive) ? nav.riderHeadingDeg : s.headingDegrees
+    let arrowRotDeg = nav.isNorthUp ? riderHeading : 0.0
 
     drawNavHorizonGrid(
         canvas: canvas,
@@ -167,7 +169,7 @@ private func drawMapNavContent(
         )
     }
 
-    drawNavRiderDelta(canvas: canvas, x: riderX, y: riderY, vpScale: vpScale, alpha: alpha, accent: accent)
+    drawNavRiderDelta(canvas: canvas, x: riderX, y: riderY, vpScale: vpScale, alpha: alpha, accent: accent, headingDeg: arrowRotDeg)
     drawNavNorthMarker(
         canvas: canvas,
         mapRect: mapRect,
@@ -461,29 +463,37 @@ private func drawNavRiderDelta(
     y: Double,
     vpScale: Double,
     alpha: Double,
-    accent: DashColor
+    accent: DashColor,
+    headingDeg: Double
 ) {
     let s = dMax(0.65, vpScale)
+    let rad = (headingDeg - 90.0) * DASH_PI / 180.0
+    let fx = dCos(rad)
+    let fy = dSin(rad)
+    let rx = -fy
+    let ry = fx
+
     let cone = DashPath()
-    cone.moveTo(x, y - 4.0 * s)
-    cone.lineTo(x - 19.0 * s, y - 46.0 * s)
-    cone.lineTo(x + 19.0 * s, y - 46.0 * s)
+    cone.moveTo(x + fx * 4.0 * s, y + fy * 4.0 * s)
+    cone.lineTo(x - rx * 19.0 * s + fx * 46.0 * s, y - ry * 19.0 * s + fy * 46.0 * s)
+    cone.lineTo(x + rx * 19.0 * s + fx * 46.0 * s, y + ry * 19.0 * s + fy * 46.0 * s)
     cone.close()
     canvas.save()
     canvas.clipPath(path: cone, evenOdd: false)
     canvas.fillLinearGradient(
-        rect: DashRect(x: x - 20.0 * s, y: y - 48.0 * s, width: 40.0 * s, height: 46.0 * s),
-        x1: x, y1: y - 4.0 * s, x2: x, y2: y - 48.0 * s,
+        rect: DashRect(x: x - 52.0 * s, y: y - 52.0 * s, width: 104.0 * s, height: 104.0 * s),
+        x1: x + fx * 4.0 * s, y1: y + fy * 4.0 * s,
+        x2: x + fx * 48.0 * s, y2: y + fy * 48.0 * s,
         colors: [withAlpha(accent, 0.30 * alpha), withAlpha(accent, 0.0)],
         locations: [0.0, 1.0]
     )
     canvas.restore()
 
     let ship = DashPath()
-    ship.moveTo(x, y - 11.5 * s)
-    ship.lineTo(x + 8.5 * s, y + 7.5 * s)
-    ship.lineTo(x, y + 3.5 * s)
-    ship.lineTo(x - 8.5 * s, y + 7.5 * s)
+    ship.moveTo(x + fx * 11.5 * s, y + fy * 11.5 * s)
+    ship.lineTo(x + rx * 8.5 * s - fx * 7.5 * s, y + ry * 8.5 * s - fy * 7.5 * s)
+    ship.lineTo(x - fx * 3.5 * s, y - fy * 3.5 * s)
+    ship.lineTo(x - rx * 8.5 * s - fx * 7.5 * s, y - ry * 8.5 * s - fy * 7.5 * s)
     ship.close()
     canvas.fillPath(path: ship, color: rgba(248.0, 251.0, 255.0, alpha))
     canvas.strokePath(path: ship, color: withAlpha(accent, alpha), lineWidth: dMax(1.4, 1.8 * s), cap: DashLineCap.round, join: DashLineJoin.round, dash: nil)

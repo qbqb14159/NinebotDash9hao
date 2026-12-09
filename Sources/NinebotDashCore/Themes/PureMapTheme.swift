@@ -604,12 +604,18 @@ private func drawPureMapRiderPuck(
     canvas: DashCanvas,
     layout: PureMapLayout,
     motion: PureMapMotion,
-    pal: DashThemePalette
+    pal: DashThemePalette,
+    headingDeg: Double
 ) {
     let x = layout.riderX
     let y = layout.riderY
     let s = dMax(0.72, layout.mapVpScale * 0.82)
     let breath = 0.5 + 0.5 * dSin(motion.pulseRad)
+    let rad = (headingDeg - 90.0) * DASH_PI / 180.0
+    let fx = dCos(rad)
+    let fy = dSin(rad)
+    let rx = -fy
+    let ry = fx
 
     // 1. Continuous breathing GPS accuracy ring (keeps smooth alive motion even when parked at 0 km/h)
     let haloR = (28.0 + 7.5 * breath) * s
@@ -632,18 +638,18 @@ private func drawPureMapRiderPuck(
 
     // 2. Forward Amap blue view-cone sector
     let cone = DashPath()
-    cone.moveTo(x, y - 4.0 * s)
-    cone.lineTo(x - 24.0 * s, y - 62.0 * s)
-    cone.lineTo(x + 24.0 * s, y - 62.0 * s)
+    cone.moveTo(x + fx * 4.0 * s, y + fy * 4.0 * s)
+    cone.lineTo(x - rx * 24.0 * s + fx * 62.0 * s, y - ry * 24.0 * s + fy * 62.0 * s)
+    cone.lineTo(x + rx * 24.0 * s + fx * 62.0 * s, y + ry * 24.0 * s + fy * 62.0 * s)
     cone.close()
     canvas.save()
     canvas.clipPath(path: cone, evenOdd: false)
     canvas.fillLinearGradient(
-        rect: DashRect(x: x - 26.0 * s, y: y - 64.0 * s, width: 52.0 * s, height: 62.0 * s),
-        x1: x,
-        y1: y - 4.0 * s,
-        x2: x,
-        y2: y - 64.0 * s,
+        rect: DashRect(x: x - 68.0 * s, y: y - 68.0 * s, width: 136.0 * s, height: 136.0 * s),
+        x1: x + fx * 4.0 * s,
+        y1: y + fy * 4.0 * s,
+        x2: x + fx * 64.0 * s,
+        y2: y + fy * 64.0 * s,
         colors: [withAlpha(pal.accentPrimary, 0.30), withAlpha(pal.accentPrimary, 0.0)],
         locations: [0.0, 1.0]
     )
@@ -664,10 +670,10 @@ private func drawPureMapRiderPuck(
     )
 
     let arrow = DashPath()
-    arrow.moveTo(x, y - 10.2 * s)
-    arrow.lineTo(x + 7.6 * s, y + 7.2 * s)
-    arrow.lineTo(x, y + 3.4 * s)
-    arrow.lineTo(x - 7.6 * s, y + 7.2 * s)
+    arrow.moveTo(x + fx * 10.2 * s, y + fy * 10.2 * s)
+    arrow.lineTo(x + rx * 7.6 * s - fx * 7.2 * s, y + ry * 7.6 * s - fy * 7.2 * s)
+    arrow.lineTo(x - fx * 3.4 * s, y - fy * 3.4 * s)
+    arrow.lineTo(x - rx * 7.6 * s - fx * 7.2 * s, y - ry * 7.6 * s - fy * 7.2 * s)
     arrow.close()
     canvas.fillPath(path: arrow, color: pal.accentPrimary)
 }
@@ -686,7 +692,9 @@ private func drawPureMapFullScreenBackdrop(
 
     let liveNav = ctx.s.navigation ?? NavigationHUDState()
     let hasLiveTile = liveNav.hasMapBackdrop
-    let mapHeading = (hasLiveTile || ctx.signals.isNavActive) ? liveNav.mapHeadingDeg : ctx.fx.headingSmooth
+    let mapHeading = liveNav.isNorthUp ? 0.0 : ((hasLiveTile || ctx.signals.isNavActive) ? liveNav.mapHeadingDeg : ctx.fx.headingSmooth)
+    let riderHeading = (hasLiveTile || ctx.signals.isNavActive) ? liveNav.riderHeadingDeg : ctx.fx.headingSmooth
+    let arrowRotDeg = liveNav.isNorthUp ? riderHeading : 0.0
 
     if hasLiveTile {
         let tilePx = dMax(256.0, liveNav.mapBackdropTilePx)
@@ -727,7 +735,7 @@ private func drawPureMapFullScreenBackdrop(
         )
     }
 
-    drawPureMapRiderPuck(canvas: canvas, layout: layout, motion: motion, pal: pal)
+    drawPureMapRiderPuck(canvas: canvas, layout: layout, motion: motion, pal: pal, headingDeg: arrowRotDeg)
 
     // Seamless frameless frosted-daylight edge feather behind the left (or mirrored right) HUD column
     // tightly hugged to the slimmed HUD width so maximum crisp street map remains unobstructed!
@@ -1313,7 +1321,7 @@ private func drawPureMapNorthCompassBadge(
 ) {
     let m = ctx.metrics
     let liveNav = ctx.s.navigation ?? NavigationHUDState()
-    let heading = (liveNav.hasMapBackdrop || ctx.signals.isNavActive) ? liveNav.mapHeadingDeg : ctx.fx.headingSmooth
+    let heading = liveNav.isNorthUp ? 0.0 : ((liveNav.hasMapBackdrop || ctx.signals.isNavActive) ? liveNav.mapHeadingDeg : ctx.fx.headingSmooth)
     let cx = layout.compassCx
     let cy = layout.compassCy
     let r = mPx(m, 16.5)

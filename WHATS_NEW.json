@@ -1,26 +1,73 @@
 {
-  "version": "1.6.7.1",
+  "version": "1.6.8",
   "title": "版本更新",
-  "subtitle": "一次小版本打磨，带来社区主题动效升级和几处实用优化",
+  "subtitle": "合并 1.6.7.1 与 1.6.8 全部更新，先来看看社区大佬们带来的新作品和新功能！",
   "authorWorks": [
+    {
+      "author": "chang797",
+      "authorUrl": "https://github.com/chang797",
+      "thanks": "非常感谢 chang797 带来迈凯伦 720S 机械功率表主题，还顺手把超跑主题的实车档位显示和测速切换体验都打磨了一遍！",
+      "works": [
+        {
+          "title": "McLaren 720S",
+          "summary": "银环开放式大表盘配木瓜橙虚拟挡位，支持实车骑行档位和胎压胎温（°C）显示，无蓝牙自动切加减速 G 值表，导航自动让位。",
+          "themeId": "papaya720"
+        },
+        {
+          "title": "Ferrari Giallo 实车档位升级",
+          "summary": "同步加上实车骑行档位显示，并优化了切换测速源时表针归零的跟手度。",
+          "themeId": "studio4580012345"
+        }
+      ]
+    },
+    {
+      "author": "NYK555",
+      "authorUrl": "https://github.com/NYK555",
+      "thanks": "非常感谢 NYK555 为双端高德导航贡献语音播报和北向朝上地图切换，骑行听导航、看地图都顺手多了！",
+      "works": [
+        {
+          "title": "双端高德导航语音播报",
+          "summary": "iOS 和 Android 同步支持高德骑行语音提醒，可调音量和语速，播报时自动压低背景音乐、说完自动恢复。"
+        },
+        {
+          "title": "地图北向朝上 / 车头朝上切换",
+          "summary": "导航和日常巡航都支持切到地图正北朝上、自车箭头随车头方向旋转，习惯看固定方向地图的车友一眼就能辨向。"
+        }
+      ]
+    },
     {
       "author": "SilenceXSJ",
       "authorUrl": "https://github.com/SilenceXSJ",
-      "thanks": "非常感谢 SilenceXSJ 为「明日香 · 贰号机」补齐了整套座舱动态和光效，画面鲜活多了！",
+      "thanks": "非常感谢 SilenceXSJ 为「明日香 · 贰号机」补齐整套座舱动效，还顺手修了九号蓝牙重连兼容！",
       "works": [
         {
           "title": "明日香 · 贰号机",
           "summary": "新增角色呼吸、发梢随风飘动、自然眨眼与座舱火焰星火光效，同步率光轨也修准了从零起跳。",
           "themeId": "asuka"
+        },
+        {
+          "title": "九号蓝牙连接自动重试兼容",
+          "summary": "部分车机首次握手被拒时会自动新建干净链路重试连接，连车更稳。"
+        }
+      ]
+    },
+    {
+      "author": "NaCIZil",
+      "authorUrl": "https://github.com/NaCIZil",
+      "thanks": "感谢 NaCIZil 提出把手机直接横屏当大屏仪表的好思路！",
+      "works": [
+        {
+          "title": "手机全屏横屏仪表模式",
+          "summary": "不投屏也能把手机横过来当全屏仪表用，装在车把支架上直接看大号车速、功率和导航。"
         }
       ]
     }
   ],
   "features": [
     {
-      "icon": "navigation",
-      "title": "全屏地图留出更大地图视野",
-      "summary": "把全屏地图主题左侧信息栏和渐变边都收窄了些，地图能看得更宽更清爽。"
+      "icon": "sparkles",
+      "title": "新增「自由高达 · X10A」动态主题",
+      "summary": "3/4 光之翼蓝粉火焰动态壁纸、随档位变色双目、投屏开机自检，配专属「虚空锁定 → 五彩大炮」氮气爆发特效。"
     },
     {
       "icon": "bolt",
@@ -28,10 +75,15 @@
       "summary": "右上角斜切档位徽章回归，九号连蓝牙或外接控制器切档时带流畅换挡动效。"
     },
     {
-      "icon": "sparkles",
+      "icon": "navigation",
+      "title": "全屏地图留出更大地图视野",
+      "summary": "把全屏地图主题左侧信息栏和渐变边都收窄了些，地图能看得更宽更清爽。"
+    },
+    {
+      "icon": "palette",
       "title": "氮气特效支持主题自定义",
       "summary": "现在各个主题都可以自带专属氮气特效，没单独声明的主题会继续用默认特效。"
     }
   ],
-  "bugfixSummary": "顺手修掉了导航路线偶发偏移和小米机型投屏闪退等若干 bug（笑），用起来更稳了。"
+  "bugfixSummary": "顺手修掉了导航路线偶发偏移、小米机型投屏闪退等若干 bug（笑），用起来更稳了。"
 }

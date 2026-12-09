@@ -34,7 +34,8 @@ import kotlin.math.roundToInt
 class AndroidDashCanvas(
     private var canvas: Canvas,
     override var screen: DashScreenProfile = DashScreenProfile.FIVE_INCH,
-    private val imageProvider: ((String) -> Bitmap?)? = null
+    private val imageProvider: ((String) -> Bitmap?)? = null,
+    private val typefaceProvider: ((DashFontDesign) -> Typeface?)? = null
 ) : DashCanvas {
 
     fun bind(newCanvas: Canvas, newScreen: DashScreenProfile) {
@@ -42,12 +43,16 @@ class AndroidDashCanvas(
         screen = newScreen
         shadowStack.clear()
         currentShadow = null
+        fontDesignStack.clear()
+        currentFontDesign = DashFontDesign.STANDARD
     }
 
     private data class ShadowState(val blur: Float, val colorInt: Int)
 
     private val shadowStack = ArrayDeque<ShadowState?>()
     private var currentShadow: ShadowState? = null
+    private val fontDesignStack = ArrayDeque<DashFontDesign>()
+    private var currentFontDesign: DashFontDesign = DashFontDesign.STANDARD
 
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
@@ -67,11 +72,17 @@ class AndroidDashCanvas(
     override fun save() {
         canvas.save()
         shadowStack.addLast(currentShadow)
+        fontDesignStack.addLast(currentFontDesign)
     }
 
     override fun restore() {
         canvas.restore()
         currentShadow = if (shadowStack.isNotEmpty()) shadowStack.removeLast() else null
+        currentFontDesign = if (fontDesignStack.isNotEmpty()) fontDesignStack.removeLast() else DashFontDesign.STANDARD
+    }
+
+    override fun setFontDesign(design: DashFontDesign) {
+        currentFontDesign = design
     }
 
     override fun translate(dx: Double, dy: Double) {
@@ -472,7 +483,11 @@ class AndroidDashCanvas(
     ) {
         paint.shader = null
         paint.style = Paint.Style.FILL
-        paint.typeface = typefaceFor(weight)
+        paint.typeface = when (currentFontDesign) {
+            DashFontDesign.MECHA -> typefaceProvider?.invoke(DashFontDesign.MECHA) ?: Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+            DashFontDesign.SERIF_OS -> Typeface.create(Typeface.SERIF, Typeface.BOLD)
+            DashFontDesign.STANDARD -> typefaceFor(weight)
+        }
         paint.textSize = size.toFloat()
         paint.fontFeatureSettings = if (monoDigits) "tnum" else null
         // CoreGraphics positive skew leans top right; Android negative textSkewX leans top right.

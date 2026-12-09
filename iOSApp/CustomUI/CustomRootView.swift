@@ -168,7 +168,7 @@ struct CustomCockpitHomeView: View {
                 }
             }
             .fullScreenCover(isPresented: $showFullScreenHUD) {
-                CustomFullScreenHUDView(controller: controller)
+                PhoneFullScreenDashboardView(controller: controller)
             }
             .sheet(isPresented: $showThemeGallery) {
                 NavigationStack {

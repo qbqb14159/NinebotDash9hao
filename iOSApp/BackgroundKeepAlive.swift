@@ -39,6 +39,7 @@ final class BackgroundKeepAlive {
             }
             player = p
             isRunning = true
+            AudioSessionCoordinator.shared.setKeepAliveActive(true)
             registerAudioObservers()
         } catch {
             handlePlaybackFailure("后台保活音频启动失败：\(error.localizedDescription)")
@@ -50,7 +51,7 @@ final class BackgroundKeepAlive {
         player?.stop()
         player = nil
         isRunning = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioSessionCoordinator.shared.setKeepAliveActive(false)
     }
 
     private func handlePlaybackFailure(_ message: String) {
@@ -58,13 +59,13 @@ final class BackgroundKeepAlive {
         player?.stop()
         player = nil
         isRunning = false
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        AudioSessionCoordinator.shared.setKeepAliveActive(false)
         onLog?(message)
     }
 
     private func configureAndActivateAudioSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playback, mode: .default, options: [.mixWithOthers])
+        try session.setCategory(.playback, mode: .default, options: AudioSessionCoordinator.shared.desiredCategoryOptions)
         try session.setActive(true)
     }
 
