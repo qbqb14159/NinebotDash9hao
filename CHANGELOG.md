@@ -1,5 +1,12 @@
 # 版本更新日志（Changelog）
 
+## v1.6.8 (Build 32 · NinebotDash9hao 定制移植版) - 2026-12-09
+- **同步上游 v1.6.8 (Build 32)**：
+  - 合入上游 `zyfzsi/NinebotDash` v1.6.8 (Build 32) 更新内容与新版特性。
+  - 保留全部定制功能（霍尔/GPS 速度校准、高德 HD 瓦片底图、九号蓝牙离线密钥修复、画布级全局日间白底模式、双端 4-Tab 原生 UI、彦阳 BMS 协议锁定与实时功率波形通用浮窗）。
+- **工程与同步**：
+  - 适配 `Tools/sync_upstream.sh` 并切换 GitHub Actions 为手动触发。
+
 ## v1.6.7.1 (Build 32 · NinebotDash9hao 定制移植版) - 2026-12-08
 - **彦阳 BMS 协议锁定与实时功率波形通用浮窗（双端）**：
   - 锁定彦阳 BMS 协议解析。
