@@ -1,17 +1,18 @@
-name: Build & Publish iOS IPA + Android APK
+name: Build & Publish iOS IPA + Android APK (Manual)
 
+# 仅允许手动触发（workflow_dispatch），push/tag 不会自动执行，待用户同意后再手动运行
 on:
-  push:
-    branches: ["main"]
-    tags: ["v*"]
-  pull_request:
-    branches: ["main"]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "发布标签（如 v1.4.2；留空则仅运行构建与测试，不创建 GitHub Release）"
+        description: "发布标签（如 v1.6.8；留空则仅构建并上传 Artifact）"
         required: false
         default: ""
+      publish_release:
+        description: "是否同时创建/更新 GitHub Release（需填写 release_tag）"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -60,7 +61,7 @@ jobs:
         run: |
           VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" iOSApp/Info.plist)
           BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" iOSApp/Info.plist)
-          IPA_NAME="NinebotDash-${VERSION}-build${BUILD}-unsigned.ipa"
+          IPA_NAME="NinebotDash9hao-${VERSION}-build${BUILD}-unsigned.ipa"
           mkdir -p Payload dist
           cp -R build/Build/Products/Release-iphoneos/NinebotDash.app Payload/
           for legal in LICENSE NOTICE; do
@@ -70,18 +71,12 @@ jobs:
             fi
           done
           zip -qry "dist/${IPA_NAME}" Payload
-          cp "dist/${IPA_NAME}" dist/NinebotDash-unsigned.ipa
+          cp "dist/${IPA_NAME}" dist/NinebotDash9hao-unsigned.ipa
           shasum -a 256 "dist/${IPA_NAME}" > "dist/${IPA_NAME}.sha256"
           ls -lh dist/
           cat "dist/${IPA_NAME}.sha256"
 
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            RELEASE_TAG="${GITHUB_REF#refs/tags/}"
-          elif [[ -n "${{ inputs.release_tag }}" ]]; then
-            RELEASE_TAG="${{ inputs.release_tag }}"
-          else
-            RELEASE_TAG=""
-          fi
+          RELEASE_TAG="${{ inputs.release_tag }}"
 
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "build=${BUILD}" >> "$GITHUB_OUTPUT"
@@ -91,10 +86,10 @@ jobs:
       - name: Upload iOS IPA Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NinebotDash-unsigned-ipa
+          name: NinebotDash9hao-unsigned-ipa
           path: |
-            dist/NinebotDash-*-unsigned.ipa
-            dist/NinebotDash-*-unsigned.ipa.sha256
+            dist/NinebotDash9hao-*-unsigned.ipa
+            dist/NinebotDash9hao-*-unsigned.ipa.sha256
 
   build-apk:
     runs-on: ubuntu-latest
@@ -128,11 +123,8 @@ jobs:
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > AndroidApp/keystore/ninebotdash-release.jks
             printf 'storeFile=keystore/ninebotdash-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
               "${ANDROID_KEYSTORE_PASSWORD}" "${ANDROID_KEY_ALIAS}" "${ANDROID_KEY_PASSWORD}" > AndroidApp/keystore.properties
-          elif [[ "${GITHUB_REPOSITORY}" == "zyfzsi/NinebotDash" && "${IS_RELEASE_RUN}" == "true" ]]; then
-            echo "::error::Missing ANDROID_KEYSTORE_BASE64 secret for official release! Configure Android signing secrets so existing users can upgrade seamlessly."
-            exit 1
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret set; building APK with fallback debug signing for CI verification."
+            echo "No ANDROID_KEYSTORE_BASE64 secret set; building APK with fallback debug signing."
           fi
 
       - name: Run Android Unit Tests & Build Release APK
@@ -146,7 +138,7 @@ jobs:
         run: |
           VERSION=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' AndroidApp/app/build.gradle.kts | head -n 1)
           BUILD=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' AndroidApp/app/build.gradle.kts | head -n 1)
-          APK_NAME="NinebotDash-Android-${VERSION}-build${BUILD}-release.apk"
+          APK_NAME="NinebotDash9hao-Android-${VERSION}-build${BUILD}-release.apk"
           mkdir -p dist-apk
           cp AndroidApp/app/build/outputs/apk/release/app-release.apk "dist-apk/${APK_NAME}"
           python3 - "dist-apk/${APK_NAME}" <<'PY'
@@ -166,14 +158,14 @@ jobs:
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NinebotDash-android-apk
+          name: NinebotDash9hao-android-apk
           path: |
-            dist-apk/NinebotDash-Android-*-release.apk
-            dist-apk/NinebotDash-Android-*-release.apk.sha256
+            dist-apk/NinebotDash9hao-Android-*-release.apk
+            dist-apk/NinebotDash9hao-Android-*-release.apk.sha256
 
   publish-release:
     needs: [build-ipa, build-apk]
-    if: github.repository == 'zyfzsi/NinebotDash' && needs.build-ipa.outputs.release_tag != ''
+    if: inputs.publish_release == true && needs.build-ipa.outputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -198,7 +190,7 @@ jobs:
           ls -lh release-assets/
           NOTES_FILE="RELEASE_NOTES.md"
           if [[ ! -f "${NOTES_FILE}" ]]; then
-            printf '## NinebotDash %s (Build %s)\n\n适用于九号全彩 TFT 仪表的自定义运动仪表投屏工具（iOS 16.0+ 未签名 IPA & Android 8.0+ APK）。\n' "${RELEASE_TAG}" "${BUILD}" > "${NOTES_FILE}"
+            printf '## 九号仪表投屏 %s (Build %s)\n\n适用于九号全彩 TFT 仪表的自定义运动仪表投屏工具（iOS 16.0+ 未签名 IPA & Android 8.0+ APK）。\n' "${RELEASE_TAG}" "${BUILD}" > "${NOTES_FILE}"
           fi
 
           ASSETS=(
@@ -213,12 +205,12 @@ jobs:
             gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
             gh release edit "${RELEASE_TAG}" \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "NinebotDash ${RELEASE_TAG} (Build ${BUILD})" \
+              --title "九号仪表投屏 ${RELEASE_TAG} (Build ${BUILD})" \
               --notes-file "${NOTES_FILE}"
           else
             echo "Creating Release ${RELEASE_TAG} on ${GITHUB_REPOSITORY}..."
             gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
               --repo "${GITHUB_REPOSITORY}" \
-              --title "NinebotDash ${RELEASE_TAG} (Build ${BUILD})" \
+              --title "九号仪表投屏 ${RELEASE_TAG} (Build ${BUILD})" \
               --notes-file "${NOTES_FILE}"
           fi
