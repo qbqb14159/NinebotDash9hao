@@ -21,6 +21,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 

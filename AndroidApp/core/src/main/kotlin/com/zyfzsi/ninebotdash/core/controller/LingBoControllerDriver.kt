@@ -196,7 +196,7 @@ class LingBoControllerDriver : ExternalControllerDriver {
     }
 
     override fun matchesDiscoveredDevice(device: BLEDiscoveredDevice): Boolean {
-        if (device.advertisesNUS || device.looksLikeNinebotSN) return false
+        if (device.isNinebotCandidate) return false
         val upperName = device.name.trim().uppercase()
         if (upperName.isEmpty()) return false
         if (LingBoBLEConstants.EXCLUDED_NAME_KEYWORDS.any { upperName.contains(it) }) return false

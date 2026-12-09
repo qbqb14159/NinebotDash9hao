@@ -201,7 +201,7 @@ public final class LingBoControllerDriver: ExternalControllerDriver {
     }
 
     public func matchesDiscoveredDevice(_ device: BLEDiscoveredDevice) -> Bool {
-        if device.advertisesNUS || device.looksLikeNinebotSN {
+        if device.isNinebotCandidate {
             return false
         }
         let upperName = device.name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()

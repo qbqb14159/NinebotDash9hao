@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
@@ -46,6 +47,7 @@ import com.zyfzsi.ninebotdash.core.ble.NinebotTFTNaviThemeAppearance
 import com.zyfzsi.ninebotdash.core.ble.NinebotTFTNaviThemeMode
 import com.zyfzsi.ninebotdash.core.ble.NinebotTFTProjectionMode
 import com.zyfzsi.ninebotdash.core.ble.NinebotTFTProjectionState
+import com.zyfzsi.ninebotdash.core.ble.NinebotVehicleBootGuard
 import com.zyfzsi.ninebotdash.core.ble.NinebotVehicleProfile
 import com.zyfzsi.ninebotdash.core.ble.VehicleBLETelemetry
 import com.zyfzsi.ninebotdash.core.bms.BMSConfig
@@ -63,6 +65,19 @@ import com.zyfzsi.ninebotdash.core.controller.ExternalControllerKind
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerRegistry
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerTelemetry
 import com.zyfzsi.ninebotdash.core.controller.TelemetrySourceArbiter
+import com.zyfzsi.ninebotdash.core.hottheme.AccelerationNodeProbeResult
+import com.zyfzsi.ninebotdash.core.hottheme.AnyThemeDescriptor
+import com.zyfzsi.ninebotdash.core.hottheme.GitAccelerationConfig
+import com.zyfzsi.ninebotdash.core.hottheme.GitAccelerator
+import com.zyfzsi.ninebotdash.core.hottheme.GitImportResult
+import com.zyfzsi.ninebotdash.core.hottheme.InstalledHotTheme
+import com.zyfzsi.ninebotdash.core.hottheme.MiniJson
+import com.zyfzsi.ninebotdash.core.hottheme.ParsedGitSource
+import com.zyfzsi.ninebotdash.core.hottheme.RegistryFetchResult
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeRegistryClient
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeRegistryEntry
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeSelection
+import com.zyfzsi.ninebotdash.renderer.hottheme.AndroidHotThemeStore
 import com.zyfzsi.ninebotdash.core.navigation.AmapKeyRedactor
 import com.zyfzsi.ninebotdash.core.navigation.AmapNavigationException
 import com.zyfzsi.ninebotdash.core.navigation.AmapWebServiceClient
@@ -86,10 +101,12 @@ import com.zyfzsi.ninebotdash.core.stream.NinebotTransportCodec
 import com.zyfzsi.ninebotdash.core.stream.ZeehoPxcDiscovery
 import com.zyfzsi.ninebotdash.core.whatsnew.WhatsNewCatalog
 import com.zyfzsi.ninebotdash.core.whatsnew.WhatsNewPolicy
+import com.zyfzsi.ninebotdash.core.telemetry.CustomWallpaperConfig
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardBrand
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
 import com.zyfzsi.ninebotdash.core.telemetry.NitroReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.core.telemetry.DemoRideSimulator
 import com.zyfzsi.ninebotdash.core.telemetry.DiagnosticLogStore
 import com.zyfzsi.ninebotdash.core.telemetry.DisplayTelemetryAnimator
@@ -112,6 +129,7 @@ import com.zyfzsi.ninebotdash.renderer.AndroidDashboardRenderer
 import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
 import com.zyfzsi.ninebotdash.renderer.screenProfile
 import com.zyfzsi.ninebotdash.sensor.AndroidLocationMotionProvider
+import com.zyfzsi.ninebotdash.storage.AndroidCustomWallpaperStore
 import com.zyfzsi.ninebotdash.stream.AndroidH264Encoder
 import com.zyfzsi.ninebotdash.stream.AndroidNetworkAddress
 import com.zyfzsi.ninebotdash.stream.AndroidNinebotStreamer
@@ -121,10 +139,12 @@ import com.zyfzsi.ninebotdash.stream.NinebotP2pManager
 import com.zyfzsi.ninebotdash.stream.NinebotUdpSocket
 import com.zyfzsi.ninebotdash.stream.P2pPeerItem
 import com.zyfzsi.ninebotdash.stream.P2pState
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import android.os.Handler
@@ -157,10 +177,34 @@ data class UpdateCheckUiState(
     val statusText: String = "尚未检测"
 )
 
+sealed class AndroidGitImportOutcome {
+    data class Installed(val theme: InstalledHotTheme, val usedNodeName: String) : AndroidGitImportOutcome()
+    data class MonorepoSelection(val source: ParsedGitSource, val ref: String, val subpaths: List<String>) : AndroidGitImportOutcome()
+}
+
 data class DashboardUiState(
     val selectedTheme: DashboardTheme = DashboardTheme.CYBER_SPORT,
+    val activeThemeSelection: ThemeSelection = ThemeSelection.Builtin(DashboardTheme.CYBER_SPORT),
+    val activeThemeDescriptor: AnyThemeDescriptor = AnyThemeDescriptor.fromBuiltin(DashboardTheme.CYBER_SPORT),
+    val allThemeDescriptors: List<AnyThemeDescriptor> = DashboardTheme.entries.map { AnyThemeDescriptor.fromBuiltin(it) },
+    val installedHotThemes: List<InstalledHotTheme> = emptyList(),
+    val availableHotThemeUpdates: Map<String, ThemeRegistryEntry> = emptyMap(),
+    val hotThemeChangeCounter: Int = 0,
+    val hotThemeUpdateBannerDismissed: Boolean = false,
+    val isUpdatingHotThemes: Boolean = false,
+    val gitAccelerationConfig: GitAccelerationConfig = GitAccelerationConfig(),
+    val pendingImportedThemeNotice: String? = null,
     /** User-starred themes (pinned on the home strip, filterable in the gallery). */
     val favoriteThemes: Set<DashboardTheme> = emptySet(),
+    val favoriteThemeIds: Set<String> = emptySet(),
+    /** Themes that currently have a persisted per-theme static wallpaper image on disk. */
+    val wallpaperThemesWithImage: Set<DashboardTheme> = emptySet(),
+    val wallpaperThemeIdsWithImage: Set<String> = emptySet(),
+    /** Persisted per-theme static wallpaper framing & readability configs. */
+    val wallpaperConfigs: Map<DashboardTheme, CustomWallpaperConfig> = emptyMap(),
+    val wallpaperConfigsById: Map<String, CustomWallpaperConfig> = emptyMap(),
+    /** Monotonic counter bumped on any wallpaper mutation so gallery previews refresh immediately. */
+    val wallpaperChangeCounter: Int = 0,
     val isDemoMode: Boolean = false,
     val demoNavigationEnabled: Boolean = false,
     val demoTirePressureEnabled: Boolean = true,
@@ -195,6 +239,7 @@ data class DashboardUiState(
     val demoNitroState: String = "auto",
     val isStreamingToNinebot: Boolean = false,
     val isPhoneDashboardActive: Boolean = false,
+    val phoneDashboardHiDPIEnabled: Boolean = true,
     val isAutoConnectingP2p: Boolean = false,
     val httpPreviewEnabled: Boolean = false,
     val isPreviewServerRunning: Boolean = false,
@@ -273,7 +318,7 @@ data class DashboardUiState(
             (vehicleProfile.tftBoard and 0xFF) == 0x23
         ) {
             bleTFTNaviThemeMode.resolvedAppearance(
-                selectedTheme.isLightAppearance || GlobalDashboardLightMode.isEnabled
+                activeThemeDescriptor.isLightAppearance || GlobalDashboardLightMode.isEnabled
             )
         } else {
             null
@@ -343,7 +388,29 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     }
     private val renderLock = Any()
 
-    private val renderer = AndroidDashboardRenderer(appContext)
+    val hotThemeStore = AndroidHotThemeStore(appContext)
+    private val hotThemeIoExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NinebotDash-HotThemeIO").apply { isDaemon = true }
+    }
+    @Volatile
+    private var isHotThemeUpdateCheckRunning = false
+    val themeRegistryClient: ThemeRegistryClient by lazy {
+        ThemeRegistryClient(
+            accelerator = GitAccelerator(loadStoredGitAccelerationConfig()),
+            cacheDirectory = File(appContext.cacheDir, "theme_registry_cache")
+        )
+    }
+
+    private val renderer = AndroidDashboardRenderer(appContext, hotThemeStore = hotThemeStore)
+    val wallpaperStore = AndroidCustomWallpaperStore(appContext)
+    private val wallpaperIoExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "NinebotDash-WallpaperIO").apply { isDaemon = true }
+    }
+    private val wallpaperLoadGeneration = AtomicLong(0L)
+    @Volatile
+    private var activeWallpaperThemeId: String? = null
+    @Volatile
+    private var activeWallpaperPresentation: WallpaperPresentation = WallpaperPresentation()
     private val simulator = DemoRideSimulator()
     private val displayAnimator = DisplayTelemetryAnimator()
     private val nitroEngine = NitroBoostEngine()
@@ -522,6 +589,17 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     private var userCancelledStreamP2pRecovery: Boolean = false
     @Volatile
     private var needsTftReopenAfterP2pRecovery: Boolean = false
+    private val autoWakeDelayLock = Any()
+    private val vehicleBootGuard = NinebotVehicleBootGuard()
+    private var autoCastDelayRunnable: Runnable? = null
+    private var autoCastDelayTargetKey: String? = null
+    private var autoCastDelayTargetUptime: Double = Double.NEGATIVE_INFINITY
+    private var autoCastDelayEpoch: Long = 0L
+    private var autoBleP2pDelayRunnable: Runnable? = null
+    private var autoBleP2pDelayTargetUptime: Double = Double.NEGATIVE_INFINITY
+    private var autoBleP2pDelayEpoch: Long = 0L
+    @Volatile
+    private var lastManualStreamStartUptime: Double = Double.NEGATIVE_INFINITY
     @Volatile
     private var userManuallyDisconnectedBle: Boolean = false
     @Volatile
@@ -612,6 +690,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             enabled = _uiState.value.nitroEnabled && _uiState.value.nitroMode != NitroTriggerMode.ALGORITHM_ONLY
         )
         syncGearPollingModeToBleClient()
+        syncActiveThemeWallpaperToRenderer()
         applyXiaohaScannerConfig()
         streamer.setPowerSavingEnabled(_uiState.value.powerSavingEnabled)
         linkManager.p2pManager.start()
@@ -624,12 +703,27 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         startRenderTimer(_uiState.value.targetFps)
         syncBackgroundPowerState()
         checkForUpdates(manual = false)
+        checkHotThemeUpdates(manual = false)
+    }
+
+    private fun loadStoredGitAccelerationConfig(): GitAccelerationConfig {
+        val raw = prefs.getString("nd_git_accel_config", null)?.takeIf { it.isNotBlank() } ?: return GitAccelerationConfig()
+        return runCatching {
+            GitAccelerationConfig.fromJsonMap(MiniJson.parseObject(raw))
+        }.getOrDefault(GitAccelerationConfig())
     }
 
     private fun loadInitialUiState(): DashboardUiState {
-        val theme = DashboardTheme.fromRaw(prefs.getString("nd_theme", DashboardTheme.CYBER_SPORT.rawValue) ?: DashboardTheme.CYBER_SPORT.rawValue)
-            ?: DashboardTheme.CYBER_SPORT
-        val favoriteThemes = ThemeFavorites.decode(prefs.getString(ThemeFavorites.STORAGE_KEY, null))
+        val gitAccelCfg = loadStoredGitAccelerationConfig()
+        val installedHot = hotThemeStore.installedThemes()
+        val restoredSelection = ThemeSelection.fromSaved(prefs.getString("nd_theme", null)) {
+            hotThemeStore.isInstalled(it)
+        }
+        val theme = restoredSelection.builtinThemeOrNull ?: DashboardTheme.CYBER_SPORT
+        val activeDesc = hotThemeStore.descriptorFor(restoredSelection)
+        val allDescs = hotThemeStore.allDescriptors()
+        val favoriteIds = ThemeFavorites.decodeIds(prefs.getString(ThemeFavorites.STORAGE_KEY, null))
+        val favoriteThemes = favoriteIds.mapNotNull { DashboardTheme.fromRaw(it) }.toSet()
         val demo = prefs.getBoolean("nd_demo", false)
         val hasSeenWelcome = prefs.getBoolean("nd_has_seen_welcome_guide_v1", false)
         val showWelcome = !hasSeenWelcome
@@ -646,6 +740,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         val fps = prefs.getInt("nd_fps", 15).coerceIn(12, maxSelectableFps)
         val imuFusion = prefs.getBoolean("nd_imu_fusion", true)
         val weatherAlert = prefs.getBoolean("nd_weather_alert", true)
+        val phoneDashHiDPI = prefs.getBoolean("nd_phone_dash_hidpi", true)
         val nitroEnabled = prefs.getBoolean("nd_nitro_enabled", false)
         val nitroMode = NitroTriggerMode.fromRaw(prefs.getString("nd_nitro_mode", NitroTriggerMode.AUTO.rawValue))
         val nitroSens = NitroSensitivity.fromRaw(prefs.getString("nd_nitro_sensitivity", NitroSensitivity.STANDARD.rawValue))
@@ -695,9 +790,28 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         val navVoiceDensity = VoiceAnnounceDensity.fromRaw(prefs.getString("nd_nav_voice_density", null))
         val extCtrlCfg = loadStoredExternalControllerConfig()
         val bmsCfg = loadStoredBmsConfig()
+        val wpBuiltinSet = wallpaperStore.themesWithImage()
+        val wpIdSet = buildSet {
+            wpBuiltinSet.forEach { add(it.rawValue) }
+            installedHot.forEach { hot ->
+                if (wallpaperStore.hasImage(hot.installId, hot.manifest.resolvedCapabilities.supportsCustomWallpaper)) {
+                    add(hot.installId)
+                }
+            }
+        }
         return DashboardUiState(
             selectedTheme = theme,
+            activeThemeSelection = restoredSelection,
+            activeThemeDescriptor = activeDesc,
+            allThemeDescriptors = allDescs,
+            installedHotThemes = installedHot,
+            gitAccelerationConfig = gitAccelCfg,
             favoriteThemes = favoriteThemes,
+            favoriteThemeIds = favoriteIds,
+            wallpaperThemesWithImage = wpBuiltinSet,
+            wallpaperThemeIdsWithImage = wpIdSet,
+            wallpaperConfigs = wallpaperStore.allConfigs(),
+            wallpaperConfigsById = wallpaperStore.allConfigsById(),
             isDemoMode = demo,
             linkMode = linkMode,
             dashboardModel = dashboardModel,
@@ -707,6 +821,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             targetFps = fps,
             imuFusionEnabled = imuFusion,
             weatherAlertEnabled = weatherAlert,
+            phoneDashboardHiDPIEnabled = phoneDashHiDPI,
             nitroEnabled = nitroEnabled,
             nitroMode = nitroMode,
             nitroSensitivity = nitroSens,
@@ -1031,11 +1146,505 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
     // MARK: - Settings Mutators
 
-    fun selectTheme(theme: DashboardTheme) {
-        prefs.edit().putString("nd_theme", theme.rawValue).apply()
-        _uiState.update { it.copy(selectedTheme = theme) }
+    fun selectThemeSelection(selection: ThemeSelection) {
+        val resolved = when (selection) {
+            is ThemeSelection.Builtin -> selection
+            is ThemeSelection.Hot -> if (hotThemeStore.isInstalled(selection.installId)) selection else ThemeSelection.Builtin(DashboardTheme.CYBER_SPORT)
+        }
+        prefs.edit().putString("nd_theme", resolved.storageKey).apply()
+        val updMap = _uiState.value.availableHotThemeUpdates
+        val desc = when (resolved) {
+            is ThemeSelection.Builtin -> AnyThemeDescriptor.fromBuiltin(resolved.theme)
+            is ThemeSelection.Hot -> hotThemeStore.installedTheme(resolved.installId)?.let {
+                val u = updMap[it.installId]?.version
+                AnyThemeDescriptor.fromHot(it, hasUpdate = u != null, availableUpdateVersion = u)
+            } ?: AnyThemeDescriptor.fromBuiltin(DashboardTheme.CYBER_SPORT)
+        }
+        _uiState.update { cur ->
+            cur.copy(
+                selectedTheme = resolved.builtinThemeOrNull ?: cur.selectedTheme,
+                activeThemeSelection = resolved,
+                activeThemeDescriptor = desc
+            )
+        }
+        syncActiveThemeWallpaperToRenderer()
         syncGearPollingModeToBleClient()
         syncTFTNaviThemeToBleClient(forceSend = false)
+    }
+
+    fun selectTheme(theme: DashboardTheme) {
+        selectThemeSelection(ThemeSelection.Builtin(theme))
+    }
+
+    fun updateGitAccelerationConfig(config: GitAccelerationConfig) {
+        prefs.edit().putString("nd_git_accel_config", MiniJson.stringify(config.toJsonMap())).apply()
+        themeRegistryClient.accelerator.config = config
+        themeRegistryClient.accelerator.healthTracker.reset()
+        _uiState.update { it.copy(gitAccelerationConfig = config) }
+    }
+
+    suspend fun probeGitAccelerationNodes(): List<AccelerationNodeProbeResult> =
+        withContext(Dispatchers.IO) {
+            themeRegistryClient.accelerator.probeAccelerationNodes()
+        }
+
+    suspend fun refreshThemeRegistry(force: Boolean = false): RegistryFetchResult {
+        val res = withContext(Dispatchers.IO) {
+            themeRegistryClient.fetchRegistryIndex(forceRefresh = force)
+        }
+        val updates = ThemeRegistryClient.availableUpdates(hotThemeStore.installedThemes(), res.index)
+        val merged = LinkedHashMap(_uiState.value.availableHotThemeUpdates)
+        val registryIds = res.index.themes.map { it.installId }.toSet()
+        for (id in registryIds) {
+            val upd = updates[id]
+            if (upd != null) merged[id] = upd else merged.remove(id)
+        }
+        refreshHotThemeCatalogState(updatesOverride = merged)
+        return res
+    }
+
+    fun dismissHotThemeUpdateBanner() {
+        _uiState.update { it.copy(hotThemeUpdateBannerDismissed = true) }
+    }
+
+    fun checkHotThemeUpdates(manual: Boolean = false) {
+        if (isHotThemeUpdateCheckRunning) return
+        val installed = hotThemeStore.installedThemes()
+        val hasOnlineThemes = installed.any {
+            it.sourceKind == com.zyfzsi.ninebotdash.core.hottheme.HotThemeSourceKind.REGISTRY ||
+                it.sourceKind == com.zyfzsi.ninebotdash.core.hottheme.HotThemeSourceKind.GIT
+        }
+        if (!manual && !hasOnlineThemes) return
+        isHotThemeUpdateCheckRunning = true
+        hotThemeIoExecutor.execute {
+            try {
+                val updates = themeRegistryClient.checkInstalledThemeUpdates(installed, forceRefresh = true)
+                val prevKeys = _uiState.value.availableHotThemeUpdates.keys
+                refreshHotThemeCatalogState(updatesOverride = updates)
+                if (updates.isNotEmpty()) {
+                    if (manual || updates.keys != prevKeys) {
+                        _uiState.update { it.copy(hotThemeUpdateBannerDismissed = false) }
+                    }
+                    val summary = updates.values
+                        .sortedBy { it.name.lowercase() }
+                        .joinToString("、") { "${it.name} v${it.version}" }
+                    appendLog("发现 ${updates.size} 个热加载主题有更新：$summary", "UPD")
+                } else if (manual) {
+                    appendLog("已安装的热加载主题均已是最新版本", "UPD")
+                }
+            } catch (_: Throwable) {
+            } finally {
+                isHotThemeUpdateCheckRunning = false
+            }
+        }
+    }
+
+    private fun installRegistryEntryBlocking(
+        entry: ThemeRegistryEntry,
+        activate: Boolean
+    ): InstalledHotTheme {
+        val downloaded = themeRegistryClient.downloadTheme(entry)
+        val installed = hotThemeStore.installFromFileMap(
+            files = downloaded.files,
+            sourceKind = downloaded.sourceKind,
+            sourceUrl = downloaded.sourceUrl,
+            ownerSlug = downloaded.ownerSlug,
+            subpath = downloaded.subpath,
+            originSubpath = downloaded.originSubpath,
+            sourceRef = downloaded.sourceRef,
+            commitSha = downloaded.commitSha,
+            overrideInstallId = downloaded.overrideInstallId
+        )
+        synchronized(renderLock) {
+            renderer.evictHotThemeSprites(installed.installId)
+        }
+        val nextUpdates = _uiState.value.availableHotThemeUpdates - installed.installId
+        refreshHotThemeCatalogState(updatesOverride = nextUpdates)
+        if (activate) {
+            selectThemeSelection(ThemeSelection.Hot(installed.installId))
+        }
+        appendLog("已从官方市场更新/安装热加载主题「${installed.manifest.name}」v${installed.manifest.version}（节点：${downloaded.usedNodeName}）", "SYS")
+        return installed
+    }
+
+    private fun updateInstalledHotThemeBlocking(installId: String): InstalledHotTheme? {
+        val entry = _uiState.value.availableHotThemeUpdates[installId] ?: return null
+        val shouldActivate = (_uiState.value.activeThemeSelection == ThemeSelection.Hot(installId))
+        if (entry.commitSha.isEmpty()) {
+            val result = themeRegistryClient.importFromUrl(
+                entry.repo,
+                entry.subpath.takeIf { it.isNotEmpty() }
+            )
+            if (result is GitImportResult.Package) {
+                val downloaded = result.downloaded
+                val installed = hotThemeStore.installFromFileMap(
+                    files = downloaded.files,
+                    sourceKind = downloaded.sourceKind,
+                    sourceUrl = downloaded.sourceUrl,
+                    ownerSlug = downloaded.ownerSlug,
+                    subpath = downloaded.subpath,
+                    originSubpath = downloaded.originSubpath,
+                    sourceRef = downloaded.sourceRef,
+                    commitSha = downloaded.commitSha,
+                    overrideInstallId = downloaded.overrideInstallId
+                )
+                synchronized(renderLock) {
+                    renderer.evictHotThemeSprites(installed.installId)
+                }
+                val nextUpdates = _uiState.value.availableHotThemeUpdates - installId
+                refreshHotThemeCatalogState(updatesOverride = nextUpdates)
+                if (shouldActivate) {
+                    selectThemeSelection(ThemeSelection.Hot(installed.installId))
+                }
+                appendLog("已从 Git 更新热加载主题「${installed.manifest.name}」v${installed.manifest.version}（节点：${downloaded.usedNodeName}）", "UPD")
+                return installed
+            }
+            return null
+        }
+        return installRegistryEntryBlocking(entry, activate = shouldActivate)
+    }
+
+    suspend fun updateInstalledHotTheme(installId: String): InstalledHotTheme? =
+        withContext(Dispatchers.IO) {
+            updateInstalledHotThemeBlocking(installId)
+        }
+
+    fun triggerUpdateAllHotThemes() {
+        if (_uiState.value.isUpdatingHotThemes) return
+        val pendingIds = _uiState.value.availableHotThemeUpdates.keys.toList()
+        if (pendingIds.isEmpty()) return
+        _uiState.update { it.copy(isUpdatingHotThemes = true) }
+        hotThemeIoExecutor.execute {
+            var succeeded = 0
+            val failed = ArrayList<String>()
+            try {
+                for (id in pendingIds) {
+                    val name = _uiState.value.availableHotThemeUpdates[id]?.name ?: id
+                    try {
+                        updateInstalledHotThemeBlocking(id)
+                        succeeded++
+                    } catch (e: Throwable) {
+                        failed.add("$name（${e.message ?: "更新失败"}）")
+                    }
+                }
+                if (failed.isEmpty()) {
+                    appendLog("已完成 $succeeded 个热加载主题更新", "UPD")
+                } else {
+                    val msg = if (succeeded > 0) {
+                        "已更新 $succeeded 个主题，以下更新失败：${failed.joinToString("；")}"
+                    } else {
+                        "主题更新失败：${failed.joinToString("；")}"
+                    }
+                    appendLog(msg, "UPD")
+                    showImportedThemeNotice(msg)
+                }
+            } finally {
+                _uiState.update { it.copy(isUpdatingHotThemes = false) }
+            }
+        }
+    }
+
+    suspend fun installHotThemeFromRegistry(
+        entry: ThemeRegistryEntry,
+        activate: Boolean = true
+    ): InstalledHotTheme = withContext(Dispatchers.IO) {
+        installRegistryEntryBlocking(entry, activate = activate)
+    }
+
+    suspend fun importHotThemeFromGitUrl(
+        rawUrl: String,
+        selectedSubpath: String? = null,
+        activate: Boolean = true
+    ): AndroidGitImportOutcome {
+        val result = withContext(Dispatchers.IO) {
+            themeRegistryClient.importFromUrl(rawUrl, selectedSubpath)
+        }
+        return when (result) {
+            is GitImportResult.MonorepoSelection ->
+                AndroidGitImportOutcome.MonorepoSelection(result.source, result.ref, result.subpaths)
+            is GitImportResult.Package -> {
+                val downloaded = result.downloaded
+                val installed = withContext(Dispatchers.IO) {
+                    hotThemeStore.installFromFileMap(
+                        files = downloaded.files,
+                        sourceKind = downloaded.sourceKind,
+                        sourceUrl = downloaded.sourceUrl,
+                        ownerSlug = downloaded.ownerSlug,
+                        subpath = downloaded.subpath,
+                        originSubpath = downloaded.originSubpath,
+                        sourceRef = downloaded.sourceRef,
+                        commitSha = downloaded.commitSha,
+                        overrideInstallId = downloaded.overrideInstallId
+                    )
+                }
+                synchronized(renderLock) {
+                    renderer.evictHotThemeSprites(installed.installId)
+                }
+                val nextUpdates = _uiState.value.availableHotThemeUpdates - installed.installId
+                refreshHotThemeCatalogState(updatesOverride = nextUpdates)
+                if (activate) {
+                    selectThemeSelection(ThemeSelection.Hot(installed.installId))
+                }
+                appendLog("已从 Git/链接导入热加载主题「${installed.manifest.name}」v${installed.manifest.version}（节点：${downloaded.usedNodeName}）", "SYS")
+                AndroidGitImportOutcome.Installed(installed, downloaded.usedNodeName)
+            }
+        }
+    }
+
+    suspend fun importHotThemeFromUri(uri: Uri, activate: Boolean = true): InstalledHotTheme {
+        val bytes = withContext(Dispatchers.IO) {
+            appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: throw IllegalArgumentException("无法读取所选主题压缩包文件")
+        }
+        val installed = withContext(Dispatchers.IO) {
+            hotThemeStore.installFromZipData(
+                zipData = bytes,
+                sourceKind = com.zyfzsi.ninebotdash.core.hottheme.HotThemeSourceKind.ZIP,
+                sourceUrl = uri.lastPathSegment ?: "local.ndtheme",
+                ownerSlug = "local"
+            )
+        }
+        synchronized(renderLock) {
+            renderer.evictHotThemeSprites(installed.installId)
+        }
+        refreshHotThemeCatalogState()
+        if (activate) {
+            selectThemeSelection(ThemeSelection.Hot(installed.installId))
+        }
+        appendLog("已从本地压缩包导入热加载主题「${installed.manifest.name}」v${installed.manifest.version}", "SYS")
+        return installed
+    }
+
+    fun uninstallHotTheme(installId: String) {
+        val name = hotThemeStore.installedTheme(installId)?.manifest?.name ?: installId
+        val wasActive = _uiState.value.activeThemeSelection == ThemeSelection.Hot(installId)
+        synchronized(renderLock) {
+            renderer.evictHotThemeSprites(installId)
+        }
+        hotThemeStore.uninstall(installId)
+        wallpaperIoExecutor.execute { wallpaperStore.clearWallpaper(installId) }
+        if (installId in _uiState.value.favoriteThemeIds) {
+            toggleFavoriteThemeId(installId)
+        }
+        val nextUpdates = _uiState.value.availableHotThemeUpdates - installId
+        refreshHotThemeCatalogState(updatesOverride = nextUpdates)
+        if (wasActive) {
+            selectThemeSelection(ThemeSelection.Builtin(DashboardTheme.CYBER_SPORT))
+        }
+        appendLog("已卸载热加载主题「$name」", "SYS")
+    }
+
+    fun showImportedThemeNotice(message: String) {
+        _uiState.update { it.copy(pendingImportedThemeNotice = message) }
+    }
+
+    fun dismissPendingImportedThemeNotice() {
+        _uiState.update { it.copy(pendingImportedThemeNotice = null) }
+    }
+
+    private fun refreshHotThemeCatalogState(
+        updatesOverride: Map<String, ThemeRegistryEntry>? = null
+    ) {
+        val installed = hotThemeStore.installedThemes()
+        val wpBuiltinIds = wallpaperStore.themesWithImage().map { it.rawValue }.toMutableSet()
+        for (hot in installed) {
+            if (wallpaperStore.hasImage(hot.installId, hot.manifest.resolvedCapabilities.supportsCustomWallpaper)) {
+                wpBuiltinIds.add(hot.installId)
+            }
+        }
+        _uiState.update { cur ->
+            val updMap = updatesOverride ?: cur.availableHotThemeUpdates
+            val updVersions = updMap.mapValues { it.value.version }
+            val allDescs = hotThemeStore.allDescriptors(updVersions)
+            val activeSel = cur.activeThemeSelection
+            val activeDesc = allDescs.firstOrNull { it.selection == activeSel }
+                ?: AnyThemeDescriptor.fromBuiltin(DashboardTheme.CYBER_SPORT)
+            cur.copy(
+                installedHotThemes = installed,
+                availableHotThemeUpdates = updMap,
+                allThemeDescriptors = allDescs,
+                activeThemeDescriptor = activeDesc,
+                wallpaperThemeIdsWithImage = wpBuiltinIds,
+                hotThemeChangeCounter = cur.hotThemeChangeCounter + 1
+            )
+        }
+        if (_uiState.value.activeThemeSelection is ThemeSelection.Hot) {
+            syncActiveThemeWallpaperToRenderer()
+        }
+    }
+
+    fun wallpaperConfigForId(themeId: String): CustomWallpaperConfig =
+        (_uiState.value.wallpaperConfigsById[themeId] ?: wallpaperStore.configFor(themeId)).clamped()
+
+    fun wallpaperConfigFor(descriptor: AnyThemeDescriptor): CustomWallpaperConfig =
+        wallpaperConfigForId(descriptor.id)
+
+    fun hasCustomWallpaperImage(descriptor: AnyThemeDescriptor): Boolean =
+        descriptor.capabilities.supportsCustomWallpaper && descriptor.id in _uiState.value.wallpaperThemeIdsWithImage
+
+    fun isCustomWallpaperActive(descriptor: AnyThemeDescriptor): Boolean =
+        hasCustomWallpaperImage(descriptor) && wallpaperConfigFor(descriptor).isEnabled
+
+    fun wallpaperConfigFor(theme: DashboardTheme): CustomWallpaperConfig =
+        (_uiState.value.wallpaperConfigs[theme] ?: wallpaperStore.configFor(theme)).clamped()
+
+    fun hasCustomWallpaperImage(theme: DashboardTheme): Boolean =
+        theme.capabilities.supportsCustomWallpaper && theme in _uiState.value.wallpaperThemesWithImage
+
+    fun isCustomWallpaperActive(theme: DashboardTheme): Boolean =
+        hasCustomWallpaperImage(theme) && wallpaperConfigFor(theme).isEnabled
+
+    suspend fun loadCustomWallpaperBitmap(descriptor: AnyThemeDescriptor): Bitmap? {
+        if (!descriptor.capabilities.supportsCustomWallpaper) return null
+        return withContext(Dispatchers.IO) {
+            wallpaperStore.loadBitmap(descriptor.id, true)
+        }
+    }
+
+    suspend fun loadCustomWallpaperBitmap(theme: DashboardTheme): Bitmap? =
+        loadCustomWallpaperBitmap(AnyThemeDescriptor.fromBuiltin(theme))
+
+    suspend fun importCustomWallpaper(
+        uri: Uri,
+        descriptor: AnyThemeDescriptor
+    ): Result<Pair<Bitmap, CustomWallpaperConfig>> {
+        val result = withContext(Dispatchers.IO) {
+            wallpaperStore.saveImportedUri(appContext, uri, descriptor.id, descriptor.capabilities.supportsCustomWallpaper)
+        }
+        result.onSuccess { (bmp, cfg) ->
+            val builtin = descriptor.selection.builtinThemeOrNull
+            _uiState.update { cur ->
+                cur.copy(
+                    wallpaperThemesWithImage = if (builtin != null) cur.wallpaperThemesWithImage + builtin else cur.wallpaperThemesWithImage,
+                    wallpaperThemeIdsWithImage = cur.wallpaperThemeIdsWithImage + descriptor.id,
+                    wallpaperConfigs = if (builtin != null) cur.wallpaperConfigs + (builtin to cfg) else cur.wallpaperConfigs,
+                    wallpaperConfigsById = cur.wallpaperConfigsById + (descriptor.id to cfg),
+                    wallpaperChangeCounter = cur.wallpaperChangeCounter + 1
+                )
+            }
+            if (_uiState.value.activeThemeSelection == descriptor.selection) {
+                wallpaperLoadGeneration.incrementAndGet()
+                applyActiveWallpaperToRenderer(bmp, descriptor.id, true, cfg)
+            }
+            val lumaPct = (cfg.imageLuminance * 100.0).roundToInt()
+            appendLog("已为「${descriptor.displayName}」保存自定义静态壁纸（亮度 ${lumaPct}%）", "SYS")
+        }
+        return result
+    }
+
+    suspend fun importCustomWallpaper(
+        uri: Uri,
+        theme: DashboardTheme
+    ): Result<Pair<Bitmap, CustomWallpaperConfig>> =
+        importCustomWallpaper(uri, AnyThemeDescriptor.fromBuiltin(theme))
+
+    fun updateCustomWallpaperConfig(
+        config: CustomWallpaperConfig,
+        descriptor: AnyThemeDescriptor,
+        loadedBitmap: Bitmap? = null
+    ) {
+        if (!descriptor.capabilities.supportsCustomWallpaper) return
+        val themeId = descriptor.id
+        val prevRev = _uiState.value.wallpaperConfigsById[themeId]?.revision ?: 0
+        val clamped = config.clamped()
+        val next = clamped.copy(revision = max(prevRev + 1, clamped.revision))
+        val builtin = descriptor.selection.builtinThemeOrNull
+        _uiState.update { cur ->
+            cur.copy(
+                wallpaperConfigs = if (builtin != null) cur.wallpaperConfigs + (builtin to next) else cur.wallpaperConfigs,
+                wallpaperConfigsById = cur.wallpaperConfigsById + (themeId to next),
+                wallpaperChangeCounter = cur.wallpaperChangeCounter + 1
+            )
+        }
+        wallpaperIoExecutor.execute {
+            wallpaperStore.updateConfig(next, themeId, true)
+        }
+        if (_uiState.value.activeThemeSelection == descriptor.selection) {
+            val hasImg = themeId in _uiState.value.wallpaperThemeIdsWithImage
+            if (!next.isEnabled || !hasImg) {
+                wallpaperLoadGeneration.incrementAndGet()
+                applyActiveWallpaperToRenderer(null, null, false, next)
+            } else if (loadedBitmap != null && !loadedBitmap.isRecycled) {
+                wallpaperLoadGeneration.incrementAndGet()
+                applyActiveWallpaperToRenderer(loadedBitmap, themeId, true, next)
+            } else {
+                syncActiveThemeWallpaperToRenderer()
+            }
+        }
+    }
+
+    fun updateCustomWallpaperConfig(
+        config: CustomWallpaperConfig,
+        theme: DashboardTheme,
+        loadedBitmap: Bitmap? = null
+    ) {
+        updateCustomWallpaperConfig(config, AnyThemeDescriptor.fromBuiltin(theme), loadedBitmap)
+    }
+
+    fun clearCustomWallpaper(descriptor: AnyThemeDescriptor) {
+        val themeId = descriptor.id
+        val builtin = descriptor.selection.builtinThemeOrNull
+        _uiState.update { cur ->
+            cur.copy(
+                wallpaperThemesWithImage = if (builtin != null) cur.wallpaperThemesWithImage - builtin else cur.wallpaperThemesWithImage,
+                wallpaperThemeIdsWithImage = cur.wallpaperThemeIdsWithImage - themeId,
+                wallpaperConfigs = if (builtin != null) cur.wallpaperConfigs - builtin else cur.wallpaperConfigs,
+                wallpaperConfigsById = cur.wallpaperConfigsById - themeId,
+                wallpaperChangeCounter = cur.wallpaperChangeCounter + 1
+            )
+        }
+        wallpaperIoExecutor.execute {
+            wallpaperStore.clearWallpaper(themeId)
+        }
+        if (_uiState.value.activeThemeSelection == descriptor.selection) {
+            wallpaperLoadGeneration.incrementAndGet()
+            applyActiveWallpaperToRenderer(null, null, false, CustomWallpaperConfig(isEnabled = false))
+        }
+        appendLog("已清除「${descriptor.displayName}」自定义壁纸，恢复纯黑背景", "SYS")
+    }
+
+    fun clearCustomWallpaper(theme: DashboardTheme) {
+        clearCustomWallpaper(AnyThemeDescriptor.fromBuiltin(theme))
+    }
+
+    private fun applyActiveWallpaperToRenderer(
+        bitmap: Bitmap?,
+        themeId: String?,
+        supportsWallpaper: Boolean,
+        config: CustomWallpaperConfig
+    ) {
+        val valid = bitmap != null && !bitmap.isRecycled && themeId != null && supportsWallpaper && config.isEnabled
+        renderer.setCustomWallpaper(if (valid) bitmap else null, if (valid) themeId else null, valid, config)
+        activeWallpaperThemeId = if (valid) themeId else null
+        activeWallpaperPresentation = config.toPresentation(hasImage = valid)
+        renderExecutor.execute { frameGate.reset() }
+    }
+
+    private fun syncActiveThemeWallpaperToRenderer() {
+        val gen = wallpaperLoadGeneration.incrementAndGet()
+        val desc = _uiState.value.activeThemeDescriptor
+        val targetId = desc.id
+        if (!desc.capabilities.supportsCustomWallpaper || targetId !in _uiState.value.wallpaperThemeIdsWithImage) {
+            applyActiveWallpaperToRenderer(null, null, false, CustomWallpaperConfig(isEnabled = false))
+            return
+        }
+        val cfg = (_uiState.value.wallpaperConfigsById[targetId] ?: wallpaperStore.configFor(targetId)).clamped()
+        if (!cfg.isEnabled) {
+            applyActiveWallpaperToRenderer(null, null, false, cfg)
+            return
+        }
+        wallpaperIoExecutor.execute {
+            val decoded = wallpaperStore.loadBitmap(targetId, true)
+            if (wallpaperLoadGeneration.get() != gen || _uiState.value.activeThemeDescriptor.id != targetId) {
+                return@execute
+            }
+            val latestCfg = (_uiState.value.wallpaperConfigsById[targetId] ?: wallpaperStore.configFor(targetId)).clamped()
+            if (decoded != null && latestCfg.isEnabled) {
+                applyActiveWallpaperToRenderer(decoded, targetId, true, latestCfg)
+            } else {
+                applyActiveWallpaperToRenderer(null, null, false, latestCfg)
+            }
+        }
     }
 
     /** Temporarily enables standard gear polling while the user expands "高级车型参数" in BLE settings. */
@@ -1047,17 +1656,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
     /**
      * Resolves and applies demand-driven `DIS 0x01:0x09` polling mode ([NinebotGearPollingMode.OFF]
-     * for non-gear themes or whenever an external controller already supplies live gear).
+     * for non-gear themes; vehicle gear is strictly read from Ninebot BLE and never suppressed by external controllers).
      */
     private fun syncGearPollingModeToBleClient() {
         val state = _uiState.value
-        val ctrlSuppliesGear = state.externalControllerConfig.enabled &&
-            state.controllerState.isConnected &&
-            state.controllerTelemetry.gear?.let { VehicleGearReading.fromExternalControllerRaw(it).hasData } == true
         val mode = NinebotBLETelemetryClient.resolveGearPollingMode(
-            themeCapabilities = state.selectedTheme.capabilities,
-            diagnosticProbeActive = bleGearDiagnosticProbeActive,
-            externalControllerSuppliesGear = ctrlSuppliesGear
+            themeCapabilities = state.activeThemeDescriptor.capabilities,
+            diagnosticProbeActive = bleGearDiagnosticProbeActive
         )
         val shouldApply = synchronized(gearPollingSyncLock) {
             if (lastAppliedGearPollingMode == mode) {
@@ -1072,10 +1677,16 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
     }
 
+    fun toggleFavoriteThemeId(id: String) {
+        val nextIds = ThemeFavorites.togglingId(id, _uiState.value.favoriteThemeIds)
+        val catalogIds = _uiState.value.allThemeDescriptors.map { it.id }
+        prefs.edit().putString(ThemeFavorites.STORAGE_KEY, ThemeFavorites.encodeIds(nextIds, catalogIds)).apply()
+        val nextBuiltins = nextIds.mapNotNull { DashboardTheme.fromRaw(it) }.toSet()
+        _uiState.update { it.copy(favoriteThemeIds = nextIds, favoriteThemes = nextBuiltins) }
+    }
+
     fun toggleFavoriteTheme(theme: DashboardTheme) {
-        val next = ThemeFavorites.toggling(theme, _uiState.value.favoriteThemes)
-        prefs.edit().putString(ThemeFavorites.STORAGE_KEY, ThemeFavorites.encode(next)).apply()
-        _uiState.update { it.copy(favoriteThemes = next) }
+        toggleFavoriteThemeId(theme.rawValue)
     }
 
     fun setDemoMode(enabled: Boolean) {
@@ -1376,8 +1987,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 sensorProvider.start()
                 val fps = effectiveRenderFps()
                 startRenderTimer(fps)
+                val qualityTag = if (resolved.normalizedBackingScale > 1.01) "原生高清" else "1x 省电"
                 appendLog(
-                    "进入手机全屏仪表（${resolved.width.toInt()}×${resolved.height.toInt()}，$fps FPS）",
+                    "进入手机全屏仪表（${resolved.backingPixelWidth}×${resolved.backingPixelHeight} · $qualityTag，$fps FPS）",
                     "SYS"
                 )
             }
@@ -1392,9 +2004,27 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
     }
 
+    fun setPhoneDashboardHiDPIEnabled(enabled: Boolean) {
+        if (_uiState.value.phoneDashboardHiDPIEnabled == enabled) return
+        prefs.edit().putBoolean("nd_phone_dash_hidpi", enabled).apply()
+        _uiState.update { it.copy(phoneDashboardHiDPIEnabled = enabled) }
+        appendLog(
+            "手机全屏仪表画质切换为：${if (enabled) "原生高清" else "1x 省电"}",
+            "SYS"
+        )
+    }
+
     fun updatePhoneDashboardProfile(profile: DashScreenProfile) {
         if (!_uiState.value.isPhoneDashboardActive || phoneDashboardProfile == profile) return
+        val prev = phoneDashboardProfile
         phoneDashboardProfile = profile
+        if (prev != null && (prev.backingPixelWidth != profile.backingPixelWidth || prev.backingPixelHeight != profile.backingPixelHeight)) {
+            val qualityTag = if (profile.normalizedBackingScale > 1.01) "原生高清" else "1x 省电"
+            appendLog(
+                "手机全屏仪表分辨率已更新：${profile.backingPixelWidth}×${profile.backingPixelHeight}（$qualityTag）",
+                "SYS"
+            )
+        }
     }
 
     fun setImuFusionEnabled(enabled: Boolean) {
@@ -1524,6 +2154,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             } else {
                 maybeAutoConnectBleOnForeground("已开启自动联动")
             }
+        } else {
+            cancelPendingAutoCastDelay()
+            cancelPendingAutoBleP2pDelay()
         }
     }
 
@@ -1641,6 +2274,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     }
 
     fun cancelPendingP2pReconnect(userInitiated: Boolean = true) {
+        cancelPendingAutoBleP2pDelay()
         val wasActive = pendingStreamStartAfterP2pReconnect || _uiState.value.p2pState.isConnecting
         if (!wasActive) return
         if (userInitiated) {
@@ -1667,8 +2301,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
     }
 
-    fun startNinebotStreaming(forceUnverifiedP2p: Boolean = false) {
+    fun startNinebotStreaming(forceUnverifiedP2p: Boolean = false, isAutoInitiated: Boolean = false) {
         refreshLocalIp()
+        cancelPendingAutoCastDelay()
+        cancelPendingAutoBleP2pDelay()
         val model = _uiState.value.dashboardModel
         val endpoint = linkManager.resolveEndpoint()
         val p2pState = _uiState.value.p2pState
@@ -1715,6 +2351,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         stoppedByDashboardExitP2pKey = null
         confirmedPowerOffSinceDashboardExit = false
         lastIdle5013Reachable = null
+        lastManualStreamStartUptime = if (isAutoInitiated) Double.NEGATIVE_INFINITY else uptimeSec()
         wasStreamHeartbeatConnected = false
         userCancelledStreamP2pRecovery = false
         needsTftReopenAfterP2pRecovery = false
@@ -1794,10 +2431,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 }
             }
             wasStreamHeartbeatConnected = false
+            lastManualStreamStartUptime = Double.NEGATIVE_INFINITY
             lastNotifStatusText = null
             lastNotifModelTitle = null
             lastNotifUptimeSec = Double.NEGATIVE_INFINITY
             setPendingStreamAfterP2p(false)
+            cancelPendingAutoCastDelay()
+            cancelPendingAutoBleP2pDelay()
             cancelStreamP2pRecovery(resetAttempt = true)
             needsTftReopenAfterP2pRecovery = false
             if (!p2p.isGroupFormed && p2p.isConnecting) {
@@ -1842,6 +2482,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     }
     fun disconnectP2pGroup() {
         userCancelledStreamP2pRecovery = true
+        cancelPendingAutoCastDelay()
+        cancelPendingAutoBleP2pDelay()
         cancelStreamP2pRecovery(resetAttempt = true)
         needsTftReopenAfterP2pRecovery = false
         setPendingStreamAfterP2p(false)
@@ -1965,6 +2607,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             return
         }
         advancePairingSessionEpoch()
+        cancelPendingAutoCastDelay()
+        cancelPendingAutoBleP2pDelay()
         bleTransport.stopScan()
         userManuallyDisconnectedBle = false
         autoBleConnectInFlight = false
@@ -1994,6 +2638,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             return
         }
         advancePairingSessionEpoch()
+        cancelPendingAutoCastDelay()
+        cancelPendingAutoBleP2pDelay()
         bleTransport.stopScan()
         userManuallyDisconnectedBle = false
         autoBleConnectInFlight = false
@@ -2295,7 +2941,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         bleTransport.controllerChannel.stopScan()
     }
 
-    private fun maybeAutoConnectAndCastOnP2p(goIp: String, name: String, ifaceName: String?) {
+    private fun maybeAutoConnectAndCastOnP2p(
+        goIp: String,
+        name: String,
+        ifaceName: String?,
+        triggerReason: String = "检测到九号 Wi-Fi Direct"
+    ) {
         val s = _uiState.value
         if (s.dashboardModel.brand != DashboardBrand.NINEBOT) return
         if (!s.hasEverConnectedBle || !s.autoConnectAndCastOnP2p) return
@@ -2309,12 +2960,43 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
         if (s.bleState is NinebotBLEConnectionState.KeyInvalid) return
 
+        val isPoweredOff = synchronized(autoWakeDelayLock) { vehicleBootGuard.isConfirmedPoweredOff } ||
+            s.bleTelemetry.effectiveVehiclePoweredOn == false
+        if (isPoweredOff) {
+            cancelPendingAutoCastDelay()
+            appendLog("[$triggerReason] 已连仪表 $name，但车辆当前处于关机/锁车状态，等待开机后再自动投屏", "P2P")
+            return
+        }
+
+        val now = uptimeSec()
+        val (bootWaitSec, targetUptime) = synchronized(autoWakeDelayLock) {
+            vehicleBootGuard.observeDashboardLink(goKey, now, armSettleIfNew = true)
+            vehicleBootGuard.remainingDelay(now) to vehicleBootGuard.bootReadyAtUptime
+        }
+        if (bootWaitSec > 0.05) {
+            bleClient.deferTFTWrites(bootWaitSec, reason = "车机启动缓冲")
+            if (!s.isBleActive && AndroidBleTransport.hasPermissions(appContext)) {
+                connectBle(disableDemoImmediately = false, isAutoInitiated = true)
+            }
+            scheduleDelayedAutoCastOnP2p(
+                goKey = goKey,
+                goIp = goIp,
+                name = name,
+                ifaceName = ifaceName,
+                targetUptime = targetUptime,
+                delaySec = bootWaitSec,
+                triggerReason = triggerReason
+            )
+            return
+        }
+
+        cancelPendingAutoCastDelay()
         if (s.linkMode != LinkMode.WIFI_DIRECT_P2P) {
             setLinkMode(LinkMode.WIFI_DIRECT_P2P)
         }
         autoTriggeredP2pKey = goKey
-        appendLog("检测到已连接九号 Wi-Fi Direct（$name · $goIp）且存在有效蓝牙密钥，自动连接蓝牙并开启投屏", "P2P")
-        startNinebotStreaming()
+        appendLog("[$triggerReason] 检测到已连接九号 Wi-Fi Direct（$name · $goIp）且存在有效蓝牙密钥，自动连接蓝牙并开启投屏", "P2P")
+        startNinebotStreaming(isAutoInitiated = true)
     }
 
     private val bleCredentialLock = Any()
@@ -3073,12 +3755,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val navSessionActive = navStatusNow == NavigationStatus.PLANNING ||
                 navStatusNow == NavigationStatus.NAVIGATING ||
                 navStatusNow == NavigationStatus.REROUTING
-            val fullScreenMap = state.selectedTheme.capabilities.usesFullScreenMap
+            val fullScreenMap = state.activeThemeDescriptor.capabilities.usesFullScreenMap
             val effectiveSimpleNav = state.navSimpleModeEnabled && !fullScreenMap
-            val wantsMapTiles = state.selectedTheme.capabilities.usesMapBackdrop &&
+            val wantsMapTiles = state.activeThemeDescriptor.capabilities.usesMapBackdrop &&
                 (fullScreenMap || (navSessionActive && !effectiveSimpleNav && state.navDarkMapBackdropEnabled))
             if (wantsMapTiles && tileQueryGcj != null && (curKey.isNotEmpty() || darkMapTiles.allowKeylessCustomTile)) {
-                val tileStyle = if (fullScreenMap && state.selectedTheme.isLightAppearance) {
+                val tileStyle = if (fullScreenMap && state.activeThemeDescriptor.isLightAppearance) {
                     AndroidDarkMapTileManager.StyleMode.ORIGINAL_DAYLIGHT
                 } else {
                     AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT
@@ -3224,11 +3906,18 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             }
         }
 
+        snap = if (state.activeThemeDescriptor.capabilities.supportsCustomWallpaper && activeWallpaperThemeId == state.activeThemeDescriptor.id) {
+            snap.copy(wallpaper = activeWallpaperPresentation)
+        } else {
+            snap.copy(wallpaper = WallpaperPresentation())
+        }
+
         val needHttpJpeg = hasHttpStream && (now - lastHttpPreviewEncodeUptime) >= 0.065
         val needHttpStatus = hasHttpStream && (now - lastHttpStatusUpdateUptime) >= 0.25
         val shouldSendNinebot = streamerReady && frameGate.shouldSend(
             snapshot = snap,
-            theme = state.selectedTheme,
+            themeId = state.activeThemeDescriptor.id,
+            capabilities = state.activeThemeDescriptor.capabilities,
             uptime = now,
             antiPreempt = state.antiPreemptKeepalive || stats.portConflictDetected,
             antiPreemptInterval = if (state.dashboardModel.codec == NinebotTransportCodec.JPEG_UDP) 0.30 else 0.20
@@ -3249,7 +3938,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 val drawKeepouts = if (activePhoneProfile != null) false else state.drawKeepoutGuides
                 val bmp = renderer.renderFrame(
                     snap,
-                    state.selectedTheme,
+                    state.activeThemeSelection,
                     renderProfile,
                     drawKeepouts
                 )
@@ -3285,7 +3974,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     ): PreviewStatusPayload {
         val endpoint = linkManager.resolveEndpoint()
         return PreviewStatusPayload(
-            theme = state.selectedTheme.rawValue,
+            theme = state.activeThemeDescriptor.id,
             demoMode = state.isDemoMode,
             demoNavEnabled = state.demoNavigationEnabled,
             demoTirePressureEnabled = state.demoTirePressureEnabled,
@@ -3377,7 +4066,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
         checks.put("themes", themeResults)
 
-        // 2. Real hardware MediaCodec H.264 Baseline encoding (SPS + PPS + IDR)
+        // 2. Real hardware MediaCodec H.264 Baseline encoding (SPS + PPS + IDR + sustained 6-frame output)
         val encJson = JSONObject()
         try {
             val encoder = AndroidH264Encoder(width = 848, height = 480, fps = 15, bitrate = 700_000)
@@ -3387,15 +4076,24 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     encodedFrame = encoder.encodeBitmap(sampleBmp, 66_666L, forceKeyframe = true)
                 }
                 val bitrateUpdated = encoder.updateBitrate(500_000)
-                val secondFrame = encoder.encodeBitmap(sampleBmp, 133_333L, forceKeyframe = false)
+                var secondFrame: com.zyfzsi.ninebotdash.stream.EncodedH264Frame? = null
+                var sustainedFrames = if (encodedFrame != null) 1 else 0
+                for (idx in 2 until 8) {
+                    val f = encoder.encodeBitmap(sampleBmp, idx * 66_666L, forceKeyframe = false)
+                    if (f != null) {
+                        if (secondFrame == null) secondFrame = f
+                        sustainedFrames += 1
+                    }
+                }
                 val hasSps = encodedFrame != null && AnnexBHelper.containsNalType(7, encodedFrame.annexB)
                 val hasPps = encodedFrame != null && AnnexBHelper.containsNalType(8, encodedFrame.annexB)
                 val hasIdr = encodedFrame != null && AnnexBHelper.containsNalType(5, encodedFrame.annexB)
-                val encOk = hasSps && hasPps && hasIdr && (encodedFrame?.annexB?.size ?: 0) > 500
+                val encOk = hasSps && hasPps && hasIdr && (encodedFrame?.annexB?.size ?: 0) > 500 && sustainedFrames >= 5
                 encJson.put("ok", encOk)
                 encJson.put("codec", encoder.activeCodecDescription)
                 encJson.put("keyframeBytes", encodedFrame?.annexB?.size ?: 0)
                 encJson.put("secondFrameBytes", secondFrame?.annexB?.size ?: 0)
+                encJson.put("sustainedFrames", sustainedFrames)
                 encJson.put("hasSps", hasSps)
                 encJson.put("hasPps", hasPps)
                 encJson.put("hasIdr", hasIdr)
@@ -3530,14 +4228,20 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                         cur.hasEverConnectedBle &&
                         cur.bleProjectionTriggerEnabled &&
                         cur.bleState.isConnected &&
+                        cur.bleTelemetry.effectiveVehiclePoweredOn != false &&
                         (cur.tftProjectionState is NinebotTFTProjectionState.NoAckFallback || shouldReopenAfterRecovery)
                     ) {
                         needsTftReopenAfterP2pRecovery = false
-                        bleClient.requestTFTProjectionStart(cur.bleProjectionMode, resetDashboardExit = false)
+                        val settleDelay = NinebotVehicleBootGuard.DEFAULT_SETTLE_DELAY_SEC
+                        bleClient.requestTFTProjectionStart(
+                            cur.bleProjectionMode,
+                            resetDashboardExit = false,
+                            delaySec = settleDelay
+                        )
                         reopenNote = if (shouldReopenAfterRecovery) {
-                            "仪表 5013 心跳已随直连恢复上线，自动补发 0x23:0x71 开屏指令"
+                            String.format(Locale.US, "仪表 5013 心跳已随直连恢复上线，将在 %.1fs 后补发 0x23:0x71 开屏指令", settleDelay)
                         } else {
-                            "仪表 5013 心跳已上线，自动补发一次 0x23:0x71 开屏指令"
+                            String.format(Locale.US, "仪表 5013 心跳已上线，将在 %.1fs 后补发一次 0x23:0x71 开屏指令", settleDelay)
                         }
                     }
                 }
@@ -3605,7 +4309,18 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             appendLog("Wi-Fi Direct 已直连仪表 $name ($goIp$ifaceNote)", "P2P")
             val cur = _uiState.value
             val startFromPendingTap = pendingStreamStartAfterP2pReconnect
+            val startFromBleAuto = pendingAutoP2pTriggeredByBle
             setPendingStreamAfterP2p(false)
+            if (cur.dashboardModel.brand == DashboardBrand.NINEBOT) {
+                val goKey = "$goIp|${ifaceName ?: ""}"
+                synchronized(autoWakeDelayLock) {
+                    vehicleBootGuard.observeDashboardLink(
+                        sessionKey = goKey,
+                        now = uptimeSec(),
+                        armSettleIfNew = !(startFromPendingTap && startFromBleAuto)
+                    )
+                }
+            }
             if (cur.dashboardModel.brand == DashboardBrand.ZEEHO) {
                 streamer.setP2pGroupFormed(true)
                 if (cur.isStreamingToNinebot && cur.linkMode == LinkMode.WIFI_DIRECT_P2P) {
@@ -3633,26 +4348,45 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                         latest.isStreamingToNinebot &&
                         latest.hasEverConnectedBle &&
                         latest.bleProjectionTriggerEnabled &&
-                        latest.bleState.isConnected
+                        latest.bleState.isConnected &&
+                        latest.bleTelemetry.effectiveVehiclePoweredOn != false
                     ) {
                         needsTftReopenAfterP2pRecovery = false
-                        bleClient.requestTFTProjectionStart(latest.bleProjectionMode, resetDashboardExit = false)
+                        bleClient.requestTFTProjectionStart(
+                            latest.bleProjectionMode,
+                            resetDashboardExit = false,
+                            delaySec = NinebotVehicleBootGuard.DEFAULT_SETTLE_DELAY_SEC
+                        )
                         didReopenTft = true
                     }
                 }
                 if (didReopenTft) {
-                    appendLog("Wi-Fi Direct 已重连恢复，自动补发 0x23:0x71 开屏指令确保仪表画面恢复", "BLE")
+                    appendLog(
+                        String.format(
+                            Locale.US,
+                            "Wi-Fi Direct 已重连恢复，将在 %.1fs 后补发 0x23:0x71 开屏指令确保仪表画面恢复",
+                            NinebotVehicleBootGuard.DEFAULT_SETTLE_DELAY_SEC
+                        ),
+                        "BLE"
+                    )
                 }
-            } else if (startFromPendingTap) {
+            } else if (startFromPendingTap && !startFromBleAuto) {
                 streamer.setP2pGroupFormed(true)
                 appendLog("一键重连仪表就绪，自动启动仪表投屏", "P2P")
-                startNinebotStreaming()
+                startNinebotStreaming(isAutoInitiated = false)
+            } else if (startFromPendingTap && startFromBleAuto) {
+                streamer.setP2pGroupFormed(true)
+                maybeAutoConnectAndCastOnP2p(goIp, name, ifaceName, triggerReason = "蓝牙自动直连仪表就绪")
             } else {
                 streamer.setP2pGroupFormed(true)
                 maybeAutoConnectAndCastOnP2p(goIp, name, ifaceName)
             }
         }
         linkManager.p2pManager.onDisconnected = {
+            synchronized(autoWakeDelayLock) {
+                vehicleBootGuard.observeDashboardLink(null, uptimeSec())
+            }
+            cancelPendingAutoCastDelay()
             userManuallyStoppedP2pKey = null
             stoppedByDashboardExitP2pKey = null
             confirmedPowerOffSinceDashboardExit = false
@@ -3726,6 +4460,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 if (connectedSN.isNotEmpty() && lastObservedVehicleSn != connectedSN) {
                     lastObservedVehicleSn = connectedSN
                     lastObservedVehiclePoweredOn = null
+                    synchronized(autoWakeDelayLock) { vehicleBootGuard.resetPowerMemory() }
                 }
                 synchronized(bleCredentialLock) {
                     val snap = _uiState.value
@@ -3806,7 +4541,18 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                             needsTftReopenAfterP2pRecovery = true
                             shouldRecoverStreamP2p = true
                         } else if (cur.hasEverConnectedBle && cur.bleProjectionTriggerEnabled) {
-                            bleClient.requestTFTProjectionStart(cur.bleProjectionMode, resetDashboardExit = false)
+                            if (cur.bleTelemetry.effectiveVehiclePoweredOn != false) {
+                                val delaySec = if (isRecentManualStreamStart(uptimeSec())) {
+                                    0.0
+                                } else {
+                                    NinebotVehicleBootGuard.DEFAULT_SETTLE_DELAY_SEC
+                                }
+                                bleClient.requestTFTProjectionStart(
+                                    cur.bleProjectionMode,
+                                    resetDashboardExit = false,
+                                    delaySec = delaySec
+                                )
+                            }
                         }
                     } else if (cur.dashboardModel.brand == DashboardBrand.NINEBOT && !cur.isStreamingToNinebot) {
                         shouldAutoReconnectP2p = true
@@ -3814,8 +4560,22 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 }
                 if (shouldRecoverStreamP2p) {
                     cancelStreamP2pRecovery(resetAttempt = true)
-                    scheduleStreamP2pRecovery("车辆蓝牙已连上，恢复投屏直连", immediate = true)
+                    val remainingWaitSec = synchronized(autoWakeDelayLock) { vehicleBootGuard.remainingDelay(uptimeSec()) }
+                    if (remainingWaitSec > 0.05) {
+                        scheduleStreamP2pRecovery(
+                            "车辆蓝牙已连上，等待车机稳定后恢复投屏直连",
+                            immediate = false,
+                            delayOverrideMs = (remainingWaitSec * 1000.0).toLong()
+                        )
+                    } else {
+                        scheduleStreamP2pRecovery("车辆蓝牙已连上，恢复投屏直连", immediate = true)
+                    }
                 } else if (shouldAutoReconnectP2p) {
+                    val snapNow = _uiState.value
+                    if (snapNow.hasEverConnectedBle && snapNow.autoConnectAndCastOnP2p) {
+                        synchronized(autoWakeDelayLock) { vehicleBootGuard.armBootSettle(uptimeSec()) }
+                        bleClient.deferTFTWrites(NinebotVehicleBootGuard.DEFAULT_SETTLE_DELAY_SEC, reason = "车机启动缓冲")
+                    }
                     maybeAutoReconnectP2pAfterBleConnected("车辆蓝牙已连上")
                 }
             } else if (!st.isConnected) {
@@ -3825,6 +4585,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     // an off->on power transition after link recovery still triggers auto-cast.
                     lastObservedVehiclePoweredOn = null
                     lastObservedVehicleSn = null
+                    synchronized(autoWakeDelayLock) { vehicleBootGuard.resetPowerMemory() }
                     autoBleConnectInFlight = false
                     disableDemoOnceBleConnects = false
                     userCancelledBleAutoP2p = false
@@ -4096,13 +4857,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         previewServer.onRenderSnapshot = { reqTheme, keepout ->
             val state = _uiState.value
             val snap = resolveOnDemandSnapshot(state, streamer.stats)
-            val theme = reqTheme ?: state.selectedTheme
-            val local = AndroidDashboardRenderer(appContext)
+            val selection = reqTheme?.let { ThemeSelection.Builtin(it) } ?: state.activeThemeSelection
+            val local = AndroidDashboardRenderer(appContext, hotThemeStore = hotThemeStore)
             val activePhoneProfile = if (!state.isStreamingToNinebot) phoneDashboardProfile else null
             val renderProfile = activePhoneProfile ?: state.dashboardModel.screenProfile
             val bmp = local.renderStandaloneBitmap(
                 snap,
-                theme,
+                selection,
                 renderProfile,
                 if (activePhoneProfile != null) false else keepout
             )
@@ -4370,7 +5131,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             "电量来源与电压" to "${s.resolvedBattery.summaryText} | 电压寄存器=${s.bleTelemetry.activeVoltageSourceDesc ?: String.format(Locale.US, "0x%02X:0x%02X", s.vehicleProfile.voltageReg.board, s.vehicleProfile.voltageReg.register)} | 小哈=${if (s.batterySettings.xiaohaEnabled) "开" else "关"} | 容量=${s.batterySettings.batteryCapacityAh.toInt()}Ah | BMS能量积分=${if (s.batterySettings.preferIntegratedSOC) "开" else "关"}",
             "后台保活与省电" to "锁屏保活=${if (s.keepAliveEnabled) "开" else "关"} | 电池无限制=${if (isIgnoringBatteryOptimizations()) "已开启" else "未开启(锁屏易冻结)"}",
             "定位权限" to "精确定位=${if (s.hasFineLocationPermission) "已授予" else "未授予"} | 后台始终允许=${if (s.hasBackgroundLocationPermission) "已授予" else "未授予"}",
-            "主题与模式" to "${s.selectedTheme.displayName} (${s.selectedTheme.rawValue}) · 模拟骑行=${s.isDemoMode} · BLE优先=${s.preferBleTelemetry} · IMU融合=${s.imuFusionEnabled} · 省电模式=${if (s.powerSavingEnabled) "开" else "关"} · 帧率=${s.targetFps} FPS",
+            "主题与模式" to "${s.activeThemeDescriptor.displayName} (${s.activeThemeDescriptor.id}) · 模拟骑行=${s.isDemoMode} · BLE优先=${s.preferBleTelemetry} · IMU融合=${s.imuFusionEnabled} · 省电模式=${if (s.powerSavingEnabled) "开" else "关"} · 帧率=${s.targetFps} FPS",
             "HTTP 预览" to if (s.isPreviewServerRunning) s.httpPreviewUrl else "已关闭"
         )
     }
@@ -4379,7 +5140,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         val allIps = AndroidNetworkAddress.allIPv4Summary().joinToString(", ")
         val s = _uiState.value
         appendLog(
-            "$reason | NinebotDash ${s.appVersionLabel} | ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} | IPs=[$allIps] | 模式=${s.linkMode.id} | 主题=${s.selectedTheme.rawValue} | 模拟=${s.isDemoMode}",
+            "$reason | NinebotDash ${s.appVersionLabel} | ${Build.MANUFACTURER} ${Build.MODEL} Android ${Build.VERSION.RELEASE} | IPs=[$allIps] | 模式=${s.linkMode.id} | 主题=${s.activeThemeDescriptor.id} | 模拟=${s.isDemoMode}",
             "SYS"
         )
     }
@@ -4415,7 +5176,138 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
     }
 
-    private fun scheduleStreamP2pRecovery(reason: String, immediate: Boolean = false) {
+    private fun isRecentManualStreamStart(nowSec: Double): Boolean =
+        lastManualStreamStartUptime.isFinite() &&
+            nowSec >= lastManualStreamStartUptime &&
+            (nowSec - lastManualStreamStartUptime) <= 8.0
+
+    private fun cancelPendingAutoCastDelay() {
+        synchronized(autoWakeDelayLock) {
+            autoCastDelayEpoch += 1L
+            autoCastDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+            autoCastDelayRunnable = null
+            autoCastDelayTargetKey = null
+            autoCastDelayTargetUptime = Double.NEGATIVE_INFINITY
+        }
+    }
+
+    private fun cancelPendingAutoBleP2pDelay() {
+        synchronized(autoWakeDelayLock) {
+            autoBleP2pDelayEpoch += 1L
+            autoBleP2pDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+            autoBleP2pDelayRunnable = null
+            autoBleP2pDelayTargetUptime = Double.NEGATIVE_INFINITY
+        }
+    }
+
+    private fun scheduleDelayedAutoCastOnP2p(
+        goKey: String,
+        goIp: String,
+        name: String,
+        ifaceName: String?,
+        targetUptime: Double,
+        delaySec: Double,
+        triggerReason: String
+    ) {
+        val delayMs = (delaySec.coerceAtLeast(0.05) * 1000.0).toLong() + 20L
+        var taskToPost: Runnable? = null
+        synchronized(autoWakeDelayLock) {
+            if (autoCastDelayRunnable != null &&
+                autoCastDelayTargetKey == goKey &&
+                autoCastDelayTargetUptime >= targetUptime - 0.05
+            ) {
+                return
+            }
+            autoCastDelayEpoch += 1L
+            val expectedEpoch = autoCastDelayEpoch
+            autoCastDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+            autoCastDelayTargetKey = goKey
+            autoCastDelayTargetUptime = targetUptime
+            val task = Runnable {
+                val shouldProceed = synchronized(autoWakeDelayLock) {
+                    if (autoCastDelayEpoch != expectedEpoch || autoCastDelayTargetKey != goKey) {
+                        false
+                    } else {
+                        autoCastDelayRunnable = null
+                        autoCastDelayTargetKey = null
+                        autoCastDelayTargetUptime = Double.NEGATIVE_INFINITY
+                        true
+                    }
+                }
+                if (!shouldProceed) return@Runnable
+                val p2p = _uiState.value.p2pState
+                val liveIp = p2p.groupOwnerAddress
+                val liveKey = if (!liveIp.isNullOrBlank()) "$liveIp|${p2p.interfaceName ?: ""}" else null
+                if (p2p.isGroupFormed && p2p.isVerifiedNinebotGo && liveKey == goKey && !liveIp.isNullOrBlank()) {
+                    maybeAutoConnectAndCastOnP2p(
+                        goIp = liveIp,
+                        name = p2p.connectedDeviceName ?: name,
+                        ifaceName = p2p.interfaceName ?: ifaceName,
+                        triggerReason = "车机启动缓冲完成"
+                    )
+                }
+            }
+            autoCastDelayRunnable = task
+            taskToPost = task
+        }
+        appendLog(
+            String.format(Locale.US, "[%s] 检测到仪表启动，将在 %.1fs 后自动开启投屏（等待车机完全开机）", triggerReason, delaySec),
+            "P2P"
+        )
+        taskToPost?.let { mainHandler.postDelayed(it, delayMs) }
+    }
+
+    private fun scheduleDelayedAutoBleP2pReconnect(
+        targetUptime: Double,
+        delaySec: Double,
+        triggerReason: String
+    ) {
+        if (delaySec <= 0.05) {
+            maybeAutoReconnectP2pAfterBleConnected(triggerReason)
+            return
+        }
+        val delayMs = (delaySec.coerceAtLeast(0.05) * 1000.0).toLong() + 20L
+        var taskToPost: Runnable? = null
+        synchronized(autoWakeDelayLock) {
+            if (autoBleP2pDelayRunnable != null && autoBleP2pDelayTargetUptime >= targetUptime - 0.05) {
+                return
+            }
+            autoBleP2pDelayEpoch += 1L
+            val expectedEpoch = autoBleP2pDelayEpoch
+            autoBleP2pDelayRunnable?.let { mainHandler.removeCallbacks(it) }
+            autoBleP2pDelayTargetUptime = targetUptime
+            val task = Runnable {
+                val shouldProceed = synchronized(autoWakeDelayLock) {
+                    if (autoBleP2pDelayEpoch != expectedEpoch) {
+                        false
+                    } else {
+                        autoBleP2pDelayRunnable = null
+                        autoBleP2pDelayTargetUptime = Double.NEGATIVE_INFINITY
+                        true
+                    }
+                }
+                if (!shouldProceed) return@Runnable
+                val cur = _uiState.value
+                if (cur.bleTelemetry.effectiveVehiclePoweredOn == false) return@Runnable
+                val p2p = cur.p2pState
+                val goIp = p2p.groupOwnerAddress
+                if (p2p.isVerifiedNinebotGo && !goIp.isNullOrBlank()) {
+                    maybeAutoConnectAndCastOnP2p(goIp, p2p.connectedDeviceName ?: "Ninebot-P2P", p2p.interfaceName, triggerReason = "车机启动缓冲完成")
+                } else if (!p2p.isGroupFormed) {
+                    maybeAutoReconnectP2pAfterBleConnected("$triggerReason（已等待车机启动）")
+                }
+            }
+            autoBleP2pDelayRunnable = task
+            taskToPost = task
+        }
+        appendLog(
+            String.format(Locale.US, "%s，将在 %.1fs 后自动搜索直连仪表并开屏（等待车机完全开机）", triggerReason, delaySec),
+            "P2P"
+        )
+        taskToPost?.let { mainHandler.postDelayed(it, delayMs) }
+    }
+
+    private fun scheduleStreamP2pRecovery(reason: String, immediate: Boolean = false, delayOverrideMs: Long? = null) {
         val cur = _uiState.value
         val canSchedule = NinebotP2pManager.shouldAutoRecoverDuringStream(
             isNinebotBrand = cur.dashboardModel.brand == DashboardBrand.NINEBOT,
@@ -4435,7 +5327,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         lateinit var task: Runnable
         synchronized(streamP2pRecoveryLock) {
             streamP2pRecoveryRunnable?.let { mainHandler.removeCallbacks(it) }
-            delayMs = if (immediate) 0L else NinebotP2pManager.streamRecoveryDelayMs(streamP2pRecoveryAttempt)
+            delayMs = when {
+                delayOverrideMs != null -> delayOverrideMs.coerceAtLeast(0L)
+                immediate -> 0L
+                else -> NinebotP2pManager.streamRecoveryDelayMs(streamP2pRecoveryAttempt)
+            }
             task = Runnable {
                 synchronized(streamP2pRecoveryLock) {
                     if (streamP2pRecoveryRunnable === task) {
@@ -4477,9 +5373,16 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     }
 
     private fun handleObservedVehiclePowerState(isOn: Boolean) {
+        val now = uptimeSec()
         val prevOn = lastObservedVehiclePoweredOn
         lastObservedVehiclePoweredOn = isOn
+        val (bootWaitSec, targetUptime) = synchronized(autoWakeDelayLock) {
+            vehicleBootGuard.observeVehiclePowerState(isOn, now)
+            vehicleBootGuard.remainingDelay(now) to vehicleBootGuard.bootReadyAtUptime
+        }
         if (!isOn) {
+            cancelPendingAutoCastDelay()
+            cancelPendingAutoBleP2pDelay()
             if (stoppedByDashboardExitP2pKey != null) {
                 confirmedPowerOffSinceDashboardExit = true
             }
@@ -4512,12 +5415,19 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             ) {
                 userCancelledStreamP2pRecovery = false
                 cancelStreamP2pRecovery(resetAttempt = true)
-                scheduleStreamP2pRecovery("检测到车辆重新开机", immediate = true)
+                val delayMs = (bootWaitSec * 1000.0).toLong().coerceAtLeast(0L)
+                if (delayMs > 50L) {
+                    appendLog(
+                        String.format(Locale.US, "检测到车辆重新开机，将在 %.1fs 后恢复投屏直连（等待车机完全开机）", bootWaitSec),
+                        "P2P"
+                    )
+                }
+                scheduleStreamP2pRecovery("检测到车辆重新开机", immediate = false, delayOverrideMs = delayMs)
             } else if (cur.dashboardModel.brand == DashboardBrand.NINEBOT && cur.hasEverConnectedBle && cur.autoConnectAndCastOnP2p && !cur.isStreamingToNinebot) {
                 if (p2p.isVerifiedNinebotGo && !goIp.isNullOrBlank()) {
-                    maybeAutoConnectAndCastOnP2p(goIp, p2p.connectedDeviceName ?: "Ninebot-P2P", p2p.interfaceName)
+                    maybeAutoConnectAndCastOnP2p(goIp, p2p.connectedDeviceName ?: "Ninebot-P2P", p2p.interfaceName, triggerReason = "检测到车辆开机")
                 } else if (!p2p.isGroupFormed) {
-                    maybeAutoReconnectP2pAfterBleConnected("检测到车辆开机")
+                    scheduleDelayedAutoBleP2pReconnect(targetUptime, bootWaitSec, "检测到车辆开机")
                 }
             }
         }
@@ -4581,10 +5491,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     confirmedPowerOffSinceDashboardExit = false
                     lastIdle5013Reachable = null
                     autoTriggeredP2pKey = null
+                    synchronized(autoWakeDelayLock) {
+                        vehicleBootGuard.armBootSettle(uptimeSec())
+                    }
                     val p2p = cur.p2pState
                     val goIp = p2p.groupOwnerAddress
                     if (p2p.isVerifiedNinebotGo && !goIp.isNullOrBlank()) {
-                        maybeAutoConnectAndCastOnP2p(goIp, p2p.connectedDeviceName ?: "Ninebot-P2P", p2p.interfaceName)
+                        maybeAutoConnectAndCastOnP2p(goIp, p2p.connectedDeviceName ?: "Ninebot-P2P", p2p.interfaceName, triggerReason = "车机 5013 重启上线")
                     }
                 }
             }
@@ -5005,7 +5918,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         clearNavigationCandidates()
 
         if (autoSwitchTheme) {
-            if (!_uiState.value.selectedTheme.capabilities.supportsNavigation) {
+            if (!_uiState.value.activeThemeDescriptor.capabilities.supportsNavigation) {
                 selectTheme(DashboardTheme.NAV_HUD)
             }
             if (_uiState.value.isDemoMode) {
@@ -5075,7 +5988,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             )
         }
         if (autoSwitchTheme) {
-            if (!_uiState.value.selectedTheme.capabilities.supportsNavigation) {
+            if (!_uiState.value.activeThemeDescriptor.capabilities.supportsNavigation) {
                 selectTheme(DashboardTheme.NAV_HUD)
             }
             if (_uiState.value.isDemoMode) {

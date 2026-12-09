@@ -43,7 +43,7 @@ enum class BMSKind(
         "ant",
         "蚂蚁 BMS (ANT)",
         "蚂蚁",
-        "自动读取新旧蚂蚁协议，支持 FFE0/FFE1、FFE2/FFE3 和 FFE4/FFE5 通道"
+        "自动读取新旧蚂蚁协议，支持 FFE0/FFE1、FFE2/FFE3、FFE4/FFE5 与 FFF0/FFF3-FFF4 备用通道"
     ),
     DALY(
         "daly",

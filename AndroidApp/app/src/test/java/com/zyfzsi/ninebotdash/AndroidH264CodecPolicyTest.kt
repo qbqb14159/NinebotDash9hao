@@ -428,4 +428,118 @@ class AndroidH264CodecPolicyTest {
         assertEquals(listOf("P12"), deepStall.selectedFrames.map { it.id })
         assertTrue(deepStall.awaitingRecoveryIdr)
     }
+
+    @Test
+    fun encoderStallTrackerDetectsFastEmptyAndSlowBlockingStallsWithoutFalsePositives() {
+        val tracker = H264CodecSelectionPolicy.EncoderStallTracker()
+
+        // 1. Startup 1-frame empty warmup (65ms) followed by real output must never trip
+        assertFalse(tracker.recordEmptySubmit(10.000, 10.065).isStalled)
+        tracker.recordOutputProduced()
+
+        // 2. Brief 2-frame empty hiccup (90ms total) must not trip
+        assertFalse(tracker.recordEmptySubmit(11.000, 11.045).isStalled)
+        assertFalse(tracker.recordEmptySubmit(11.066, 11.111).isStalled)
+        tracker.recordOutputProduced()
+
+        // 3. Long idle pause (>4s) resets streak so isolated empty frames across parked gaps never trip
+        assertFalse(tracker.recordEmptySubmit(20.000, 20.045).isStalled)
+        val afterIdleGap = tracker.recordEmptySubmit(30.000, 30.045)
+        assertFalse(afterIdleGap.isStalled)
+        assertEquals(1, afterIdleGap.consecutiveEmptySubmits)
+        tracker.recordOutputProduced()
+
+        // 4. Rapid-empty stall (~45ms calls every 67ms returning 0 frames): trips once >=5 submits & >=1.5s span
+        var rapidStalledAt = -1
+        var t = 40.0
+        for (i in 1..30) {
+            val res = tracker.recordEmptySubmit(t, t + 0.045)
+            if (res.isStalled) {
+                rapidStalledAt = i
+                assertTrue(res.consecutiveEmptySubmits >= 5)
+                assertTrue(res.spanSec >= 1.5)
+                break
+            }
+            t += 0.067
+        }
+        assertTrue("Expected rapid-empty stall within 30 frames, got $rapidStalledAt", rapidStalledAt in 5..25)
+        tracker.recordOutputProduced()
+
+        // 5. Slow-blocking BufferQueue stall (Issues #106/#109: ~0.9s/call returning 0 frames): trips on 2nd call
+        val slow1 = tracker.recordEmptySubmit(100.0, 100.9)
+        assertFalse(slow1.isStalled)
+        val slow2 = tracker.recordEmptySubmit(100.9, 101.8)
+        assertTrue(slow2.isStalled)
+        assertEquals(2, slow2.consecutiveEmptySubmits)
+        assertTrue(slow2.cumulativeBlockedSec >= 1.2)
+    }
+
+    @Test
+    fun shouldExcludeCandidateAfterErrorExcludesMidStreamStallsAndPromotesNextFallback() {
+        val qtiSurfaceKey = "c2.qti.avc.encoder|SURFACE"
+        val defaultKey = "${H264CodecSelectionPolicy.DEFAULT_FALLBACK_CODEC}|SURFACE"
+
+        // First-frame failure always excludes immediately
+        assertTrue(
+            H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(
+                candidateKey = qtiSurfaceKey,
+                failedBeforeFirstFrame = true,
+                candidateCrashCount = 1
+            )
+        )
+        // Single transient mid-stream error retries once before blacklisting
+        assertFalse(
+            H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(
+                candidateKey = qtiSurfaceKey,
+                failedBeforeFirstFrame = false,
+                candidateCrashCount = 1
+            )
+        )
+        // Repeated mid-stream crash (e.g. emits 3 frames then dies) blacklists the candidate
+        assertTrue(
+            H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(
+                candidateKey = qtiSurfaceKey,
+                failedBeforeFirstFrame = false,
+                candidateCrashCount = 2
+            )
+        )
+        // Null/blank/synthetic default fallback are never permanently blacklisted
+        assertFalse(H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(null, true, 5))
+        assertFalse(H264CodecSelectionPolicy.shouldExcludeCandidateAfterError("", true, 5))
+        assertFalse(H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(defaultKey, true, 5))
+
+        // Excluding stalled c2.qti.avc.encoder|SURFACE promotes SW Surface then HW YUV
+        val qtiCodecs = listOf(
+            H264CodecSelectionPolicy.CodecDescriptor(
+                name = "c2.qti.avc.encoder",
+                isSoftware = false,
+                supportsTargetSize = true,
+                supportsSurface = true,
+                supportedYuvFormats = listOf(H264CodecSelectionPolicy.COLOR_FORMAT_YUV420_FLEXIBLE),
+                supportsVbr = true,
+                supportsBaselineL31 = true,
+                supportsLowLatency = true
+            ),
+            H264CodecSelectionPolicy.CodecDescriptor(
+                name = "c2.android.avc.encoder",
+                isSoftware = true,
+                supportsTargetSize = true,
+                supportsSurface = true,
+                supportedYuvFormats = listOf(H264CodecSelectionPolicy.COLOR_FORMAT_YUV420_FLEXIBLE),
+                supportsVbr = false,
+                supportsBaselineL31 = true,
+                supportsLowLatency = false
+            )
+        )
+        val afterStall = H264CodecSelectionPolicy.buildAttemptPlan(
+            qtiCodecs,
+            excludedCandidateKeys = setOf(qtiSurfaceKey)
+        )
+        assertEquals("c2.android.avc.encoder", afterStall[0].codecName)
+        assertEquals(H264CodecSelectionPolicy.InputMode.SURFACE, afterStall[0].inputMode)
+        assertTrue(afterStall.any {
+            it.codecName == "c2.qti.avc.encoder" &&
+                it.inputMode == H264CodecSelectionPolicy.InputMode.YUV_BYTE_BUFFER
+        })
+    }
 }

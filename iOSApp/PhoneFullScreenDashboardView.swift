@@ -15,6 +15,7 @@ import NinebotDashCore
 /// not casting to a scooter TFT).
 struct PhoneFullScreenDashboardView: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.displayScale) private var displayScale
     @ObservedObject var controller: DashboardController
 
     @State private var showControls = true
@@ -24,10 +25,10 @@ struct PhoneFullScreenDashboardView: View {
     @State private var autoHideTask: Task<Void, Never>?
     @State private var lockHintTask: Task<Void, Never>?
 
-    private var orderedThemes: [DashboardTheme] {
-        let favs = controller.favoriteThemes
-        let favSet = Set(favs)
-        let rest = DashboardTheme.allCases.filter { !favSet.contains($0) }
+    private var orderedThemes: [AnyThemeDescriptor] {
+        let all = controller.allThemeDescriptors
+        let favs = all.filter { controller.isFavorite(id: $0.id) }
+        let rest = all.filter { !controller.isFavorite(id: $0.id) }
         return favs + rest
     }
 
@@ -103,6 +104,14 @@ struct PhoneFullScreenDashboardView: View {
                 let profile = makeProfile(size: geo.size, safeInsets: newInsets)
                 controller.updatePhoneDashboardProfile(profile)
             }
+            .onChange(of: controller.phoneDashboardHiDPIEnabled) { _ in
+                let profile = makeProfile(size: geo.size, safeInsets: geo.safeAreaInsets)
+                controller.updatePhoneDashboardProfile(profile)
+            }
+            .onChange(of: displayScale) { _ in
+                let profile = makeProfile(size: geo.size, safeInsets: geo.safeAreaInsets)
+                controller.updatePhoneDashboardProfile(profile)
+            }
             .onDisappear {
                 autoHideTask?.cancel()
                 lockHintTask?.cancel()
@@ -138,12 +147,16 @@ struct PhoneFullScreenDashboardView: View {
         let rightFrac = isLandscape ? Double(safeInsets.trailing) / landscapeW : 0.0
         let topFrac = isLandscape ? Double(safeInsets.top) / landscapeH : 0.0
         let bottomFrac = isLandscape ? Double(safeInsets.bottom) / landscapeH : 0.0
+        let targetPxH: Double? = controller.phoneDashboardHiDPIEnabled
+            ? (landscapeH * Double(max(1.0, displayScale)))
+            : nil
         return DashScreenProfile.phoneFullScreen(
             aspectRatio: aspect,
             leftSafeFraction: leftFrac,
             rightSafeFraction: rightFrac,
             topSafeFraction: topFrac,
-            bottomSafeFraction: bottomFrac
+            bottomSafeFraction: bottomFrac,
+            targetPixelHeight: targetPxH
         )
     }
 
@@ -195,10 +208,11 @@ struct PhoneFullScreenDashboardView: View {
     private func stepTheme(by delta: Int) {
         let list = orderedThemes
         guard !list.isEmpty else { return }
-        let idx = list.firstIndex(of: controller.selectedTheme) ?? 0
+        let curId = controller.activeThemeDescriptor.id
+        let idx = list.firstIndex(where: { $0.id == curId }) ?? 0
         let next = (idx + delta + list.count) % list.count
         UISelectionFeedbackGenerator().selectionChanged()
-        controller.selectedTheme = list[next]
+        controller.selectThemeSelection(list[next].selection)
         scheduleAutoHide()
     }
 
@@ -240,6 +254,27 @@ struct PhoneFullScreenDashboardView: View {
                 .background(.black.opacity(0.58), in: Capsule())
 
                 Spacer()
+
+                if !controller.isStreamingToNinebot {
+                    Button {
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        controller.phoneDashboardHiDPIEnabled.toggle()
+                        scheduleAutoHide()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: controller.phoneDashboardHiDPIEnabled ? "sparkles" : "leaf.fill")
+                                .font(.system(size: 12, weight: .semibold))
+                            Text(controller.phoneDashboardHiDPIEnabled ? "原生高清" : "1x 省电")
+                                .font(.system(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(controller.phoneDashboardHiDPIEnabled ? DS.accent : .white)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 8)
+                        .background(.black.opacity(0.66), in: Capsule())
+                        .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 Button {
                     autoHideTask?.cancel()
@@ -295,8 +330,9 @@ struct PhoneFullScreenDashboardView: View {
     }
 
     private var themeSwitcherBar: some View {
-        let favSet = Set(controller.favoriteThemes)
+        let favIds = controller.favoriteThemeIds
         let themes = orderedThemes
+        let activeId = controller.activeThemeDescriptor.id
         return HStack(spacing: 8) {
             Button {
                 stepTheme(by: -1)
@@ -313,20 +349,20 @@ struct PhoneFullScreenDashboardView: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(themes, id: \.self) { theme in
-                            let selected = theme == controller.selectedTheme
+                        ForEach(themes) { item in
+                            let selected = item.id == activeId
                             Button {
                                 UISelectionFeedbackGenerator().selectionChanged()
-                                controller.selectedTheme = theme
+                                controller.selectThemeSelection(item.selection)
                                 scheduleAutoHide()
                             } label: {
                                 HStack(spacing: 4) {
-                                    if favSet.contains(theme) {
+                                    if favIds.contains(item.id) {
                                         Image(systemName: "star.fill")
                                             .font(.system(size: 9))
                                             .foregroundStyle(selected ? .black : DS.amber)
                                     }
-                                    Text(theme.displayName)
+                                    Text(item.displayName)
                                         .font(.system(size: 12.5, weight: selected ? .bold : .medium))
                                         .lineLimit(1)
                                 }
@@ -345,17 +381,17 @@ struct PhoneFullScreenDashboardView: View {
                                 )
                             }
                             .buttonStyle(.plain)
-                            .id(theme)
+                            .id(item.id)
                         }
                     }
                     .padding(.vertical, 2)
                 }
                 .onAppear {
-                    proxy.scrollTo(controller.selectedTheme, anchor: .center)
+                    proxy.scrollTo(activeId, anchor: .center)
                 }
-                .onChange(of: controller.selectedTheme) { current in
+                .onChange(of: controller.activeThemeSelection) { _ in
                     withAnimation(.easeInOut(duration: 0.2)) {
-                        proxy.scrollTo(current, anchor: .center)
+                        proxy.scrollTo(controller.activeThemeDescriptor.id, anchor: .center)
                     }
                 }
             }

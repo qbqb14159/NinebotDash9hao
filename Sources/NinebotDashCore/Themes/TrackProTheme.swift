@@ -25,6 +25,7 @@ import Foundation
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Theme 2: Track Pro 赛道遥测 (Spec v3.1 Reactive & Multi-Vehicle Source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -70,23 +71,21 @@ public func drawTrackProTheme(
     )
     let stage = resolveResponsiveStage(ctx: ctx, policy: UpperLayoutPolicy.expandHeroWhenNoNav)
     let m = ctx.metrics
-    let sp = ctx.screen
 
-    // Pure black outer canvas keeps native keepouts strictly R+G+B == 0
-    canvas.fillRect(
-        rect: DashRect(x: 0.0, y: 0.0, width: sp.width, height: sp.height),
-        color: rgba(0.0, 0.0, 0.0)
-    )
+    // Pure black outer canvas keeps native keepouts strictly R+G+B == 0 (or full-bleed custom static wallpaper)
+    let hasWallpaper = drawThemeBackdrop(canvas: canvas, ctx: ctx, fallbackOuterColor: rgba(0.0, 0.0, 0.0))
 
     canvas.save()
     canvas.clipOutKeepouts()
 
     let wr = stage.workRect
-    canvas.fillLinearGradient(
-        rect: wr,
-        x1: wr.minX, y1: wr.minY, x2: wr.maxX, y2: wr.maxY,
-        colors: [rgba(10.0, 11.0, 14.0), rgba(4.0, 5.0, 7.0)]
-    )
+    if !hasWallpaper {
+        canvas.fillLinearGradient(
+            rect: wr,
+            x1: wr.minX, y1: wr.minY, x2: wr.maxX, y2: wr.maxY,
+            colors: [rgba(10.0, 11.0, 14.0), rgba(4.0, 5.0, 7.0)]
+        )
+    }
 
     // 1. Dynamic Navigation Viewport (mounts in-place & mirrors automatically on top-left keepout!)
     drawNavViewportWidget(

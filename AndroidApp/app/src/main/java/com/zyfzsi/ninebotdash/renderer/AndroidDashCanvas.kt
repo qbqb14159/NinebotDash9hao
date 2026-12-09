@@ -19,6 +19,7 @@ import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
+import com.zyfzsi.ninebotdash.core.telemetry.CustomWallpaperConfig
 import java.util.EnumMap
 import kotlin.math.abs
 import kotlin.math.max
@@ -38,13 +39,60 @@ class AndroidDashCanvas(
     private val typefaceProvider: ((DashFontDesign) -> Typeface?)? = null
 ) : DashCanvas {
 
-    fun bind(newCanvas: Canvas, newScreen: DashScreenProfile) {
+    private var customWallpaperBitmap: Bitmap? = null
+    private var customWallpaperConfig: CustomWallpaperConfig? = null
+
+    fun bind(
+        newCanvas: Canvas,
+        newScreen: DashScreenProfile,
+        wallpaperBitmap: Bitmap? = null,
+        wallpaperConfig: CustomWallpaperConfig? = null
+    ) {
         canvas = newCanvas
         screen = newScreen
+        customWallpaperBitmap = wallpaperBitmap
+        customWallpaperConfig = wallpaperConfig
         shadowStack.clear()
         currentShadow = null
         fontDesignStack.clear()
         currentFontDesign = DashFontDesign.STANDARD
+    }
+
+    override val hasCustomWallpaper: Boolean
+        get() {
+            val bmp = customWallpaperBitmap
+            return bmp != null && !bmp.isRecycled && customWallpaperConfig != null
+        }
+
+    override fun drawCustomWallpaper(rect: DashRect) {
+        val bmp = customWallpaperBitmap ?: return
+        val cfg = customWallpaperConfig ?: return
+        if (rect.width <= 0.0 || rect.height <= 0.0 || bmp.isRecycled) return
+        val dest = computeWallpaperDrawRect(
+            imageWidth = bmp.width.toDouble(),
+            imageHeight = bmp.height.toDouble(),
+            target = rect,
+            zoom = cfg.zoom,
+            offsetX = cfg.offsetX,
+            offsetY = cfg.offsetY
+        )
+        canvas.save()
+        canvas.clipRect(
+            rect.minX.toFloat(),
+            rect.minY.toFloat(),
+            rect.maxX.toFloat(),
+            rect.maxY.toFloat()
+        )
+        tempRectF.set(
+            dest.minX.toFloat(),
+            dest.minY.toFloat(),
+            dest.maxX.toFloat(),
+            dest.maxY.toFloat()
+        )
+        bitmapPaint.alpha = 255
+        bitmapPaint.xfermode = null
+        canvas.drawBitmap(bmp, null, tempRectF, bitmapPaint)
+        canvas.restore()
     }
 
     private data class ShadowState(val blur: Float, val colorInt: Int)

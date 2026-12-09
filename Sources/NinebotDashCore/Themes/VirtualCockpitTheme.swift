@@ -25,6 +25,7 @@ import Foundation
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Virtual Cockpit Theme (Spec v3.1 Reactive & Multi-Vehicle Source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -284,12 +285,11 @@ public func drawVirtualCockpitTheme(
     )
     let pal = makeCockpitPalette()
     let stage = resolveResponsiveStage(ctx: ctx, policy: UpperLayoutPolicy.swapUpperLeftWidget)
-    let sp = ctx.screen
     let m = ctx.metrics
     let pulse = 0.5 + 0.5 * dSin(ctx.now * 2.0 * DASH_PI * 2.2)
 
-    // 1. Pure pitch-black base across full screen
-    canvas.fillRect(rect: DashRect(x: 0.0, y: 0.0, width: sp.width, height: sp.height), color: pal.bgPrimary)
+    // 1. Pure pitch-black base across full screen (or full-bleed custom static wallpaper + readability veil)
+    let _ = drawThemeBackdrop(canvas: canvas, ctx: ctx, fallbackOuterColor: pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()

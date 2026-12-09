@@ -53,6 +53,7 @@ class AndroidH264Encoder(
 ) {
     private val codec: MediaCodec
     private val inputSurface: Surface?
+    private val eglSurfaceRenderer: EglBitmapSurfaceRenderer?
     private val activePlan: H264CodecSelectionPolicy.AttemptPlan
     private val bufferInfo = MediaCodec.BufferInfo()
     private val scalePaint = Paint(Paint.FILTER_BITMAP_FLAG)
@@ -80,12 +81,15 @@ class AndroidH264Encoder(
 
         var chosenCodec: MediaCodec? = null
         var chosenSurface: Surface? = null
+        var chosenEgl: EglBitmapSurfaceRenderer? = null
         var chosenPlan: H264CodecSelectionPolicy.AttemptPlan? = null
         var chosenActualName = ""
 
         for (plan in plans) {
             var c: MediaCodec? = null
             var surface: Surface? = null
+            var egl: EglBitmapSurfaceRenderer? = null
+            var started = false
             var stage = "create"
             try {
                 c = if (plan.codecName == H264CodecSelectionPolicy.DEFAULT_FALLBACK_CODEC) {
@@ -102,15 +106,28 @@ class AndroidH264Encoder(
                 }
                 stage = "start"
                 c.start()
+                started = true
+
+                val actualName = runCatching { c.name }.getOrDefault(plan.codecName)
+                val actualIsSoftware = plan.isSoftware || H264CodecSelectionPolicy.isKnownSoftwareCodecName(actualName)
+                if (plan.inputMode == H264CodecSelectionPolicy.InputMode.SURFACE && !actualIsSoftware) {
+                    stage = "createEglRenderer"
+                    egl = EglBitmapSurfaceRenderer(surface!!, width, height)
+                }
 
                 chosenCodec = c
                 chosenSurface = surface
+                chosenEgl = egl
                 chosenPlan = plan
-                chosenActualName = runCatching { c.name }.getOrDefault(plan.codecName)
+                chosenActualName = actualName
                 break
             } catch (t: Throwable) {
-                runCatching { surface?.release() }
+                runCatching { egl?.release() }
+                if (started) {
+                    runCatching { c?.stop() }
+                }
                 runCatching { c?.release() }
+                runCatching { surface?.release() }
                 val detail = t.message?.take(64)?.let { "${t.javaClass.simpleName}: $it" } ?: t.javaClass.simpleName
                 if (failures.size < 6) {
                     failures.add("${plan.codecName}[${plan.shortTag}]@$stage($detail)")
@@ -125,10 +142,16 @@ class AndroidH264Encoder(
 
         codec = chosenCodec
         inputSurface = chosenSurface
+        eglSurfaceRenderer = chosenEgl
         activePlan = chosenPlan
         activeCodecName = chosenActualName
         activeCandidateKey = chosenPlan.candidateKey
-        activeCodecDescription = "$chosenActualName [${chosenPlan.shortTag} · ${width}x${height}]"
+        val surfaceFeederTag = when {
+            chosenPlan.inputMode != H264CodecSelectionPolicy.InputMode.SURFACE -> ""
+            chosenEgl != null -> " · egl"
+            else -> " · canvas"
+        }
+        activeCodecDescription = "$chosenActualName [${chosenPlan.shortTag}$surfaceFeederTag · ${width}x${height}]"
         isMediaTekHardware = !chosenPlan.isSoftware && H264CodecSelectionPolicy.isMediaTekCodecName(chosenActualName)
         isCbrMode = chosenPlan.enableCbr
 
@@ -349,15 +372,18 @@ class AndroidH264Encoder(
     }
 
     private fun submitBitmapToSurface(bitmap: Bitmap) {
+        val egl = eglSurfaceRenderer
+        if (egl != null) {
+            // Hardware MediaCodec input Surface: feed via pure EGL14 + GLES20 (NATIVE_WINDOW_API_EGL)
+            // with EGL_RECORDABLE_ANDROID + monotonic eglPresentationTimeANDROID. Avoids both HWUI's
+            // Surface::enableFrameTimestamps() SIGABRT on Xiaomi Android 14 (#84/#95) AND Qualcomm
+            // c2.qti BufferQueue stalls caused by CPU lockCanvas(null) on Android 16 (#106/#109).
+            egl.render(bitmap)
+            return
+        }
+        // Software codec Surface (e.g. c2.android.avc.encoder): CPU software Canvas has zero GPU/EGL
+        // dependency and serves as an isolated fallback if hardware EGL fails on an exotic ROM.
         val surface = inputSurface ?: throw IllegalStateException("MediaCodec input surface missing")
-        // Always lock the MediaCodec input Surface with a CPU software Canvas instead of
-        // lockHardwareCanvas(). On Xiaomi / HyperOS / Android 14 devices (e.g. M2102K1C),
-        // lockHardwareCanvas() routes through HWUI RenderThread -> Surface::enableFrameTimestamps(),
-        // where the vendor bufferqueue HIDL returns DEAD_OBJECT and aborts natively with SIGABRT
-        // (crashing both the app and media.codec right as casting starts, uncatchable in Kotlin).
-        // Blitting a single pre-rendered dashboard Bitmap on CPU takes <1 ms, and any vendor
-        // gralloc rejecting CPU lock throws a catchable exception so the existing candidate
-        // exclusion fallback (SW Surface / YUV420 ByteBuffer) takes over cleanly.
         val canvas = surface.lockCanvas(null)
         try {
             drawFittedBitmap(canvas, bitmap)
@@ -568,6 +594,7 @@ class AndroidH264Encoder(
     fun release() {
         if (released) return
         released = true
+        runCatching { eglSurfaceRenderer?.release() }
         runCatching { codec.stop() }
         runCatching { codec.release() }
         runCatching { inputSurface?.release() }

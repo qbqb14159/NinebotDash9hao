@@ -5,6 +5,7 @@
 package com.zyfzsi.ninebotdash.renderer
 
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
+import com.zyfzsi.ninebotdash.core.telemetry.CustomWallpaperConfig
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardBrand
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardScreenSize
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
@@ -17,6 +18,7 @@ import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 import kotlin.math.sin
 
 // Cross-Platform DashCanvas Primitives (Kotlin Twin of Sources/NinebotDashCore/Themes/DashCanvas.swift)
@@ -26,9 +28,9 @@ const val DASH_WIDTH: Double = 848.0
 const val DASH_HEIGHT: Double = 480.0
 const val DASH_PI: Double = 3.141592653589793
 
-val NINEBOT_TOP_BAR = DashRect(x = 0.0, y = 0.0, width = 848.0, height = 48.0)
-val NINEBOT_RIGHT_BOX = DashRect(x = 616.0, y = 48.0, width = 228.0, height = 220.0)
-val NINEBOT_LEFT_NAV_BOX = DashRect(x = 4.0, y = 48.0, width = 228.0, height = 220.0)
+val NINEBOT_TOP_BAR = DashRect(x = 0.0, y = 0.0, width = 848.0, height = 44.0)
+val NINEBOT_RIGHT_BOX = DashRect(x = 642.0, y = 44.0, width = 202.0, height = 216.0)
+val NINEBOT_LEFT_NAV_BOX = DashRect(x = 4.0, y = 44.0, width = 202.0, height = 216.0)
 
 data class DashColor(
     val r: Double,
@@ -81,8 +83,19 @@ data class DashScreenProfile(
     val floatingKeepout: DashRect? = null,
     val extraKeepouts: List<DashRect> = emptyList(),
     val brand: DashboardBrand? = null,
-    val screenSize: DashboardScreenSize? = null
+    val screenSize: DashboardScreenSize? = null,
+    /** HiDPI rasterization scale for local phone rendering (`1.0` for all vehicle casting profiles). */
+    val backingScale: Double = 1.0
 ) {
+    val normalizedBackingScale: Double
+        get() = if (backingScale.isFinite() && backingScale > 0.0) min(3.0, max(1.0, backingScale)) else 1.0
+
+    val backingPixelWidth: Int
+        get() = max(64, ((width * normalizedBackingScale) / 2.0).roundToInt() * 2)
+
+    val backingPixelHeight: Int
+        get() = max(64, ((height * normalizedBackingScale) / 2.0).roundToInt() * 2)
+
     fun isCoveredBy(compatibility: ThemeCompatibility): Boolean {
         val brandOk = brand?.let { compatibility.supports(it) } ?: compatibility.supportsAllBrands
         val sizeOk = screenSize?.let { compatibility.supports(it) } ?: compatibility.supportsAllScreens
@@ -96,7 +109,7 @@ data class DashScreenProfile(
             width = 848.0,
             height = 480.0,
             physicalInches = 5.0,
-            topInset = 48.0,
+            topInset = 44.0,
             floatingAnchor = KeepoutAnchor.TOP_RIGHT,
             floatingKeepout = NINEBOT_RIGHT_BOX,
             brand = DashboardBrand.NINEBOT,
@@ -207,13 +220,16 @@ data class DashScreenProfile(
         /**
          * Full-screen landscape phone dashboard preset (zero vehicle overlay keepouts;
          * dynamically adapts canvas width and safe-area margins to the mounted phone screen).
+         * When [targetPixelHeight] exceeds the `540` logical height, [backingScale] scales vector
+         * rasterization up to native screen sharpness (capped at 1440px height) with zero layout drift.
          */
         fun phoneFullScreen(
             aspectRatio: Double = 16.0 / 9.0,
             leftSafeFraction: Double = 0.0,
             rightSafeFraction: Double = 0.0,
             topSafeFraction: Double = 0.0,
-            bottomSafeFraction: Double = 0.0
+            bottomSafeFraction: Double = 0.0,
+            targetPixelHeight: Double? = null
         ): DashScreenProfile {
             val safeAspect = if (aspectRatio.isFinite()) aspectRatio else (16.0 / 9.0)
             val clampedAspect = min(2.25, max(1.55, safeAspect))
@@ -227,9 +243,17 @@ data class DashScreenProfile(
             val rightInset = max(12.0, floor(evenW * rFrac + 0.5))
             val topInset = max(8.0, floor(baseH * tFrac + 0.5))
             val bottomInset = max(10.0, floor(baseH * bFrac + 0.5))
+            val maxPhonePixelH = 1440.0
+            val resolvedScale = if (targetPixelHeight != null && targetPixelHeight.isFinite() && targetPixelHeight > baseH) {
+                min(maxPhonePixelH, targetPixelHeight) / baseH
+            } else {
+                1.0
+            }
+            val pixW = max(64, ((evenW * resolvedScale) / 2.0).roundToInt() * 2)
+            val pixH = max(64, ((baseH * resolvedScale) / 2.0).roundToInt() * 2)
             return DashScreenProfile(
                 id = "phone_full",
-                displayName = "手机全屏仪表 (${evenW.toInt()}×${baseH.toInt()})",
+                displayName = "手机全屏仪表 (${pixW}×${pixH})",
                 width = evenW,
                 height = baseH,
                 physicalInches = 6.1,
@@ -238,7 +262,8 @@ data class DashScreenProfile(
                 leftInset = leftInset,
                 rightInset = rightInset,
                 floatingAnchor = KeepoutAnchor.NONE,
-                floatingKeepout = null
+                floatingKeepout = null,
+                backingScale = resolvedScale
             )
         }
 
@@ -467,6 +492,11 @@ interface DashCanvas {
         alpha: Double = 1.0,
         additive: Boolean = false
     )
+    /** True when the renderer has an active static custom wallpaper bound for this frame. */
+    val hasCustomWallpaper: Boolean
+        get() = false
+    /** Draws the active custom wallpaper full-bleed inside [rect] with bounded AspectFill pan/zoom. */
+    fun drawCustomWallpaper(rect: DashRect) {}
 }
 
 // MARK: - Platform-Agnostic Helpers (Exact Twin of DashCanvas.swift)
@@ -573,4 +603,39 @@ fun hashUnit(i: Int, salt: Int): Double {
     x = (x xor (x shr 13)) * 1_274_126_177u
     x = x xor (x shr 16)
     return (x and 0xFFFFu).toDouble() / 65_536.0
+}
+
+/**
+ * Computes a bounded AspectFill destination rectangle for drawing a custom wallpaper image
+ * of size [imageWidth] x [imageHeight] inside [target] with [zoom] in `[1, 4]` and normalized
+ * pan [offsetX]/[offsetY] in `[-1, 1]`. Guarantees zero uncovered black gaps on any aspect ratio.
+ */
+fun computeWallpaperDrawRect(
+    imageWidth: Double,
+    imageHeight: Double,
+    target: DashRect,
+    zoom: Double,
+    offsetX: Double,
+    offsetY: Double
+): DashRect {
+    val safeImgW = dMax(1.0, if (imageWidth.isFinite()) imageWidth else 1.0)
+    val safeImgH = dMax(1.0, if (imageHeight.isFinite()) imageHeight else 1.0)
+    val safeTargetW = dMax(1.0, if (target.width.isFinite()) target.width else 1.0)
+    val safeTargetH = dMax(1.0, if (target.height.isFinite()) target.height else 1.0)
+    val safeZoom = dClamp(
+        if (zoom.isFinite()) zoom else 1.0,
+        CustomWallpaperConfig.MIN_ZOOM,
+        CustomWallpaperConfig.MAX_ZOOM
+    )
+    val safeOx = dClamp(if (offsetX.isFinite()) offsetX else 0.0, -1.0, 1.0)
+    val safeOy = dClamp(if (offsetY.isFinite()) offsetY else 0.0, -1.0, 1.0)
+    val baseScale = dMax(safeTargetW / safeImgW, safeTargetH / safeImgH)
+    val scale = baseScale * safeZoom
+    val drawW = safeImgW * scale
+    val drawH = safeImgH * scale
+    val maxShiftX = dMax(0.0, (drawW - safeTargetW) * 0.5)
+    val maxShiftY = dMax(0.0, (drawH - safeTargetH) * 0.5)
+    val drawX = target.minX + (safeTargetW - drawW) * 0.5 + safeOx * maxShiftX
+    val drawY = target.minY + (safeTargetH - drawH) * 0.5 + safeOy * maxShiftY
+    return DashRect(x = drawX, y = drawY, width = drawW, height = drawH)
 }

@@ -112,16 +112,19 @@ import com.zyfzsi.ninebotdash.core.navigation.NavigationTravelMode
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardBrand
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeSelection
 import com.zyfzsi.ninebotdash.custom.CustomColorSchemePreference
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomFeatureUiState
 import com.zyfzsi.ninebotdash.custom.MapTileProviderMode
+import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
 import com.zyfzsi.ninebotdash.service.DashboardRuntime
 import com.zyfzsi.ninebotdash.service.DashboardUiState
 import com.zyfzsi.ninebotdash.stream.LinkMode
 import com.zyfzsi.ninebotdash.stream.NinebotP2pManager
 import com.zyfzsi.ninebotdash.ui.BatterySettingsSheet
 import com.zyfzsi.ninebotdash.ui.BleSettingsSheet
+import com.zyfzsi.ninebotdash.ui.CustomWallpaperEditorSheet
 import com.zyfzsi.ninebotdash.ui.NavigationSheet
 import com.zyfzsi.ninebotdash.ui.PhoneFullScreenDashboard
 import com.zyfzsi.ninebotdash.ui.P2pScannerSheet
@@ -163,6 +166,9 @@ fun CustomRootScreen(
     var selectedTabIndex by rememberSaveable { mutableIntStateOf(0) }
     var showFullScreenHud by remember { mutableStateOf(false) }
     var showThemeGallery by remember { mutableStateOf(false) }
+    var showWallpaperEditor by remember { mutableStateOf(false) }
+    var wallpaperEditorSelection by remember { mutableStateOf<ThemeSelection>(ThemeSelection.Builtin(DashboardTheme.CYBER_SPORT)) }
+    var wallpaperEditorProfile by remember { mutableStateOf<DashScreenProfile?>(null) }
     var showBleSettings by remember { mutableStateOf(false) }
     var showBatterySettings by remember { mutableStateOf(false) }
     var showNavigationSheet by remember { mutableStateOf(false) }
@@ -443,18 +449,41 @@ fun CustomRootScreen(
                             }
                         }
                         ThemeGalleryPage(
-                            selectedTheme = state.selectedTheme,
-                            favoriteThemes = state.favoriteThemes,
+                            runtime = runtime,
+                            activeSelection = state.activeThemeSelection,
+                            allDescriptors = state.allThemeDescriptors,
+                            favoriteThemeIds = state.favoriteThemeIds,
+                            availableHotThemeUpdates = state.availableHotThemeUpdates,
+                            hotThemeChangeCounter = state.hotThemeChangeCounter,
                             currentDashboardModel = state.dashboardModel,
+                            wallpaperStore = runtime.wallpaperStore,
+                            wallpaperThemeIdsWithImage = state.wallpaperThemeIdsWithImage,
+                            wallpaperConfigsById = state.wallpaperConfigsById,
+                            wallpaperChangeCounter = state.wallpaperChangeCounter,
                             isActiveTab = true,
-                            onApplyTheme = { runtime.selectTheme(it) },
-                            onToggleFavorite = { runtime.toggleFavoriteTheme(it) },
+                            onApplySelection = { runtime.selectThemeSelection(it) },
+                            onToggleFavoriteId = { runtime.toggleFavoriteThemeId(it) },
+                            onEditWallpaper = { selection, profile ->
+                                wallpaperEditorSelection = selection
+                                wallpaperEditorProfile = profile
+                                showWallpaperEditor = true
+                            },
                             onOpenUrl = onOpenUrl,
                             modifier = Modifier.weight(1f)
                         )
                     }
                 }
             }
+        }
+
+        if (showWallpaperEditor) {
+            CustomWallpaperEditorSheet(
+                runtime = runtime,
+                initialSelection = wallpaperEditorSelection,
+                initialScreenProfile = wallpaperEditorProfile,
+                allowThemeSwitching = false,
+                onDismiss = { showWallpaperEditor = false }
+            )
         }
 
         // 原车蓝牙设置（复用上游 BleSettingsSheet）

@@ -1283,9 +1283,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             && controllerPeripheral?.state != .connected
             && controllerPeripheral?.identifier != peripheral.identifier
         if (controllerPeripheral == nil || canSwitchControllerFromStaleUUID),
-           !effectiveNUS,
-           !device.looksLikeNinebotSN,
-           device.ninebotAdvertisement == nil,
+           !device.isNinebotCandidate,
            !knownNUSPeripheralIDs.contains(peripheral.identifier),
            peripheral.identifier != activePeripheral?.identifier,
            peripheral.identifier != bmsPeripheral?.identifier,

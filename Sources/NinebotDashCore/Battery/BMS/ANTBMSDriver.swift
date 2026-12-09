@@ -24,7 +24,17 @@ public final class ANTBMSDriver: BMSDriver {
         .init(service: "FFE0", write: "FFE2", notify: "FFE3"),
         .init(service: "FFE0", write: "FFE3", notify: "FFE2"),
         .init(service: "FFE0", write: "FFE4", notify: "FFE5"),
-        .init(service: "FFE0", write: "FFE5", notify: "FFE4")
+        .init(service: "FFE0", write: "FFE5", notify: "FFE4"),
+        .init(service: "FFF0", write: "FFF3", notify: "FFF4"),
+        .init(service: "FFF0", write: "FFF4", notify: "FFF3"),
+        .init(service: "FFF0", write: "FFF3", notify: "FFF3"),
+        .init(service: "FFF0", write: "FFF4", notify: "FFF4"),
+        .init(service: "FFF0", write: "FFF2", notify: "FFF1"),
+        .init(service: "FFF0", write: "FFF1", notify: "FFF2"),
+        .init(service: "FFF0", write: "FFF1", notify: "FFF1"),
+        .init(service: "FFF3", write: "FFF4", notify: "FFF4"),
+        .init(service: "FFF3", write: "FFF3", notify: "FFF4"),
+        .init(service: "FFF3", write: "FFF4", notify: "FFF3")
     ]
 
     public static let bleProfileStatic = BMSBLEProfile(
@@ -32,12 +42,30 @@ public final class ANTBMSDriver: BMSDriver {
         fallbackServiceUUIDs: [],
         preferredNotifyUUIDs: ["FFE1"],
         preferredWriteUUIDs: ["FFE1", "FFE2"],
-        nameHintPrefixes: ["ANT-BLE", "ANT_BLE", "ANTBMS"],
+        nameHintPrefixes: ["ANT-BLE", "ANT_BLE", "ANTBMS", "ANT-", "ANT_", "蚂蚁"],
         manufacturerIDs: [],
         skipMtuRequest: true,
         allowAnyNotifyCharacteristicFallback: true,
         additionalChannels: additionalChannels
     )
+
+    public static func looksLikeANTDeviceName(_ rawName: String) -> Bool {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.contains("蚂蚁") { return true }
+        let upper = trimmed.uppercased()
+        if upper.hasPrefix("ANT-BLE") || upper.hasPrefix("ANT_BLE") || upper.hasPrefix("ANTBMS")
+            || upper.hasPrefix("ANT-") || upper.hasPrefix("ANT_") {
+            return true
+        }
+        if upper.hasPrefix("ANT"), upper.count >= 4 {
+            let fourth = upper[upper.index(upper.startIndex, offsetBy: 3)]
+            if fourth.isASCII && fourth.isNumber {
+                return true
+            }
+        }
+        return false
+    }
 
     /// Strictly read-only New ANT status query (`cmd=0x01, adr=0x0000, len=0xBE`).
     public static func makeModernReadCommand(cmd: UInt8 = 0x01, addr: UInt16 = 0x0000, length: UInt8 = 0xBE) -> Data {
@@ -91,11 +119,10 @@ public final class ANTBMSDriver: BMSDriver {
 
     public func matchConfidence(for device: BLEDiscoveredDevice) -> Int {
         var score = 0
-        let upper = device.name.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let hasANTService = device.advertisedServiceUUIDs.contains { uuid in
             Self.bleProfileStatic.allCandidateServiceUUIDs.contains { BMSChecksum.uuidMatches(uuid, expected: $0) }
         }
-        if upper.hasPrefix("ANT-BLE") || upper.hasPrefix("ANT_BLE") || upper.hasPrefix("ANTBMS") {
+        if Self.looksLikeANTDeviceName(device.name) {
             score += 90
         }
         if hasANTService && score > 0 { score += 15 }

@@ -54,7 +54,7 @@ public enum BMSKind: String, CaseIterable, Codable, Sendable, Identifiable {
         case .auto: return "建链后自动探测极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝 / 陆行协议（改蓝牙名亦可识别）"
         case .jikong: return "支持极空 JK02 24S 与 32S 主动均衡板（自动识别固件版本偏移）"
         case .jbd: return "支持嘉佰达 / 小象 / LLT Power / Overkill 保护板（兼容 0.01A/0.1A 量纲）"
-        case .ant: return "自动读取新旧蚂蚁协议，支持 FFE0/FFE1、FFE2/FFE3 和 FFE4/FFE5 通道"
+        case .ant: return "自动读取新旧蚂蚁协议，支持 FFE0/FFE1、FFE2/FFE3、FFE4/FFE5 与 FFF0/FFF3-FFF4 备用通道"
         case .daly: return "自动兼容达锂/百衡 Modbus（0xD2 / 0x81）与经典 0xA5 三代协议"
         case .tianpower: return "支持天邦达（TP_*）智能锂电保护板"
         case .yanyang: return "支持武汉彦阳 YYBMS / Heltec 智能保护板（BLE Modbus RTU 只读协议）"

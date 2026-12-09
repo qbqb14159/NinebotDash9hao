@@ -139,6 +139,10 @@ public final class ReactiveThemeState {
     public var gearMix: Double = 0.0
     public var nitroMix: Double = 0.0
 
+    // Custom wallpaper dynamic riding veil [0.0 = parked scenic showcase ... 1.0 = full riding protection]
+    public var wallpaperRideMix: Double = 1.0
+    public var wallpaperRideTarget: Double = 1.0
+
     // Gear-shift animation bus (dt-decoupled, ready for slide/pop/glow/color-morph theme effects)
     public var activeGearLabel: String = ""
     public var activeGearRaw: Int = -99
@@ -288,6 +292,17 @@ public func beginReactiveThemeFrame(
 
     let maxScale = dMax(40.0, s.maxScaleKmh)
     let speed = dMax(0.0, s.speedKmh)
+    let targetWallpaperRide: Double
+    if !s.wallpaper.dynamicRidingVeil {
+        targetWallpaperRide = 1.0
+    } else if speed >= 3.0 {
+        targetWallpaperRide = 1.0
+    } else if speed <= 1.2 {
+        targetWallpaperRide = 0.0
+    } else {
+        targetWallpaperRide = snap ? (speed >= 2.0 ? 1.0 : 0.0) : state.wallpaperRideTarget
+    }
+    state.wallpaperRideTarget = targetWallpaperRide
     let targetSpeed = dClamp(speed / maxScale, 0.0, 1.0)
     let targetScaleKW = dMax(0.5, power.outputScale / 1000.0)
     let targetDelta = dClamp((speed - s.avgSpeedKmh) / 28.0, -1.0, 1.0)
@@ -339,6 +354,7 @@ public func beginReactiveThemeFrame(
         state.tireMix = targetTireMix
         state.gearMix = targetGearMix
         state.nitroMix = targetNitroMix
+        state.wallpaperRideMix = targetWallpaperRide
         if sig.hasVehicleGear {
             state.activeGearLabel = s.vehicleGear.label
             state.activeGearRaw = s.vehicleGear.rawValue ?? -99
@@ -414,6 +430,8 @@ public func beginReactiveThemeFrame(
         state.tireMix = reactiveExpEase(state.tireMix, targetTireMix, dt, 0.20)
         state.gearMix = reactiveExpEase(state.gearMix, targetGearMix, dt, 0.18)
         state.nitroMix = reactiveExpEase(state.nitroMix, targetNitroMix, dt, sig.isNitroActive ? 0.12 : 0.16)
+        let wpTau = targetWallpaperRide > state.wallpaperRideMix ? 0.35 : 1.10
+        state.wallpaperRideMix = reactiveExpEase(state.wallpaperRideMix, targetWallpaperRide, dt, wpTau)
         if !sig.isNitroActive && state.nitroMix < 0.006 {
             state.nitroMix = 0.0
         }

@@ -25,6 +25,7 @@ import Foundation
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Kinetik Race Theme (Spec v3.1 Reactive & Multi-Vehicle Source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -289,12 +290,11 @@ public func drawKinetikRaceTheme(
     )
     let pal = makeKinetikPalette()
     let stage = resolveResponsiveStage(ctx: ctx, policy: UpperLayoutPolicy.swapUpperLeftWidget)
-    let sp = ctx.screen
     let m = ctx.metrics
     let pulse = 0.5 + 0.5 * dSin(ctx.now * 2.0 * DASH_PI * 2.2)
 
-    // 1. Pure pitch-black base so keepout zones stay strictly R+G+B == 0
-    canvas.fillRect(rect: DashRect(x: 0.0, y: 0.0, width: sp.width, height: sp.height), color: pal.bgPrimary)
+    // 1. Pure pitch-black base so keepout zones stay strictly R+G+B == 0 (or full-bleed custom static wallpaper)
+    let hasWallpaper = drawThemeBackdrop(canvas: canvas, ctx: ctx, fallbackOuterColor: pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()
@@ -304,12 +304,14 @@ public func drawKinetikRaceTheme(
     canvas.clipPath(path: cockpit)
 
     let work = stage.workRect
-    canvas.fillLinearGradient(
-        rect: work,
-        x1: work.minX, y1: work.minY, x2: work.maxX, y2: work.maxY,
-        colors: [rgba(11.0, 8.0, 12.0), rgba(8.0, 6.0, 9.0), rgba(15.0, 8.0, 13.0)],
-        locations: [0.0, 0.55, 1.0]
-    )
+    if !hasWallpaper {
+        canvas.fillLinearGradient(
+            rect: work,
+            x1: work.minX, y1: work.minY, x2: work.maxX, y2: work.maxY,
+            colors: [rgba(11.0, 8.0, 12.0), rgba(8.0, 6.0, 9.0), rgba(15.0, 8.0, 13.0)],
+            locations: [0.0, 0.55, 1.0]
+        )
+    }
 
     // Subtle dark architectural blueprint grid
     let gridStep = dMax(20.0, mPx(m, 36.0))

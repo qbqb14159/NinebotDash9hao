@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Warning
@@ -105,6 +106,19 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.compose.material.icons.filled.AddCircle
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
+import com.zyfzsi.ninebotdash.core.hottheme.AnyThemeDescriptor
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeRegistryEntry
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeSelection
+import com.zyfzsi.ninebotdash.core.telemetry.ThemeTier
+import com.zyfzsi.ninebotdash.service.DashboardRuntime
+import kotlinx.coroutines.launch
 import com.zyfzsi.ninebotdash.core.battery.BatterySourceKind
 import com.zyfzsi.ninebotdash.core.navigation.NavigationHUDState
 import com.zyfzsi.ninebotdash.core.navigation.NavigationManeuver
@@ -112,6 +126,7 @@ import com.zyfzsi.ninebotdash.core.navigation.NavigationMapPoint
 import com.zyfzsi.ninebotdash.core.navigation.NavigationStatus
 import com.zyfzsi.ninebotdash.core.navigation.NavigationTravelMode
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
+import com.zyfzsi.ninebotdash.core.telemetry.CustomWallpaperConfig
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
 import com.zyfzsi.ninebotdash.core.telemetry.DemoRideSimulator
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
@@ -122,6 +137,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.renderer.AndroidDashboardRenderer
 import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
+import com.zyfzsi.ninebotdash.storage.AndroidCustomWallpaperStore
 import java.util.Calendar
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -136,13 +152,15 @@ private enum class GalleryCategory(val label: String) {
     ALL("全部"),
     FAVORITES("收藏"),
     OFFICIAL("官方"),
-    COMMUNITY("社区");
+    COMMUNITY("社区"),
+    INSTALLED("已安装");
 
-    fun themes(favorites: Set<DashboardTheme>): List<DashboardTheme> = when (this) {
-        ALL -> DashboardTheme.entries
-        FAVORITES -> ThemeFavorites.ordered(favorites)
-        OFFICIAL -> DashboardTheme.officialThemes
-        COMMUNITY -> DashboardTheme.communityThemes
+    fun filter(all: List<AnyThemeDescriptor>, favoriteIds: Set<String>): List<AnyThemeDescriptor> = when (this) {
+        ALL -> all
+        FAVORITES -> all.filter { it.id in favoriteIds }
+        OFFICIAL -> all.filter { !it.isHotLoaded && it.tier == ThemeTier.OFFICIAL }
+        COMMUNITY -> all.filter { it.isHotLoaded || it.tier == ThemeTier.COMMUNITY }
+        INSTALLED -> all.filter { it.isHotLoaded }
     }
 }
 
@@ -324,13 +342,13 @@ private enum class GalleryPreviewScreen(
 }
 
 private data class GalleryThumbnailKey(
-    val theme: DashboardTheme,
+    val themeId: String,
     val screen: GalleryPreviewScreen,
     val scenario: GalleryPreviewScenario
 )
 
 /** Thread-safe bounded cache (~200 KB per RGB_565 entry) shared across tab switches and rotations. */
-private val SharedGalleryThumbCache = LruCache<GalleryThumbnailKey, Bitmap>(48)
+private val SharedGalleryThumbCache = LruCache<GalleryThumbnailKey, Bitmap>(64)
 
 private fun referenceNoonMillis(): Long = Calendar.getInstance().apply {
     set(Calendar.HOUR_OF_DAY, 12)
@@ -349,30 +367,78 @@ private fun referenceNoonMillis(): Long = Calendar.getInstance().apply {
  */
 @Composable
 fun ThemeGalleryPage(
-    selectedTheme: DashboardTheme,
-    favoriteThemes: Set<DashboardTheme>,
+    runtime: DashboardRuntime,
+    activeSelection: ThemeSelection,
+    allDescriptors: List<AnyThemeDescriptor>,
+    favoriteThemeIds: Set<String>,
+    availableHotThemeUpdates: Map<String, ThemeRegistryEntry>,
+    hotThemeChangeCounter: Int,
     currentDashboardModel: NinebotDashboardModel,
+    wallpaperStore: AndroidCustomWallpaperStore,
+    wallpaperThemeIdsWithImage: Set<String>,
+    wallpaperConfigsById: Map<String, CustomWallpaperConfig>,
+    wallpaperChangeCounter: Int,
     isActiveTab: Boolean = true,
-    onApplyTheme: (DashboardTheme) -> Unit,
-    onToggleFavorite: (DashboardTheme) -> Unit,
+    onApplySelection: (ThemeSelection) -> Unit,
+    onToggleFavoriteId: (String) -> Unit,
+    onEditWallpaper: (ThemeSelection, DashScreenProfile) -> Unit,
     onOpenUrl: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val scope = rememberCoroutineScope()
 
-    val liveRenderer = remember(context) { AndroidDashboardRenderer(context.applicationContext) }
-    val thumbRenderer = remember(context) {
-        AndroidDashboardRenderer(context.applicationContext, spriteCacheByteLimit = 12 * 1024 * 1024)
+    val liveRenderer = remember(context, runtime) {
+        AndroidDashboardRenderer(context.applicationContext, hotThemeStore = runtime.hotThemeStore)
+    }
+    val thumbRenderer = remember(context, runtime) {
+        AndroidDashboardRenderer(
+            context.applicationContext,
+            spriteCacheByteLimit = 12 * 1024 * 1024,
+            hotThemeStore = runtime.hotThemeStore
+        )
     }
     val liveMutex = remember { Mutex() }
     val thumbMutex = remember { Mutex() }
     val simulator = remember { DemoRideSimulator() }
     val thumbCache = SharedGalleryThumbCache
     var thumbCacheTick by remember { mutableIntStateOf(0) }
+    var lastThumbWallpaperCounter by remember { mutableIntStateOf(wallpaperChangeCounter) }
+    var lastHotChangeCounter by remember { mutableIntStateOf(hotThemeChangeCounter) }
+    var boundLiveWallpaperKey by remember { mutableStateOf("") }
 
-    var inspectedTheme by remember { mutableStateOf(selectedTheme) }
+    fun bindWallpaperLocked(
+        renderer: AndroidDashboardRenderer,
+        descriptor: AnyThemeDescriptor,
+        trackLiveCache: Boolean
+    ) {
+        if (!descriptor.capabilities.supportsCustomWallpaper || !wallpaperStore.hasImage(descriptor.id, true)) {
+            if (!trackLiveCache || boundLiveWallpaperKey.isNotEmpty()) {
+                renderer.setCustomWallpaper(null, null, false)
+                if (trackLiveCache) boundLiveWallpaperKey = ""
+            }
+            return
+        }
+        val cfg = wallpaperStore.configFor(descriptor.id)
+        if (!cfg.isEnabled) {
+            if (!trackLiveCache || boundLiveWallpaperKey.isNotEmpty()) {
+                renderer.setCustomWallpaper(null, null, false)
+                if (trackLiveCache) boundLiveWallpaperKey = ""
+            }
+            return
+        }
+        val key = "${descriptor.id}|${cfg.revision}"
+        if (trackLiveCache && boundLiveWallpaperKey == key) return
+        val bmp = wallpaperStore.loadBitmap(descriptor.id, true)
+        renderer.setCustomWallpaper(bmp, descriptor.id, true, cfg)
+        if (trackLiveCache) {
+            boundLiveWallpaperKey = if (bmp != null) key else ""
+        }
+    }
+
+    var inspectedSelection by remember { mutableStateOf(activeSelection) }
     var selectedCategory by remember { mutableStateOf(GalleryCategory.ALL) }
     var selectedStyleTag by remember { mutableStateOf<ThemeStyleTag?>(null) }
     var previewScenario by remember { mutableStateOf(GalleryPreviewScenario.BLE_POWER) }
@@ -381,7 +447,14 @@ fun ThemeGalleryPage(
     var showKeepoutGuides by remember { mutableStateOf(false) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var showDetailSheet by remember { mutableStateOf(false) }
+    var showMarketSheet by remember { mutableStateOf(false) }
     var isZoomed by remember { mutableStateOf(false) }
+
+    val inspectedDescriptor = remember(allDescriptors, inspectedSelection, activeSelection) {
+        allDescriptors.firstOrNull { it.selection == inspectedSelection }
+            ?: allDescriptors.firstOrNull { it.selection == activeSelection }
+            ?: AnyThemeDescriptor.fromBuiltin(DashboardTheme.CYBER_SPORT)
+    }
 
     var isResumed by remember {
         mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED))
@@ -398,15 +471,49 @@ fun ThemeGalleryPage(
         previewScreen = GalleryPreviewScreen.fromModel(currentDashboardModel)
     }
 
-    LaunchedEffect(selectedTheme) {
+    LaunchedEffect(activeSelection) {
         if (!isActiveTab) {
-            inspectedTheme = selectedTheme
+            inspectedSelection = activeSelection
+        }
+    }
+
+    LaunchedEffect(hotThemeChangeCounter) {
+        if (hotThemeChangeCounter != lastHotChangeCounter) {
+            lastHotChangeCounter = hotThemeChangeCounter
+            val snapshot = thumbCache.snapshot()
+            for (k in snapshot.keys) {
+                if (k.themeId.startsWith(ThemeSelection.HOT_PREFIX)) {
+                    thumbCache.remove(k)
+                }
+            }
+            liveRenderer.clearSpriteCache()
+            thumbRenderer.clearSpriteCache()
+            if (allDescriptors.none { it.selection == inspectedSelection }) {
+                inspectedSelection = activeSelection
+            }
+            thumbCacheTick++
+        }
+    }
+
+    // Invalidate thumbnails of wallpaper-capable themes whenever wallpaper config/image changes.
+    LaunchedEffect(wallpaperChangeCounter) {
+        if (wallpaperChangeCounter != lastThumbWallpaperCounter) {
+            lastThumbWallpaperCounter = wallpaperChangeCounter
+            val wpCapableIds = allDescriptors.filter { it.capabilities.supportsCustomWallpaper }.map { it.id }.toSet()
+            val snapshot = thumbCache.snapshot()
+            for (k in snapshot.keys) {
+                if (k.themeId in wpCapableIds) {
+                    thumbCache.remove(k)
+                }
+            }
+            boundLiveWallpaperKey = ""
+            thumbCacheTick++
         }
     }
 
     // Live / static pinned preview renderer (strictly paused whenever tab is hidden or app paused).
     val shouldAnimate = isActiveTab && isSimulatingRide && isResumed
-    LaunchedEffect(inspectedTheme, previewScenario, previewScreen, showKeepoutGuides, shouldAnimate, isActiveTab) {
+    LaunchedEffect(inspectedDescriptor, previewScenario, previewScreen, showKeepoutGuides, shouldAnimate, isActiveTab, wallpaperChangeCounter, hotThemeChangeCounter) {
         if (!isActiveTab) return@LaunchedEffect
         if (shouldAnimate) {
             var lastNs = System.nanoTime()
@@ -416,10 +523,11 @@ fun ThemeGalleryPage(
                 lastNs = nowNs
                 val rendered = withContext(Dispatchers.Default) {
                     liveMutex.withLock {
+                        bindWallpaperLocked(liveRenderer, inspectedDescriptor, trackLiveCache = true)
                         val snap = previewScenario.makeSimulatedSnapshot(simulator, dt)
                         liveRenderer.renderStandaloneBitmap(
                             snapshot = snap,
-                            theme = inspectedTheme,
+                            selection = inspectedDescriptor.selection,
                             screenProfile = previewScreen.profile,
                             drawKeepoutGuides = showKeepoutGuides
                         )
@@ -432,9 +540,10 @@ fun ThemeGalleryPage(
             val snap = previewScenario.makeStaticSnapshot()
             val rendered = withContext(Dispatchers.Default) {
                 liveMutex.withLock {
+                    bindWallpaperLocked(liveRenderer, inspectedDescriptor, trackLiveCache = true)
                     liveRenderer.renderStandaloneBitmap(
                         snapshot = snap,
-                        theme = inspectedTheme,
+                        selection = inspectedDescriptor.selection,
                         screenProfile = previewScreen.profile,
                         drawKeepoutGuides = showKeepoutGuides
                     )
@@ -445,12 +554,12 @@ fun ThemeGalleryPage(
     }
 
     // Half-resolution RGB_565 static thumbnail warmer (~200 KB/theme, never re-runs during ride simulation).
-    LaunchedEffect(previewScreen, previewScenario, isActiveTab) {
+    LaunchedEffect(previewScreen, previewScenario, isActiveTab, wallpaperChangeCounter, hotThemeChangeCounter, allDescriptors) {
         if (!isActiveTab) return@LaunchedEffect
         val screen = previewScreen
         val scenario = previewScenario
-        val missing = DashboardTheme.entries.filter {
-            thumbCache.get(GalleryThumbnailKey(it, screen, scenario)) == null
+        val missing = allDescriptors.filter {
+            thumbCache.get(GalleryThumbnailKey(it.id, screen, scenario)) == null
         }
         if (missing.isEmpty()) return@LaunchedEffect
         val profile = screen.profile
@@ -458,18 +567,20 @@ fun ThemeGalleryPage(
         val thumbH = max(100, (profile.height * 0.5).roundToInt())
         val refSnap = scenario.makeStaticSnapshot(nowMs = referenceNoonMillis())
 
-        for (theme in missing) {
+        for (desc in missing) {
             if (!isActive) break
-            val key = GalleryThumbnailKey(theme, screen, scenario)
+            val key = GalleryThumbnailKey(desc.id, screen, scenario)
             if (thumbCache.get(key) != null) continue
             val bmp = withContext(Dispatchers.Default) {
                 thumbMutex.withLock {
+                    bindWallpaperLocked(thumbRenderer, desc, trackLiveCache = false)
                     val full = thumbRenderer.renderFrame(
                         snapshot = refSnap,
-                        theme = theme,
+                        selection = desc.selection,
                         screenProfile = profile,
                         drawKeepoutGuides = false
                     )
+                    thumbRenderer.setCustomWallpaper(null, null, false)
                     val scaled = Bitmap.createScaledBitmap(full, thumbW, thumbH, true)
                     val compact = scaled.copy(Bitmap.Config.RGB_565, false)
                     if (scaled !== full && scaled !== compact) {
@@ -483,51 +594,51 @@ fun ThemeGalleryPage(
         }
     }
 
-    val filteredThemes = remember(selectedCategory, selectedStyleTag, favoriteThemes) {
-        val base = selectedCategory.themes(favoriteThemes)
+    val filteredThemes = remember(selectedCategory, selectedStyleTag, favoriteThemeIds, allDescriptors) {
+        val base = selectedCategory.filter(allDescriptors, favoriteThemeIds)
         val tag = selectedStyleTag
         if (tag == null) base else base.filter { tag in it.styleTags }
     }
-    val inspectedIndex = filteredThemes.indexOf(inspectedTheme)
+    val inspectedIndex = filteredThemes.indexOfFirst { it.selection == inspectedDescriptor.selection }
 
-    val alignInspection: (List<DashboardTheme>) -> Unit = { list ->
-        if (list.isNotEmpty() && inspectedTheme !in list) {
-            inspectedTheme = list.first()
+    val alignInspection: (List<AnyThemeDescriptor>) -> Unit = { list ->
+        if (list.isNotEmpty() && list.none { it.selection == inspectedSelection }) {
+            inspectedSelection = list.first().selection
         }
     }
     val stepTheme: (Int) -> Unit = { delta ->
         if (filteredThemes.isNotEmpty()) {
             val base = if (inspectedIndex >= 0) inspectedIndex else 0
-            inspectedTheme = filteredThemes[(base + delta).mod(filteredThemes.size)]
+            inspectedSelection = filteredThemes[(base + delta).mod(filteredThemes.size)].selection
         }
     }
     val selectCategory: (GalleryCategory) -> Unit = { cat ->
         selectedCategory = cat
-        val base = cat.themes(favoriteThemes)
+        val base = cat.filter(allDescriptors, favoriteThemeIds)
         val tag = selectedStyleTag
         alignInspection(if (tag == null) base else base.filter { tag in it.styleTags })
     }
     val selectStyleTag: (ThemeStyleTag?) -> Unit = { tag ->
         selectedStyleTag = tag
-        val base = selectedCategory.themes(favoriteThemes)
+        val base = selectedCategory.filter(allDescriptors, favoriteThemeIds)
         alignInspection(if (tag == null) base else base.filter { tag in it.styleTags })
     }
-    val toggleFavorite: (DashboardTheme) -> Unit = { theme ->
+    val toggleFavorite: (AnyThemeDescriptor) -> Unit = { desc ->
         val before = filteredThemes
-        val removing = theme in favoriteThemes
-        onToggleFavorite(theme)
-        if (selectedCategory == GalleryCategory.FAVORITES && removing && theme == inspectedTheme) {
-            val idx = before.indexOf(theme)
-            val after = before - theme
+        val removing = desc.id in favoriteThemeIds
+        onToggleFavoriteId(desc.id)
+        if (selectedCategory == GalleryCategory.FAVORITES && removing && desc.selection == inspectedDescriptor.selection) {
+            val idx = before.indexOfFirst { it.id == desc.id }
+            val after = before.filter { it.id != desc.id }
             if (idx >= 0 && after.isNotEmpty()) {
-                inspectedTheme = after[minOf(idx, after.size - 1)]
+                inspectedSelection = after[minOf(idx, after.size - 1)].selection
             }
         }
     }
 
     val gridState = rememberLazyGridState(initialFirstVisibleItemIndex = inspectedIndex.coerceAtLeast(0))
-    LaunchedEffect(inspectedTheme, selectedCategory, selectedStyleTag) {
-        val idx = filteredThemes.indexOf(inspectedTheme)
+    LaunchedEffect(inspectedSelection, selectedCategory, selectedStyleTag) {
+        val idx = filteredThemes.indexOfFirst { it.selection == inspectedDescriptor.selection }
         if (idx < 0) return@LaunchedEffect
         withFrameNanos { }
         val info = gridState.layoutInfo
@@ -543,7 +654,13 @@ fun ThemeGalleryPage(
     BackHandler(enabled = isActiveTab && isZoomed) { isZoomed = false }
 
     val previewAspect = (previewScreen.profile.width / previewScreen.profile.height.coerceAtLeast(1.0)).toFloat()
-    val isPreviewCovered = previewScreen.profile.isCoveredBy(inspectedTheme.compatibility)
+    val isPreviewCovered = previewScreen.profile.isCoveredBy(inspectedDescriptor.compatibility)
+    val installedHotCount = remember(allDescriptors) { allDescriptors.count { it.isHotLoaded } }
+    val hotRuntimeError = remember(inspectedDescriptor, hotThemeChangeCounter) {
+        if (inspectedDescriptor.isHotLoaded) runtime.hotThemeStore.lastRuntimeError(inspectedDescriptor.id) else null
+    }
+    var isUpdatingInspected by remember { mutableStateOf(false) }
+    var confirmDeleteInspected by remember { mutableStateOf(false) }
 
     Box(
         modifier = modifier
@@ -554,16 +671,46 @@ fun ThemeGalleryPage(
             val isWide = maxWidth >= 600.dp && maxWidth > maxHeight
             val availableHeight = maxHeight
 
+            val inspectedHasWallpaper = inspectedDescriptor.capabilities.supportsCustomWallpaper &&
+                inspectedDescriptor.id in wallpaperThemeIdsWithImage
+            val inspectedWallpaperActive = inspectedHasWallpaper &&
+                (wallpaperConfigsById[inspectedDescriptor.id]?.isEnabled != false)
+
             val previewStage: @Composable (Dp) -> Unit = { maxPreviewHeight ->
                 GalleryPreviewStage(
                     bitmap = previewBitmap,
                     aspect = previewAspect,
                     maxPreviewHeight = maxPreviewHeight,
-                    theme = inspectedTheme,
-                    isActive = inspectedTheme == selectedTheme,
-                    isFavorite = inspectedTheme in favoriteThemes,
-                    onToggleFavorite = { toggleFavorite(inspectedTheme) },
+                    descriptor = inspectedDescriptor,
+                    runtimeError = hotRuntimeError,
+                    isUpdatingTheme = isUpdatingInspected,
+                    onUpdateHotTheme = {
+                        if (!isUpdatingInspected && inspectedDescriptor.hasUpdate) {
+                            isUpdatingInspected = true
+                            val targetId = inspectedDescriptor.id
+                            scope.launch {
+                                try {
+                                    runtime.updateInstalledHotTheme(targetId)
+                                } catch (e: Throwable) {
+                                    runtime.showImportedThemeNotice("更新主题失败：${e.message ?: "网络异常"}")
+                                } finally {
+                                    isUpdatingInspected = false
+                                }
+                            }
+                        }
+                    },
+                    isActive = inspectedDescriptor.selection == activeSelection,
+                    isFavorite = inspectedDescriptor.id in favoriteThemeIds,
+                    hasCustomWallpaper = inspectedHasWallpaper,
+                    isCustomWallpaperActive = inspectedWallpaperActive,
+                    onEditWallpaper = {
+                        if (inspectedDescriptor.capabilities.supportsCustomWallpaper) {
+                            onEditWallpaper(inspectedDescriptor.selection, previewScreen.profile)
+                        }
+                    },
+                    onToggleFavorite = { toggleFavorite(inspectedDescriptor) },
                     onShowDetails = { showDetailSheet = true },
+                    onRequestUninstall = if (inspectedDescriptor.isHotLoaded) ({ confirmDeleteInspected = true }) else null,
                     isSimulatingRide = isSimulatingRide,
                     onToggleSimulateRide = { isSimulatingRide = it },
                     screen = previewScreen,
@@ -583,17 +730,18 @@ fun ThemeGalleryPage(
             val filterBar: @Composable (Dp) -> Unit = { horizontalPadding ->
                 GalleryFilterSection(
                     selectedCategory = selectedCategory,
-                    hasFavorites = favoriteThemes.isNotEmpty(),
+                    hasFavorites = favoriteThemeIds.isNotEmpty(),
+                    installedHotCount = installedHotCount,
+                    updateCount = availableHotThemeUpdates.size,
                     selectedStyleTag = selectedStyleTag,
-                    resultCount = filteredThemes.size,
                     horizontalPadding = horizontalPadding,
                     onSelectCategory = selectCategory,
-                    onSelectStyleTag = selectStyleTag
+                    onSelectStyleTag = selectStyleTag,
+                    onOpenMarket = { showMarketSheet = true }
                 )
             }
 
             val themeGrid: @Composable (Modifier, PaddingValues) -> Unit = { gridMod, contentPadding ->
-                // Observe thumbCacheTick so newly warmed thumbnails trigger smooth recomposition.
                 val _tick = thumbCacheTick
                 LazyVerticalGrid(
                     columns = GridCells.Fixed(2),
@@ -606,7 +754,10 @@ fun ThemeGalleryPage(
                     if (filteredThemes.isEmpty()) {
                         item(span = { GridItemSpan(2) }) {
                             when {
-                                selectedCategory == GalleryCategory.FAVORITES && favoriteThemes.isEmpty() -> {
+                                selectedCategory == GalleryCategory.INSTALLED -> {
+                                    InstalledHotEmptyCard(onOpenMarket = { showMarketSheet = true })
+                                }
+                                selectedCategory == GalleryCategory.FAVORITES && favoriteThemeIds.isEmpty() -> {
                                     FavoritesEmptyCard()
                                 }
                                 selectedStyleTag != null -> {
@@ -621,20 +772,20 @@ fun ThemeGalleryPage(
                             }
                         }
                     } else {
-                        items(filteredThemes, key = { it.name }) { theme ->
+                        items(filteredThemes, key = { it.id }) { desc ->
                             val thumb = if (_tick >= 0) {
-                                thumbCache.get(GalleryThumbnailKey(theme, previewScreen, previewScenario))
+                                thumbCache.get(GalleryThumbnailKey(desc.id, previewScreen, previewScenario))
                             } else null
                             GalleryThemeGridCard(
-                                theme = theme,
+                                descriptor = desc,
                                 thumbnail = thumb,
                                 aspect = previewAspect,
-                                isInspected = theme == inspectedTheme,
-                                isActive = theme == selectedTheme,
-                                isFavorite = theme in favoriteThemes,
-                                isCompatible = theme.compatibility.supports(currentDashboardModel),
-                                onClick = { inspectedTheme = theme },
-                                onToggleFavorite = { toggleFavorite(theme) }
+                                isInspected = desc.selection == inspectedDescriptor.selection,
+                                isActive = desc.selection == activeSelection,
+                                isFavorite = desc.id in favoriteThemeIds,
+                                isCompatible = desc.compatibility.supports(currentDashboardModel),
+                                onClick = { inspectedSelection = desc.selection },
+                                onToggleFavorite = { toggleFavorite(desc) }
                             )
                         }
                     }
@@ -676,13 +827,13 @@ fun ThemeGalleryPage(
                 }
 
                 GalleryApplyBar(
-                    inspectedTheme = inspectedTheme,
+                    descriptor = inspectedDescriptor,
                     currentModel = currentDashboardModel,
-                    isAlreadyActive = inspectedTheme == selectedTheme,
+                    isAlreadyActive = inspectedDescriptor.selection == activeSelection,
                     onApply = {
-                        if (inspectedTheme != selectedTheme) {
+                        if (inspectedDescriptor.selection != activeSelection) {
                             haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onApplyTheme(inspectedTheme)
+                            onApplySelection(inspectedDescriptor.selection)
                         }
                     }
                 )
@@ -692,7 +843,7 @@ fun ThemeGalleryPage(
         if (isZoomed) {
             GalleryZoomOverlay(
                 bitmap = previewBitmap,
-                themeName = inspectedTheme.displayName,
+                themeName = inspectedDescriptor.displayName,
                 positionLabel = if (inspectedIndex >= 0) "${inspectedIndex + 1} / ${filteredThemes.size}" else "",
                 canStep = filteredThemes.size > 1,
                 onPrev = { stepTheme(-1) },
@@ -703,13 +854,82 @@ fun ThemeGalleryPage(
     }
 
     if (showDetailSheet) {
+        val updEntry = if (inspectedDescriptor.isHotLoaded) availableHotThemeUpdates[inspectedDescriptor.id] else null
         ThemeDetailBottomSheet(
-            theme = inspectedTheme,
+            descriptor = inspectedDescriptor,
             currentModel = currentDashboardModel,
-            isFavorite = inspectedTheme in favoriteThemes,
-            onToggleFavorite = { toggleFavorite(inspectedTheme) },
+            isFavorite = inspectedDescriptor.id in favoriteThemeIds,
+            runtimeError = hotRuntimeError,
+            updateEntry = updEntry,
+            onToggleFavorite = { toggleFavorite(inspectedDescriptor) },
+            onUpdateHotTheme = updEntry?.let { entry ->
+                {
+                    runtime.installHotThemeFromRegistry(entry, activate = false)
+                }
+            },
+            onUninstallHotTheme = if (inspectedDescriptor.isHotLoaded) {
+                {
+                    val targetId = inspectedDescriptor.id
+                    runtime.uninstallHotTheme(targetId)
+                    thumbCache.evictAll()
+                    thumbCacheTick++
+                    inspectedSelection = runtime.uiState.value.activeThemeSelection
+                    showDetailSheet = false
+                }
+            } else null,
             onOpenUrl = onOpenUrl,
             onDismiss = { showDetailSheet = false }
+        )
+    }
+
+    if (confirmDeleteInspected && inspectedDescriptor.isHotLoaded) {
+        val targetDesc = inspectedDescriptor
+        AlertDialog(
+            onDismissRequest = { confirmDeleteInspected = false },
+            containerColor = DashColors.CardSurface,
+            title = {
+                Text(
+                    "确认删除主题「${targetDesc.displayName}」？",
+                    color = DashColors.TextPrimary,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Text(
+                    "将从本地删除该主题源码、贴图与缓存；如当前正在使用，会自动切回默认主题。",
+                    color = DashColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteInspected = false
+                        runtime.uninstallHotTheme(targetDesc.id)
+                        thumbCache.evictAll()
+                        thumbCacheTick++
+                        inspectedSelection = runtime.uiState.value.activeThemeSelection
+                    }
+                ) {
+                    Text("删除", color = DashColors.Red, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteInspected = false }) {
+                    Text("取消", color = DashColors.TextSecondary)
+                }
+            }
+        )
+    }
+
+    if (showMarketSheet) {
+        HotThemeMarketSheet(
+            runtime = runtime,
+            onOpenUrl = onOpenUrl,
+            onInstalledAndInspect = { installedSelection ->
+                inspectedSelection = installedSelection
+            },
+            onDismiss = { showMarketSheet = false }
         )
     }
 }
@@ -723,11 +943,18 @@ private fun GalleryPreviewStage(
     bitmap: Bitmap?,
     aspect: Float,
     maxPreviewHeight: Dp,
-    theme: DashboardTheme,
+    descriptor: AnyThemeDescriptor,
+    runtimeError: String?,
+    isUpdatingTheme: Boolean,
+    onUpdateHotTheme: () -> Unit,
     isActive: Boolean,
     isFavorite: Boolean,
+    hasCustomWallpaper: Boolean,
+    isCustomWallpaperActive: Boolean,
+    onEditWallpaper: () -> Unit,
     onToggleFavorite: () -> Unit,
     onShowDetails: () -> Unit,
+    onRequestUninstall: (() -> Unit)?,
     isSimulatingRide: Boolean,
     onToggleSimulateRide: (Boolean) -> Unit,
     screen: GalleryPreviewScreen,
@@ -779,7 +1006,7 @@ private fun GalleryPreviewStage(
 
                     if (!isScreenCovered) {
                         val previewBrand = screen.profile.brand
-                        val unsupportedText = if (previewBrand != null && !theme.compatibility.supports(previewBrand)) {
+                        val unsupportedText = if (previewBrand != null && !descriptor.compatibility.supports(previewBrand)) {
                             "不支持${previewBrand.displayName}"
                         } else {
                             "未声明适配此屏"
@@ -843,7 +1070,7 @@ private fun GalleryPreviewStage(
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         Text(
-                            theme.displayName,
+                            descriptor.displayName,
                             color = DashColors.TextPrimary,
                             fontWeight = FontWeight.Bold,
                             fontSize = 17.sp,
@@ -851,12 +1078,15 @@ private fun GalleryPreviewStage(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
+                        if (descriptor.isHotLoaded) {
+                            Pill("热加载 v${descriptor.version ?: "1.0"}", DashColors.Purple)
+                        }
                         if (isActive) {
                             Pill("使用中", DashColors.Green)
                         }
                         GalleryFavoriteButton(
                             isFavorite = isFavorite,
-                            themeName = theme.displayName,
+                            themeName = descriptor.displayName,
                             onClick = onToggleFavorite,
                             size = 28.dp
                         )
@@ -874,6 +1104,22 @@ private fun GalleryPreviewStage(
                                 modifier = Modifier.size(17.dp)
                             )
                         }
+                        if (onRequestUninstall != null) {
+                            Box(
+                                modifier = Modifier
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .clickable(onClick = onRequestUninstall),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.Delete,
+                                    contentDescription = "删除此热加载主题",
+                                    tint = DashColors.Red,
+                                    modifier = Modifier.size(17.dp)
+                                )
+                            }
+                        }
                     }
 
                     Row(
@@ -881,8 +1127,9 @@ private fun GalleryPreviewStage(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
+                        val badge = if (descriptor.isHotLoaded) (descriptor.sourceKind?.displayName ?: "热加载") else descriptor.tier.shortBadge
                         Text(
-                            "${screen.subtitleLabel} · ${theme.tier.shortBadge} · ${theme.author}",
+                            "${screen.subtitleLabel} · $badge · ${descriptor.author}",
                             color = DashColors.TextSecondary,
                             fontSize = 12.sp,
                             maxLines = 1,
@@ -923,6 +1170,65 @@ private fun GalleryPreviewStage(
                 }
             }
 
+            if (descriptor.hasUpdate) {
+                val targetVer = descriptor.availableUpdateVersion ?: "新版本"
+                Surface(
+                    color = DashColors.Purple.copy(alpha = 0.16f),
+                    shape = DashShapes.Small,
+                    border = BorderStroke(1.dp, DashColors.Purple.copy(alpha = 0.40f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(DashShapes.Small)
+                        .clickable(enabled = !isUpdatingTheme, onClick = onUpdateHotTheme)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = null,
+                            tint = DashColors.Purple,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            if (isUpdatingTheme) "正在更新主题…" else "发现新版本 v$targetVer · 点击立即更新",
+                            color = DashColors.Purple,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = DashColors.Purple.copy(alpha = 0.8f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
+            }
+
+            if (!runtimeError.isNullOrBlank()) {
+                Surface(
+                    color = DashColors.Amber.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text(
+                        "沙盒诊断：$runtimeError",
+                        color = DashColors.Amber,
+                        fontSize = 11.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
             // Compact scenario + screen picker row
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -937,10 +1243,58 @@ private fun GalleryPreviewStage(
                 )
                 GalleryScreenPicker(
                     selected = screen,
-                    theme = theme,
+                    descriptor = descriptor,
                     isCovered = isScreenCovered,
                     onSelect = onSelectScreen
                 )
+            }
+
+            if (descriptor.capabilities.supportsCustomWallpaper) {
+                val accent = if (isCustomWallpaperActive) DashColors.Green else DashColors.Cyan
+                val label = when {
+                    isCustomWallpaperActive -> "已设置专属壁纸 · 调整构图与护读"
+                    hasCustomWallpaper -> "专属壁纸已暂停 · 点击管理"
+                    else -> "自定义「${descriptor.displayName}」静态壁纸"
+                }
+                Surface(
+                    color = accent.copy(alpha = 0.13f),
+                    shape = DashShapes.Small,
+                    border = BorderStroke(1.dp, accent.copy(alpha = 0.28f)),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(DashShapes.Small)
+                        .clickable(onClick = onEditWallpaper)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 11.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Image,
+                            contentDescription = null,
+                            tint = accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Text(
+                            label,
+                            color = accent,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Icon(
+                            Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = accent.copy(alpha = 0.8f),
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                }
             }
         }
     }
@@ -954,69 +1308,100 @@ private fun GalleryPreviewStage(
 private fun GalleryFilterSection(
     selectedCategory: GalleryCategory,
     hasFavorites: Boolean,
+    installedHotCount: Int,
+    updateCount: Int,
     selectedStyleTag: ThemeStyleTag?,
-    resultCount: Int,
     horizontalPadding: Dp = 0.dp,
     onSelectCategory: (GalleryCategory) -> Unit,
-    onSelectStyleTag: (ThemeStyleTag?) -> Unit
+    onSelectStyleTag: (ThemeStyleTag?) -> Unit,
+    onOpenMarket: () -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth().padding(horizontal = horizontalPadding + 2.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(18.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            GalleryCategory.entries.forEach { cat ->
-                val isSel = cat == selectedCategory
-                Column(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { onSelectCategory(cat) }
-                        .padding(top = 2.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+            LazyRow(
+                modifier = Modifier.weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                items(GalleryCategory.entries) { cat ->
+                    val isSel = cat == selectedCategory
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { onSelectCategory(cat) }
+                            .padding(top = 2.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        if (cat == GalleryCategory.FAVORITES) {
-                            Icon(
-                                if (isSel || hasFavorites) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                                contentDescription = null,
-                                tint = when {
-                                    isSel -> DashColors.Cyan
-                                    hasFavorites -> DashColors.Amber
-                                    else -> DashColors.TextTertiary
-                                },
-                                modifier = Modifier.size(13.dp)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            if (cat == GalleryCategory.FAVORITES) {
+                                Icon(
+                                    if (isSel || hasFavorites) Icons.Filled.Star else Icons.Outlined.StarBorder,
+                                    contentDescription = null,
+                                    tint = when {
+                                        isSel -> DashColors.Cyan
+                                        hasFavorites -> DashColors.Amber
+                                        else -> DashColors.TextTertiary
+                                    },
+                                    modifier = Modifier.size(13.dp)
+                                )
+                            }
+                            val title = if (cat == GalleryCategory.INSTALLED && installedHotCount > 0) {
+                                "${cat.label}($installedHotCount)"
+                            } else {
+                                cat.label
+                            }
+                            Text(
+                                title,
+                                color = if (isSel) DashColors.Cyan else DashColors.TextSecondary,
+                                fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
+                                fontSize = 14.sp
                             )
                         }
-                        Text(
-                            cat.label,
-                            color = if (isSel) DashColors.Cyan else DashColors.TextSecondary,
-                            fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
-                            fontSize = 14.5.sp
+                        Spacer(Modifier.height(4.dp))
+                        Box(
+                            modifier = Modifier
+                                .width(22.dp)
+                                .height(2.5.dp)
+                                .clip(DashShapes.Pill)
+                                .background(if (isSel) DashColors.Cyan else Color.Transparent)
                         )
                     }
-                    Spacer(Modifier.height(4.dp))
-                    Box(
-                        modifier = Modifier
-                            .width(22.dp)
-                            .height(2.5.dp)
-                            .clip(DashShapes.Pill)
-                            .background(if (isSel) DashColors.Cyan else Color.Transparent)
-                    )
                 }
             }
 
-            Spacer(Modifier.weight(1f))
-
-            Text(
-                "$resultCount 款",
-                color = DashColors.TextTertiary,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace
-            )
+            val marketTint = if (updateCount > 0) DashColors.Purple else DashColors.Cyan
+            Surface(
+                color = marketTint.copy(alpha = 0.18f),
+                shape = DashShapes.Pill,
+                border = BorderStroke(1.dp, marketTint.copy(alpha = 0.45f)),
+                modifier = Modifier.clip(DashShapes.Pill).clickable(onClick = onOpenMarket)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        if (updateCount > 0) Icons.Default.Refresh else Icons.Default.AddCircle,
+                        contentDescription = null,
+                        tint = marketTint,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        if (updateCount > 0) "可更新($updateCount)" else "主题市场 / 导入",
+                        color = marketTint,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
         }
 
         LazyRow(
@@ -1070,7 +1455,7 @@ private fun GalleryStyleChip(
 
 @Composable
 private fun GalleryThemeGridCard(
-    theme: DashboardTheme,
+    descriptor: AnyThemeDescriptor,
     thumbnail: Bitmap?,
     aspect: Float,
     isInspected: Boolean,
@@ -1108,7 +1493,7 @@ private fun GalleryThemeGridCard(
                 if (thumbnail != null) {
                     Image(
                         bitmap = thumbnail.asImageBitmap(),
-                        contentDescription = theme.displayName,
+                        contentDescription = descriptor.displayName,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier.fillMaxSize()
                     )
@@ -1117,6 +1502,22 @@ private fun GalleryThemeGridCard(
                         color = DashColors.Cyan,
                         strokeWidth = 1.8.dp,
                         modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            if (descriptor.isHotLoaded) {
+                Surface(
+                    color = (if (descriptor.hasUpdate) DashColors.Amber else DashColors.Purple).copy(alpha = 0.88f),
+                    shape = CircleShape,
+                    modifier = Modifier.align(Alignment.TopStart).padding(5.dp)
+                ) {
+                    Text(
+                        if (descriptor.hasUpdate) "有更新" else "热加载",
+                        color = Color.White,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
             }
@@ -1133,7 +1534,7 @@ private fun GalleryThemeGridCard(
             ) {
                 Icon(
                     if (isFavorite) Icons.Filled.Star else Icons.Outlined.StarBorder,
-                    contentDescription = if (isFavorite) "取消收藏「${theme.displayName}」" else "收藏「${theme.displayName}」",
+                    contentDescription = if (isFavorite) "取消收藏「${descriptor.displayName}」" else "收藏「${descriptor.displayName}」",
                     tint = if (isFavorite) DashColors.Amber else Color.White.copy(alpha = 0.85f),
                     modifier = Modifier.size(14.dp)
                 )
@@ -1152,7 +1553,7 @@ private fun GalleryThemeGridCard(
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
                 Text(
-                    theme.displayName,
+                    descriptor.displayName,
                     color = if (isInspected) DashColors.Cyan else DashColors.TextPrimary,
                     fontWeight = FontWeight.Bold,
                     fontSize = 14.sp,
@@ -1182,8 +1583,9 @@ private fun GalleryThemeGridCard(
                 }
             }
 
+            val styleLabel = descriptor.primaryStyleTag?.displayName ?: descriptor.shortTag
             Text(
-                "${theme.primaryStyleLabel} · ${theme.author}",
+                "$styleLabel · ${descriptor.author}",
                 color = DashColors.TextSecondary,
                 fontSize = 11.5.sp,
                 maxLines = 1,
@@ -1199,13 +1601,13 @@ private fun GalleryThemeGridCard(
 
 @Composable
 private fun GalleryApplyBar(
-    inspectedTheme: DashboardTheme,
+    descriptor: AnyThemeDescriptor,
     currentModel: NinebotDashboardModel,
     isAlreadyActive: Boolean,
     onApply: () -> Unit
 ) {
-    val isBlockedByBrand = inspectedTheme.capabilities.requiresNinebotBLE &&
-        !inspectedTheme.compatibility.supports(currentModel.brand)
+    val isBlockedByBrand = descriptor.capabilities.requiresNinebotBLE &&
+        !descriptor.compatibility.supports(currentModel.brand)
     val isDisabled = isAlreadyActive || isBlockedByBrand
     Box(
         modifier = Modifier
@@ -1249,8 +1651,8 @@ private fun GalleryApplyBar(
             Text(
                 when {
                     isBlockedByBrand -> "仅支持九号蓝牙车型，不支持${currentModel.brand.displayName}"
-                    isAlreadyActive -> "当前已使用「${inspectedTheme.displayName}」"
-                    else -> "应用「${inspectedTheme.displayName}」"
+                    isAlreadyActive -> "当前已使用「${descriptor.displayName}」"
+                    else -> "应用「${descriptor.displayName}」"
                 },
                 fontWeight = FontWeight.SemiBold,
                 fontSize = 15.5.sp,
@@ -1264,13 +1666,22 @@ private fun GalleryApplyBar(
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ThemeDetailBottomSheet(
-    theme: DashboardTheme,
+    descriptor: AnyThemeDescriptor,
     currentModel: NinebotDashboardModel,
     isFavorite: Boolean,
+    runtimeError: String?,
+    updateEntry: ThemeRegistryEntry?,
     onToggleFavorite: () -> Unit,
+    onUpdateHotTheme: (suspend () -> Unit)?,
+    onUninstallHotTheme: (() -> Unit)?,
     onOpenUrl: (String) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val scope = rememberCoroutineScope()
+    var isUpdating by remember { mutableStateOf(false) }
+    var updateMessage by remember { mutableStateOf<String?>(null) }
+    var showUninstallDialog by remember { mutableStateOf(false) }
+
     ModalBottomSheet(
         onDismissRequest = onDismiss,
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
@@ -1280,6 +1691,7 @@ private fun ThemeDetailBottomSheet(
             modifier = Modifier
                 .fillMaxWidth()
                 .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
                 .padding(start = 20.dp, end = 20.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
@@ -1289,23 +1701,41 @@ private fun ThemeDetailBottomSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Text(
-                    theme.displayName,
+                    descriptor.displayName,
                     color = DashColors.TextPrimary,
                     fontWeight = FontWeight.Bold,
                     fontSize = 20.sp,
                     modifier = Modifier.weight(1f, fill = false)
                 )
-                Pill(theme.tier.displayName, if (theme.isCommunity) DashColors.Purple else DashColors.Cyan)
+                if (descriptor.isHotLoaded) {
+                    Pill("热加载 v${descriptor.version ?: "1.0.0"}", DashColors.Purple)
+                } else {
+                    Pill(descriptor.tier.displayName, if (descriptor.tier == ThemeTier.COMMUNITY) DashColors.Purple else DashColors.Cyan)
+                }
                 Spacer(Modifier.weight(1f))
                 GalleryFavoriteButton(
                     isFavorite = isFavorite,
-                    themeName = theme.displayName,
+                    themeName = descriptor.displayName,
                     onClick = onToggleFavorite
                 )
             }
 
+            if (!runtimeError.isNullOrBlank()) {
+                Surface(
+                    color = DashColors.Amber.copy(alpha = 0.12f),
+                    shape = RoundedCornerShape(10.dp)
+                ) {
+                    Text(
+                        "运行诊断错误：$runtimeError",
+                        color = DashColors.Amber,
+                        fontSize = 12.sp,
+                        modifier = Modifier.fillMaxWidth().padding(10.dp)
+                    )
+                }
+            }
+
             Text(
-                theme.themeDescription,
+                descriptor.galleryDescription,
                 color = DashColors.TextPrimary.copy(alpha = 0.92f),
                 fontSize = 14.sp,
                 lineHeight = 20.sp
@@ -1322,26 +1752,26 @@ private fun ThemeDetailBottomSheet(
                     modifier = Modifier.size(16.dp)
                 )
                 Text(
-                    "作者：${theme.author}",
+                    "作者：${descriptor.author}",
                     color = DashColors.TextSecondary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium
                 )
-                val githubUrl = theme.authorUrl
-                if (githubUrl != null && githubUrl.startsWith("https://github.com/")) {
+                val linkUrl = descriptor.authorUrl ?: descriptor.sourceRepoUrl
+                if (linkUrl != null && linkUrl.startsWith("https://")) {
                     Row(
                         modifier = Modifier
                             .clip(DashShapes.Pill)
                             .background(DashColors.Cyan.copy(alpha = 0.14f))
-                            .clickable { onOpenUrl(githubUrl) }
+                            .clickable { onOpenUrl(linkUrl) }
                             .padding(horizontal = 10.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(3.dp)
                     ) {
-                        Text("GitHub 主页", color = DashColors.Cyan, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(if (descriptor.isHotLoaded) "来源仓库" else "GitHub 主页", color = DashColors.Cyan, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                         Icon(
                             Icons.AutoMirrored.Filled.OpenInNew,
-                            contentDescription = "打开 GitHub 主页",
+                            contentDescription = "打开链接",
                             tint = DashColors.Cyan,
                             modifier = Modifier.size(12.dp)
                         )
@@ -1358,55 +1788,102 @@ private fun ThemeDetailBottomSheet(
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 CompatibilityTagRow("视觉风格") {
-                    if (theme.styleTags.isEmpty()) {
-                        Pill(theme.shortTag, DashColors.Cyan)
+                    if (descriptor.styleTags.isEmpty()) {
+                        Pill(descriptor.shortTag, DashColors.Cyan)
                     } else {
-                        theme.styleTags.forEach { tag ->
+                        descriptor.styleTags.forEach { tag ->
                             Pill(tag.displayName, DashColors.Cyan)
                         }
                     }
                 }
                 CompatibilityTagRow("适配品牌") {
-                    theme.compatibility.brands.forEach { brand ->
+                    descriptor.compatibility.brands.forEach { brand ->
                         Pill(brand.badgeLabel, if (brand.isCastingSupported) DashColors.Green else DashColors.Blue)
                     }
-                    if (theme.compatibility.supportsAllBrands) {
+                    if (descriptor.compatibility.supportsAllBrands) {
                         Pill("全品牌自适应", DashColors.Cyan)
                     }
                 }
                 CompatibilityTagRow("适配尺寸") {
-                    theme.compatibility.screens.forEach { sz ->
+                    descriptor.compatibility.screens.forEach { sz ->
                         val isCur = sz == currentModel.screenSize
                         Pill(sz.displayName, if (isCur) DashColors.Cyan else DashColors.TextSecondary)
                     }
-                    if (theme.compatibility.supportsAllScreens) {
+                    if (descriptor.compatibility.supportsAllScreens) {
                         Pill("全尺寸响应式", DashColors.Green)
                     }
                 }
                 CompatibilityTagRow("渲染特性") {
-                    if (theme.capabilities.supportsNavigation) {
+                    if (descriptor.isHotLoaded) {
+                        Pill("FluxVM 热加载沙盒", DashColors.Purple)
+                    }
+                    if (descriptor.capabilities.supportsNavigation) {
                         Pill("高德导航热插拔", DashColors.Cyan)
                     }
-                    if (theme.isLightAppearance) {
+                    if (descriptor.isLightAppearance) {
                         Pill("强光浅色底", DashColors.Amber)
                     } else {
                         Pill("深色座舱", DashColors.TextSecondary)
                     }
-                    if (theme.isContinuousDynamic) {
+                    if (descriptor.capabilities.isContinuousDynamic) {
                         Pill("常驻动效", DashColors.Purple)
                     }
-                    if (theme.capabilities.hasCustomNitroEffect) {
+                    if (descriptor.capabilities.supportsCustomWallpaper) {
+                        Pill("支持自定义壁纸", DashColors.Green)
+                    }
+                    if (descriptor.capabilities.hasCustomNitroEffect) {
                         Pill("专属氮气特效", DashColors.Purple)
                     }
-                    if (theme.capabilities.requiresNinebotBLE) {
+                    if (descriptor.capabilities.requiresNinebotBLE) {
                         Pill("需九号蓝牙凭证", DashColors.Amber)
                     }
                 }
             }
 
-            if (!theme.compatibility.supports(currentModel)) {
-                val mismatchText = if (!theme.compatibility.supports(currentModel.brand)) {
-                    "当前设置为「${currentModel.displayName}」，该主题仅支持${theme.compatibility.compactBrandsSummary}，不支持${currentModel.brand.displayName}。"
+            if (descriptor.isHotLoaded) {
+                if (updateEntry != null && onUpdateHotTheme != null) {
+                    Button(
+                        onClick = {
+                            scope.launch {
+                                isUpdating = true
+                                updateMessage = null
+                                runCatching { onUpdateHotTheme() }
+                                    .onSuccess { updateMessage = "已成功更新至 v${updateEntry.version}" }
+                                    .onFailure { updateMessage = "更新失败：${it.message}" }
+                                isUpdating = false
+                            }
+                        },
+                        enabled = !isUpdating,
+                        colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = DashColors.OnCyan),
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Text(if (isUpdating) "正在更新…" else "更新到 v${updateEntry.version}", fontWeight = FontWeight.Bold)
+                    }
+                }
+                updateMessage?.let { msg ->
+                    Text(msg, color = DashColors.Cyan, fontSize = 12.sp)
+                }
+                if (onUninstallHotTheme != null) {
+                    Button(
+                        onClick = { showUninstallDialog = true },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = DashColors.Red.copy(alpha = 0.16f),
+                            contentColor = DashColors.Red
+                        ),
+                        modifier = Modifier.fillMaxWidth().height(44.dp),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("卸载该热加载主题", fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+
+            if (!descriptor.compatibility.supports(currentModel)) {
+                val mismatchText = if (!descriptor.compatibility.supports(currentModel.brand)) {
+                    "当前设置为「${currentModel.displayName}」，该主题仅支持${descriptor.compatibility.compactBrandsSummary}，不支持${currentModel.brand.displayName}。"
                 } else {
                     "当前设置为「${currentModel.displayName}」，该主题未声明适配此尺寸，切换后将使用兜底缩放。"
                 }
@@ -1427,7 +1904,7 @@ private fun ThemeDetailBottomSheet(
                         lineHeight = 17.sp
                     )
                 }
-            } else if (theme.capabilities.requiresNinebotBLE) {
+            } else if (descriptor.capabilities.requiresNinebotBLE) {
                 Row(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1445,6 +1922,63 @@ private fun ThemeDetailBottomSheet(
                         lineHeight = 17.sp
                     )
                 }
+            }
+        }
+    }
+
+    if (showUninstallDialog) {
+        AlertDialog(
+            onDismissRequest = { showUninstallDialog = false },
+            containerColor = DashColors.CardSurface,
+            title = { Text("确定卸载「${descriptor.displayName}」？", color = DashColors.TextPrimary, fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    "将从本地删除该主题源码、贴图缓存与编译产物；如正在使用，会自动切回默认主题。",
+                    color = DashColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showUninstallDialog = false
+                    onUninstallHotTheme?.invoke()
+                }) { Text("卸载主题", color = DashColors.Red, fontWeight = FontWeight.Bold) }
+            },
+            dismissButton = {
+                TextButton(onClick = { showUninstallDialog = false }) {
+                    Text("取消", color = DashColors.TextSecondary)
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun InstalledHotEmptyCard(onOpenMarket: () -> Unit) {
+    Surface(
+        color = DashColors.CardSurface,
+        shape = DashShapes.Card,
+        border = BorderStroke(1.dp, DashColors.Cyan.copy(alpha = 0.35f))
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text("尚未安装热加载主题", color = DashColors.TextPrimary, fontWeight = FontWeight.Bold, fontSize = 15.sp)
+            Text(
+                "可从官方市场一键安装，或直接导入任意 GitHub / Gitee 仓库与 .zip / .ndtheme 离线压缩包。",
+                color = DashColors.TextSecondary,
+                fontSize = 12.5.sp
+            )
+            Button(
+                onClick = onOpenMarket,
+                colors = ButtonDefaults.buttonColors(containerColor = DashColors.Cyan, contentColor = DashColors.OnCyan),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(10.dp)
+            ) {
+                Icon(Icons.Default.AddCircle, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("打开主题市场 / 导入", fontWeight = FontWeight.Bold)
             }
         }
     }
@@ -1505,7 +2039,7 @@ private fun GalleryStepButton(
 @Composable
 private fun GalleryScreenPicker(
     selected: GalleryPreviewScreen,
-    theme: DashboardTheme,
+    descriptor: AnyThemeDescriptor,
     isCovered: Boolean,
     onSelect: (GalleryPreviewScreen) -> Unit
 ) {
@@ -1547,7 +2081,7 @@ private fun GalleryScreenPicker(
             modifier = Modifier.background(DashColors.CardSurfaceHigh)
         ) {
             GalleryPreviewScreen.entries.forEach { option ->
-                val covered = option.profile.isCoveredBy(theme.compatibility)
+                val covered = option.profile.isCoveredBy(descriptor.compatibility)
                 DropdownMenuItem(
                     text = {
                         Row(
@@ -1801,13 +2335,13 @@ private fun CommunityEmptyCard(onOpenUrl: (String) -> Unit) {
                 fontSize = 16.sp
             )
             Text(
-                "基于单文件矢量引擎，只需提交 1 个 Swift 主题文件即可自动同步 iOS / Android 双端。",
+                "维护自己的 Git 仓库即可上架官方热加载市场，也可提交单文件 Swift 自动同步 iOS / Android 双端。",
                 color = DashColors.TextSecondary,
                 fontSize = 12.5.sp,
                 lineHeight = 18.sp
             )
             Button(
-                onClick = { onOpenUrl("https://github.com/zyfzsi/NinebotDash") },
+                onClick = { onOpenUrl("https://github.com/zyfzsi/NinebotDash/blob/main/docs/CONTRIBUTING_THEMES.md") },
                 modifier = Modifier.fillMaxWidth().height(42.dp),
                 shape = DashShapes.Small,
                 colors = ButtonDefaults.buttonColors(
@@ -1817,7 +2351,7 @@ private fun CommunityEmptyCard(onOpenUrl: (String) -> Unit) {
             ) {
                 Icon(Icons.AutoMirrored.Filled.OpenInNew, null, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("前往 GitHub 了解投稿规范", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
+                Text("查看主题投稿与热加载规范", fontWeight = FontWeight.SemiBold, fontSize = 13.5.sp)
             }
         }
     }

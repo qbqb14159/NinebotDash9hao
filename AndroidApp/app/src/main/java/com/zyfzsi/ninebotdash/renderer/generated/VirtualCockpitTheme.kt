@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -37,6 +38,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Virtual Cockpit Theme (Spec v3.1 Reactive & Multi-Vehicle Source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -229,12 +231,11 @@ fun drawVirtualCockpitTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveF
     val ctx = beginReactiveThemeFrame( themeKey = "cockpit", canvas = canvas, state = reactiveFX, powerFX = powerFX, s = s )
     val pal = makeCockpitPalette()
     val stage = resolveResponsiveStage(ctx = ctx, policy = UpperLayoutPolicy.SWAP_UPPER_LEFT_WIDGET)
-    val sp = ctx.screen
     val m = ctx.metrics
     val pulse = 0.5 + 0.5 * dSin(ctx.now * 2.0 * DASH_PI * 2.2)
 
-    // 1. Pure pitch-black base across full screen
-    canvas.fillRect(rect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = sp.height), color = pal.bgPrimary)
+    // 1. Pure pitch-black base across full screen (or full-bleed custom static wallpaper + readability veil)
+    drawThemeBackdrop(canvas = canvas, ctx = ctx, fallbackOuterColor = pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()

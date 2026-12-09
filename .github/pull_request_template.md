@@ -1,8 +1,9 @@
 ## 变更说明 / Summary
 
 <!-- 请简述本次 PR 的设计灵感、功能改动或修复内容 -->
+<!-- 💡 主题创作者提示：如果你想独立维护自己的主题仓库、免等待主 App 发版即可让双端车友一键热加载安装与自动接收更新，推荐直接向官方主题索引仓 https://github.com/zyfzsi/NinebotDash-Themes 提交仓库注册 PR（只需 5 行 JSON，无需提交代码到官方仓，详见 docs/HOT_THEME_REPO_SPEC.md）！ -->
 
-- **变更类型**：[ ] 社区仪表主题（`Community/*Theme.swift`） / [ ] 功能增强 / [ ] Bug 修复 / [ ] 文档改进
+- **变更类型**：[ ] 内置社区仪表主题（`Community/*Theme.swift`） / [ ] 功能增强 / [ ] Bug 修复 / [ ] 文档改进
 - **适配范围**（主题 PR 必填）：品牌（`all` / `ninebot` / `zeeho`）与屏幕尺寸（`all` / `4.3inch` / `5inch` / `6.2inch` / `7inch`）
 
 ## 效果预览与测试验证 / Preview & Verification

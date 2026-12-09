@@ -5,6 +5,7 @@
 package com.zyfzsi.ninebotdash.stream
 
 import java.nio.ByteBuffer
+import kotlin.math.max
 import kotlin.math.roundToInt
 
 /**
@@ -32,6 +33,90 @@ object H264CodecSelectionPolicy {
         val selectedFrames: List<T>,
         val awaitingRecoveryIdr: Boolean
     )
+
+    data class StallCheckResult(
+        val isStalled: Boolean,
+        val consecutiveEmptySubmits: Int,
+        val spanSec: Double,
+        val cumulativeBlockedSec: Double
+    )
+
+    /**
+     * Detects encoders that silently stop emitting H.264 output frames without throwing an exception
+     * (e.g. vendor BufferQueue / Codec2 wedges after the initial 3-4 frames, Issues #106 / #109).
+     *
+     * Trips when either:
+     * - Rapid-empty path: `>= fastEmptyMinSubmits` consecutive empty submits spanning `>= fastEmptyMinSpanSec`
+     * - Blocking-empty path: `>= slowEmptyMinSubmits` consecutive empty submits spending `>= slowEmptyMinBlockedSec`
+     *   actively blocked inside `encodeFrames()`
+     *
+     * Idle pauses longer than [maxContiguousGapSec] between submits reset the streak so parked/idle
+     * transitions never trigger false positives.
+     */
+    class EncoderStallTracker(
+        private val fastEmptyMinSubmits: Int = 5,
+        private val fastEmptyMinSpanSec: Double = 1.5,
+        private val slowEmptyMinSubmits: Int = 2,
+        private val slowEmptyMinBlockedSec: Double = 1.2,
+        private val maxContiguousGapSec: Double = 4.0
+    ) {
+        private var consecutiveEmptySubmits: Int = 0
+        private var streakStartSec: Double = Double.NaN
+        private var lastSubmitEndSec: Double = Double.NaN
+        private var cumulativeBlockedSec: Double = 0.0
+
+        fun reset() {
+            consecutiveEmptySubmits = 0
+            streakStartSec = Double.NaN
+            lastSubmitEndSec = Double.NaN
+            cumulativeBlockedSec = 0.0
+        }
+
+        fun recordOutputProduced() {
+            reset()
+        }
+
+        fun recordEmptySubmit(callStartSec: Double, callEndSec: Double): StallCheckResult {
+            val safeEnd = if (callEndSec >= callStartSec) callEndSec else callStartSec
+            if (consecutiveEmptySubmits > 0 &&
+                lastSubmitEndSec.isFinite() &&
+                (callStartSec - lastSubmitEndSec) > maxContiguousGapSec
+            ) {
+                reset()
+            }
+            if (consecutiveEmptySubmits == 0) {
+                streakStartSec = callStartSec
+            }
+            consecutiveEmptySubmits += 1
+            cumulativeBlockedSec += max(0.0, safeEnd - callStartSec)
+            lastSubmitEndSec = safeEnd
+            val spanSec = max(0.0, safeEnd - streakStartSec)
+            val stalled = (consecutiveEmptySubmits >= fastEmptyMinSubmits && spanSec >= fastEmptyMinSpanSec) ||
+                (consecutiveEmptySubmits >= slowEmptyMinSubmits && cumulativeBlockedSec >= slowEmptyMinBlockedSec)
+            return StallCheckResult(
+                isStalled = stalled,
+                consecutiveEmptySubmits = consecutiveEmptySubmits,
+                spanSec = spanSec,
+                cumulativeBlockedSec = cumulativeBlockedSec
+            )
+        }
+    }
+
+    /**
+     * Decides whether a failing codec candidate should be added to the session exclusion list:
+     * - Always exclude if it failed before emitting a single valid frame, OR
+     * - Exclude if the same candidate has crashed repeatedly (`crashCount >= 2`) even after initially
+     *   emitting a few frames, so a codec that wedges mid-stream falls back instead of looping forever.
+     */
+    fun shouldExcludeCandidateAfterError(
+        candidateKey: String?,
+        failedBeforeFirstFrame: Boolean,
+        candidateCrashCount: Int
+    ): Boolean {
+        if (candidateKey.isNullOrBlank()) return false
+        if (candidateKey == "$DEFAULT_FALLBACK_CODEC|${InputMode.SURFACE.name}") return false
+        return failedBeforeFirstFrame || candidateCrashCount >= 2
+    }
 
     /**
      * Computes the actual `KEY_BIT_RATE` passed to `MediaCodec` when MediaTek VBR hardware encoders

@@ -1629,6 +1629,178 @@ class NinebotDashCoreTest {
     }
 
     @Test
+    fun testVehicleBootGuardAndBLEBootSettleDelay() {
+        // 1. Default 3.0s settle delay constants
+        assertEquals(3.0, NinebotVehicleBootGuard.DEFAULT_SETTLE_DELAY_SEC, 0.001)
+        assertEquals(3.0, NinebotBLETelemetryClient.TimingConfig.STANDARD.tftBootSettleDelaySec, 0.001)
+
+        // 2. Pure NinebotVehicleBootGuard state transitions
+        run {
+            val guardState = NinebotVehicleBootGuard()
+            assertEquals(0.0, guardState.remainingDelay(10.0), 0.001)
+            assertFalse(guardState.isConfirmedPoweredOff)
+
+            assertEquals(NinebotVehicleBootGuard.PowerTransition.InitialPowerOn, guardState.observeVehiclePowerState(true, 10.0))
+            assertEquals(0.0, guardState.remainingDelay(10.0), 0.001)
+            assertEquals(NinebotVehicleBootGuard.PowerTransition.Unchanged, guardState.observeVehiclePowerState(true, 11.0))
+
+            assertEquals(NinebotVehicleBootGuard.PowerTransition.PoweredOff, guardState.observeVehiclePowerState(false, 20.0))
+            assertTrue(guardState.isConfirmedPoweredOff)
+            assertEquals(NinebotVehicleBootGuard.PowerTransition.Booted(28.0), guardState.observeVehiclePowerState(true, 25.0))
+            assertFalse(guardState.isConfirmedPoweredOff)
+            assertEquals(2.5, guardState.remainingDelay(25.5), 0.001)
+            assertEquals(0.0, guardState.remainingDelay(28.0), 0.001)
+
+            assertTrue(guardState.observeDashboardLink("192.168.49.1|p2p0", 30.0))
+            assertEquals(3.0, guardState.remainingDelay(30.0), 0.001)
+            assertFalse(guardState.observeDashboardLink("192.168.49.1|p2p0", 31.5))
+            assertEquals(1.5, guardState.remainingDelay(31.5), 0.001)
+
+            assertFalse(guardState.observeDashboardLink(null, 35.0))
+            assertTrue(guardState.observeDashboardLink("192.168.49.1|p2p0", 36.0, armSettleIfNew = false))
+            assertEquals(0.0, guardState.remainingDelay(36.0), 0.001)
+
+            guardState.armBootSettle(40.0)
+            assertEquals(2.0, guardState.remainingDelay(41.0), 0.001)
+        }
+
+        // 3. Explicit delaySec + deferTFTWrites holds BOTH 0x23:0x71 and 0x23:0x06/0xF7 while telemetry keeps polling
+        run {
+            val transport = MockBLETransport()
+            val vehicle = MockNinebotV2VehicleResponder(VEC_SN, VEC_BLE_KEY_HEX_16)
+            vehicle.setRegisterUInt16LE(0x01, 0x26, 185)
+            vehicle.attach(transport)
+            val timing = NinebotBLETelemetryClient.TimingConfig(
+                authTimeoutSec = 1.0, requestTimeoutSec = 0.15, pollIntervalSec = 0.015,
+                registerCooldownSec = 5.0, maxRegisterCooldownSec = 30.0,
+                maxConsecutiveTimeouts = 4, maxConsecutiveMACErrors = 2,
+                reconnectBaseDelaySec = 0.1, reconnectMaxDelaySec = 0.2,
+                tftCommandTimeoutSec = 0.15, tftRetryDelaySec = 0.15, tftMaxStartAttempts = 2,
+                tftBootSettleDelaySec = 0.28
+            )
+            val client = NinebotBLETelemetryClient(transport = transport, timing = timing)
+            client.configureTFTProjection(enabled = true, mode = NinebotTFTProjectionMode.SIMPLE_NAVI)
+            client.configureTFTNaviTheme(NinebotTFTNaviThemeAppearance.NIGHT_WHITE)
+            client.deferTFTWrites(0.28, reason = "测试启动缓冲")
+            client.connect(NinebotBLECredentials(sn = VEC_SN, bleKeyHex = VEC_BLE_KEY_HEX_16), NinebotVehicleProfile.DEFAULT_TWO_WHEELER)
+            val waitAuth = System.currentTimeMillis() + 2000L
+            while (System.currentTimeMillis() < waitAuth && !client.state.isConnected) {
+                Thread.sleep(10)
+            }
+            assertTrue(client.state.isConnected)
+            val requestIssuedAt = System.nanoTime() / 1_000_000_000.0
+            client.requestTFTProjectionStart(NinebotTFTProjectionMode.SIMPLE_NAVI, resetDashboardExit = true, delaySec = 0.28)
+            client.syncBarrier()
+
+            Thread.sleep(110)
+            assertTrue("Read-only telemetry polling must remain active during TFT boot settle", client.readStats.first > 0L)
+            assertEquals(NinebotTFTProjectionState.Idle, client.tftProjectionState)
+            assertTrue("Zero 0x23 writes allowed during boot settle window", vehicle.auditedRequests.none { it.board == 0x23 })
+
+            val waitFlush = System.currentTimeMillis() + 2000L
+            while (System.currentTimeMillis() < waitFlush &&
+                (client.tftProjectionState != NinebotTFTProjectionState.Active(NinebotTFTProjectionMode.SIMPLE_NAVI, 0) ||
+                    client.tftNaviThemeStats.sentCount < 1L)
+            ) {
+                Thread.sleep(10)
+            }
+            assertEquals(NinebotTFTProjectionState.Active(NinebotTFTProjectionMode.SIMPLE_NAVI, 0), client.tftProjectionState)
+            assertTrue(client.tftNaviThemeStats.sentCount >= 1L)
+            val firstStart = vehicle.auditedRequests.firstOrNull { it.board == 0x23 && it.command == 0x71 && it.register == 0x00 }
+            assertNotNull(firstStart)
+            assertTrue(
+                "0x23:0x71 start must wait for boot settle delay",
+                firstStart!!.receivedAtUptimeSec - requestIssuedAt >= 0.22
+            )
+
+            // Cancelling a deferred start before wire transmission emits ZERO 0x71 frames
+            client.requestTFTProjectionStop()
+            val waitStop = System.currentTimeMillis() + 1500L
+            while (System.currentTimeMillis() < waitStop && client.tftProjectionState != NinebotTFTProjectionState.Idle) {
+                Thread.sleep(10)
+            }
+            val tftCountAfterStop = vehicle.auditedRequests.count { it.board == 0x23 && it.command == 0x71 }
+            client.requestTFTProjectionStart(NinebotTFTProjectionMode.MAP_NAVI, resetDashboardExit = true, delaySec = 0.40)
+            client.syncBarrier()
+            client.cancelPendingOrStopTFTProjection()
+            client.syncBarrier()
+            Thread.sleep(120)
+            val tftCountAfterDeferredCancel = vehicle.auditedRequests.count { it.board == 0x23 && it.command == 0x71 }
+            assertEquals(tftCountAfterStop, tftCountAfterDeferredCancel)
+            client.shutdown()
+        }
+
+        // 4. Observed DIS 0x01:0xB2 OFF -> ON transition auto-arms boot settle delay inside BLE client,
+        //    and flipping back to OFF cancels pending deferred 0x23:0x71 start
+        run {
+            val transport = MockBLETransport()
+            val vehicle = MockNinebotV2VehicleResponder(VEC_SN, VEC_BLE_KEY_HEX_16)
+            vehicle.setRegisterUInt16LE(0x01, 0x26, 0)
+            vehicle.setRegisterUInt16LE(0x01, 0xB2, 0xD803) // locked / powered off
+            vehicle.attach(transport)
+            val timing = NinebotBLETelemetryClient.TimingConfig(
+                authTimeoutSec = 1.0, requestTimeoutSec = 0.15, pollIntervalSec = 0.012,
+                backgroundStandbyPollIntervalSec = 0.02,
+                registerCooldownSec = 5.0, maxRegisterCooldownSec = 30.0,
+                maxConsecutiveTimeouts = 4, maxConsecutiveMACErrors = 2,
+                reconnectBaseDelaySec = 0.1, reconnectMaxDelaySec = 0.2,
+                tftCommandTimeoutSec = 0.15, tftRetryDelaySec = 0.15, tftMaxStartAttempts = 2,
+                tftBootSettleDelaySec = 0.28
+            )
+            val client = NinebotBLETelemetryClient(transport = transport, timing = timing)
+            client.configureTFTProjection(enabled = true, mode = NinebotTFTProjectionMode.SIMPLE_NAVI)
+            client.setBackgroundStandbyMode(true)
+            client.connect(NinebotBLECredentials(sn = VEC_SN, bleKeyHex = VEC_BLE_KEY_HEX_16), NinebotVehicleProfile.DEFAULT_TWO_WHEELER)
+            val waitOff = System.currentTimeMillis() + 2000L
+            while (System.currentTimeMillis() < waitOff && client.telemetry.effectiveVehiclePoweredOn != false) {
+                Thread.sleep(10)
+            }
+            assertEquals(false, client.telemetry.effectiveVehiclePoweredOn)
+
+            val bootTriggeredAt = System.nanoTime() / 1_000_000_000.0
+            vehicle.setRegisterUInt16LE(0x01, 0xB2, 0xD801) // unlocked / powered on
+            val waitOn = System.currentTimeMillis() + 2000L
+            while (System.currentTimeMillis() < waitOn && client.telemetry.effectiveVehiclePoweredOn != true) {
+                Thread.sleep(5)
+            }
+            assertEquals(true, client.telemetry.effectiveVehiclePoweredOn)
+
+            client.requestTFTProjectionStart(NinebotTFTProjectionMode.SIMPLE_NAVI, resetDashboardExit = true, delaySec = 0.0)
+            client.syncBarrier()
+            Thread.sleep(100)
+            assertTrue("Internal OFF->ON boot guard must defer 0x23:0x71", vehicle.auditedRequests.none { it.board == 0x23 && it.command == 0x71 })
+
+            val waitActive = System.currentTimeMillis() + 2000L
+            while (System.currentTimeMillis() < waitActive &&
+                client.tftProjectionState != NinebotTFTProjectionState.Active(NinebotTFTProjectionMode.SIMPLE_NAVI, 0)
+            ) {
+                Thread.sleep(10)
+            }
+            assertEquals(NinebotTFTProjectionState.Active(NinebotTFTProjectionMode.SIMPLE_NAVI, 0), client.tftProjectionState)
+            val bootStart = vehicle.auditedRequests.firstOrNull { it.board == 0x23 && it.command == 0x71 && it.register == 0x00 }
+            assertNotNull(bootStart)
+            assertTrue(
+                "Boot-guarded 0x23:0x71 must fire only after settle window",
+                bootStart!!.receivedAtUptimeSec - bootTriggeredAt >= 0.22
+            )
+
+            // Powering OFF during a deferred start cancels it cleanly
+            val countBeforeOffCancel = vehicle.auditedRequests.count { it.board == 0x23 && it.command == 0x71 }
+            client.requestTFTProjectionStart(NinebotTFTProjectionMode.MAP_NAVI, resetDashboardExit = true, delaySec = 0.45)
+            client.syncBarrier()
+            vehicle.setRegisterUInt16LE(0x01, 0xB2, 0xD803)
+            val waitBackOff = System.currentTimeMillis() + 2000L
+            while (System.currentTimeMillis() < waitBackOff && client.telemetry.effectiveVehiclePoweredOn != false) {
+                Thread.sleep(10)
+            }
+            Thread.sleep(500)
+            val countAfterOffCancel = vehicle.auditedRequests.count { it.board == 0x23 && it.command == 0x71 }
+            assertEquals(countBeforeOffCancel, countAfterOffCancel)
+            client.shutdown()
+        }
+    }
+
+    @Test
     fun testSpeedFusionTurnRealignmentConflictGuardAndCalmCruiseBias() {
         // Part A: 90° right turn + acceleration WITH GPS course in an arbitrarily rotated horizontal IMU plane
         run {
@@ -3468,6 +3640,146 @@ class NinebotDashCoreTest {
     }
 
     @Test
+    fun testExternalControllerYieldModePreservesTPMSWithoutNosStarvationOrTransientDrop() {
+        // 1. Regression for Issue #85: Yield mode + active NOS + active gear must NEVER starve TPMS (0x04:0x8A)
+        val transport = MockBLETransport()
+        val vehicle = MockNinebotV2VehicleResponder(VEC_SN, VEC_BLE_KEY_HEX_16)
+        vehicle.setRegisterUInt16LE(0x01, 0xB2, 0)
+        vehicle.setRegisterUInt16LE(0x01, 0xB5, 82)
+        vehicle.setRegisterUInt16LE(0x01, 0x33, 7420)
+        vehicle.setRegisterUInt16LE(0x01, 0x5E, 0x0132) // 50% NOS open
+        vehicle.setRegisterUInt16LE(0x01, 0x09, 2)      // Gear D
+        vehicle.setRawRegister(0x04, 0x8A, byteArrayOf(1, 0, 130.toByte(), 120, 70, 65, 0, 0, 0, 0)) // F=2.4 R=2.6
+        vehicle.attach(transport)
+
+        val fastTiming = NinebotBLETelemetryClient.TimingConfig(
+            authTimeoutSec = 1.0,
+            requestTimeoutSec = 0.05,
+            pollIntervalSec = 0.01,
+            backgroundStandbyPollIntervalSec = 0.05,
+            externalControllerYieldPollIntervalSec = 0.015,
+            tirePressureRefreshIntervalSec = 0.06,
+            tirePressureRetryCooldownSec = 0.16,
+            registerCooldownSec = 0.40,
+            maxRegisterCooldownSec = 2.0,
+            maxConsecutiveTimeouts = 4,
+            maxConsecutiveMACErrors = 2,
+            reconnectBaseDelaySec = 0.1,
+            reconnectMaxDelaySec = 0.2
+        )
+        val client = NinebotBLETelemetryClient(transport, fastTiming)
+        client.setExternalControllerYieldMode(true)
+        client.setNitroPollingEnabled(true)
+        client.setGearPollingMode(NinebotGearPollingMode.STANDARD)
+        client.connect(NinebotBLECredentials(VEC_SN, VEC_BLE_KEY_HEX_16), NinebotVehicleProfile.DEFAULT_TWO_WHEELER)
+
+        val d1 = System.currentTimeMillis() + 2500L
+        while (System.currentTimeMillis() < d1 && !(client.telemetry.tirePressure.hasSamples &&
+                client.telemetry.nosPercent == 50 &&
+                client.telemetry.gearRaw == 2 &&
+                client.telemetry.batteryPercent == 82)
+        ) {
+            Thread.sleep(10)
+        }
+        client.syncBarrier()
+        assertTrue(client.telemetry.tirePressure.hasSamples)
+        assertEquals(2.4, client.telemetry.tirePressure.frontPressureBar ?: -1.0, 0.001)
+        assertEquals(2.6, client.telemetry.tirePressure.rearPressureBar ?: -1.0, 0.001)
+        assertEquals(50, client.telemetry.nosPercent)
+        assertEquals(2, client.telemetry.gearRaw)
+        val readReqs = vehicle.auditedRequests.filter { !it.isHandshake && it.command == 0x01 }
+        assertFalse(readReqs.any { it.board == 0x01 && (it.register == 0x26 || it.register == 0xBD) })
+        assertFalse(readReqs.any { it.board == 0x01 && (it.register == 0xB9 || it.register == 0xBA) })
+
+        // 2. Single transient TPMS timeout must preserve existing reading and recover on fast retry cooldown
+        val failsBefore = client.readStats.second
+        vehicle.dropRegister(0x04, 0x8A)
+        val dTimeout = System.currentTimeMillis() + 1500L
+        while (System.currentTimeMillis() < dTimeout && client.readStats.second <= failsBefore) {
+            Thread.sleep(10)
+        }
+        assertTrue(client.readStats.second > failsBefore)
+        assertTrue(client.telemetry.tirePressure.hasSamples)
+        assertEquals(2.4, client.telemetry.tirePressure.frontPressureBar ?: -1.0, 0.001)
+
+        vehicle.setRawRegister(0x04, 0x8A, byteArrayOf(1, 0, 135.toByte(), 125, 72, 66, 0, 0, 0, 0)) // F=2.5 R=2.7
+        vehicle.restoreRegister(0x04, 0x8A)
+        val dRecover = System.currentTimeMillis() + 2000L
+        while (System.currentTimeMillis() < dRecover && kotlin.math.abs((client.telemetry.tirePressure.frontPressureBar ?: 0.0) - 2.5) > 0.005) {
+            Thread.sleep(10)
+        }
+        assertEquals(2.5, client.telemetry.tirePressure.frontPressureBar ?: -1.0, 0.001)
+        assertEquals(2.7, client.telemetry.tirePressure.rearPressureBar ?: -1.0, 0.001)
+
+        // Single transient all-zero TPMS payload must also preserve existing reading until verified
+        val tpReqsBeforeZero = vehicle.auditedRequests.count { !it.isHandshake && it.board == 0x04 && it.register == 0x8A }
+        vehicle.setRawRegister(0x04, 0x8A, ByteArray(10))
+        val dZero = System.currentTimeMillis() + 1500L
+        while (System.currentTimeMillis() < dZero &&
+            vehicle.auditedRequests.count { !it.isHandshake && it.board == 0x04 && it.register == 0x8A } <= tpReqsBeforeZero
+        ) {
+            Thread.sleep(10)
+        }
+        client.syncBarrier()
+        assertEquals(2.5, client.telemetry.tirePressure.frontPressureBar ?: -1.0, 0.001)
+        client.shutdown()
+
+        // 3. Cold-boot all-zero TPMS fast retry + standby wake clears stale TPMS cooldown immediately
+        val t2 = MockBLETransport()
+        val v2 = MockNinebotV2VehicleResponder(VEC_SN, VEC_BLE_KEY_HEX_16)
+        v2.setRegisterUInt16LE(0x01, 0xB2, 0)
+        v2.setRegisterUInt16LE(0x01, 0xB5, 80)
+        v2.setRegisterUInt16LE(0x01, 0x33, 7300)
+        v2.setRawRegister(0x04, 0x8A, ByteArray(10))
+        v2.attach(t2)
+
+        val longRefreshTiming = NinebotBLETelemetryClient.TimingConfig(
+            authTimeoutSec = 1.0,
+            requestTimeoutSec = 0.05,
+            pollIntervalSec = 0.01,
+            backgroundStandbyPollIntervalSec = 0.05,
+            externalControllerYieldPollIntervalSec = 0.015,
+            tirePressureRefreshIntervalSec = 5.0,
+            tirePressureRetryCooldownSec = 0.04,
+            registerCooldownSec = 0.2,
+            maxRegisterCooldownSec = 2.0,
+            maxConsecutiveTimeouts = 4,
+            maxConsecutiveMACErrors = 2,
+            reconnectBaseDelaySec = 0.1,
+            reconnectMaxDelaySec = 0.2
+        )
+        val c2 = NinebotBLETelemetryClient(t2, longRefreshTiming)
+        c2.setExternalControllerYieldMode(true)
+        c2.connect(NinebotBLECredentials(VEC_SN, VEC_BLE_KEY_HEX_16), NinebotVehicleProfile.DEFAULT_TWO_WHEELER)
+
+        val dFirstZero = System.currentTimeMillis() + 1500L
+        while (System.currentTimeMillis() < dFirstZero &&
+            v2.auditedRequests.none { !it.isHandshake && it.board == 0x04 && it.register == 0x8A }
+        ) {
+            Thread.sleep(10)
+        }
+        assertTrue(v2.auditedRequests.any { !it.isHandshake && it.board == 0x04 && it.register == 0x8A })
+
+        v2.setRawRegister(0x04, 0x8A, byteArrayOf(1, 0, 125, 115, 68, 63, 0, 0, 0, 0)) // F=2.3 R=2.5
+        val dWakeSample = System.currentTimeMillis() + 1500L
+        while (System.currentTimeMillis() < dWakeSample && kotlin.math.abs((c2.telemetry.tirePressure.frontPressureBar ?: 0.0) - 2.3) > 0.005) {
+            Thread.sleep(10)
+        }
+        assertEquals(2.3, c2.telemetry.tirePressure.frontPressureBar ?: -1.0, 0.001)
+
+        v2.setRawRegister(0x04, 0x8A, byteArrayOf(1, 0, 120, 110, 66, 61, 0, 0, 0, 0)) // F=2.2 R=2.4
+        c2.setBackgroundStandbyMode(true)
+        c2.syncBarrier()
+        c2.setBackgroundStandbyMode(false)
+        val dStandbyWake = System.currentTimeMillis() + 1500L
+        while (System.currentTimeMillis() < dStandbyWake && kotlin.math.abs((c2.telemetry.tirePressure.frontPressureBar ?: 0.0) - 2.2) > 0.005) {
+            Thread.sleep(10)
+        }
+        assertEquals(2.2, c2.telemetry.tirePressure.frontPressureBar ?: -1.0, 0.001)
+        c2.shutdown()
+    }
+
+    @Test
     fun testFactoryTPMSRealVehicleSentinelGuardsAndGen2TripSync() {
         assertNull(TirePressureReading.decode(byteArrayOf(0, 0, 130.toByte(), 120, 70, 65)))
         val emptyTp = TirePressureReading.decode(ByteArray(10))!!
@@ -5144,7 +5456,7 @@ class NinebotDashCoreTest {
         assertTrue(demoSnap.vehicleGear.hasData)
         assertEquals(VehicleGearSource.DEMO, demoSnap.vehicleGear.source)
 
-        // 4. Arbiter priority: External Controller > Ninebot BLE > empty
+        // 4. Arbiter gear policy: strictly Ninebot BLE `DIS 0x01:0x09` only (never overridden by external controller)
         val nb = VehicleBLETelemetry().applyDecodedPayload(byteArrayOf(0x02, 0x00), NinebotTelemetryField.GEAR, uptimeSec = 50.0).second
         val hist = mutableListOf<Double>()
         val nbOnly = TelemetrySourceArbiter.merge(
@@ -5165,7 +5477,7 @@ class NinebotDashCoreTest {
         assertEquals("D", nbOnly.snapshot.vehicleGear.label)
         assertEquals(VehicleGearSource.NINEBOT_BLE, nbOnly.snapshot.vehicleGear.source)
 
-        val ctrlWins = TelemetrySourceArbiter.merge(
+        val nbStillWins = TelemetrySourceArbiter.merge(
             baseGpsSnapshot = TelemetrySnapshot(),
             nowUptimeSec = 51.0,
             preferNinebotBLE = true,
@@ -5180,8 +5492,26 @@ class NinebotDashCoreTest {
             speedHistory = hist,
             lastHistoryUptimeSec = 0.0
         )
-        assertEquals("4", ctrlWins.snapshot.vehicleGear.label)
-        assertEquals(VehicleGearSource.EXTERNAL_CONTROLLER, ctrlWins.snapshot.vehicleGear.source)
+        assertEquals("D", nbStillWins.snapshot.vehicleGear.label)
+        assertEquals(VehicleGearSource.NINEBOT_BLE, nbStillWins.snapshot.vehicleGear.source)
+
+        val ctrlAloneNoGear = TelemetrySourceArbiter.merge(
+            baseGpsSnapshot = TelemetrySnapshot(),
+            nowUptimeSec = 51.0,
+            preferNinebotBLE = true,
+            ninebotConnected = false,
+            ninebotTelemetry = VehicleBLETelemetry(),
+            ninebotSpeedHz = 0.0,
+            controllerEnabled = true,
+            useControllerSpeed = true,
+            controllerConnected = true,
+            controllerTelemetry = ExternalControllerTelemetry(gear = 4),
+            controllerSpeedHz = 10.0,
+            speedHistory = hist,
+            lastHistoryUptimeSec = 0.0
+        )
+        assertFalse(ctrlAloneNoGear.snapshot.vehicleGear.hasData)
+        assertEquals(VehicleGearSource.NONE, ctrlAloneNoGear.snapshot.vehicleGear.source)
 
         // 5. Frame gate wakes immediately and holds full FPS for 0.90s on a parked gear transition
         val gate = DashboardFrameGate(0.5)
@@ -5285,7 +5615,7 @@ class NinebotDashCoreTest {
         assertTrue(DashboardTheme.GEAR_SHIFT.capabilities.requiresNinebotBLE)
         assertTrue(DashboardTheme.MOTO_SPORT.capabilities.usesGear)
         assertFalse(DashboardTheme.MOTO_SPORT.capabilities.requiresNinebotBLE)
-        val gearAwareThemes = setOf(DashboardTheme.GEAR_SHIFT, DashboardTheme.MOTO_SPORT, DashboardTheme.FREEDOM, DashboardTheme.STUDIO_4580012345, DashboardTheme.PAPAYA_720)
+        val gearAwareThemes = setOf(DashboardTheme.GEAR_SHIFT, DashboardTheme.MOTO_SPORT, DashboardTheme.FREEDOM, DashboardTheme.STUDIO_4580012345, DashboardTheme.PAPAYA_720, DashboardTheme.OUT_PROUD, DashboardTheme.SIX_STARS)
         for (theme in DashboardTheme.entries) {
             if (theme !in gearAwareThemes) {
                 assertFalse("${theme.rawValue} does not render gear and must stay usesGear=false", theme.capabilities.usesGear)
@@ -5297,13 +5627,12 @@ class NinebotDashCoreTest {
         val gearBadgeCaps = DashboardTheme.MOTO_SPORT.capabilities
         val gearCinemaCaps = DashboardTheme.GEAR_SHIFT.capabilities
 
-        assertEquals(NinebotGearPollingMode.OFF, NinebotBLETelemetryClient.resolveGearPollingMode(nonGearCaps, false, false))
-        assertEquals(NinebotGearPollingMode.STANDARD, NinebotBLETelemetryClient.resolveGearPollingMode(nonGearCaps, true, false))
-        assertEquals(NinebotGearPollingMode.STANDARD, NinebotBLETelemetryClient.resolveGearPollingMode(gearBadgeCaps, false, false))
-        assertEquals(NinebotGearPollingMode.FAST, NinebotBLETelemetryClient.resolveGearPollingMode(gearCinemaCaps, false, false))
-        assertEquals(NinebotGearPollingMode.OFF, NinebotBLETelemetryClient.resolveGearPollingMode(gearCinemaCaps, false, true))
-        assertEquals(NinebotGearPollingMode.STANDARD, NinebotBLETelemetryClient.resolveGearPollingMode(gearCinemaCaps, true, true))
-        assertEquals(NinebotGearPollingMode.FAST, NinebotBLETelemetryClient.resolveGearPollingMode(gearCinemaCaps, true, false))
+        assertEquals(NinebotGearPollingMode.OFF, NinebotBLETelemetryClient.resolveGearPollingMode(nonGearCaps, false))
+        assertEquals(NinebotGearPollingMode.STANDARD, NinebotBLETelemetryClient.resolveGearPollingMode(nonGearCaps, true))
+        assertEquals(NinebotGearPollingMode.STANDARD, NinebotBLETelemetryClient.resolveGearPollingMode(gearBadgeCaps, false))
+        assertEquals(NinebotGearPollingMode.STANDARD, NinebotBLETelemetryClient.resolveGearPollingMode(gearBadgeCaps, true))
+        assertEquals(NinebotGearPollingMode.FAST, NinebotBLETelemetryClient.resolveGearPollingMode(gearCinemaCaps, false))
+        assertEquals(NinebotGearPollingMode.FAST, NinebotBLETelemetryClient.resolveGearPollingMode(gearCinemaCaps, true))
 
         // 3. Default OFF mode MUST send ZERO `0x01:0x09` reads even on a scooter that supports gear
         val transport = MockBLETransport()
@@ -5363,5 +5692,69 @@ class NinebotDashCoreTest {
         client.disconnect()
         client.syncBarrier()
         client.shutdown()
+    }
+
+    @Test
+    fun customWallpaperCapabilityMatrixConfigClampingAndFrameGate() {
+        val expectedSupported = setOf(
+            DashboardTheme.APEX_DIAL,
+            DashboardTheme.BLADE_SPORT,
+            DashboardTheme.CYBER_SPORT,
+            DashboardTheme.HYPERDRIVE,
+            DashboardTheme.KINETIK_RACE,
+            DashboardTheme.MOTO_SPORT,
+            DashboardTheme.NAV_HUD,
+            DashboardTheme.TRACK_PRO,
+            DashboardTheme.VIRTUAL_COCKPIT
+        )
+        val actualSupported = DashboardTheme.entries
+            .filter { it.capabilities.supportsCustomWallpaper }
+            .toSet()
+        assertEquals(expectedSupported, actualSupported)
+        for (theme in actualSupported) {
+            assertFalse(theme.isLightAppearance)
+            assertFalse(theme.capabilities.usesFullScreenMap)
+        }
+
+        val clamped = CustomWallpaperConfig(
+            isEnabled = true,
+            zoom = 9.0,
+            offsetX = -3.0,
+            offsetY = Double.NaN,
+            dimStrength = 0.05,
+            dynamicRidingVeil = true,
+            imageLuminance = 2.0,
+            revision = -2
+        ).clamped()
+        assertEquals(CustomWallpaperConfig.MAX_ZOOM, clamped.zoom, 1e-6)
+        assertEquals(-1.0, clamped.offsetX, 1e-6)
+        assertEquals(0.0, clamped.offsetY, 1e-6)
+        assertEquals(CustomWallpaperConfig.MIN_DIM_STRENGTH, clamped.dimStrength, 1e-6)
+        assertEquals(1.0, clamped.imageLuminance, 1e-6)
+        assertEquals(0, clamped.revision)
+
+        val gate = DashboardFrameGate(idleKeepaliveInterval = 0.5)
+        var wpSnap = TelemetrySnapshot(
+            speedKmh = 0.0,
+            wallpaper = WallpaperPresentation(
+                hasWallpaper = true,
+                dimStrength = 0.55,
+                dynamicRidingVeil = true,
+                imageLuminance = 0.5,
+                revision = 1
+            )
+        )
+        assertTrue(gate.shouldSend(wpSnap, DashboardTheme.CYBER_SPORT, uptime = 10.0))
+        assertFalse(gate.shouldSend(wpSnap, DashboardTheme.CYBER_SPORT, uptime = 10.1))
+        wpSnap = wpSnap.copy(wallpaper = wpSnap.wallpaper.copy(revision = 2))
+        assertTrue(gate.shouldSend(wpSnap, DashboardTheme.CYBER_SPORT, uptime = 10.12))
+
+        wpSnap = wpSnap.copy(speedKmh = 20.0)
+        assertTrue(gate.shouldSend(wpSnap, DashboardTheme.CYBER_SPORT, uptime = 11.0))
+        wpSnap = wpSnap.copy(speedKmh = 0.0)
+        assertTrue(gate.shouldSend(wpSnap, DashboardTheme.CYBER_SPORT, uptime = 12.0))
+        assertTrue(gate.shouldSend(wpSnap, DashboardTheme.CYBER_SPORT, uptime = 12.1))
+        assertTrue(gate.shouldSend(wpSnap, DashboardTheme.CYBER_SPORT, uptime = 15.0))
+        assertFalse(gate.shouldSend(wpSnap, DashboardTheme.CYBER_SPORT, uptime = 15.1))
     }
 }

@@ -1,5 +1,13 @@
 # 版本更新日志（Changelog）
 
+## v1.7.0 (Build 33 · NinebotDash9hao 定制移植版) - 2026-12-09
+- **同步上游 v1.7.0 (Build 33)**：
+  - 合入上游 `zyfzsi/NinebotDash` v1.7.0 (Build 33) 全部新特性：原生 FluxVM 热加载主题引擎与官方主题市场（国内多源加速与启动自动检测更新）、主题自定义静态壁纸编辑器与压暗遮罩、手机全屏横屏原生 HiDPI 矢量渲染、社区新主题「六星通缉 SIX STARS」（`sixstars`）与「OUT & PROUD」（`outproud`）、九号 5 寸避让区实机重校准、Android 硬件 H.264 EGL14 Input Surface 编码优化、车辆通电 3 秒稳定保护与原车档位严格读取九号车机蓝牙等。
+- **定制项兼容与增强**：
+  - 完整保留并核验 6 大定制能力（霍尔/GPS 速度校准、高德 HD `scale=2` 瓦片底图与 Apple Maps 切换、九号蓝牙离线密钥 3 处挂钩修复、画布级全局日间白底模式与 TFT 日夜联动、双端 4-Tab 原生 UI 与彦阳 BMS 锁定、实时功率波形通用浮窗）。
+  - 扩展 `LightAppearanceDashCanvasProxy` 透传 `hasCustomWallpaper` / `drawCustomWallpaper`，并将日间白底与功率波形浮窗挂钩同步覆盖到双端热加载主题渲染路径。
+  - 更新 Android 4-Tab 主题画廊接入热主题市场与 `CustomWallpaperEditorSheet` 自定义壁纸编辑弹窗。
+
 ## v1.6.8 (Build 32 · NinebotDash9hao 定制移植版) - 2026-12-09
 - **同步上游 v1.6.8 (Build 32)**：
   - 合入上游 `zyfzsi/NinebotDash` v1.6.8 (Build 32) 更新内容与新版特性。

@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -37,6 +38,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Kinetik Race Theme (Spec v3.1 Reactive & Multi-Vehicle Source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -282,12 +284,11 @@ fun drawKinetikRaceTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: 
     val ctx = beginReactiveThemeFrame( themeKey = "kinetik", canvas = canvas, state = reactiveFX, powerFX = powerFX, s = s )
     val pal = makeKinetikPalette()
     val stage = resolveResponsiveStage(ctx = ctx, policy = UpperLayoutPolicy.SWAP_UPPER_LEFT_WIDGET)
-    val sp = ctx.screen
     val m = ctx.metrics
     val pulse = 0.5 + 0.5 * dSin(ctx.now * 2.0 * DASH_PI * 2.2)
 
-    // 1. Pure pitch-black base so keepout zones stay strictly R+G+B == 0
-    canvas.fillRect(rect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = sp.height), color = pal.bgPrimary)
+    // 1. Pure pitch-black base so keepout zones stay strictly R+G+B == 0 (or full-bleed custom static wallpaper)
+    val hasWallpaper = drawThemeBackdrop(canvas = canvas, ctx = ctx, fallbackOuterColor = pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()
@@ -297,7 +298,9 @@ fun drawKinetikRaceTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: 
     canvas.clipPath(path = cockpit)
 
     val work = stage.workRect
-    canvas.fillLinearGradient( rect = work, x1 = work.minX, y1 = work.minY, x2 = work.maxX, y2 = work.maxY, colors = listOf(rgba(11.0, 8.0, 12.0), rgba(8.0, 6.0, 9.0), rgba(15.0, 8.0, 13.0)), locations = listOf(0.0, 0.55, 1.0) )
+    if (!hasWallpaper) {
+        canvas.fillLinearGradient( rect = work, x1 = work.minX, y1 = work.minY, x2 = work.maxX, y2 = work.maxY, colors = listOf(rgba(11.0, 8.0, 12.0), rgba(8.0, 6.0, 9.0), rgba(15.0, 8.0, 13.0)), locations = listOf(0.0, 0.55, 1.0) )
+    }
 
     // Subtle dark architectural blueprint grid
     val gridStep = dMax(20.0, mPx(m, 36.0))

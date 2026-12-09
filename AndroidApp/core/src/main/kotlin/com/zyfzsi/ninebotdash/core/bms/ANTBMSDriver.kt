@@ -23,7 +23,17 @@ class ANTBMSDriver : BMSDriver {
             BMSBLEChannel(service = "FFE0", write = "FFE2", notify = "FFE3"),
             BMSBLEChannel(service = "FFE0", write = "FFE3", notify = "FFE2"),
             BMSBLEChannel(service = "FFE0", write = "FFE4", notify = "FFE5"),
-            BMSBLEChannel(service = "FFE0", write = "FFE5", notify = "FFE4")
+            BMSBLEChannel(service = "FFE0", write = "FFE5", notify = "FFE4"),
+            BMSBLEChannel(service = "FFF0", write = "FFF3", notify = "FFF4"),
+            BMSBLEChannel(service = "FFF0", write = "FFF4", notify = "FFF3"),
+            BMSBLEChannel(service = "FFF0", write = "FFF3", notify = "FFF3"),
+            BMSBLEChannel(service = "FFF0", write = "FFF4", notify = "FFF4"),
+            BMSBLEChannel(service = "FFF0", write = "FFF2", notify = "FFF1"),
+            BMSBLEChannel(service = "FFF0", write = "FFF1", notify = "FFF2"),
+            BMSBLEChannel(service = "FFF0", write = "FFF1", notify = "FFF1"),
+            BMSBLEChannel(service = "FFF3", write = "FFF4", notify = "FFF4"),
+            BMSBLEChannel(service = "FFF3", write = "FFF3", notify = "FFF4"),
+            BMSBLEChannel(service = "FFF3", write = "FFF4", notify = "FFF3")
         )
 
         val BLE_PROFILE = BMSBLEProfile(
@@ -31,12 +41,29 @@ class ANTBMSDriver : BMSDriver {
             fallbackServiceUUIDs = emptyList(),
             preferredNotifyUUIDs = listOf("FFE1"),
             preferredWriteUUIDs = listOf("FFE1", "FFE2"),
-            nameHintPrefixes = listOf("ANT-BLE", "ANT_BLE", "ANTBMS"),
+            nameHintPrefixes = listOf("ANT-BLE", "ANT_BLE", "ANTBMS", "ANT-", "ANT_", "蚂蚁"),
             manufacturerIds = emptyList(),
             skipMtuRequest = true,
             allowAnyNotifyCharacteristicFallback = true,
             additionalChannels = ADDITIONAL_CHANNELS
         )
+
+        fun looksLikeAntDeviceName(rawName: String): Boolean {
+            val trimmed = rawName.trim()
+            if (trimmed.isEmpty()) return false
+            if (trimmed.contains("蚂蚁")) return true
+            val upper = trimmed.uppercase()
+            if (upper.startsWith("ANT-BLE") || upper.startsWith("ANT_BLE") || upper.startsWith("ANTBMS") ||
+                upper.startsWith("ANT-") || upper.startsWith("ANT_")
+            ) {
+                return true
+            }
+            if (upper.startsWith("ANT") && upper.length >= 4) {
+                val fourth = upper[3]
+                if (fourth in '0'..'9') return true
+            }
+            return false
+        }
 
         fun makeModernReadCommand(cmd: Int = 0x01, addr: Int = 0x0000, length: Int = 0xBE): ByteArray {
             val body = byteArrayOf(
@@ -95,11 +122,10 @@ class ANTBMSDriver : BMSDriver {
 
     override fun matchConfidence(device: BLEDiscoveredDevice): Int {
         var score = 0
-        val upper = device.name.trim().uppercase()
         val hasAntService = device.advertisedServiceUUIDs.any { uuid ->
             BLE_PROFILE.allCandidateServiceUUIDs.any { BMSChecksum.uuidMatches(uuid, it) }
         }
-        if (upper.startsWith("ANT-BLE") || upper.startsWith("ANT_BLE") || upper.startsWith("ANTBMS")) {
+        if (looksLikeAntDeviceName(device.name)) {
             score += 90
         }
         if (hasAntService && score > 0) score += 15

@@ -57,15 +57,75 @@ public struct BLEDiscoveredDevice: Identifiable, Sendable, Equatable {
         self.nameSource = nameSource
     }
 
-    /// Heuristic check for Ninebot 14-char alphanumeric SN broadcast names.
-    public var looksLikeNinebotSN: Bool {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.count == 14 && trimmed.allSatisfy { $0.isASCII && ($0.isLetter || $0.isNumber) }
+    private static let nonNinebot14CharPrefixes: [String] = [
+        "BLUETOOTH",
+        "JKBMS", "JIKONG",
+        "JBDBMS", "JIABAIDA", "XIAOXIANG",
+        "ANTBMS", "ANTBLE",
+        "DALY", "100BALANCE",
+        "TIANPWR",
+        "YYBMS", "YANYANG", "YYBCU", "HELTEC",
+        "FARDRIVER", "LINGBO", "LBMC",
+        "APTA8", "APTAUSI", "APTNEO",
+        "AUSI", "SUNIU"
+    ]
+
+    private static func isKnownNonNinebot14CharName(_ upper14: String) -> Bool {
+        if XiaohaAdvertisementParser.parse(name: upper14, deviceID: "", rssi: 0) != nil {
+            return true
+        }
+        if LanbaoBMSDriver.looksLikeLanbaoDeviceName(upper14) {
+            return true
+        }
+        if LuxingBMSDriver.looksLikeLuxingDeviceName(upper14) {
+            return true
+        }
+        return nonNinebot14CharPrefixes.contains { upper14.hasPrefix($0) }
     }
 
-    /// True if this scan entry has verified Ninebot manufacturer data, NUS service, or a 14-char Ninebot SN name.
+    private var hasNonNinebotAccessoryAdvertisementEvidence: Bool {
+        if advertisedServiceUUIDs.contains(where: { raw in
+            BMSDriverRegistry.allCandidateServiceUUIDs.contains { BMSChecksum.uuidMatches(raw, expected: $0) }
+                || ExternalControllerRegistry.allCandidateServiceUUIDs.contains { BMSChecksum.uuidMatches(raw, expected: $0) }
+        }) {
+            return true
+        }
+        return manufacturerIDs.contains { AutoDetectBMSDriver.bleProfileStatic.manufacturerIDs.contains($0) }
+    }
+
+    /// Heuristic check for Ninebot 14-char uppercase alphanumeric SN broadcast names
+    /// (e.g. `N4GSD2501A1234`, `01GX1234567890`).
+    ///
+    /// Real Ninebot vehicle SNs are strictly uppercase ASCII letters + digits (containing both),
+    /// excluding mixed-case accessory names such as `BlueBabeQC6977` / `FarDriver12345` as well
+    /// as known 14-char uppercase BMS/controller/Xiaoha broadcast prefixes.
+    public var looksLikeNinebotSN: Bool {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count == 14 else { return false }
+        var hasUpperLetter = false
+        var hasDigit = false
+        for scalar in trimmed.unicodeScalars {
+            let v = scalar.value
+            if v >= 65 && v <= 90 { // 'A'...'Z'
+                hasUpperLetter = true
+            } else if v >= 48 && v <= 57 { // '0'...'9'
+                hasDigit = true
+            } else {
+                return false
+            }
+        }
+        guard hasUpperLetter && hasDigit else { return false }
+        return !Self.isKnownNonNinebot14CharName(trimmed)
+    }
+
+    /// True if this scan entry has verified Ninebot manufacturer data, NUS service,
+    /// or a 14-char Ninebot SN name without conflicting non-NUS accessory service/manufacturer evidence.
     public var isNinebotCandidate: Bool {
-        ninebotAdvertisement != nil || looksLikeNinebotSN || advertisesNUS
+        if ninebotAdvertisement != nil || advertisesNUS {
+            return true
+        }
+        guard looksLikeNinebotSN else { return false }
+        return !hasNonNinebotAccessoryAdvertisementEvidence
     }
 
     /// True if this device has a real broadcast name (not a generic unnamed placeholder) and can attempt local pairing.
@@ -82,7 +142,7 @@ public struct BLEDiscoveredDevice: Identifiable, Sendable, Equatable {
         if let adv = ninebotAdvertisement {
             return adv.supportsLocalPairing
         }
-        return looksLikeNinebotSN || advertisesNUS
+        return isNinebotCandidate
     }
 
     /// Parsed Xiaoha lithium battery reading if this advertisement matches `HBB...SOCxxx`.
@@ -382,6 +442,11 @@ public final class MockNinebotV2VehicleResponder {
     public func dropRegister(board: UInt8, register: UInt8) {
         let key = (UInt16(board) << 8) | UInt16(register)
         _ = lock.withLock { dropRegisters.insert(key) }
+    }
+
+    public func restoreRegister(board: UInt8, register: UInt8) {
+        let key = (UInt16(board) << 8) | UInt16(register)
+        _ = lock.withLock { dropRegisters.remove(key) }
     }
 
     public func attach(to transport: MockBLETransport) {

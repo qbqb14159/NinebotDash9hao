@@ -235,6 +235,27 @@ struct ContentView: View {
         .background(PanelWindowAppearance(style: panelAppearance.interfaceStyle).frame(width: 0, height: 0))
         .animation(.easeInOut(duration: 0.2), value: controller.showWelcomeNotice)
         .animation(.easeInOut(duration: 0.2), value: controller.showWhatsNew)
+        .onOpenURL { url in
+            let ext = url.pathExtension.lowercased()
+            guard ext == "zip" || ext == "ndtheme" else { return }
+            do {
+                let installed = try controller.importHotThemeFromLocalFileURL(url, activate: true)
+                controller.pendingImportedThemeNotice = "已成功导入并切换热加载主题「\(installed.manifest.name)」v\(installed.manifest.version)"
+            } catch {
+                controller.pendingImportedThemeNotice = "导入主题包失败：\(error.localizedDescription)"
+            }
+        }
+        .alert(
+            "热加载主题导入",
+            isPresented: Binding(
+                get: { controller.pendingImportedThemeNotice != nil },
+                set: { if !$0 { controller.pendingImportedThemeNotice = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { controller.pendingImportedThemeNotice = nil }
+        } message: {
+            Text(controller.pendingImportedThemeNotice ?? "")
+        }
         .onAppear {
             controller.onHomeAppear()
             #if DEBUG
@@ -331,14 +352,18 @@ struct ContentView: View {
                    let release = controller.latestReleaseInfo {
                     updateNotificationBanner(release: release)
                 }
+                if !controller.availableHotThemeUpdates.isEmpty && !controller.hotThemeUpdateBannerDismissed {
+                    hotThemeUpdateBanner
+                }
                 heroCard
                 streamAlerts
 
-                if !controller.favoriteThemes.isEmpty {
+                let favDescriptors = controller.allThemeDescriptors.filter { controller.isFavorite(id: $0.id) }
+                if !favDescriptors.isEmpty {
                     FavoriteThemeStrip(
-                        selected: controller.selectedTheme,
-                        favorites: controller.favoriteThemes,
-                        onSelect: { controller.selectedTheme = $0 },
+                        selectedId: controller.activeThemeDescriptor.id,
+                        favorites: favDescriptors,
+                        onSelect: { controller.selectThemeSelection($0.selection) },
                         onOpenGallery: { switchPrimaryTab(.themes) }
                     )
                 }
@@ -419,7 +444,28 @@ struct ContentView: View {
         .background(
             GeometryReader { geo in
                 Color.clear
-                    .onAppear { homeViewportHeight = geo.size.height }
+                    .onOpenURL { url in
+            let ext = url.pathExtension.lowercased()
+            guard ext == "zip" || ext == "ndtheme" else { return }
+            do {
+                let installed = try controller.importHotThemeFromLocalFileURL(url, activate: true)
+                controller.pendingImportedThemeNotice = "已成功导入并切换热加载主题「\(installed.manifest.name)」v\(installed.manifest.version)"
+            } catch {
+                controller.pendingImportedThemeNotice = "导入主题包失败：\(error.localizedDescription)"
+            }
+        }
+        .alert(
+            "热加载主题导入",
+            isPresented: Binding(
+                get: { controller.pendingImportedThemeNotice != nil },
+                set: { if !$0 { controller.pendingImportedThemeNotice = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { controller.pendingImportedThemeNotice = nil }
+        } message: {
+            Text(controller.pendingImportedThemeNotice ?? "")
+        }
+        .onAppear { homeViewportHeight = geo.size.height }
                     .onChange(of: geo.size.height) { homeViewportHeight = $0 }
             }
         )
@@ -471,6 +517,52 @@ struct ContentView: View {
         .overlay(
             RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
                 .stroke(DS.accent.opacity(0.35), lineWidth: 1)
+        )
+    }
+
+    private var hotThemeUpdateBanner: some View {
+        let count = controller.availableHotThemeUpdates.count
+        return HStack(spacing: 12) {
+            IconTile(systemName: "sparkles.rectangle.stack", tint: DS.purple)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("发现 \(count) 个主题有更新")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(DS.textPrimary)
+                Text(controller.hotThemeUpdateSummaryText)
+                    .font(.caption)
+                    .foregroundStyle(DS.textSecondary)
+                    .lineLimit(1)
+            }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                switchPrimaryTab(.themes)
+            }
+            Spacer(minLength: 4)
+            PillButton(title: controller.isUpdatingHotThemes ? "更新中…" : "一键更新") {
+                guard !controller.isUpdatingHotThemes else { return }
+                Task {
+                    await controller.updateAllHotThemes()
+                }
+            }
+            .disabled(controller.isUpdatingHotThemes)
+            Button {
+                controller.dismissHotThemeUpdateBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(DS.textTertiary)
+                    .frame(width: 28, height: 28)
+            }
+            .accessibilityLabel("关闭主题更新提示")
+        }
+        .padding(.leading, 14)
+        .padding(.trailing, 8)
+        .padding(.vertical, 12)
+        .background(DS.surface)
+        .clipShape(RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DS.cardRadius, style: .continuous)
+                .stroke(DS.purple.opacity(0.42), lineWidth: 1)
         )
     }
 
@@ -579,7 +671,7 @@ struct ContentView: View {
                     switchPrimaryTab(.themes)
                 } label: {
                     HStack(spacing: 4) {
-                        Text(controller.selectedTheme.displayName)
+                        Text(controller.activeThemeDescriptor.displayName)
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(DS.accentText)
                             .lineLimit(1)
@@ -593,7 +685,7 @@ struct ContentView: View {
                     .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("当前主题：\(controller.selectedTheme.displayName)，点击前往主题页")
+                .accessibilityLabel("当前主题：\(controller.activeThemeDescriptor.displayName)，点击前往主题页")
             }
             .padding(.horizontal, 6)
             .padding(.top, 12)
@@ -780,9 +872,9 @@ struct ContentView: View {
                         .font(.footnote.weight(.medium).monospacedDigit())
                         .foregroundStyle(navTint)
                     HStack(spacing: 8) {
-                        if !controller.selectedTheme.capabilities.supportsNavigation {
+                        if !controller.activeThemeDescriptor.capabilities.supportsNavigation {
                             SecondaryButton(title: "切到导航仪表", color: DS.accentText) {
-                                controller.selectedTheme = .navHud
+                                controller.selectThemeSelection(.builtin(.navHud))
                             }
                         }
                         SecondaryButton(title: "结束导航", color: DS.red) {
@@ -997,7 +1089,28 @@ struct ContentView: View {
                     .padding(10)
                     .background(DS.bg)
                     .clipShape(RoundedRectangle(cornerRadius: DS.smallRadius, style: .continuous))
-                    .onAppear {
+                    .onOpenURL { url in
+            let ext = url.pathExtension.lowercased()
+            guard ext == "zip" || ext == "ndtheme" else { return }
+            do {
+                let installed = try controller.importHotThemeFromLocalFileURL(url, activate: true)
+                controller.pendingImportedThemeNotice = "已成功导入并切换热加载主题「\(installed.manifest.name)」v\(installed.manifest.version)"
+            } catch {
+                controller.pendingImportedThemeNotice = "导入主题包失败：\(error.localizedDescription)"
+            }
+        }
+        .alert(
+            "热加载主题导入",
+            isPresented: Binding(
+                get: { controller.pendingImportedThemeNotice != nil },
+                set: { if !$0 { controller.pendingImportedThemeNotice = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { controller.pendingImportedThemeNotice = nil }
+        } message: {
+            Text(controller.pendingImportedThemeNotice ?? "")
+        }
+        .onAppear {
                         if controller.logs.count > 0 { proxy.scrollTo(controller.logs.count - 1, anchor: .bottom) }
                     }
                     .onChange(of: controller.logs.count) { count in
@@ -1494,13 +1607,12 @@ private struct AlertCard: View {
 // MARK: - Favorite theme quick strip
 
 private struct FavoriteThemeStrip: View {
-    let selected: DashboardTheme
-    let favorites: Set<DashboardTheme>
-    let onSelect: (DashboardTheme) -> Void
+    let selectedId: String
+    let favorites: [AnyThemeDescriptor]
+    let onSelect: (AnyThemeDescriptor) -> Void
     let onOpenGallery: () -> Void
 
     var body: some View {
-        let ordered = ThemeFavorites.ordered(favorites)
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 HStack(spacing: 4) {
@@ -1513,10 +1625,10 @@ private struct FavoriteThemeStrip: View {
                 }
                 .padding(.leading, 2)
 
-                ForEach(ordered) { theme in
-                    let isSelected = theme == selected
+                ForEach(favorites) { item in
+                    let isSelected = item.id == selectedId
                     Button {
-                        withAnimation(.easeInOut(duration: 0.16)) { onSelect(theme) }
+                        withAnimation(.easeInOut(duration: 0.16)) { onSelect(item) }
                     } label: {
                         HStack(spacing: 5) {
                             if isSelected {
@@ -1524,7 +1636,7 @@ private struct FavoriteThemeStrip: View {
                                     .fill(DS.accent)
                                     .frame(width: 6, height: 6)
                             }
-                            Text(theme.displayName)
+                            Text(item.displayName)
                                 .font(.caption.weight(isSelected ? .bold : .medium))
                                 .foregroundStyle(isSelected ? DS.accentText : DS.textPrimary)
                                 .lineLimit(1)
@@ -1776,6 +1888,7 @@ private struct SettingsSheet: View {
         case ble
         case bikeLaunchAutomation
         case externalController
+        case customWallpaper
     }
 
     @Environment(\.openURL) private var openURL
@@ -1964,10 +2077,34 @@ private struct SettingsSheet: View {
                     Toggle(isOn: $controller.weatherAlertEnabled) {
                         SettingsLabel(title: "下雨天气提醒", subtitle: "填了高德 Key 时，每 15 分钟用当前位置查一次高德天气，要下雨时仪表顶部弹提示", icon: "cloud.rain", tint: DS.accent)
                     }
+                    let supportedWallpapers = controller.allThemeDescriptors.filter { $0.capabilities.supportsCustomWallpaper }
+                    let supportedWallpaperCount = supportedWallpapers.count
+                    let activeWallpaperCount = supportedWallpapers.filter { controller.isCustomWallpaperActive(for: $0) }.count
+                    let activeDesc = controller.activeThemeDescriptor
+                    let wallpaperSubtitle: String = {
+                        if activeDesc.capabilities.supportsCustomWallpaper {
+                            if controller.isCustomWallpaperActive(for: activeDesc) {
+                                return "当前「\(activeDesc.displayName)」已启用壁纸 · 共 \(activeWallpaperCount) 款主题生效"
+                            }
+                            return "为「\(activeDesc.displayName)」等 \(supportedWallpaperCount) 款暗色主题分别设置静态照片壁纸"
+                        }
+                        if activeWallpaperCount > 0 {
+                            return "已为 \(activeWallpaperCount) 款暗色主题配置壁纸（当前主题使用专属背景）"
+                        }
+                        return "支持为 \(supportedWallpaperCount) 款暗色主题独立配置静态壁纸，带避让框裁切与骑行护读遮罩"
+                    }()
+                    SettingsNavRow(
+                        title: "主题自定义壁纸",
+                        subtitle: wallpaperSubtitle,
+                        icon: "photo.on.rectangle.angled",
+                        tint: activeWallpaperCount > 0 ? DS.green : DS.accent
+                    ) {
+                        navigationPath.append(.customWallpaper)
+                    }
                     let nitroRGB = controller.nitroColorPreset.swatchRGB
                     let nitroTint = Color(red: nitroRGB.r / 255.0, green: nitroRGB.g / 255.0, blue: nitroRGB.b / 255.0)
                     let nitroImmediate = controller.nitroStrobeDelaySec <= 0.01
-                    let nitroDelayBrief = controller.selectedTheme.capabilities.hasCustomNitroEffect
+                    let nitroDelayBrief = activeDesc.capabilities.hasCustomNitroEffect
                         ? "当前主题内置专属氮气特效（其他主题使用默认氮气）"
                         : (nitroImmediate
                             ? "检测到触发立即进入纯氮气"
@@ -2267,6 +2404,15 @@ private struct SettingsSheet: View {
                     ExternalControllerSettingsView(
                         controller: controller,
                         embedsInNavigationStack: false,
+                        onDone: popSubpage
+                    )
+                case .customWallpaper:
+                    CustomWallpaperEditorView(
+                        controller: controller,
+                        initialSelection: controller.activeThemeSelection,
+                        initialScreenProfile: controller.dashboardModel.screenProfile,
+                        embedsInNavigationStack: false,
+                        allowThemeSwitching: true,
                         onDone: popSubpage
                     )
                 }

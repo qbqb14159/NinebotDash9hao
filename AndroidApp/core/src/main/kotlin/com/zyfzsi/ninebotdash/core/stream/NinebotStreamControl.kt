@@ -8,6 +8,7 @@ import com.zyfzsi.ninebotdash.core.battery.BatterySourceKind
 import com.zyfzsi.ninebotdash.core.navigation.NavigationManeuver
 import com.zyfzsi.ninebotdash.core.navigation.NavigationStatus
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
+import com.zyfzsi.ninebotdash.core.telemetry.ThemeCapabilities
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import java.util.Locale
@@ -188,7 +189,7 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
     val idleKeepaliveInterval: Double = max(0.2, idleKeepaliveInterval)
 
     private data class VisualState(
-        val theme: DashboardTheme,
+        val themeId: String,
         val isSimulated: Boolean,
         val telemetrySource: TelemetrySource,
         val bleConnected: Boolean,
@@ -217,7 +218,8 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
         val weatherKey: String,
         val nitroActive: Boolean,
         val nitroBucket: Int,
-        val gearKey: String
+        val gearKey: String,
+        val wallpaperKey: String
     )
 
     private var lastSentState: VisualState? = null
@@ -228,6 +230,8 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
     private var lastNavTransitionUptime: Double = Double.NEGATIVE_INFINITY
     private var lastGearKey: String? = null
     private var lastGearTransitionUptime: Double = Double.NEGATIVE_INFINITY
+    private var lastWallpaperRidingActive: Boolean? = null
+    private var lastWallpaperVeilTransitionUptime: Double = Double.NEGATIVE_INFINITY
 
     fun reset() {
         lastSentState = null
@@ -238,11 +242,29 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
         lastNavTransitionUptime = Double.NEGATIVE_INFINITY
         lastGearKey = null
         lastGearTransitionUptime = Double.NEGATIVE_INFINITY
+        lastWallpaperRidingActive = null
+        lastWallpaperVeilTransitionUptime = Double.NEGATIVE_INFINITY
     }
 
     fun shouldSend(
         snapshot: TelemetrySnapshot,
         theme: DashboardTheme,
+        uptime: Double,
+        antiPreempt: Boolean = false,
+        antiPreemptInterval: Double = 0.2
+    ): Boolean = shouldSend(
+        snapshot = snapshot,
+        themeId = theme.rawValue,
+        capabilities = theme.capabilities,
+        uptime = uptime,
+        antiPreempt = antiPreempt,
+        antiPreemptInterval = antiPreemptInterval
+    )
+
+    fun shouldSend(
+        snapshot: TelemetrySnapshot,
+        themeId: String,
+        capabilities: ThemeCapabilities,
         uptime: Double,
         antiPreempt: Boolean = false,
         antiPreemptInterval: Double = 0.2
@@ -273,7 +295,7 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
         val nitroFXActive = nitroActiveNow || (uptime - lastNitroActiveUptime) < 0.85
         val significantG = abs(snapshot.longitudinalG) >= 0.08
 
-        val supportsNav = theme.capabilities.supportsNavigation
+        val supportsNav = capabilities.supportsNavigation
         val navStatusVal = snapshot.navigation?.status
         val navSessionActive = supportsNav && (
             navStatusVal == NavigationStatus.PLANNING ||
@@ -294,11 +316,36 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
             lastGearTransitionUptime = uptime
         }
         lastGearKey = currentGearKey
-        val gearHoldWindow = if (theme.capabilities.requiresNinebotBLE) 1.25 else 0.90
+        val gearHoldWindow = if (capabilities.requiresNinebotBLE) 1.25 else 0.90
         val gearTransitionActive = (uptime - lastGearTransitionUptime) < gearHoldWindow
 
+        val wallpaperActive = capabilities.supportsCustomWallpaper && snapshot.wallpaper.hasWallpaper
+        val currentWallpaperKey = if (wallpaperActive) {
+            val dimPct = (snapshot.wallpaper.dimStrength * 100.0).roundToInt()
+            "${snapshot.wallpaper.revision}|$dimPct|${if (snapshot.wallpaper.dynamicRidingVeil) 1 else 0}"
+        } else {
+            ""
+        }
+        if (wallpaperActive && snapshot.wallpaper.dynamicRidingVeil) {
+            val ridingNow = when {
+                speed >= 3.0 -> true
+                speed <= 1.2 -> false
+                else -> lastWallpaperRidingActive ?: false
+            }
+            val prevRiding = lastWallpaperRidingActive
+            if (prevRiding != null && prevRiding != ridingNow) {
+                lastWallpaperVeilTransitionUptime = uptime
+            }
+            lastWallpaperRidingActive = ridingNow
+        } else {
+            lastWallpaperRidingActive = null
+        }
+        val wallpaperVeilTransitionActive = wallpaperActive &&
+            snapshot.wallpaper.dynamicRidingVeil &&
+            (uptime - lastWallpaperVeilTransitionUptime) < 2.6
+
         val current = VisualState(
-            theme = theme,
+            themeId = themeId,
             isSimulated = snapshot.isSimulated,
             telemetrySource = snapshot.telemetrySource,
             bleConnected = snapshot.bleConnected,
@@ -334,7 +381,8 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
             weatherKey = "${snapshot.weather.rainAlert}|${snapshot.weather.alertText}",
             nitroActive = nitroActiveNow,
             nitroBucket = if (snapshot.nitro.isEnabled) snapshot.nitro.levelPercent.roundToInt() else -1,
-            gearKey = currentGearKey
+            gearKey = currentGearKey,
+            wallpaperKey = currentWallpaperKey
         )
         // Rain banner fade-in / hold / fade-out must not be throttled to 2 FPS at a standstill.
         val weatherBannerActive = snapshot.weather.bannerActive(snapshot.timestampMs / 1000.0)
@@ -346,13 +394,14 @@ class DashboardFrameGate(idleKeepaliveInterval: Double = 0.5) {
             nitroFXActive ||
             navTransitionActive ||
             gearTransitionActive ||
+            wallpaperVeilTransitionActive ||
             redlineActive ||
             maxPowerStrobe ||
             significantG ||
             weatherBannerActive
 
         var effectiveIdleInterval = idleKeepaliveInterval
-        if (theme.isContinuousDynamic) {
+        if (capabilities.isContinuousDynamic) {
             effectiveIdleInterval = min(effectiveIdleInterval, 0.08)
         }
         if (antiPreempt) {

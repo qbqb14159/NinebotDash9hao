@@ -579,7 +579,7 @@ fun BleSettingsSheet(
                         }
                         Text(
                             if (state.bleTFTNaviThemeMode == NinebotTFTNaviThemeMode.FOLLOW_THEME) {
-                                "当前自动匹配：${appearance.displayName}（跟随「${state.selectedTheme.displayName}」）"
+                                "当前自动匹配：${appearance.displayName}（跟随「${state.activeThemeDescriptor.displayName}」）"
                             } else {
                                 "当前设定：${appearance.displayName}"
                             },

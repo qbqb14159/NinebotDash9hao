@@ -26,6 +26,7 @@ import com.zyfzsi.ninebotdash.core.stream.NinebotTransportCodec
 import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.locks.LockSupport
@@ -212,6 +213,8 @@ class AndroidNinebotStreamer(private val appContext: Context) {
     private var consecutiveEncoderErrors: Int = 0
     private var encoderProducedFrame: Boolean = false
     private val failedEncoderCandidateKeys = LinkedHashSet<String>()
+    private val candidateCrashCounts = HashMap<String, Int>()
+    private val encoderStallTracker = H264CodecSelectionPolicy.EncoderStallTracker()
     private var encoderCreatedAtUptime: Double = Double.NEGATIVE_INFINITY
     private var lastMtkBitrateRebuildUptime: Double = Double.NEGATIVE_INFINITY
     private var consecutiveMtkOvershootSeconds: Int = 0
@@ -293,7 +296,11 @@ class AndroidNinebotStreamer(private val appContext: Context) {
     }
 
     val stats: NinebotStreamStats
-        get() = if (usingZeeho) zeehoStreamer.stats else synchronized(lock) { currentStats }
+        get() = if (usingZeeho) {
+            zeehoStreamer.stats
+        } else {
+            synchronized(lock) { currentStats.copy(droppedStaleFrames = droppedStaleFrames) }
+        }
 
     /** True only while this streamer is actively able to encode & transmit frames to the dashboard. */
     val acceptsVideoFrames: Boolean
@@ -535,6 +542,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
                 pendingLossRecoveryIDR = false
                 consecutiveEncoderErrors = 0
                 encoderProducedFrame = false
+                encoderStallTracker.reset()
                 consecutiveMtkOvershootSeconds = 0
                 mtkVbrScaleStep = 0
                 emitLog("推流参数已实时更新：$clampedFps FPS，${resolvedBitrate / 1000} kbps")
@@ -586,7 +594,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         val srcW = bitmap.width
         val srcH = bitmap.height
         if (srcW <= 0 || srcH <= 0) return
-        val shouldDispatch = synchronized(lock) {
+        val dispatchGen: Long? = synchronized(lock) {
             if (!active || !acceptsFrames) return
             val sb = stagingBitmap?.takeIf { it.width == srcW && it.height == srcH }
                 ?: Bitmap.createBitmap(srcW, srcH, Bitmap.Config.ARGB_8888).also {
@@ -597,43 +605,79 @@ class AndroidNinebotStreamer(private val appContext: Context) {
             if (isProcessingFrame) {
                 if (hasPendingFrame) droppedStaleFrames += 1
                 hasPendingFrame = true
-                false
+                null
             } else {
                 isProcessingFrame = true
                 hasPendingFrame = true
-                true
+                startGeneration
             }
         }
-        if (shouldDispatch) {
-            worker.execute { drainFramesOnWorker() }
+        if (dispatchGen != null) {
+            dispatchDrainOneFrame(dispatchGen)
         }
     }
 
-    private fun drainFramesOnWorker() {
-        while (true) {
-            val frameToEncode: Bitmap? = synchronized(lock) {
-                if (!active || !hasPendingFrame) {
+    private fun dispatchDrainOneFrame(expectedGen: Long) {
+        try {
+            worker.execute { drainOneFrameOnWorker(expectedGen) }
+        } catch (_: RejectedExecutionException) {
+            synchronized(lock) {
+                if (startGeneration == expectedGen) {
                     hasPendingFrame = false
                     isProcessingFrame = false
-                    return@synchronized null
                 }
-                val sb = stagingBitmap
-                if (sb == null) {
-                    hasPendingFrame = false
-                    isProcessingFrame = false
-                    return@synchronized null
-                }
-                val eb = encodeBitmap?.takeIf { it.width == sb.width && it.height == sb.height }
-                    ?: Bitmap.createBitmap(sb.width, sb.height, Bitmap.Config.ARGB_8888).also {
-                        encodeBitmap = it
-                        encodeCanvas = Canvas(it)
-                    }
-                encodeCanvas?.drawBitmap(sb, 0f, 0f, null)
-                hasPendingFrame = false
-                eb
             }
-            if (frameToEncode == null) return
+        }
+    }
+
+    /**
+     * Processes at most ONE video frame per `worker` turn and re-enqueues to the tail of the FIFO
+     * executor when newer frames are waiting. This prevents slow or stalled encoders from starving
+     * 1Hz UDP 5013 heartbeats, incoming control replies, route updates, or `stop()` (Issues #106/#109).
+     */
+    private fun drainOneFrameOnWorker(expectedGen: Long) {
+        val frameToEncode: Bitmap? = synchronized(lock) {
+            if (startGeneration != expectedGen) {
+                return@synchronized null
+            }
+            if (!active || !acceptsFrames || !hasPendingFrame) {
+                hasPendingFrame = false
+                isProcessingFrame = false
+                return@synchronized null
+            }
+            val sb = stagingBitmap
+            if (sb == null) {
+                hasPendingFrame = false
+                isProcessingFrame = false
+                return@synchronized null
+            }
+            val eb = encodeBitmap?.takeIf { it.width == sb.width && it.height == sb.height }
+                ?: Bitmap.createBitmap(sb.width, sb.height, Bitmap.Config.ARGB_8888).also {
+                    encodeBitmap = it
+                    encodeCanvas = Canvas(it)
+                }
+            encodeCanvas?.drawBitmap(sb, 0f, 0f, null)
+            hasPendingFrame = false
+            eb
+        }
+        if (frameToEncode == null) return
+        try {
             processFrameOnWorker(frameToEncode)
+        } finally {
+            val shouldReenqueue = synchronized(lock) {
+                if (startGeneration != expectedGen) {
+                    false
+                } else if (active && acceptsFrames && hasPendingFrame) {
+                    true
+                } else {
+                    hasPendingFrame = false
+                    isProcessingFrame = false
+                    false
+                }
+            }
+            if (shouldReenqueue) {
+                dispatchDrainOneFrame(expectedGen)
+            }
         }
     }
 
@@ -815,6 +859,8 @@ class AndroidNinebotStreamer(private val appContext: Context) {
             consecutiveEncoderErrors = 0
             encoderProducedFrame = false
             failedEncoderCandidateKeys.clear()
+            candidateCrashCounts.clear()
+            encoderStallTracker.reset()
             encoderCreatedAtUptime = Double.NEGATIVE_INFINITY
             lastMtkBitrateRebuildUptime = Double.NEGATIVE_INFINITY
             consecutiveMtkOvershootSeconds = 0
@@ -942,6 +988,8 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         videoSocket = null
         encoder?.release()
         encoder = null
+        encoderProducedFrame = false
+        encoderStallTracker.reset()
         synchronized(lock) {
             currentStats = currentStats.copy(
                 isConnected = false,
@@ -1134,6 +1182,8 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         videoSocket = null
         encoder?.release()
         encoder = null
+        encoderProducedFrame = false
+        encoderStallTracker.reset()
         unsupportedDashboardDetected = false
         unsupportedDashboardMessage = null
         suggestedDashboardModel = null
@@ -1803,6 +1853,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
             encoder?.release()
             encoder = null
             encoderProducedFrame = false
+            encoderStallTracker.reset()
             lastKeyframeTime = Double.NEGATIVE_INFINITY
             framesSinceLastKeyframe = 0
             if (isActive && activeModel.codec == NinebotTransportCodec.H264_UDP && isPowerSaving && !awaitingP2pLink && !unsupportedDashboardDetected && !loggedFiveInchPowerPause) {
@@ -2147,6 +2198,8 @@ class AndroidNinebotStreamer(private val appContext: Context) {
                         )
                         enc.release()
                         encoder = null
+                        encoderProducedFrame = false
+                        encoderStallTracker.reset()
                         lastKeyframeTime = Double.NEGATIVE_INFINITY
                         framesSinceLastKeyframe = 0
                         pendingLossRecoveryIDR = false
@@ -2193,6 +2246,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
                 encoder = newEnc
                 encoderCreatedAtUptime = now
                 encoderProducedFrame = false
+                encoderStallTracker.reset()
                 activeCodecLabel = newEnc.activeCodecDescription
                 activeCandidateKey = newEnc.activeCandidateKey
                 emitLog("H.264 编码器已就绪：${newEnc.activeCodecDescription}")
@@ -2203,27 +2257,82 @@ class AndroidNinebotStreamer(private val appContext: Context) {
             val enc = encoder ?: return emptyList()
             val needKeyframe = forceIDR || !lastKeyframeTime.isFinite()
             val ptsUs = (max(0.0, now - startedAtSec) * 1_000_000.0).toLong()
+            val callStartSec = uptimeSec()
             val frames = enc.encodeFrames(bitmap, ptsUs, needKeyframe)
+            val callEndSec = uptimeSec()
             if (frames.isNotEmpty()) {
                 encoderProducedFrame = true
                 consecutiveEncoderErrors = 0
+                encoderStallTracker.recordOutputProduced()
+                return frames
             }
-            frames
+            val stall = encoderStallTracker.recordEmptySubmit(callStartSec, callEndSec)
+            if (stall.isStalled) {
+                val stalledKey = enc.activeCandidateKey
+                val stalledLabel = enc.activeCodecDescription
+                enc.release()
+                encoder = null
+                encoderProducedFrame = false
+                encoderStallTracker.reset()
+                lastKeyframeTime = Double.NEGATIVE_INFINITY
+                framesSinceLastKeyframe = 0
+                pendingLossRecoveryIDR = false
+                val excluded = H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(
+                    candidateKey = stalledKey,
+                    failedBeforeFirstFrame = true,
+                    candidateCrashCount = 2
+                )
+                if (excluded) {
+                    failedEncoderCandidateKeys.add(stalledKey)
+                    consecutiveEncoderErrors = 1
+                } else {
+                    failedEncoderCandidateKeys.clear()
+                    candidateCrashCounts.clear()
+                    consecutiveEncoderErrors += 1
+                }
+                lastEncoderErrorTime = callEndSec
+                emitLog(
+                    String.format(
+                        Locale.US,
+                        "⚠️ H.264 编码器 [%s] 连续 %d 帧无输出（耗时 %.1fs），%s",
+                        stalledLabel,
+                        stall.consecutiveEmptySubmits,
+                        stall.spanSec,
+                        if (excluded) "已自动排除并切换下一编码方案" else "正在重建编码器恢复"
+                    )
+                )
+            }
+            emptyList()
         } catch (t: Throwable) {
             val failedBeforeFirstFrame = (encoder != null && !encoderProducedFrame)
             encoder?.release()
             encoder = null
             encoderProducedFrame = false
-            if (failedBeforeFirstFrame && activeCandidateKey != null &&
-                activeCandidateKey != "${H264CodecSelectionPolicy.DEFAULT_FALLBACK_CODEC}|${H264CodecSelectionPolicy.InputMode.SURFACE.name}"
+            encoderStallTracker.reset()
+            val crashCount = if (activeCandidateKey != null) {
+                val nextCount = (candidateCrashCounts[activeCandidateKey] ?: 0) + 1
+                candidateCrashCounts[activeCandidateKey] = nextCount
+                nextCount
+            } else {
+                0
+            }
+            if (H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(
+                    candidateKey = activeCandidateKey,
+                    failedBeforeFirstFrame = failedBeforeFirstFrame,
+                    candidateCrashCount = crashCount
+                )
             ) {
-                failedEncoderCandidateKeys.add(activeCandidateKey)
+                failedEncoderCandidateKeys.add(activeCandidateKey!!)
                 // Immediately try the next codec/input-mode candidate on the next frame
                 consecutiveEncoderErrors = 1
             } else {
-                if (activeCandidateKey == null && failedEncoderCandidateKeys.isNotEmpty()) {
-                    // All candidates failed during init; clear exclusions so periodic retries can re-probe
+                if ((activeCandidateKey == null ||
+                        activeCandidateKey == "${H264CodecSelectionPolicy.DEFAULT_FALLBACK_CODEC}|${H264CodecSelectionPolicy.InputMode.SURFACE.name}") &&
+                    failedEncoderCandidateKeys.isNotEmpty()
+                ) {
+                    // All candidates failed; clear exclusions so periodic retries can re-probe
                     failedEncoderCandidateKeys.clear()
+                    candidateCrashCounts.clear()
                 }
                 consecutiveEncoderErrors += 1
             }

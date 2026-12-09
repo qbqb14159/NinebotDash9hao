@@ -151,7 +151,7 @@ public final class AutoDetectBMSDriver: BMSDriver {
         fallbackServiceUUIDs: [],
         preferredNotifyUUIDs: ["FFE1", "FF01", "FFF1"],
         preferredWriteUUIDs: ["FFE1", "FF02", "FFF2", "FFE2"],
-        nameHintPrefixes: ["JK-", "JK_", "JKBMS", "JBD-", "ANT-BLE", "ANT_BLE", "DL-", "TP_", "YY-", "YY_", "YYBMS", "YANYANG", "彦阳", "NIU_", "BLUEBABE", "BLUE", "LB", "蓝宝", "EM2APP", "EM02"],
+        nameHintPrefixes: ["JK-", "JK_", "JKBMS", "JBD-", "ANT-BLE", "ANT_BLE", "ANTBMS", "ANT-", "ANT_", "蚂蚁", "DL-", "TP_", "YY-", "YY_", "YYBMS", "YANYANG", "彦阳", "NIU_", "BLUEBABE", "BLUE", "LB", "蓝宝", "EM2APP", "EM02"],
         manufacturerIDs: [0x0B65, 0x4B4A, 0x0102, 0x0104, 0x0107, 0x0302, 0x0303, 0x0402],
         skipMtuRequest: true,
         allowAnyNotifyCharacteristicFallback: true,
@@ -231,9 +231,12 @@ public final class AutoDetectBMSDriver: BMSDriver {
             || upperName.contains("YYBCU") || rawName.contains("彦阳")
             || upperName.hasPrefix("NIU_") || upperName.contains("HELTEC")
 
+        let looksANT = ANTBMSDriver.looksLikeANTDeviceName(rawName)
         let baseOrderedKinds: [BMSKind]
         if ["FFE2", "FFE4"].contains(where: { BMSChecksum.uuidMatches(normSvc, expected: $0) }) {
             baseOrderedKinds = [.ant]
+        } else if BMSChecksum.uuidMatches(normSvc, expected: "FFF3") {
+            baseOrderedKinds = [.ant, .daly, .jbd, .yanyang]
         } else if BMSChecksum.uuidMatches(normSvc, expected: "FF00") {
             if looksYanyang {
                 baseOrderedKinds = [.yanyang, .jbd, .tianpower]
@@ -243,7 +246,15 @@ public final class AutoDetectBMSDriver: BMSDriver {
                 baseOrderedKinds = [.jbd, .tianpower]
             }
         } else if BMSChecksum.uuidMatches(normSvc, expected: "FFF0") {
-            baseOrderedKinds = looksYanyang ? [.yanyang, .daly, .jbd] : [.daly, .jbd, .yanyang]
+            if looksANT {
+                baseOrderedKinds = [.ant, .daly, .jbd, .yanyang, .lanbao, .jikong]
+            } else if looksYanyang {
+                baseOrderedKinds = [.yanyang, .daly, .jbd, .ant, .lanbao, .jikong]
+            } else if looksLanbao {
+                baseOrderedKinds = [.lanbao, .daly, .jbd, .yanyang, .ant, .jikong]
+            } else {
+                baseOrderedKinds = [.daly, .jbd, .yanyang, .ant, .lanbao, .jikong]
+            }
         } else if BMSChecksum.uuidMatches(normSvc, expected: "FFE0") {
             if looksLuxing {
                 baseOrderedKinds = [.luxing, .lanbao, .yanyang, .jikong, .ant, .daly]
@@ -251,7 +262,7 @@ public final class AutoDetectBMSDriver: BMSDriver {
                 baseOrderedKinds = [.lanbao, .yanyang, .jikong, .ant, .daly, .luxing]
             } else if looksYanyang {
                 baseOrderedKinds = [.yanyang, .jikong, .ant, .daly, .lanbao, .luxing]
-            } else if upperName.hasPrefix("ANT") {
+            } else if looksANT {
                 baseOrderedKinds = [.ant, .jikong, .daly, .yanyang, .lanbao, .luxing]
             } else if upperName.hasPrefix("DL-") {
                 baseOrderedKinds = [.daly, .jikong, .ant, .yanyang, .lanbao, .luxing]
@@ -265,7 +276,7 @@ public final class AutoDetectBMSDriver: BMSDriver {
                 baseOrderedKinds = [.lanbao, .jikong, .jbd, .ant, .daly, .tianpower, .yanyang, .luxing]
             } else if looksYanyang {
                 baseOrderedKinds = [.yanyang, .jikong, .jbd, .ant, .daly, .tianpower, .lanbao, .luxing]
-            } else if upperName.hasPrefix("ANT") {
+            } else if looksANT {
                 baseOrderedKinds = [.ant, .jikong, .jbd, .daly, .tianpower, .yanyang, .lanbao, .luxing]
             } else if upperName.hasPrefix("JBD") || upperName.contains("XIAOXIANG") {
                 baseOrderedKinds = [.jbd, .tianpower, .jikong, .ant, .daly, .yanyang, .lanbao, .luxing]

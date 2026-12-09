@@ -25,6 +25,7 @@ import Foundation
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Theme 1: Cyber Sport 运动霓虹 (Spec v3.1 Reactive & Multi-Vehicle Source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -69,23 +70,21 @@ public func drawCyberSportTheme(
     )
     let stage = resolveResponsiveStage(ctx: ctx, policy: UpperLayoutPolicy.swapUpperLeftWidget)
     let m = ctx.metrics
-    let sp = ctx.screen
 
-    // Pure black outer canvas keeps all native keep-out zones strictly R+G+B == 0
-    canvas.fillRect(
-        rect: DashRect(x: 0.0, y: 0.0, width: sp.width, height: sp.height),
-        color: rgba(0.0, 0.0, 0.0)
-    )
+    // Pure black outer canvas keeps all native keep-out zones strictly R+G+B == 0 (or full-bleed custom static wallpaper)
+    let hasWallpaper = drawThemeBackdrop(canvas: canvas, ctx: ctx, fallbackOuterColor: rgba(0.0, 0.0, 0.0))
 
     canvas.save()
     canvas.clipOutKeepouts()
 
     let wr = stage.workRect
-    canvas.fillLinearGradient(
-        rect: wr,
-        x1: wr.midX, y1: wr.minY, x2: wr.midX, y2: wr.maxY,
-        colors: [rgba(8.0, 12.0, 22.0), rgba(5.0, 7.0, 13.0)]
-    )
+    if !hasWallpaper {
+        canvas.fillLinearGradient(
+            rect: wr,
+            x1: wr.midX, y1: wr.minY, x2: wr.midX, y2: wr.maxY,
+            colors: [rgba(8.0, 12.0, 22.0), rgba(5.0, 7.0, 13.0)]
+        )
+    }
 
     let heroR = stage.upperHeroSlot.rect
     let dialCx = heroR.midX

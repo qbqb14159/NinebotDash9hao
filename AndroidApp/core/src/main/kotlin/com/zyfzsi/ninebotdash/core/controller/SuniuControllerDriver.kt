@@ -235,7 +235,7 @@ class SuniuControllerDriver : ExternalControllerDriver {
     }
 
     override fun matchesDiscoveredDevice(device: BLEDiscoveredDevice): Boolean {
-        if (device.advertisesNUS || device.looksLikeNinebotSN) return false
+        if (device.isNinebotCandidate) return false
         val rawName = if (device.nameSource == BLEDiscoveredDevice.NameSource.PLACEHOLDER) "" else device.name
         return looksLikeSuniuBrand(rawName)
     }

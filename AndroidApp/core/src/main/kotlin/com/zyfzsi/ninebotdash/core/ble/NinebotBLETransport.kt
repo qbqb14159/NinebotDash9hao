@@ -6,6 +6,12 @@ package com.zyfzsi.ninebotdash.core.ble
 
 import com.zyfzsi.ninebotdash.core.battery.XiaohaAdvertisementParser
 import com.zyfzsi.ninebotdash.core.battery.XiaohaBatteryReading
+import com.zyfzsi.ninebotdash.core.bms.AutoDetectBMSDriver
+import com.zyfzsi.ninebotdash.core.bms.BMSChecksum
+import com.zyfzsi.ninebotdash.core.bms.BMSDriverRegistry
+import com.zyfzsi.ninebotdash.core.bms.LanbaoBMSDriver
+import com.zyfzsi.ninebotdash.core.bms.LuxingBMSDriver
+import com.zyfzsi.ninebotdash.core.controller.ExternalControllerRegistry
 import kotlin.math.abs
 import kotlin.math.max
 
@@ -40,14 +46,49 @@ data class BLEDiscoveredDevice(
         CACHED(1),
         ADVERTISED(2)
     }
+    private val hasNonNinebotAccessoryAdvertisementEvidence: Boolean
+        get() {
+            if (advertisedServiceUUIDs.any { raw ->
+                    BMSDriverRegistry.allCandidateServiceUUIDs.any { BMSChecksum.uuidMatches(raw, it) } ||
+                        ExternalControllerRegistry.allCandidateServiceUUIDs.any { BMSChecksum.uuidMatches(raw, it) }
+                }
+            ) {
+                return true
+            }
+            return manufacturerIds.any { it in AutoDetectBMSDriver.BLE_PROFILE.manufacturerIds }
+        }
+
+    /**
+     * Heuristic check for Ninebot 14-char uppercase alphanumeric SN broadcast names
+     * (e.g. `N4GSD2501A1234`, `01GX1234567890`).
+     *
+     * Real Ninebot vehicle SNs are strictly uppercase ASCII letters + digits (containing both),
+     * excluding mixed-case accessory names such as `BlueBabeQC6977` / `FarDriver12345` as well
+     * as known 14-char uppercase BMS/controller/Xiaoha broadcast prefixes.
+     */
     val looksLikeNinebotSN: Boolean
         get() {
             val trimmed = name.trim()
-            return trimmed.length == 14 && trimmed.all { it in 'A'..'Z' || it in 'a'..'z' || it in '0'..'9' }
+            if (trimmed.length != 14) return false
+            var hasUpperLetter = false
+            var hasDigit = false
+            for (ch in trimmed) {
+                when (ch) {
+                    in 'A'..'Z' -> hasUpperLetter = true
+                    in '0'..'9' -> hasDigit = true
+                    else -> return false
+                }
+            }
+            if (!hasUpperLetter || !hasDigit) return false
+            return !isKnownNonNinebot14CharName(trimmed)
         }
 
     val isNinebotCandidate: Boolean
-        get() = ninebotAdvertisement != null || looksLikeNinebotSN || advertisesNUS
+        get() {
+            if (ninebotAdvertisement != null || advertisesNUS) return true
+            if (!looksLikeNinebotSN) return false
+            return !hasNonNinebotAccessoryAdvertisementEvidence
+        }
 
     val supportsOneClickPairing: Boolean
         get() {
@@ -62,7 +103,7 @@ data class BLEDiscoveredDevice(
                 return false
             }
             val adv = ninebotAdvertisement
-            return if (adv != null) adv.supportsLocalPairing else (looksLikeNinebotSN || advertisesNUS)
+            return if (adv != null) adv.supportsLocalPairing else isNinebotCandidate
         }
 
     val xiaohaReading: XiaohaBatteryReading?
@@ -72,6 +113,34 @@ data class BLEDiscoveredDevice(
             rssi = rssi,
             advertisedServiceUUIDs = advertisedServiceUUIDs
         )
+
+    companion object {
+        private val NON_NINEBOT_14_CHAR_PREFIXES = listOf(
+            "BLUETOOTH",
+            "JKBMS", "JIKONG",
+            "JBDBMS", "JIABAIDA", "XIAOXIANG",
+            "ANTBMS", "ANTBLE",
+            "DALY", "100BALANCE",
+            "TIANPWR",
+            "YYBMS", "YANYANG", "YYBCU", "HELTEC",
+            "FARDRIVER", "LINGBO", "LBMC",
+            "APTA8", "APTAUSI", "APTNEO",
+            "AUSI", "SUNIU"
+        )
+
+        private fun isKnownNonNinebot14CharName(upper14: String): Boolean {
+            if (XiaohaAdvertisementParser.parse(name = upper14, deviceID = "", rssi = 0) != null) {
+                return true
+            }
+            if (LanbaoBMSDriver.looksLikeLanbaoDeviceName(upper14)) {
+                return true
+            }
+            if (LuxingBMSDriver.looksLikeLuxingDeviceName(upper14)) {
+                return true
+            }
+            return NON_NINEBOT_14_CHAR_PREFIXES.any { upper14.startsWith(it) }
+        }
+    }
 }
 
 data class AccessoryScanSnapshot(
@@ -332,6 +401,11 @@ class MockNinebotV2VehicleResponder(
     fun dropRegister(board: Int, register: Int) {
         val key = ((board and 0xFF) shl 8) or (register and 0xFF)
         synchronized(lock) { dropRegisters.add(key) }
+    }
+
+    fun restoreRegister(board: Int, register: Int) {
+        val key = ((board and 0xFF) shl 8) or (register and 0xFF)
+        synchronized(lock) { dropRegisters.remove(key) }
     }
 
     fun attach(transport: MockBLETransport) {

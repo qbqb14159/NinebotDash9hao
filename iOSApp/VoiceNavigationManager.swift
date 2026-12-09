@@ -29,8 +29,10 @@ final class VoiceNavigationManager: NSObject {
 
     var onLog: ((String) -> Void)?
 
-    private let synthesizer = AVSpeechSynthesizer()
+    private var synthesizer: AVSpeechSynthesizer?
     private var voice: AVSpeechSynthesisVoice?
+    private var hasResolvedVoice = false
+    private var audioObserversRegistered = false
     private var planner = VoiceAnnouncementPlanner()
 
     private struct PendingSpeech {
@@ -48,9 +50,26 @@ final class VoiceNavigationManager: NSObject {
 
     override init() {
         super.init()
-        synthesizer.delegate = self
-        voice = Self.resolveVoice()
-        registerAudioObservers()
+        // Keep cold launch free of AVSpeechSynthesizer / AVAudioSession initialization;
+        // resources are created lazily on first actual speech request.
+    }
+
+    private func ensureSynthesizer() -> AVSpeechSynthesizer {
+        if let existing = synthesizer {
+            return existing
+        }
+        let synth = AVSpeechSynthesizer()
+        synth.delegate = self
+        synthesizer = synth
+        if !hasResolvedVoice {
+            hasResolvedVoice = true
+            voice = Self.resolveVoice()
+        }
+        if !audioObserversRegistered {
+            audioObserversRegistered = true
+            registerAudioObservers()
+        }
+        return synth
     }
 
     deinit {
@@ -84,7 +103,7 @@ final class VoiceNavigationManager: NSObject {
         lastArrivalKey = nil
         if keepSpeaking {
             queue.removeAll()
-            if current == nil && !synthesizer.isSpeaking {
+            if synthesizer != nil && current == nil && synthesizer?.isSpeaking != true {
                 AudioSessionCoordinator.shared.setSpeechActive(false)
             }
         } else {
@@ -119,11 +138,14 @@ final class VoiceNavigationManager: NSObject {
 
     func stopAndClear() {
         queue.removeAll()
+        let hadActiveSpeech = (current != nil) || (synthesizer?.isSpeaking == true)
         current = nil
-        if synthesizer.isSpeaking {
-            synthesizer.stopSpeaking(at: .immediate)
+        if let synth = synthesizer, synth.isSpeaking {
+            synth.stopSpeaking(at: .immediate)
         }
-        AudioSessionCoordinator.shared.setSpeechActive(false)
+        if hadActiveSpeech {
+            AudioSessionCoordinator.shared.setSpeechActive(false)
+        }
     }
 
     // MARK: - Queue
@@ -132,19 +154,20 @@ final class VoiceNavigationManager: NSObject {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
+        let synth = ensureSynthesizer()
         let utterance = makeUtterance(trimmed)
         let pending = PendingSpeech(utterance: utterance, priority: priority)
 
         if let current, priority > current.priority {
             queue.removeAll { $0.priority < priority }
-            synthesizer.stopSpeaking(at: .immediate)
+            synth.stopSpeaking(at: .immediate)
             self.current = pending
-            startSpeech(pending)
+            startSpeech(pending, using: synth)
             return
         }
-        if current == nil && !synthesizer.isSpeaking {
+        if current == nil && !synth.isSpeaking {
             current = pending
-            startSpeech(pending)
+            startSpeech(pending, using: synth)
             return
         }
         if queue.count >= Self.maxQueueDepth {
@@ -156,9 +179,10 @@ final class VoiceNavigationManager: NSObject {
         queue.append(pending)
     }
 
-    private func startSpeech(_ pending: PendingSpeech) {
+    private func startSpeech(_ pending: PendingSpeech, using synth: AVSpeechSynthesizer? = nil) {
+        let activeSynth = synth ?? ensureSynthesizer()
         AudioSessionCoordinator.shared.setSpeechActive(true)
-        synthesizer.speak(pending.utterance)
+        activeSynth.speak(pending.utterance)
     }
 
     private func advance(from utterance: AVSpeechUtterance) {

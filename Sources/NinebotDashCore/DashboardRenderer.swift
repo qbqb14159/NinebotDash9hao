@@ -41,11 +41,11 @@ public final class DashboardRenderer {
     /// of the heaviest Live2D theme without thrashing, while evicting older themes on switch).
     public static let defaultSpriteCacheByteLimit = 28 * 1024 * 1024
 
-    /// Known Ninebot 5-inch native overlay regions measured on real hardware (848x480).
-    public static let ninebotTopStatusBarZone = CGRect(x: 0, y: 0, width: 848, height: 48)
-    public static let ninebotTopLeftZone = CGRect(x: 0, y: 0, width: 214, height: 48)
-    public static let ninebotTopRightBarZone = CGRect(x: 562, y: 0, width: 286, height: 48)
-    public static let ninebotRightFloatingBox = CGRect(x: 616, y: 48, width: 228, height: 220)
+    /// Known Ninebot 5-inch native overlay regions measured on real hardware (848x480 video centered in 854x480 panel).
+    public static let ninebotTopStatusBarZone = CGRect(x: 0, y: 0, width: 848, height: 44)
+    public static let ninebotTopLeftZone = CGRect(x: 0, y: 0, width: 244, height: 44)
+    public static let ninebotTopRightBarZone = CGRect(x: 590, y: 0, width: 258, height: 44)
+    public static let ninebotRightFloatingBox = CGRect(x: 642, y: 44, width: 202, height: 216)
 
     private struct PoolSizeKey: Hashable {
         let width: Int
@@ -73,14 +73,22 @@ public final class DashboardRenderer {
     private var spriteURLIndex: [String: URL]?
     private var missingImages: Set<String> = []
     private var dynamicMapBackdrop: CGImage?
+    private var customWallpaperThemeId: String?
+    private var customWallpaperImage: CGImage?
+    private var customWallpaperConfig: CustomWallpaperConfig = CustomWallpaperConfig()
     private let powerFX = PowerFXState()
     private let reactiveFX = ReactiveThemeState()
     private let nitroFX = NitroOverlayFXState()
     private let powerWaveformFX = PowerWaveformOverlayState()
     public var nitroEffectOverride: NitroEffectOverride? = nil
+    public var hotThemeStore: HotThemeStore? = nil
 
-    public init(spriteCacheByteLimit: Int = DashboardRenderer.defaultSpriteCacheByteLimit) {
+    public init(
+        spriteCacheByteLimit: Int = DashboardRenderer.defaultSpriteCacheByteLimit,
+        hotThemeStore: HotThemeStore? = nil
+    ) {
         self.spriteCacheByteLimit = max(1, spriteCacheByteLimit)
+        self.hotThemeStore = hotThemeStore
         let defaultKey = PoolSizeKey(width: Self.width, height: Self.height)
         if let pool = Self.createPool(width: Self.width, height: Self.height) {
             pixelBufferPools[defaultKey] = pool
@@ -106,6 +114,19 @@ public final class DashboardRenderer {
         }
     }
 
+    /// Evicts cached sprites belonging to a specific hot-loaded theme (call on update or uninstall).
+    public func evictHotThemeSprites(installId: String) {
+        let prefix = "__hot__/\(installId)/"
+        imageCacheLock.withLock {
+            for key in imageCache.keys where key.hasPrefix(prefix) {
+                if let removed = imageCache.removeValue(forKey: key) {
+                    imageCacheBytes = max(0, imageCacheBytes - removed.bytes)
+                }
+            }
+            missingImages = missingImages.filter { !$0.hasPrefix(prefix) }
+        }
+    }
+
     /// Thread-safely updates the live dark-styled map tile rendered inside navigation widgets.
     public func setDynamicMapBackdrop(_ image: CGImage?) {
         imageCacheLock.withLock {
@@ -113,17 +134,98 @@ public final class DashboardRenderer {
         }
     }
 
-    /// Renders a telemetry frame into a newly leased 32BGRA CVPixelBuffer matching `screenProfile`.
-    /// Reactive themes draw natively at `screenProfile.width x screenProfile.height` with zero letterboxing;
-    /// unmigrated legacy themes automatically receive a crisp vector AspectFit viewport transform.
+    /// Thread-safely binds a single active static custom wallpaper for `theme`.
+    /// Only one decoded wallpaper image is retained in memory at a time; binding for a specific
+    /// theme prevents stale-frame flash during theme transitions.
+    public func setCustomWallpaper(
+        _ image: CGImage?,
+        for theme: DashboardTheme?,
+        config: CustomWallpaperConfig = CustomWallpaperConfig()
+    ) {
+        setCustomWallpaper(
+            image,
+            forThemeId: theme?.rawValue,
+            supportsCustomWallpaper: theme?.capabilities.supportsCustomWallpaper ?? false,
+            config: config
+        )
+    }
+
+    public func setCustomWallpaper(
+        _ image: CGImage?,
+        forThemeId themeId: String?,
+        supportsCustomWallpaper: Bool,
+        config: CustomWallpaperConfig = CustomWallpaperConfig()
+    ) {
+        let safeConfig = config.clamped()
+        imageCacheLock.withLock {
+            if let image, let themeId, supportsCustomWallpaper {
+                customWallpaperThemeId = themeId
+                customWallpaperImage = image
+                customWallpaperConfig = safeConfig
+            } else {
+                customWallpaperThemeId = nil
+                customWallpaperImage = nil
+                customWallpaperConfig = CustomWallpaperConfig(isEnabled: false)
+            }
+        }
+    }
+
+    /// Releases cached HiDPI pixel buffer pools above `maxPixels` (e.g. when leaving phone full-screen mode)
+    /// while preserving standard casting pools so scooter streaming stays zero-allocation.
+    public func releaseOversizedPixelBufferPools(maxPixels: Int = 1280 * 720) {
+        poolLock.withLock {
+            pixelBufferPools = pixelBufferPools.filter { key, _ in
+                (key.width * key.height) <= maxPixels
+            }
+        }
+    }
+
+    /// Unified entry point supporting both built-in `DashboardTheme` cases and dynamically loaded hot themes.
     public func renderPixelBuffer(
         snapshot: TelemetrySnapshot,
-        theme: DashboardTheme,
+        selection: ThemeSelection,
         screenProfile: DashScreenProfile = .fiveInch,
         drawKeepoutGuides: Bool = false
     ) -> CVPixelBuffer? {
-        let renderW = max(64, Int(screenProfile.width.rounded()))
-        let renderH = max(64, Int(screenProfile.height.rounded()))
+        switch selection {
+        case .builtin(let theme):
+            return renderPixelBuffer(
+                snapshot: snapshot,
+                theme: theme,
+                screenProfile: screenProfile,
+                drawKeepoutGuides: drawKeepoutGuides
+            )
+        case .hot(let installId):
+            return renderHotThemePixelBuffer(
+                snapshot: snapshot,
+                installId: installId,
+                screenProfile: screenProfile,
+                drawKeepoutGuides: drawKeepoutGuides
+            )
+        }
+    }
+
+    private func renderHotThemePixelBuffer(
+        snapshot: TelemetrySnapshot,
+        installId: String,
+        screenProfile: DashScreenProfile,
+        drawKeepoutGuides: Bool
+    ) -> CVPixelBuffer? {
+        guard let store = hotThemeStore, let installed = store.installedTheme(for: installId) else {
+            return renderPixelBuffer(
+                snapshot: snapshot,
+                theme: .cyberSport,
+                screenProfile: screenProfile,
+                drawKeepoutGuides: drawKeepoutGuides
+            )
+        }
+        let desc = AnyThemeDescriptor(hot: installed)
+        let logicalW = max(64, Int(screenProfile.width.rounded()))
+        let logicalH = max(64, Int(screenProfile.height.rounded()))
+        let renderW = screenProfile.backingPixelWidth
+        let renderH = screenProfile.backingPixelHeight
+        let scaleX = Double(renderW) / max(1.0, screenProfile.width)
+        let scaleY = Double(renderH) / max(1.0, screenProfile.height)
         guard let buffer = leasePixelBuffer(width: renderW, height: renderH) else { return nil }
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
@@ -131,7 +233,6 @@ public final class DashboardRenderer {
         guard let baseAddress = CVPixelBufferGetBaseAddress(buffer) else { return nil }
         let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
         let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
-
         guard let ctx = CGContext(
             data: baseAddress,
             width: renderW,
@@ -142,52 +243,73 @@ public final class DashboardRenderer {
             bitmapInfo: bitmapInfo
         ) else { return nil }
 
-        // Flip to top-left origin (0,0 -> renderW,renderH)
         ctx.translateBy(x: 0, y: CGFloat(renderH))
-        ctx.scaleBy(x: 1, y: -1)
+        ctx.scaleBy(x: CGFloat(scaleX), y: -CGFloat(scaleY))
         ctx.setAllowsAntialiasing(true)
         ctx.setShouldAntialias(true)
         ctx.setAllowsFontSmoothing(true)
         ctx.setShouldSmoothFonts(true)
-        let effectiveLight = theme.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
+        let effectiveLight = desc.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
         if effectiveLight {
             ctx.setFillColor(red: 0.988, green: 0.991, blue: 0.996, alpha: 1)
         } else {
             ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
         }
-        ctx.fill(CGRect(x: 0, y: 0, width: renderW, height: renderH))
+        ctx.fill(CGRect(x: 0, y: 0, width: screenProfile.width, height: screenProfile.height))
+
+        let boundWallpaper: (image: CGImage, config: CustomWallpaperConfig)? = imageCacheLock.withLock {
+            guard desc.capabilities.supportsCustomWallpaper,
+                  customWallpaperThemeId == installId,
+                  customWallpaperConfig.isEnabled,
+                  let img = customWallpaperImage else {
+                return nil
+            }
+            return (img, customWallpaperConfig)
+        }
+
+        var effectiveSnapshot = snapshot
+        if let wp = boundWallpaper {
+            if !effectiveSnapshot.wallpaper.hasWallpaper {
+                effectiveSnapshot.wallpaper = wp.config.toPresentation(hasImage: true)
+            }
+        } else if effectiveSnapshot.wallpaper.hasWallpaper {
+            effectiveSnapshot.wallpaper.hasWallpaper = false
+        }
 
         let canvas = CoreGraphicsDashCanvas(
             ctx: ctx,
             screen: screenProfile,
             colorSpace: colorSpace,
-            fontProvider: self
+            fontProvider: self,
+            shadowScale: CGFloat(min(scaleX, scaleY)),
+            customWallpaperImage: boundWallpaper?.image,
+            customWallpaperConfig: boundWallpaper?.config
         )
 
-        stepNitroOverlayFX(fx: nitroFX, s: snapshot, themeKey: theme.rawValue)
+        stepNitroOverlayFX(fx: nitroFX, s: effectiveSnapshot, themeKey: installId)
         let nitroFullyOpaque: Bool
         if let override = nitroEffectOverride {
             nitroFullyOpaque = override.opaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
+        } else if !desc.capabilities.hasCustomNitroEffect {
+            nitroFullyOpaque = defaultNitroEffectIsFullyOpaque(nitroFX)
         } else {
-            nitroFullyOpaque = shouldSkipBaseThemeForNitro(theme: theme, nitroFX: nitroFX)
+            nitroFullyOpaque = desc.capabilities.nitroOpaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
         }
+
+        let instance = store.executable(for: installId)
         if !nitroFullyOpaque {
             let needsZeehoViewport = (screenProfile.id == DashScreenProfile.zeehoSixTwoInch.id)
-            let needsLegacyViewport = !needsZeehoViewport && !theme.capabilities.isReactiveLayout && (renderW != Self.width || renderH != Self.height)
+            let needsLegacyViewport = !needsZeehoViewport && !desc.capabilities.isReactiveLayout && (logicalW != Self.width || logicalH != Self.height)
             if needsZeehoViewport {
-                // Render themes in their native 16:9 reference coordinate space (848x480 with 48px top bar
-                // cropped away since ZEEHO 6.2" draws its own native top/bottom bars outside the 1024x480
-                // video window), then isotropically vector-scale the 848x432 active workspace to 942x480
-                // centered inside 1024x480. Preserves exact 1:1 proportions without editing theme layouts.
                 let srcW = Double(Self.width)
                 let srcH = Double(Self.height)
                 let cropTop = 48.0
                 let activeH = srcH - cropTop
-                let s = min(Double(renderW) / srcW, Double(renderH) / activeH)
+                let s = min(Double(logicalW) / srcW, Double(logicalH) / activeH)
                 let fitW = srcW * s
                 let fitH = activeH * s
-                let dx = (Double(renderW) - fitW) * 0.5
-                let dy = (Double(renderH) - fitH) * 0.5
+                let dx = (Double(logicalW) - fitW) * 0.5
+                let dy = (Double(logicalH) - fitH) * 0.5
                 let virtualProfile = DashScreenProfile(
                     id: screenProfile.id,
                     displayName: screenProfile.displayName,
@@ -209,8 +331,211 @@ public final class DashboardRenderer {
                 let fit = NinebotDashboardModel.aspectFitRect(
                     sourceWidth: Self.width,
                     sourceHeight: Self.height,
-                    targetWidth: renderW,
-                    targetHeight: renderH
+                    targetWidth: logicalW,
+                    targetHeight: logicalH
+                )
+                let s = fit.width / Double(Self.width)
+                canvas.save()
+                canvas.clipRect(rect: DashRect(x: fit.x, y: fit.y, width: fit.width, height: fit.height))
+                canvas.translate(dx: fit.x, dy: fit.y)
+                canvas.scale(sx: s, sy: s)
+                canvas.screen = .fiveInch
+            }
+
+            let activeCanvas: DashCanvas = (effectiveLight && !desc.isLightAppearance)
+                ? LightAppearanceDashCanvasProxy(wrapping: canvas)
+                : canvas
+            if let instance {
+                if let err = FluxRuntime.renderTheme(
+                    instance: instance,
+                    installId: installId,
+                    canvas: activeCanvas,
+                    powerFX: powerFX,
+                    reactiveFX: reactiveFX,
+                    snapshot: effectiveSnapshot
+                ) {
+                    store.recordRuntimeError(err.localizedDescription, for: installId)
+                }
+            } else {
+                FluxRuntime.drawFailSafeSpeedHUD(
+                    canvas: activeCanvas,
+                    snapshot: effectiveSnapshot,
+                    errorSummary: store.lastRuntimeError(for: installId) ?? "主题加载失败"
+                )
+            }
+            drawWeatherAlertBanner(canvas: activeCanvas, s: effectiveSnapshot)
+
+            if needsZeehoViewport || needsLegacyViewport {
+                canvas.restore()
+                canvas.screen = screenProfile
+            }
+            powerWaveformFX.recordAndDrawIfEnabled(
+                canvas: canvas,
+                snapshot: snapshot,
+                isLightTheme: effectiveLight
+            )
+        }
+
+        if let override = nitroEffectOverride {
+            if isNitroOverlayFXVisible(nitroFX) {
+                let nitroCtx = makeNitroEffectContext(
+                    canvas: canvas,
+                    nitroFX: nitroFX,
+                    powerFX: powerFX,
+                    reactiveFX: reactiveFX,
+                    s: snapshot,
+                    isLightTheme: desc.isLightAppearance
+                )
+                override.draw(canvas, nitroCtx)
+            }
+        } else if isNitroOverlayFXVisible(nitroFX) {
+            let nitroCtx = makeNitroEffectContext(
+                canvas: canvas,
+                nitroFX: nitroFX,
+                powerFX: powerFX,
+                reactiveFX: reactiveFX,
+                s: snapshot,
+                isLightTheme: desc.isLightAppearance
+            )
+            if desc.capabilities.hasCustomNitroEffect, let instance {
+                if let err = FluxRuntime.renderNitro(instance: instance, installId: installId, canvas: canvas, ctx: nitroCtx) {
+                    store.recordRuntimeError(err.localizedDescription, for: installId)
+                }
+            } else {
+                drawDefaultNitroEffect(canvas: canvas, ctx: nitroCtx)
+            }
+        }
+
+        if drawKeepoutGuides {
+            drawKeepoutDebugOverlay(canvas: canvas)
+        }
+        return buffer
+    }
+    /// Renders a telemetry frame into a newly leased 32BGRA CVPixelBuffer matching `screenProfile`.
+    /// Reactive themes draw natively at `screenProfile.width x screenProfile.height` (rasterized at
+    /// `screenProfile.backingPixelWidth x screenProfile.backingPixelHeight` when `backingScale > 1.0`);
+    /// unmigrated legacy themes automatically receive a crisp vector AspectFit viewport transform.
+    public func renderPixelBuffer(
+        snapshot: TelemetrySnapshot,
+        theme: DashboardTheme,
+        screenProfile: DashScreenProfile = .fiveInch,
+        drawKeepoutGuides: Bool = false
+    ) -> CVPixelBuffer? {
+        let logicalW = max(64, Int(screenProfile.width.rounded()))
+        let logicalH = max(64, Int(screenProfile.height.rounded()))
+        let renderW = screenProfile.backingPixelWidth
+        let renderH = screenProfile.backingPixelHeight
+        let scaleX = Double(renderW) / max(1.0, screenProfile.width)
+        let scaleY = Double(renderH) / max(1.0, screenProfile.height)
+        guard let buffer = leasePixelBuffer(width: renderW, height: renderH) else { return nil }
+        CVPixelBufferLockBaseAddress(buffer, [])
+        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+
+        guard let baseAddress = CVPixelBufferGetBaseAddress(buffer) else { return nil }
+        let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+
+        guard let ctx = CGContext(
+            data: baseAddress,
+            width: renderW,
+            height: renderH,
+            bitsPerComponent: 8,
+            bytesPerRow: bytesPerRow,
+            space: colorSpace,
+            bitmapInfo: bitmapInfo
+        ) else { return nil }
+
+        // Flip to top-left origin and map logical coordinates (0..screenProfile.width x height) to HiDPI backing pixels.
+        ctx.translateBy(x: 0, y: CGFloat(renderH))
+        ctx.scaleBy(x: CGFloat(scaleX), y: -CGFloat(scaleY))
+        ctx.setAllowsAntialiasing(true)
+        ctx.setShouldAntialias(true)
+        ctx.setAllowsFontSmoothing(true)
+        ctx.setShouldSmoothFonts(true)
+        let effectiveLight = theme.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
+        if effectiveLight {
+            ctx.setFillColor(red: 0.988, green: 0.991, blue: 0.996, alpha: 1)
+        } else {
+            ctx.setFillColor(red: 0, green: 0, blue: 0, alpha: 1)
+        }
+        ctx.fill(CGRect(x: 0, y: 0, width: screenProfile.width, height: screenProfile.height))
+
+        let boundWallpaper: (image: CGImage, config: CustomWallpaperConfig)? = imageCacheLock.withLock {
+            guard theme.capabilities.supportsCustomWallpaper,
+                  customWallpaperThemeId == theme.rawValue,
+                  customWallpaperConfig.isEnabled,
+                  let img = customWallpaperImage else {
+                return nil
+            }
+            return (img, customWallpaperConfig)
+        }
+
+        var effectiveSnapshot = snapshot
+        if let wp = boundWallpaper {
+            if !effectiveSnapshot.wallpaper.hasWallpaper {
+                effectiveSnapshot.wallpaper = wp.config.toPresentation(hasImage: true)
+            }
+        } else if effectiveSnapshot.wallpaper.hasWallpaper {
+            effectiveSnapshot.wallpaper.hasWallpaper = false
+        }
+
+        let canvas = CoreGraphicsDashCanvas(
+            ctx: ctx,
+            screen: screenProfile,
+            colorSpace: colorSpace,
+            fontProvider: self,
+            shadowScale: CGFloat(min(scaleX, scaleY)),
+            customWallpaperImage: boundWallpaper?.image,
+            customWallpaperConfig: boundWallpaper?.config
+        )
+
+        stepNitroOverlayFX(fx: nitroFX, s: effectiveSnapshot, themeKey: theme.rawValue)
+        let nitroFullyOpaque: Bool
+        if let override = nitroEffectOverride {
+            nitroFullyOpaque = override.opaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
+        } else {
+            nitroFullyOpaque = shouldSkipBaseThemeForNitro(theme: theme, nitroFX: nitroFX)
+        }
+        if !nitroFullyOpaque {
+            let needsZeehoViewport = (screenProfile.id == DashScreenProfile.zeehoSixTwoInch.id)
+            let needsLegacyViewport = !needsZeehoViewport && !theme.capabilities.isReactiveLayout && (logicalW != Self.width || logicalH != Self.height)
+            if needsZeehoViewport {
+                // Render themes in their native 16:9 reference coordinate space (848x480 with 48px top bar
+                // cropped away since ZEEHO 6.2" draws its own native top/bottom bars outside the 1024x480
+                // video window), then isotropically vector-scale the 848x432 active workspace to 942x480
+                // centered inside 1024x480. Preserves exact 1:1 proportions without editing theme layouts.
+                let srcW = Double(Self.width)
+                let srcH = Double(Self.height)
+                let cropTop = 48.0
+                let activeH = srcH - cropTop
+                let s = min(Double(logicalW) / srcW, Double(logicalH) / activeH)
+                let fitW = srcW * s
+                let fitH = activeH * s
+                let dx = (Double(logicalW) - fitW) * 0.5
+                let dy = (Double(logicalH) - fitH) * 0.5
+                let virtualProfile = DashScreenProfile(
+                    id: screenProfile.id,
+                    displayName: screenProfile.displayName,
+                    width: srcW,
+                    height: srcH,
+                    physicalInches: screenProfile.physicalInches,
+                    topInset: cropTop,
+                    floatingAnchor: .none,
+                    floatingKeepout: nil,
+                    brand: screenProfile.brand,
+                    screenSize: screenProfile.screenSize
+                )
+                canvas.save()
+                canvas.clipRect(rect: DashRect(x: dx, y: dy, width: fitW, height: fitH))
+                canvas.translate(dx: dx, dy: dy - cropTop * s)
+                canvas.scale(sx: s, sy: s)
+                canvas.screen = virtualProfile
+            } else if needsLegacyViewport {
+                let fit = NinebotDashboardModel.aspectFitRect(
+                    sourceWidth: Self.width,
+                    sourceHeight: Self.height,
+                    targetWidth: logicalW,
+                    targetHeight: logicalH
                 )
                 let s = fit.width / Double(Self.width)
                 canvas.save()
@@ -228,10 +553,10 @@ public final class DashboardRenderer {
                 canvas: activeCanvas,
                 powerFX: powerFX,
                 reactiveFX: reactiveFX,
-                snapshot: snapshot
+                snapshot: effectiveSnapshot
             )
             // Shared rain alert strip on top of every theme (Spec §3.4).
-            drawWeatherAlertBanner(canvas: activeCanvas, s: snapshot)
+            drawWeatherAlertBanner(canvas: activeCanvas, s: effectiveSnapshot)
 
             if needsZeehoViewport || needsLegacyViewport {
                 canvas.restore()
@@ -320,8 +645,9 @@ public final class DashboardRenderer {
     // MARK: - Pool
 
     private static func createPool(width: Int, height: Int) -> CVPixelBufferPool? {
+        let minBuffers = (width * height) > (1280 * 720) ? 2 : 4
         let poolAttrs: [CFString: Any] = [
-            kCVPixelBufferPoolMinimumBufferCountKey: 4
+            kCVPixelBufferPoolMinimumBufferCountKey: minBuffers
         ]
         let bufAttrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
@@ -555,27 +881,31 @@ public final class DashboardRenderer {
         if cachedHit.1 { return nil }
 
         var foundURL = cachedHit.2
-        if !cachedHit.3 {
-            let built = Self.buildSpriteURLIndex()
-            foundURL = imageCacheLock.withLock {
-                if spriteURLIndex == nil {
-                    spriteURLIndex = built
+        if name.hasPrefix("__hot__/") {
+            foundURL = hotThemeStore?.resolveAssetURL(scopedKey: name)
+        } else {
+            if !cachedHit.3 {
+                let built = Self.buildSpriteURLIndex()
+                foundURL = imageCacheLock.withLock {
+                    if spriteURLIndex == nil {
+                        spriteURLIndex = built
+                    }
+                    return spriteURLIndex?[name]
                 }
-                return spriteURLIndex?[name]
             }
-        }
-        if foundURL == nil {
-            var fallbackBundles: [Bundle] = []
-            #if SWIFT_PACKAGE
-            fallbackBundles.append(Bundle.module)
-            #endif
-            fallbackBundles.append(Bundle.main)
-            fallbackBundles.append(Bundle(for: DashboardRenderer.self))
-            for bundle in fallbackBundles {
-                if let url = bundle.url(forResource: name, withExtension: "png") {
-                    foundURL = url
-                    imageCacheLock.withLock { spriteURLIndex?[name] = url }
-                    break
+            if foundURL == nil {
+                var fallbackBundles: [Bundle] = []
+                #if SWIFT_PACKAGE
+                fallbackBundles.append(Bundle.module)
+                #endif
+                fallbackBundles.append(Bundle.main)
+                fallbackBundles.append(Bundle(for: DashboardRenderer.self))
+                for bundle in fallbackBundles {
+                    if let url = bundle.url(forResource: name, withExtension: "png") {
+                        foundURL = url
+                        imageCacheLock.withLock { spriteURLIndex?[name] = url }
+                        break
+                    }
                 }
             }
         }
@@ -627,14 +957,53 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
     private let ctx: CGContext
     private let colorSpace: CGColorSpace
     private let fontProvider: DashboardRenderer
+    private let shadowScale: CGFloat
+    private let customWallpaperImage: CGImage?
+    private let customWallpaperConfig: CustomWallpaperConfig?
     private var currentFontDesign: DashFontDesign = .standard
     private var fontDesignStack: [DashFontDesign] = []
 
-    init(ctx: CGContext, screen: DashScreenProfile, colorSpace: CGColorSpace, fontProvider: DashboardRenderer) {
+    init(
+        ctx: CGContext,
+        screen: DashScreenProfile,
+        colorSpace: CGColorSpace,
+        fontProvider: DashboardRenderer,
+        shadowScale: CGFloat = 1.0,
+        customWallpaperImage: CGImage? = nil,
+        customWallpaperConfig: CustomWallpaperConfig? = nil
+    ) {
         self.ctx = ctx
         self.screen = screen
         self.colorSpace = colorSpace
         self.fontProvider = fontProvider
+        self.shadowScale = max(1.0, shadowScale)
+        self.customWallpaperImage = customWallpaperImage
+        self.customWallpaperConfig = customWallpaperConfig
+    }
+
+    var hasCustomWallpaper: Bool {
+        customWallpaperImage != nil && customWallpaperConfig != nil
+    }
+
+    func drawCustomWallpaper(rect: DashRect) {
+        guard let img = customWallpaperImage, let cfg = customWallpaperConfig,
+              rect.width > 0.0, rect.height > 0.0 else { return }
+        let dest = computeWallpaperDrawRect(
+            imageWidth: Double(img.width),
+            imageHeight: Double(img.height),
+            target: rect,
+            zoom: cfg.zoom,
+            offsetX: cfg.offsetX,
+            offsetY: cfg.offsetY
+        )
+        ctx.saveGState()
+        ctx.clip(to: cgRect(rect))
+        ctx.interpolationQuality = .high
+        // Flip local Y inside the flipped top-left-origin CGContext so CGImage draws right-side-up.
+        ctx.translateBy(x: CGFloat(dest.x), y: CGFloat(dest.y + dest.height))
+        ctx.scaleBy(x: 1, y: -1)
+        ctx.draw(img, in: CGRect(x: 0, y: 0, width: CGFloat(dest.width), height: CGFloat(dest.height)))
+        ctx.restoreGState()
     }
 
     func save() {
@@ -708,8 +1077,12 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
         clipOutKeepouts()
     }
 
+    private func scaledShadowBlur(_ logicalBlur: CGFloat) -> CGFloat {
+        min(42.0, logicalBlur * shadowScale)
+    }
+
     func setShadow(blur: Double, color: DashColor) {
-        ctx.setShadow(offset: .zero, blur: CGFloat(blur), color: cgColor(color))
+        ctx.setShadow(offset: .zero, blur: scaledShadowBlur(CGFloat(blur)), color: cgColor(color))
     }
 
     func clearShadow() {
@@ -892,7 +1265,7 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
 
         ctx.saveGState()
         if let glowColor {
-            ctx.setShadow(offset: .zero, blur: kern != 0.0 ? 12 : 14, color: cgColor(glowColor))
+            ctx.setShadow(offset: .zero, blur: scaledShadowBlur(kern != 0.0 ? 12 : 14), color: cgColor(glowColor))
         }
         ctx.textMatrix = CGAffineTransform(a: 1, b: 0, c: CGFloat(skew), d: -1, tx: 0, ty: 0)
         ctx.textPosition = CGPoint(x: drawX, y: baselineY)
@@ -938,7 +1311,7 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
 
         // Glow pass
         ctx.saveGState()
-        ctx.setShadow(offset: .zero, blur: size > 60.0 ? 26 : 12, color: cgColor(glowColor))
+        ctx.setShadow(offset: .zero, blur: scaledShadowBlur(size > 60.0 ? 26 : 12), color: cgColor(glowColor))
         ctx.textMatrix = matrix
         ctx.textPosition = CGPoint(x: x0, y: baseline)
         CTLineDraw(line, ctx)

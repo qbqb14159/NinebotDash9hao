@@ -37,4 +37,36 @@ object ThemeFavorites {
         val (fav, rest) = DashboardTheme.entries.partition { it in favorites }
         return fav + rest
     }
+
+    /** Decodes persisted favorites into canonical string IDs (built-in rawValues + `hot.*` installIds). */
+    fun decodeIds(raw: String?): Set<String> {
+        if (raw.isNullOrEmpty()) return emptySet()
+        val result = LinkedHashSet<String>()
+        for (part in raw.split(',')) {
+            val trimmed = part.trim()
+            if (trimmed.isEmpty()) continue
+            val builtin = DashboardTheme.fromRaw(trimmed)
+            if (builtin != null) {
+                result.add(builtin.rawValue)
+            } else if (trimmed.startsWith("hot.")) {
+                result.add(trimmed)
+            }
+        }
+        return result
+    }
+
+    fun encodeIds(favorites: Set<String>, orderedCatalogIds: List<String>): String {
+        val out = ArrayList<String>()
+        val seen = HashSet<String>()
+        for (id in orderedCatalogIds) {
+            if (id in favorites && seen.add(id)) out.add(id)
+        }
+        for (id in favorites.sorted()) {
+            if (id !in seen && id.startsWith("hot.")) out.add(id)
+        }
+        return out.joinToString(",")
+    }
+
+    fun togglingId(id: String, favorites: Set<String>): Set<String> =
+        if (id in favorites) favorites - id else favorites + id
 }

@@ -18,6 +18,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -130,6 +131,10 @@ class ReactiveThemeState {
     var tireMix: Double = 0.0
     var gearMix: Double = 0.0
     var nitroMix: Double = 0.0
+
+    // Custom wallpaper dynamic riding veil [0.0 = parked scenic showcase ... 1.0 = full riding protection]
+    var wallpaperRideMix: Double = 1.0
+    var wallpaperRideTarget: Double = 1.0
 
     // Gear-shift animation bus (dt-decoupled, ready for slide/pop/glow/color-morph theme effects)
     var activeGearLabel: String = ""
@@ -275,6 +280,17 @@ fun beginReactiveThemeFrame(themeKey: String, canvas: DashCanvas, state: Reactiv
 
     val maxScale = dMax(40.0, s.maxScaleKmh)
     val speed = dMax(0.0, s.speedKmh)
+    val targetWallpaperRide: Double
+    if (!s.wallpaper.dynamicRidingVeil) {
+        targetWallpaperRide = 1.0
+    } else if (speed >= 3.0) {
+        targetWallpaperRide = 1.0
+    } else if (speed <= 1.2) {
+        targetWallpaperRide = 0.0
+    } else {
+        targetWallpaperRide = if (snap) (if (speed >= 2.0) 1.0 else 0.0) else state.wallpaperRideTarget
+    }
+    state.wallpaperRideTarget = targetWallpaperRide
     val targetSpeed = dClamp(speed / maxScale, 0.0, 1.0)
     val targetScaleKW = dMax(0.5, power.outputScale / 1000.0)
     val targetDelta = dClamp((speed - s.avgSpeedKmh) / 28.0, -1.0, 1.0)
@@ -330,6 +346,7 @@ fun beginReactiveThemeFrame(themeKey: String, canvas: DashCanvas, state: Reactiv
         state.tireMix = targetTireMix
         state.gearMix = targetGearMix
         state.nitroMix = targetNitroMix
+        state.wallpaperRideMix = targetWallpaperRide
         if (sig.hasVehicleGear) {
             state.activeGearLabel = s.vehicleGear.label
             state.activeGearRaw = s.vehicleGear.rawValue ?: -99
@@ -405,6 +422,8 @@ fun beginReactiveThemeFrame(themeKey: String, canvas: DashCanvas, state: Reactiv
         state.tireMix = reactiveExpEase(state.tireMix, targetTireMix, dt, 0.20)
         state.gearMix = reactiveExpEase(state.gearMix, targetGearMix, dt, 0.18)
         state.nitroMix = reactiveExpEase(state.nitroMix, targetNitroMix, dt,if (sig.isNitroActive) 0.12 else 0.16)
+        val wpTau = if (targetWallpaperRide > state.wallpaperRideMix) 0.35 else 1.10
+        state.wallpaperRideMix = reactiveExpEase(state.wallpaperRideMix, targetWallpaperRide, dt, wpTau)
         if (!sig.isNitroActive && state.nitroMix < 0.006) {
             state.nitroMix = 0.0
         }

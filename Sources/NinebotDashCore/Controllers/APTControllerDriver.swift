@@ -1011,7 +1011,7 @@ public final class APTControllerDriver: ExternalControllerDriver {
     }
 
     public func matchesDiscoveredDevice(_ device: BLEDiscoveredDevice) -> Bool {
-        if device.advertisesNUS || device.looksLikeNinebotSN {
+        if device.isNinebotCandidate {
             return false
         }
         guard Self.looksLikeAPTBrand(deviceName: device.name) else {

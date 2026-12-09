@@ -111,7 +111,8 @@ data class ThemeCapabilities(
     val requiresNinebotBLE: Boolean = false,
     val usesGear: Boolean = false,
     val hasCustomNitroEffect: Boolean = false,
-    val nitroOpaqueTakeover: Boolean = false
+    val nitroOpaqueTakeover: Boolean = false,
+    val supportsCustomWallpaper: Boolean = false
 )
 
 // NOTE: `DashboardTheme` is auto-generated in `GeneratedThemeRegistry.kt` by `Tools/sync_themes.py`.
@@ -318,6 +319,64 @@ data class VehicleGearReading(
     }
 }
 
+/**
+ * Per-theme persisted static wallpaper framing and riding-safety scrim configuration
+ * (exact twin of Swift `CustomWallpaperConfig`).
+ */
+data class CustomWallpaperConfig(
+    val isEnabled: Boolean = true,
+    val zoom: Double = 1.0,
+    val offsetX: Double = 0.0,
+    val offsetY: Double = 0.0,
+    val dimStrength: Double = DEFAULT_DIM_STRENGTH,
+    val dynamicRidingVeil: Boolean = true,
+    val imageLuminance: Double = DEFAULT_IMAGE_LUMINANCE,
+    val revision: Int = 0
+) {
+    fun clamped(): CustomWallpaperConfig = CustomWallpaperConfig(
+        isEnabled = isEnabled,
+        zoom = if (zoom.isFinite()) zoom.coerceIn(MIN_ZOOM, MAX_ZOOM) else MIN_ZOOM,
+        offsetX = if (offsetX.isFinite()) offsetX.coerceIn(-1.0, 1.0) else 0.0,
+        offsetY = if (offsetY.isFinite()) offsetY.coerceIn(-1.0, 1.0) else 0.0,
+        dimStrength = if (dimStrength.isFinite()) dimStrength.coerceIn(MIN_DIM_STRENGTH, MAX_DIM_STRENGTH) else DEFAULT_DIM_STRENGTH,
+        dynamicRidingVeil = dynamicRidingVeil,
+        imageLuminance = if (imageLuminance.isFinite()) imageLuminance.coerceIn(0.0, 1.0) else DEFAULT_IMAGE_LUMINANCE,
+        revision = max(0, revision)
+    )
+
+    fun toPresentation(hasImage: Boolean): WallpaperPresentation {
+        val c = clamped()
+        return WallpaperPresentation(
+            hasWallpaper = hasImage && c.isEnabled,
+            dimStrength = c.dimStrength,
+            dynamicRidingVeil = c.dynamicRidingVeil,
+            imageLuminance = c.imageLuminance,
+            revision = c.revision
+        )
+    }
+
+    companion object {
+        const val MIN_ZOOM = 1.0
+        const val MAX_ZOOM = 4.0
+        const val MIN_DIM_STRENGTH = 0.38
+        const val MAX_DIM_STRENGTH = 0.85
+        const val DEFAULT_DIM_STRENGTH = 0.55
+        const val DEFAULT_IMAGE_LUMINANCE = 0.45
+    }
+}
+
+/**
+ * Lightweight per-frame static wallpaper readability state carried in [TelemetrySnapshot]
+ * (exact twin of Swift `WallpaperPresentation`).
+ */
+data class WallpaperPresentation(
+    val hasWallpaper: Boolean = false,
+    val dimStrength: Double = CustomWallpaperConfig.DEFAULT_DIM_STRENGTH,
+    val dynamicRidingVeil: Boolean = true,
+    val imageLuminance: Double = CustomWallpaperConfig.DEFAULT_IMAGE_LUMINANCE,
+    val revision: Int = 0
+)
+
 /** Immutable telemetry frame consumed by the offscreen renderer. */
 data class TelemetrySnapshot(
     val speedKmh: Double = 0.0,
@@ -358,7 +417,8 @@ data class TelemetrySnapshot(
     val vehicleRunningTimeSec: Double? = null,
     val weather: WeatherReading = WeatherReading(),
     val nitro: NitroReading = NitroReading(),
-    val vehicleGear: VehicleGearReading = VehicleGearReading()
+    val vehicleGear: VehicleGearReading = VehicleGearReading(),
+    val wallpaper: WallpaperPresentation = WallpaperPresentation()
 ) {
     val displayedTripDistanceKm: Double
         get() = if (!isSimulated && vehicleTripDistanceKm != null) max(0.0, vehicleTripDistanceKm) else max(0.0, tripDistanceKm)

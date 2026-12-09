@@ -1753,9 +1753,9 @@ class SmartBMSTest {
             )
             assertTrue(profile.endpoints("FFE0", incomplete).isEmpty())
         }
-        assertEquals(listOf("FFE0", "FFE2", "FFE4"), ANTBMSDriver.BLE_PROFILE.allCandidateServiceUUIDs)
+        assertEquals(listOf("FFE0", "FFE2", "FFE4", "FFF0", "FFF3"), ANTBMSDriver.BLE_PROFILE.allCandidateServiceUUIDs)
         val ffe2Preferred = AutoDetectBMSDriver().bleProfileForDeviceNameHint("BLUE-ANT")
-        assertEquals(listOf("FFE0", "FF00", "FFF0", "FFE2", "FFE4"), ffe2Preferred.allCandidateServiceUUIDs)
+        assertEquals(listOf("FFE0", "FF00", "FFF0", "FFE2", "FFE4", "FFF3"), ffe2Preferred.allCandidateServiceUUIDs)
         assertEquals(
             listOf(BMSBLEEndpoints(write = 1, notify = 0)),
             ffe2Preferred.endpoints(
@@ -1784,6 +1784,82 @@ class SmartBMSTest {
         )
         assertNull(BMSDriverRegistry.inferKind(anonymous))
         assertFalse(JikongBMSDriver.BLE_PROFILE.allCandidateServiceUUIDs.contains("FFE4"))
+
+        // FFF0 / FFF3 alternate FFF3-FFF4 channel resolution & fallback ordering (Issue #116)
+        for (profile in listOf(ANTBMSDriver.BLE_PROFILE, AutoDetectBMSDriver.BLE_PROFILE)) {
+            val fff3Write = BMSBLECharacteristic(uuid = "FFF3", canWrite = true, canNotify = false)
+            val fff4Notify = BMSBLECharacteristic(uuid = "FFF4", canWrite = false, canNotify = true)
+            assertEquals(
+                listOf(BMSBLEEndpoints(write = 1, notify = 0)),
+                profile.endpoints("FFF0", listOf(fff4Notify, fff3Write))
+            )
+            val fff3Notify = BMSBLECharacteristic(uuid = "FFF3", canWrite = false, canNotify = true)
+            val fff4Write = BMSBLECharacteristic(uuid = "FFF4", canWrite = true, canNotify = false)
+            assertEquals(
+                listOf(BMSBLEEndpoints(write = 1, notify = 0)),
+                profile.endpoints("FFF0", listOf(fff3Notify, fff4Write))
+            )
+            val fff4Duplex = BMSBLECharacteristic(uuid = "FFF4", canWrite = true, canNotify = true)
+            assertEquals(
+                listOf(BMSBLEEndpoints(write = 0, notify = 0)),
+                profile.endpoints("FFF3", listOf(fff4Duplex))
+            )
+            assertEquals(
+                listOf(BMSBLEEndpoints(write = 0, notify = 1)),
+                profile.endpoints("FFF3", listOf(fff3Write, fff4Notify))
+            )
+        }
+        val fff0Combined = listOf(
+            BMSBLECharacteristic(uuid = "FFF1", canWrite = false, canNotify = true),
+            BMSBLECharacteristic(uuid = "FFF2", canWrite = true, canNotify = false),
+            BMSBLECharacteristic(uuid = "FFF3", canWrite = true, canNotify = false),
+            BMSBLECharacteristic(uuid = "FFF4", canWrite = false, canNotify = true)
+        )
+        assertEquals(
+            listOf(BMSBLEEndpoints(write = 1, notify = 0), BMSBLEEndpoints(write = 2, notify = 3)),
+            AutoDetectBMSDriver.BLE_PROFILE.endpoints("FFF0", fff0Combined)
+        )
+        assertTrue(ANTBMSDriver.looksLikeAntDeviceName("ANT-BLE24PHUB"))
+        assertTrue(ANTBMSDriver.looksLikeAntDeviceName("ANT-24S100A"))
+        assertTrue(ANTBMSDriver.looksLikeAntDeviceName("ANT24P"))
+        assertTrue(ANTBMSDriver.looksLikeAntDeviceName("蚂蚁保护板"))
+        assertFalse(ANTBMSDriver.looksLikeAntDeviceName("ANTENNA"))
+        assertFalse(ANTBMSDriver.looksLikeAntDeviceName("PLANT-01"))
+        assertFalse(ANTBMSDriver.looksLikeAntDeviceName(""))
+        val antFFF0Device = BLEDiscoveredDevice(
+            id = "AA:BB:CC:11:22:44",
+            name = "ANT24S-BT",
+            rssi = -62,
+            advertisesNUS = false,
+            advertisedServiceUUIDs = listOf("FFF0")
+        )
+        assertEquals(BMSKind.ANT, BMSDriverRegistry.inferKind(antFFF0Device)?.first)
+
+        val autoNamedFFF0 = AutoDetectBMSDriver()
+        autoNamedFFF0.onConnected("ANT24S-BT", "FFF0")
+        assertTrue(autoNamedFFF0.initialHandshakeFrames().single().contentEquals(ANTBMSDriver.MODERN_STATUS_COMMAND))
+
+        val autoFFF3 = AutoDetectBMSDriver()
+        autoFFF3.onConnected("", "FFF3")
+        assertTrue(autoFFF3.initialHandshakeFrames().single().contentEquals(ANTBMSDriver.MODERN_STATUS_COMMAND))
+
+        val autoRenamedFFF0 = AutoDetectBMSDriver()
+        autoRenamedFFF0.onConnected("CustomScreen", "FFF0")
+        var probedAnt = false
+        var t = 2.5
+        while (t <= 14.0) {
+            val frames = autoRenamedFFF0.nextPollFrames(t, 0.0, null, t - 2.1, 1.5)
+            if (frames.any { it.contentEquals(ANTBMSDriver.MODERN_STATUS_COMMAND) }) {
+                probedAnt = true
+                break
+            }
+            t += 2.1
+        }
+        assertTrue("AutoDetect on FFF0 must probe ANT even when renamed", probedAnt)
+        val (fff0Tel, fff0Res) = autoRenamedFFF0.ingestNotification(makeLegacyAntFrame(), BMSTelemetry(), 15_000L, 15.0)
+        assertEquals(1, fff0Res.validFrames)
+        assertEquals(BMSKind.ANT, fff0Tel.detectedKind)
+        assertEquals(41, fff0Tel.socPercent)
 
         // Split notification chunk starting with header bytes preserves pending 140B frame
         val fragFrame = makeLegacyAntFrame()

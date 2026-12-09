@@ -209,7 +209,7 @@ fun NavigationSheet(
                     )
                     Spacer(Modifier.height(10.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (!state.selectedTheme.capabilities.supportsNavigation) {
+                        if (!state.activeThemeDescriptor.capabilities.supportsNavigation) {
                             Button(
                                 onClick = {
                                     onSwitchToNavTheme()

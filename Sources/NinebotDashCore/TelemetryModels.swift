@@ -189,6 +189,8 @@ public struct ThemeCapabilities: Equatable, Sendable {
     public let hasCustomNitroEffect: Bool
     /// Opt-in CPU optimization for custom Nitro effects that paint 100% opaque across the full screen once `takeoverMix >= 0.645`.
     public let nitroOpaqueTakeover: Bool
+    /// Opt-in contract: theme explicitly calls `drawThemeBackdrop(...)` and supports replacing its dark backdrop with a user static wallpaper.
+    public let supportsCustomWallpaper: Bool
 
     public init(
         isReactiveLayout: Bool = false,
@@ -199,7 +201,8 @@ public struct ThemeCapabilities: Equatable, Sendable {
         requiresNinebotBLE: Bool = false,
         usesGear: Bool = false,
         hasCustomNitroEffect: Bool = false,
-        nitroOpaqueTakeover: Bool = false
+        nitroOpaqueTakeover: Bool = false,
+        supportsCustomWallpaper: Bool = false
     ) {
         self.isReactiveLayout = isReactiveLayout
         self.supportsNavigation = supportsNavigation
@@ -210,6 +213,7 @@ public struct ThemeCapabilities: Equatable, Sendable {
         self.usesGear = usesGear
         self.hasCustomNitroEffect = hasCustomNitroEffect
         self.nitroOpaqueTakeover = nitroOpaqueTakeover
+        self.supportsCustomWallpaper = supportsCustomWallpaper
     }
 }
 
@@ -490,6 +494,94 @@ public struct VehicleGearReading: Equatable, Codable, Sendable {
     }
 }
 
+/// Per-theme persisted static wallpaper framing and riding-safety scrim configuration
+/// (exact twin of Kotlin `CustomWallpaperConfig`).
+public struct CustomWallpaperConfig: Equatable, Codable, Sendable {
+    public static let minZoom: Double = 1.0
+    public static let maxZoom: Double = 4.0
+    public static let minDimStrength: Double = 0.38
+    public static let maxDimStrength: Double = 0.85
+    public static let defaultDimStrength: Double = 0.55
+    public static let defaultImageLuminance: Double = 0.45
+
+    public var isEnabled: Bool
+    public var zoom: Double
+    public var offsetX: Double
+    public var offsetY: Double
+    public var dimStrength: Double
+    public var dynamicRidingVeil: Bool
+    public var imageLuminance: Double
+    public var revision: Int
+
+    public init(
+        isEnabled: Bool = true,
+        zoom: Double = 1.0,
+        offsetX: Double = 0.0,
+        offsetY: Double = 0.0,
+        dimStrength: Double = CustomWallpaperConfig.defaultDimStrength,
+        dynamicRidingVeil: Bool = true,
+        imageLuminance: Double = CustomWallpaperConfig.defaultImageLuminance,
+        revision: Int = 0
+    ) {
+        self.isEnabled = isEnabled
+        self.zoom = zoom
+        self.offsetX = offsetX
+        self.offsetY = offsetY
+        self.dimStrength = dimStrength
+        self.dynamicRidingVeil = dynamicRidingVeil
+        self.imageLuminance = imageLuminance
+        self.revision = revision
+    }
+
+    public func clamped() -> CustomWallpaperConfig {
+        CustomWallpaperConfig(
+            isEnabled: isEnabled,
+            zoom: zoom.isFinite ? min(max(zoom, Self.minZoom), Self.maxZoom) : Self.minZoom,
+            offsetX: offsetX.isFinite ? min(max(offsetX, -1.0), 1.0) : 0.0,
+            offsetY: offsetY.isFinite ? min(max(offsetY, -1.0), 1.0) : 0.0,
+            dimStrength: dimStrength.isFinite ? min(max(dimStrength, Self.minDimStrength), Self.maxDimStrength) : Self.defaultDimStrength,
+            dynamicRidingVeil: dynamicRidingVeil,
+            imageLuminance: imageLuminance.isFinite ? min(max(imageLuminance, 0.0), 1.0) : Self.defaultImageLuminance,
+            revision: max(0, revision)
+        )
+    }
+
+    public func toPresentation(hasImage: Bool) -> WallpaperPresentation {
+        let c = clamped()
+        return WallpaperPresentation(
+            hasWallpaper: hasImage && c.isEnabled,
+            dimStrength: c.dimStrength,
+            dynamicRidingVeil: c.dynamicRidingVeil,
+            imageLuminance: c.imageLuminance,
+            revision: c.revision
+        )
+    }
+}
+
+/// Lightweight per-frame static wallpaper readability state carried in `TelemetrySnapshot`
+/// (exact twin of Kotlin `WallpaperPresentation`).
+public struct WallpaperPresentation: Equatable, Sendable {
+    public var hasWallpaper: Bool
+    public var dimStrength: Double
+    public var dynamicRidingVeil: Bool
+    public var imageLuminance: Double
+    public var revision: Int
+
+    public init(
+        hasWallpaper: Bool = false,
+        dimStrength: Double = CustomWallpaperConfig.defaultDimStrength,
+        dynamicRidingVeil: Bool = true,
+        imageLuminance: Double = CustomWallpaperConfig.defaultImageLuminance,
+        revision: Int = 0
+    ) {
+        self.hasWallpaper = hasWallpaper
+        self.dimStrength = dimStrength
+        self.dynamicRidingVeil = dynamicRidingVeil
+        self.imageLuminance = imageLuminance
+        self.revision = revision
+    }
+}
+
 /// Immutable telemetry frame consumed by the offscreen renderer.
 public struct TelemetrySnapshot: Sendable {
     public var speedKmh: Double
@@ -562,6 +654,9 @@ public struct TelemetrySnapshot: Sendable {
     /// Active vehicle gear / riding mode (Ninebot `DIS 0x01:0x09` or external controller gear).
     public var vehicleGear: VehicleGearReading
 
+    /// Optional per-theme static custom wallpaper readability parameters (active only when theme declares `customWallpaper: true`).
+    public var wallpaper: WallpaperPresentation
+
     public init(
         speedKmh: Double = 0,
         maxSpeedKmh: Double = 0,
@@ -601,7 +696,8 @@ public struct TelemetrySnapshot: Sendable {
         vehicleRunningTimeSec: TimeInterval? = nil,
         weather: WeatherReading = WeatherReading(),
         nitro: NitroReading = NitroReading(),
-        vehicleGear: VehicleGearReading = VehicleGearReading()
+        vehicleGear: VehicleGearReading = VehicleGearReading(),
+        wallpaper: WallpaperPresentation = WallpaperPresentation()
     ) {
         self.speedKmh = speedKmh
         self.maxSpeedKmh = maxSpeedKmh
@@ -642,6 +738,7 @@ public struct TelemetrySnapshot: Sendable {
         self.weather = weather
         self.nitro = nitro
         self.vehicleGear = vehicleGear
+        self.wallpaper = wallpaper
     }
 
     /// Prefers Gen2 original vehicle trip distance (`0x01:0xB9`) when live & non-simulated, falling back to App stats.

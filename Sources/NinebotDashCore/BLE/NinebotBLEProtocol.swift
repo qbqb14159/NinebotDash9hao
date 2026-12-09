@@ -258,6 +258,104 @@ public struct NinebotTFTNaviThemeStats: Equatable, Sendable {
     public init() {}
 }
 
+/// Cross-platform boot settle guard preventing premature auto-cast / BLE `0x23` TFT wake commands
+/// while a Ninebot dashboard SoC is still booting after unlock/power-on (which can crash/reboot the TFT).
+public struct NinebotVehicleBootGuard: Equatable, Sendable {
+    /// Default settle delay (seconds) after vehicle boot / dashboard link wake before auto-launching projection.
+    public static let defaultSettleDelaySec: TimeInterval = 3.0
+
+    public enum PowerTransition: Equatable, Sendable {
+        case unchanged
+        case initialPowerOn
+        case poweredOff
+        case booted(readyAt: TimeInterval)
+    }
+
+    public let settleDelaySec: TimeInterval
+    public private(set) var lastObservedPowerOn: Bool?
+    public private(set) var activeLinkSessionKey: String?
+    public private(set) var bootReadyAtUptime: TimeInterval = -.infinity
+
+    public init(settleDelaySec: TimeInterval = defaultSettleDelaySec) {
+        self.settleDelaySec = max(0, settleDelaySec)
+    }
+
+    /// Feeds observed vehicle power state (`DIS 0x01:0xB2` bit 1 == 0 or `VCU 0x09:0x03 != 0`).
+    /// Only a confirmed `false -> true` boot transition arms a fresh settle window.
+    @discardableResult
+    public mutating func observeVehiclePowerState(isOn: Bool, now: TimeInterval) -> PowerTransition {
+        let prev = lastObservedPowerOn
+        lastObservedPowerOn = isOn
+        if !isOn {
+            return .poweredOff
+        }
+        if prev == false {
+            if settleDelaySec > 0 {
+                bootReadyAtUptime = max(bootReadyAtUptime, now + settleDelaySec)
+            }
+            return .booted(readyAt: bootReadyAtUptime)
+        }
+        if prev == nil {
+            return .initialPowerOn
+        }
+        return .unchanged
+    }
+
+    /// Feeds the currently detected dashboard Wi-Fi / P2P link session key.
+    /// When a brand-new link appears (`armSettleIfNew == true`), arms the settle window once
+    /// without re-arming on periodic polls of the same active link.
+    @discardableResult
+    public mutating func observeDashboardLink(
+        sessionKey: String?,
+        now: TimeInterval,
+        armSettleIfNew: Bool = true
+    ) -> Bool {
+        let normalized = (sessionKey?.isEmpty == true) ? nil : sessionKey
+        guard let normalized else {
+            activeLinkSessionKey = nil
+            return false
+        }
+        if activeLinkSessionKey != normalized {
+            activeLinkSessionKey = normalized
+            if armSettleIfNew && settleDelaySec > 0 {
+                bootReadyAtUptime = max(bootReadyAtUptime, now + settleDelaySec)
+            }
+            return true
+        }
+        return false
+    }
+
+    /// Explicitly arms or extends the boot settle window (e.g. 5013 idle probe `false -> true` recovery).
+    public mutating func armBootSettle(now: TimeInterval, delayOverrideSec: TimeInterval? = nil) {
+        let delay = max(0, delayOverrideSec ?? settleDelaySec)
+        guard delay > 0 else { return }
+        bootReadyAtUptime = max(bootReadyAtUptime, now + delay)
+    }
+
+    /// Seconds remaining until the dashboard is considered settled (`0` when ready).
+    public func remainingDelay(now: TimeInterval) -> TimeInterval {
+        guard bootReadyAtUptime.isFinite, now < bootReadyAtUptime else { return 0 }
+        return bootReadyAtUptime - now
+    }
+
+    /// True when BLE has explicitly confirmed the vehicle is currently powered off / locked.
+    public var isConfirmedPoweredOff: Bool {
+        lastObservedPowerOn == false
+    }
+
+    /// Clears remembered power state (call only on explicit disconnect or vehicle SN change).
+    public mutating func resetPowerMemory() {
+        lastObservedPowerOn = nil
+    }
+
+    /// Resets all remembered power, link, and boot settle state.
+    public mutating func resetAll() {
+        lastObservedPowerOn = nil
+        activeLinkSessionKey = nil
+        bootReadyAtUptime = -.infinity
+    }
+}
+
 /// Decoded response to a read-only (`cmd = 0x01`) register query or TFT frame.
 public struct NinebotRegisterResponse: Sendable, Equatable {
     public let sourceBoard: UInt8

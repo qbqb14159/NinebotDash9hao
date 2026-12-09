@@ -93,12 +93,12 @@
 ### 两种数据模式
 
 - **仅手机测速（免蓝牙凭证）**：安装后即可直接投屏，通过手机 **GPS + 50 Hz 六轴惯导（航向对齐与延迟补偿）** 提供车速、纵向 G 值、极速、均速、里程与骑行时长；若车辆使用小哈锂电或蓝牙智能 BMS / 计量模块，无需九号蓝牙凭证即可直接读取实时电量。
-- **离线蓝牙实车遥测（可选）**：在车旁配对并保存本机凭证，或导入已有离线凭证后，即可离线直连车辆蓝牙读取 **实车车速、实时电机功率 / 动能回收（整瓦 W）、实车档位（`0x01:0x09` 与外接控制器）、原厂前后胎压与胎温（bar / °C）、电量 / 电压、双模式剩余续航（标准 / 精准）以及 Gen2 原车单次里程与运行时长**；内置实车无效哨兵值过滤与无胎压传感器车型自动退避冷却，支持系统已连蓝牙设备复用，蓝牙断开时自动回退至 GPS 测速。
+- **离线蓝牙实车遥测（可选）**：在车旁配对并保存本机凭证，或导入已有离线凭证后，即可离线直连车辆蓝牙读取 **实车车速、实时电机功率 / 动能回收（整瓦 W）、实车档位（`0x01:0x09`）、原厂前后胎压与胎温（bar / °C）、电量 / 电压、双模式剩余续航（标准 / 精准）以及 Gen2 原车单次里程与运行时长**；内置实车无效哨兵值过滤与无胎压传感器车型自动退避冷却，支持系统已连蓝牙设备复用，蓝牙断开时自动回退至 GPS 测速。
 
 ### 主要特性
 
-- **双端一致与单文件主题注册**：仪表主题以 Swift（`DashCanvas`）为单一真源，支持单文件 `@ninebot-theme` 声明式零样板自动注册与可插拔主题专属氮气爆发特效（`nitroEntry`），经 `Tools/sync_themes.py` 自动同步生成 Android Kotlin 与 Xcode 工程索引，保证双端 **29 套主题（16 套官方 + 13 套社区）** 渲染一致；支持锁屏后台持续推流、**手机全屏横屏仪表模式（免投屏直接把手机当车把大仪表）** 与非投屏状态休眠；内置静默版本检查（仅提示前往 Releases 手动下载，离线静默跳过）。
-- **全主题可插拔高德骑行导航（含双端语音播报与北向朝上）**：配置个人免费高德「Web服务」Key 后，**全部 29 套内置与社区主题**均原生支持高德导航视口动态热插拔与无框暗角融合（支持电动车 / 自行车 / 摩托车模式、最多 3 条备选路线挑选、跨城长距离规划、偏航重算、路口转向提示与暗黑街景底图），并支持 **双端对齐的导航语音播报**（可调音量与语速，播报自动压低/恢复背景音乐，关闭时纯视觉不打断音频）、**北向朝上 / 车头朝上地图方向切换** 以及适合 4.3 寸小屏或强光环境的 **简易导航模式**；投屏走仪表 Wi-Fi、导航走手机蜂窝数据。
+- **双端一致、内置主题、自定义壁纸与原生热加载主题市场**：仪表主题以 Swift（`DashCanvas`）为单一真源，除内置 **31 套主题（16 套官方 + 15 套社区）** 外，还搭载纯原生无第三方依赖的 **FluxVM 矢量沙盒引擎**，支持从去中心化官方主题市场（[`zyfzsi/NinebotDash-Themes`](https://github.com/zyfzsi/NinebotDash-Themes)）、任意 GitHub / Gitee / GitCode / AtomGit 仓库或本地 `.ndtheme` / `.zip` 离线包**免发版热加载安装、每次启动自动检测更新并一键更新、随时一键删除**；内置深色主题及支持壁纸的热加载主题均可**独立自定义静态壁纸**（含裁剪缩放与骑行可读性压暗遮罩）；内置国内 Git 多源智能加速（国内镜像直连 / 自定义代理 / jsDelivr / gh-proxy 自动容灾与 SHA-256 防篡改校验）；支持锁屏后台持续推流、**手机全屏横屏仪表模式（支持原生 HiDPI 高清矢量渲染）** 与非投屏状态休眠；内置静默版本检查（仅提示前往 Releases 手动下载，离线静默跳过）。
+- **全主题可插拔高德骑行导航（含双端语音播报与北向朝上）**：配置个人免费高德「Web服务」Key 后，**全部 31 套内置主题及所有热加载主题**均原生支持高德导航视口动态热插拔与无框暗角融合（支持电动车 / 自行车 / 摩托车模式、最多 3 条备选路线挑选、跨城长距离规划、偏航重算、路口转向提示与暗黑街景底图），并支持 **双端对齐的导航语音播报**（可调音量与语速，播报自动压低/恢复背景音乐，关闭时纯视觉不打断音频）、**北向朝上 / 车头朝上地图方向切换** 以及适合 4.3 寸小屏或强光环境的 **简易导航模式**；投屏走仪表 Wi-Fi、导航走手机蜂窝数据。
 - **跨车型响应式座舱与多尺寸联动**：主力支持 **九号 5 寸屏（`848×480` H.264/UDP）**，实验性支持 **九号 4.3 寸（`480×272` JPEG/UDP）**、**九号 7 寸（`1024×600` H.264/KCP）** 以及 **极核 6.2 寸（`1024×480` / AE6 `1024×484` / 高分 `2048×968`）与极核 AE3 5 寸（`1600×770` 原生渲染，PXC/TCP 自动发现，支持 Full-Range 黑场优化、等比视口与独立 `60 FPS` 选项）**；同时支持 **手机全屏横屏仪表模式**，无需投屏即可将手机横放支架直出全屏实时仪表；全部主题遵循无框车机座舱 HMI 架构（[设计规范 v3.5](docs/DASHBOARD_DESIGN_SPEC.md)），可根据不同尺寸及原生状态栏/悬浮窗位置自动重排安全区与导航镜像；支持仪表网段识别、Wi-Fi 自动联动、可选实验性 **BLE 投屏开屏（`0x23:0x71` 白名单）** 与热开关机重连。
 - **低延迟与链路保护**：默认 `15 FPS` 低延迟档位，内置 `5013` 心跳积压排空、动态关键帧画质保护与静止低帧保活；支持端口占用检测、防抢屏保活以及 Android Wi-Fi Direct 蓝牙 MAC 同号段核验与断线重连。
 - **多来源电量与原厂胎压优显**：支持原厂电量、蓝牙智能 BMS / 计量模块直连、无库仑计车型 **48V / 60V / 72V 实时电压 + 容量估算** 以及 **小哈锂电 BLE 广播读取**（支持绑定防串台与锁屏保持）；连入带原厂胎压车型（`0x04:0x8A`）时，全量主题优先以紧凑无框副状态栏呈现前后胎压与胎温并支持高低压/高温异常告警变色，无胎压车型自动零像素折叠不留空白。
@@ -113,15 +113,18 @@ NinebotDash 并未采用高内存占用的 WebView / HTML5 套壳方案，而是
 
 ```mermaid
 flowchart LR
-    A["单文件 Swift 主题 (@ninebot-theme + DashCanvas)"] --> B["sync_themes.py 零样板注册与自动转译"]
+    A["单文件 Swift 主题 (@ninebot-theme + DashCanvas)"] --> B["sync_themes.py 内置编译同步"]
+    A --> H["FluxVM 双端原生热加载沙盒 (主题市场 / Git / .ndtheme)"]
     B --> C["iOS / macOS (CoreGraphics + VideoToolbox)"]
     B --> D["Android (原生 Canvas + MediaCodec)"]
+    H --> C
+    H --> D
     E["多源遥测仲裁 (BLE / BMS / 远驱 / GPS+IMU)"] --> F["ReactiveLayout 异形避让与热插拔求解器"]
     F --> C
     F --> D
 ```
 
-- **Swift 单一真源 · 双端原生硬件直绘（Zero-WebView）**：一套 `DashCanvas` 矢量绘图代码同时驱动 iOS `CoreGraphics` 与经语法树自动转译的 Android 原生 `Canvas`，渲染像素缓冲区直通系统硬件编码器，无浏览器内核开销，锁屏后台推流轻量省电。
+- **Swift 单一真源 · 双端原生硬件直绘 + FluxVM 沙盒热加载（Zero-WebView）**：一套 `DashCanvas` 矢量绘图代码既可经 `sync_themes.py` 编译内置，也可由纯原生 **FluxVM** 沙盒在 iOS / Android 双端直接编译热加载运行（零第三方库、零网络与硬件权限、死循环自动熔断保护），渲染像素缓冲区直通系统硬件编码器，锁屏后台推流轻量省电。
 - **单文件 `@ninebot-theme` 零样板扩展**：开发者新建一套双端主题仅需在 `Sources/NinebotDashCore/Themes/`（社区投稿放 `Themes/Community/`）下放置单个 `.swift` 文件并声明头部注释，`Tools/sync_themes.py` 即可自动生成双端主题枚举、渲染分发器、本地预览台按钮与 Xcode 工程索引，无需手动改动任何业务胶水代码：
   ```swift
   // @ninebot-theme
@@ -150,7 +153,7 @@ flowchart LR
 
 ## 内置主题
 
-基于 **FluxCluster 流光座舱引擎** 构建，支持在 App 内实时切换（含 **16 套官方主题 + 13 套社区共创主题**，共 29 套）；均采用无框车机座舱 UI（Spec v3.5），原生支持 **可插拔高德导航视口（含语音播报与北向朝上）**、**紧凑胎压胎温优显**、**功率 `W` ↔ 纵向 `±G` 同组件切换**、**主题专属/默认氮气爆发特效** 以及 `60 / 80 / 100 / 120 km/h` 最高刻度调节，以下为官方内置主题（另内置「流萤 · 萨姆」动态主题）：
+基于 **FluxCluster 流光座舱引擎** 构建，支持在 App 内实时切换（含 **16 套官方主题 + 15 套社区内置主题**，共 31 套，另可在 App 内「主题市场 / 导入」随时热加载更多社区作品）；均采用无框车机座舱 UI（Spec v3.5），原生支持 **可插拔高德导航视口（含语音播报与北向朝上）**、**紧凑胎压胎温优显**、**功率 `W` ↔ 纵向 `±G` 同组件切换**、**自定义静态壁纸（含骑行可读性压暗遮罩）**、**主题专属/默认氮气爆发特效** 以及 `60 / 80 / 100 / 120 km/h` 最高刻度调节，以下为官方内置主题（另内置「流萤 · 萨姆」动态主题）：
 
 | 主题 | 预览 | 简介 | 作者 / 来源 |
 | :--- | :---: | :--- | :--- |
@@ -191,11 +194,16 @@ NinebotDash 已在 iOS / Android 双端内置独立的 **「仪表主题画廊�
 | **11. 蓝色大肥鱼**<br>`bigfish` | <img src="assets/community/bigfish/preview.jpg" alt="蓝色大肥鱼" width="220" /> | 深海鲸鱼娘三挡滑动变阻器动态座舱：随车速或峰值满把由挥手小鲸女仆平滑进化为精灵裙与执深海星辉权杖大圣女，多级骨骼眨眼与三挡游标联动。 | [@JZSTAR01](https://github.com/JZSTAR01) |
 | **12. 傲娇大小姐**<br>`claudenoble` | <img src="assets/community/claudenoble/preview.jpg" alt="傲娇大小姐" width="220" /> | 暖橘贵族大小姐三挡滑动变阻器动态座舱：随车速或峰值满把由叉腰傲娇大小姐平滑进化为手挽圣典淑女与执太阳权杖白金头纱大圣女，联动色温升温与三挡游标条。 | [@JZSTAR01](https://github.com/JZSTAR01) |
 | **13. McLaren 720S**<br>`papaya720` | <img src="assets/community/papaya720/preview.jpg" alt="McLaren 720S" width="220" /> | 银环开放式表盘居中呈现实时大车速、骑行档位标识与木瓜橙虚拟挡位，每格 100 W、每 1000 W 进挡（支持动能回收与纯手机测速自动切纵向 G 值）；左右翼分别排布单次/均速与胎压胎温、电量/极速圆环，支持全尺寸屏幕与导航热插拔让位。 | [@chang797](https://github.com/chang797) |
+| **14. OUT & PROUD**<br>`outproud` | <img src="assets/community/outproud/preview.jpg" alt="OUT & PROUD" width="220" /> | 六色光谱几何竞速风格：自带矢量斜切大车速、分段彩色功率/动能回收/纵向 G 计量条、实车档位与共享胎压底栏，并内置专属 `CHROMATIC RUSH` 叠加式氮气特效，支持全尺寸屏幕与导航热插拔让位。 | [dowevip](https://github.com/dowevip) |
+| **15. 六星通缉 SIX STARS**<br>`sixstars` | <img src="assets/community/sixstars/preview.jpg" alt="六星通缉 SIX STARS" width="220" /> | 致敬《GTA VI》的游戏风格仪表主题：迈阿密海岸落日与复古漫画人物配深紫斜切座舱、自绘街机数字车速、自定义斜切高德导航视口与实车档位/胎压底栏；专属 `SIX STAR MODE` 渐进叠加氮气特效支持六星依次激活、落日→午夜双场景切换、动态速度线与圆形 HUD 彩蛋图标。 | [dowevip](https://github.com/dowevip) |
 
-欢迎开发者与设计爱好者通过 GitHub PR 为 NinebotDash 创作自定义仪表盘！审核合并后将随下一个正式版双端同步发布：
+欢迎开发者与设计爱好者为 NinebotDash 创作自定义仪表盘！现在支持 **两种社区共创投稿方式**：
 
-- **开发与投稿全流程**：👉 **[社区主题开发与投稿指南（CONTRIBUTING_THEMES.md）](docs/CONTRIBUTING_THEMES.md)**
-- **车机 UI 人因与避让规范**：👉 **[仪表盘设计规范 v3.5（DASHBOARD_DESIGN_SPEC.md）](docs/DASHBOARD_DESIGN_SPEC.md)**
+1. **热加载主题市场上架（推荐 · 免等待 App 发版 · 代码留在你自己的仓库）**：在自己的独立 GitHub / Gitee / GitCode / AtomGit 仓库维护 `*Theme.swift` + `theme.json`，只需向官方去中心化索引仓 👉 **[`zyfzsi/NinebotDash-Themes`](https://github.com/zyfzsi/NinebotDash-Themes)** 提交 5–10 行 JSON 注册你的仓库地址，CI 自动校验发布后全网双端车友即可在「主题库 → 主题市场」一键安装，且你后续推送更新时车友每次启动 App 都会自动收到更新提示。
+   - **热加载仓库规范与国内加速说明**：👉 **[热加载主题仓库与主题市场规范（HOT_THEME_REPO_SPEC.md）](docs/HOT_THEME_REPO_SPEC.md)**
+2. **随正式版安装包内置（主仓库 PR）**：向本仓库 `Sources/NinebotDashCore/Themes/Community/` 提交单文件 Swift PR，审核合并后随下一个正式版双端内置发布。
+   - **开发与投稿全流程**：👉 **[社区主题开发与投稿指南（CONTRIBUTING_THEMES.md）](docs/CONTRIBUTING_THEMES.md)**
+   - **车机 UI 人因与避让规范**：👉 **[仪表盘设计规范 v3.5（DASHBOARD_DESIGN_SPEC.md）](docs/DASHBOARD_DESIGN_SPEC.md)**
 
 ---
 
@@ -238,7 +246,7 @@ NinebotDash 已在 iOS / Android 双端内置独立的 **「仪表主题画廊�
 
 ## 高德骑行导航
 
-> 可选功能。不配置高德 Key 仍可正常使用全部 29 套内置与社区主题（含「战机导航」巡航视图与手机全屏横屏仪表模式）。
+> 可选功能。不配置高德 Key 仍可正常使用全部 31 套内置主题、所有热加载主题（含「战机导航」巡航视图与手机全屏横屏仪表模式）。
 
 1. **申请高德 Key**：登录 [高德开放平台控制台](https://console.amap.com/dev/key/app) 完成个人实名认证 → 创建应用 → 添加 Key，**服务平台选择「Web服务」**（个人免费额度可满足日常骑行）。
    > 注意：请勿选择「Web端(JS API)」「iOS平台」或「Android平台」；创建「Web服务」Key 时 IP 白名单留空即可，无需配置数字签名或安全密钥。
@@ -291,6 +299,14 @@ NinebotDash 已在 iOS / Android 双端内置独立的 **「仪表主题画廊�
 ```bash
 # 启动本地 HTTP 预览台（默认 http://127.0.0.1:9888，内置模拟骑行、导航与胎压热插拔开关）
 swift run NinebotDashPreview --theme motosport --fps 30
+
+# 启动热加载主题实时预览（监听目录变化，保存 .swift 后约 0.5 秒自动热重载）
+swift run NinebotDashPreview --hot-theme /path/to/my-theme-dir --port 9888
+
+# 初始化 / 预检 / 打包离线 .ndtheme 主题包（创作者热加载开发工具）
+python3 Tools/theme_pkg.py init ./my_theme --id my_theme --name "我的主题" --author "yourname"
+python3 Tools/theme_pkg.py validate ./my_theme
+python3 Tools/theme_pkg.py pack ./my_theme -o ./my_theme.ndtheme
 
 # 运行离线自测与 Swift 核心单元测试
 swift run NinebotDashPreview --self-test && swift test
@@ -359,7 +375,16 @@ swift run NinebotDashPreview --target 192.168.1.1 --fps 30 --theme motosport
 </details>
 
 <details>
-<summary><strong>7. 遇到问题或有建议如何反馈？</strong></summary>
+<summary><strong>7. 如何安装、更新与删除热加载主题？国内连不上 GitHub 怎么办？</strong></summary>
+
+1. **安装方式**：在 App「主题」页右上角点击 **「主题市场 / 导入」**，支持从 **官方市场**（[`zyfzsi/NinebotDash-Themes`](https://github.com/zyfzsi/NinebotDash-Themes)）一键安装、粘贴任意 **GitHub / Gitee / GitCode / AtomGit** 仓库链接直接导入，或选择本地 **`.ndtheme` / `.zip`** 压缩包离线导入（iOS 也支持从「文件」/ 微信 / 隔空投送直接用 NinebotDash 打开）。
+2. **国内网络加速**：App 内置智能加速链路（优先作者提供的 Gitee / GitCode / AtomGit 镜像 → 用户自定义代理 → jsDelivr 多域名 CDN → gh-proxy 节点池 → GitHub 直连），全流程自动校验文件 `SHA-256` 并拦截劫持页；可在「主题市场 → 国内加速」页一键测速或填入自定义反代前缀。
+3. **自动更新与删除**：每次启动 App 会自动静默检测已安装热加载主题的更新，有新版本时在首页顶部弹出「发现 N 个主题有更新 · 一键更新」横幅；随时可在主题库预览区红色垃圾桶图标、主题详情页、市场卡片或「本地已安装热加载主题」列表中一键删除。
+
+</details>
+
+<details>
+<summary><strong>8. 遇到问题或有建议如何反馈？</strong></summary>
 
 在 App 底部点击 **「导出日志 (.txt)」**（日志已脱敏，不含任何凭证或密钥），前往 [Issues 页面](https://github.com/zyfzsi/NinebotDash/issues) 描述现象并附上日志即可。
 
@@ -388,7 +413,7 @@ swift run NinebotDashPreview --target 192.168.1.1 --fps 30 --theme motosport
 - **[skywind3000/kcp](https://github.com/skywind3000/kcp)**：参考 KCP 线协议规范实现 7 寸仪表零依赖 Swift / Kotlin 兼容客户端。
 - **[patman15/aiobmsble](https://github.com/patman15/aiobmsble)**（Apache-2.0）、**[syssi/esphome-jk-bms](https://github.com/syssi/esphome-jk-bms)** 系列（Apache-2.0）、**[yosle/ant-bms-ble](https://github.com/yosle/ant-bms-ble)**、**[gunnicom/NIUyy](https://github.com/gunnicom/NIUyy)**、**[mr-manuel/venus-os_dbus-serialbattery](https://github.com/mr-manuel/venus-os_dbus-serialbattery)**（`heltecmodbus.py`）与 **[lswlc33/maibms](https://github.com/lswlc33/maibms)**（MIT，`LanBaoProtocol` / `LuXingProtocol`）：参考其开源 BLE/Modbus BMS 及计量模块只读协议帧格式、UUID、寄存器映射、校验算法、电流符号约定与测试向量，实现极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝计量板 / 陆行电量计双端只读接入（感谢 [@deanwu333](https://github.com/deanwu333) 在 [#45](https://github.com/zyfzsi/NinebotDash/issues/45) 提供陆行 EM2APP 接入方案与实车验证，以及 [@502134796](https://github.com/502134796) 在 [#48](https://github.com/zyfzsi/NinebotDash/pull/48) 贡献极核 AE3 5 寸 `1600×770` 实车适配与陆行 EM02 实机测试）。
 - **[liberty322/NinebotKey](https://github.com/liberty322/NinebotKey)**：仅作蓝牙离线凭证获取的第三方免费开源项目指路参考（与本项目无隶属关系，获取与使用风险自负）。
-- **社区功能贡献者与实车反馈车友**：特别感谢 [@NYK555](https://github.com/NYK555)（双端导航语音播报与北向朝上地图切换）、[@chang797](https://github.com/chang797)（Ferrari Giallo & McLaren 720S 主题及超跑档位/测速源体验打磨）、[@SilenceXSJ](https://github.com/SilenceXSJ)（明日香座舱动效、流光速域主题与九号蓝牙重连兼容）、[@JZSTAR01](https://github.com/JZSTAR01)、[@cixiangtao](https://github.com/cixiangtao)、[@shaun071212-cell](https://github.com/shaun071212-cell)（社区主题共创）、[@NaCIZil](https://github.com/NaCIZil)（手机全屏横屏仪表模式思路）与 [@iffy1](https://github.com/iffy1)（小米投屏闪退定位），以及所有在九号 5 寸 / 4.3 寸 / 7 寸、极核 6.2 寸 / AE3 5 寸仪表、iOS / Android / 鸿蒙真机、小哈锂电及外接控制器/BMS 上参与实测反馈的车友。
+- **社区功能贡献者与实车反馈车友**：特别感谢 [@dowevip](https://github.com/dowevip)（OUT & PROUD、六星通缉 SIX STARS 主题与专属氮气特效）、[@NYK555](https://github.com/NYK555)（双端导航语音播报与北向朝上地图切换）、[@chang797](https://github.com/chang797)（Ferrari Giallo & McLaren 720S 主题及超跑档位/测速源体验打磨）、[@SilenceXSJ](https://github.com/SilenceXSJ)（明日香座舱动效、流光速域、官方主题市场首款热门作品 EVA 六档座舱与九号蓝牙重连兼容）、[@JZSTAR01](https://github.com/JZSTAR01)、[@cixiangtao](https://github.com/cixiangtao)、[@shaun071212-cell](https://github.com/shaun071212-cell)（社区主题共创）、[@NaCIZil](https://github.com/NaCIZil)（手机全屏横屏仪表模式思路）与 [@iffy1](https://github.com/iffy1)（小米投屏闪退定位），以及所有在九号 5 寸 / 4.3 寸 / 7 寸、极核 6.2 寸 / AE3 5 寸仪表、iOS / Android / 鸿蒙真机、小哈锂电及外接控制器/BMS 上参与实测反馈的车友。
 
 ---
 

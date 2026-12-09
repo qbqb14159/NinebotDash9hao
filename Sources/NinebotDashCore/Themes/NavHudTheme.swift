@@ -25,6 +25,7 @@ import Foundation
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - 战机导航 (Aero-T Stealth HUD) — Multi-Screen & Pluggable Reactive Theme (Spec v3.1)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -62,10 +63,9 @@ public func drawNavHudTheme(
     )
     let pal = makeAeroThemePalette()
     let stage = resolveResponsiveStage(ctx: ctx, policy: UpperLayoutPolicy.swapUpperLeftWidget)
-    let sp = ctx.screen
 
-    // Pure OLED black across entire target screen (keepouts stay strictly R=G=B=0)
-    canvas.fillRect(rect: DashRect(x: 0.0, y: 0.0, width: sp.width, height: sp.height), color: pal.bgPrimary)
+    // Pure OLED black across entire target screen (keepouts stay strictly R=G=B=0) or full-bleed custom static wallpaper
+    let _ = drawThemeBackdrop(canvas: canvas, ctx: ctx, fallbackOuterColor: pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()

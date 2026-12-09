@@ -1345,7 +1345,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
             val ctrlNameMatched = !ctrlTargetName.isNullOrEmpty() &&
                 (matchesControllerNameHint(advName, ctrlTargetName) || matchesControllerNameHint(devName, ctrlTargetName))
             val notNinebotDevice = activeGatt?.device?.address != dev.address
-            val notNinebotForController = notNinebotDevice && !effectiveNus && !discovered.looksLikeNinebotSN && discovered.ninebotAdvertisement == null
+            val notNinebotForController = notNinebotDevice && !discovered.isNinebotCandidate
             val notBmsDevice = bmsGatt?.device?.address != dev.address
             val ctrlCanSwitchFromStaleMac = controllerFallbackScanWhileConnecting &&
                 controllerConnectedAddress == null &&
@@ -1354,7 +1354,13 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                 worker.execute {
                     val stillEligible = activeGatt?.device?.address != dev.address &&
                         bmsGatt?.device?.address != dev.address &&
-                        !isNinebotDeviceCandidate(dev.address, localName, advertisesNUS = hasNus) &&
+                        !isNinebotDeviceCandidate(
+                            address = dev.address,
+                            name = effectiveName,
+                            advertisesNUS = effectiveNus,
+                            advertisedServiceUUIDs = serviceUuids,
+                            manufacturerIds = mfgIds
+                        ) &&
                         controllerProfile != null &&
                         (controllerGatt == null ||
                             (controllerFallbackScanWhileConnecting && controllerConnectedAddress == null && controllerGatt?.device?.address != dev.address))
@@ -1647,7 +1653,9 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     private fun isNinebotDeviceCandidate(
         address: String?,
         name: String?,
-        advertisesNUS: Boolean = false
+        advertisesNUS: Boolean = false,
+        advertisedServiceUUIDs: List<String> = emptyList(),
+        manufacturerIds: List<Int> = emptyList()
     ): Boolean {
         if (advertisesNUS) return true
         val normAddr = address?.trim()?.uppercase().orEmpty()
@@ -1662,8 +1670,15 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         }
         val trimmedName = name?.trim().orEmpty()
         if (trimmedName.isNotEmpty()) {
-            val probe = BLEDiscoveredDevice(id = address.orEmpty(), name = trimmedName, rssi = 0, advertisesNUS = false)
-            if (probe.looksLikeNinebotSN) return true
+            val probe = BLEDiscoveredDevice(
+                id = address.orEmpty(),
+                name = trimmedName,
+                rssi = 0,
+                advertisesNUS = false,
+                advertisedServiceUUIDs = advertisedServiceUUIDs,
+                manufacturerIds = manufacturerIds
+            )
+            if (probe.isNinebotCandidate) return true
         }
         return false
     }
@@ -1809,10 +1824,10 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         for (dev in connected) {
             if (dev.address == activeGatt?.device?.address || dev.address == bmsGatt?.device?.address) continue
             val name = runCatching { dev.name }.getOrNull()?.trim().orEmpty()
-            if (isNinebotDeviceCandidate(dev.address, name)) continue
             val cachedUuids = runCatching { dev.uuids }.getOrNull()
                 ?.map { it.uuid.toString().uppercase() }
                 .orEmpty()
+            if (isNinebotDeviceCandidate(dev.address, name, advertisedServiceUUIDs = cachedUuids)) continue
             val candidate = BLEDiscoveredDevice(
                 id = dev.address,
                 name = name.ifEmpty { "外接控制器 (系统已连)" },
@@ -2475,10 +2490,10 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         for (dev in connected) {
             if (dev.address == activeGatt?.device?.address || dev.address == controllerGatt?.device?.address) continue
             val name = runCatching { dev.name }.getOrNull()?.trim().orEmpty()
-            if (isNinebotDeviceCandidate(dev.address, name)) continue
             val cachedUuids = runCatching { dev.uuids }.getOrNull()
                 ?.map { it.uuid.toString().uppercase() }
                 .orEmpty()
+            if (isNinebotDeviceCandidate(dev.address, name, advertisedServiceUUIDs = cachedUuids)) continue
             val candidate = BLEDiscoveredDevice(
                 id = dev.address,
                 name = name.ifEmpty { "BMS / 计量模块 (系统已连)" },

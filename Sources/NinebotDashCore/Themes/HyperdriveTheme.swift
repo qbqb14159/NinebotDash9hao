@@ -25,6 +25,7 @@ import Foundation
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Theme 5: HYPERDRIVE 超维引擎 (Spec v3.1 Reactive & Multi-Vehicle Source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -109,22 +110,23 @@ public func drawHyperdriveTheme(
     let hp = makeHyperPalette()
     let pal = makeHyperThemePalette(hp: hp)
     let stage = resolveResponsiveStage(ctx: ctx, policy: UpperLayoutPolicy.expandHeroWhenNoNav)
-    let sp = ctx.screen
     let m = ctx.metrics
     let ease = stage.navMixEase
 
-    // 1. Pure pitch-black outer canvas so every keepout zone stays strictly R+G+B == 0
-    canvas.fillRect(rect: DashRect(x: 0.0, y: 0.0, width: sp.width, height: sp.height), color: pal.bgPrimary)
+    // 1. Pure pitch-black outer canvas so every keepout zone stays strictly R+G+B == 0 (or full-bleed custom static wallpaper)
+    let hasWallpaper = drawThemeBackdrop(canvas: canvas, ctx: ctx, fallbackOuterColor: pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()
 
     let work = stage.workRect
-    canvas.fillLinearGradient(
-        rect: work,
-        x1: work.minX, y1: work.minY, x2: work.maxX, y2: work.maxY,
-        colors: [rgba(10.0, 4.0, 26.0), rgba(4.0, 3.0, 14.0), rgba(8.0, 3.0, 20.0)]
-    )
+    if !hasWallpaper {
+        canvas.fillLinearGradient(
+            rect: work,
+            x1: work.minX, y1: work.minY, x2: work.maxX, y2: work.maxY,
+            colors: [rgba(10.0, 4.0, 26.0), rgba(4.0, 3.0, 14.0), rgba(8.0, 3.0, 20.0)]
+        )
+    }
 
     // Compute adaptive reactor center & outer radius across cruise <-> navigation and 4.3" / 5" / 7"
     let hero = stage.upperHeroSlot.rect

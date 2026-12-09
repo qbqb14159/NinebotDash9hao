@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -37,6 +38,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - 锋线竞速 (Blade Sport) — Multi-Screen & Pluggable Reactive Theme (Spec v3.1)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -153,11 +155,10 @@ fun drawBladeSportTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: R
     val ctx = beginReactiveThemeFrame( themeKey = "blade", canvas = canvas, state = reactiveFX, powerFX = powerFX, s = s )
     val pal = makeBladeThemePalette()
     val stage = resolveResponsiveStage(ctx = ctx, policy = UpperLayoutPolicy.EXPAND_HERO_WHEN_NO_NAV)
-    val sp = ctx.screen
     val m = ctx.metrics
 
-    // Pure pitch-black base across full screen
-    canvas.fillRect(rect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = sp.height), color = pal.bgPrimary)
+    // Pure pitch-black base across full screen (or full-bleed custom static wallpaper + readability veil)
+    drawThemeBackdrop(canvas = canvas, ctx = ctx, fallbackOuterColor = pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()

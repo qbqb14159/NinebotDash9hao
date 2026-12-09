@@ -26,6 +26,7 @@ import Foundation
 // mapBackdrop: true
 // continuousDynamic: false
 // usesGear: true
+// customWallpaper: true
 // legacyAliases: bmw
 
 // MARK: - Theme 4: Moto Sport TFT (Enlarged Center Gauges + Collapsible Left Energy Ladder + Original Speed Band)
@@ -95,21 +96,20 @@ public func drawMotoSportTheme(
     let m = ctx.metrics
     let sp = ctx.screen
 
-    // Pure black outer canvas keeps native keepouts strictly R+G+B == 0
-    canvas.fillRect(
-        rect: DashRect(x: 0.0, y: 0.0, width: sp.width, height: sp.height),
-        color: rgba(0.0, 0.0, 0.0)
-    )
+    // Pure black outer canvas keeps native keepouts strictly R+G+B == 0 (or full-bleed custom static wallpaper)
+    let hasWallpaper = drawThemeBackdrop(canvas: canvas, ctx: ctx, fallbackOuterColor: rgba(0.0, 0.0, 0.0))
 
     canvas.save()
     canvas.clipOutKeepouts()
 
     let wr = stage.workRect
-    canvas.fillLinearGradient(
-        rect: wr,
-        x1: wr.midX, y1: wr.minY, x2: wr.midX, y2: wr.maxY,
-        colors: [rgba(14.0, 19.0, 26.0), rgba(8.0, 11.0, 16.0), rgba(12.0, 16.0, 23.0)]
-    )
+    if !hasWallpaper {
+        canvas.fillLinearGradient(
+            rect: wr,
+            x1: wr.midX, y1: wr.minY, x2: wr.midX, y2: wr.maxY,
+            colors: [rgba(14.0, 19.0, 26.0), rgba(8.0, 11.0, 16.0), rgba(12.0, 16.0, 23.0)]
+        )
+    }
     canvas.drawRadialGlow(
         cx: stage.upperHeroSlot.rect.minX + stage.upperHeroSlot.rect.width * 0.50,
         cy: wr.minY + mHy(m, 146.0),

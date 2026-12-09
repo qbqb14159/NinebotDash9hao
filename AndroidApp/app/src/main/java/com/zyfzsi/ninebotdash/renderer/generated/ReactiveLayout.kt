@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -72,7 +73,7 @@ fun resolveResponsiveStage(ctx: DashThemeContext, policy: UpperLayoutPolicy): Re
     val workH = workY1 - workY0
     val workRect = DashRect(x = workX0, y = workY0, width = workW, height = workH)
 
-    // 1. Vertical Banding (aligns with top floating keepout bottom edge when present, e.g. y=268 on 5")
+    // 1. Vertical Banding (aligns with top floating keepout bottom edge when present, e.g. y=260 on 5")
     var upperBotY = workY0 + workH * 0.509
     if (sp.floatingAnchor == KeepoutAnchor.TOP_RIGHT || sp.floatingAnchor == KeepoutAnchor.TOP_LEFT) {
         val _opt1 = sp.floatingKeepout

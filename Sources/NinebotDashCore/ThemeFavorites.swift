@@ -51,4 +51,47 @@ public enum ThemeFavorites {
         let all = DashboardTheme.allCases
         return all.filter { favorites.contains($0) } + all.filter { !favorites.contains($0) }
     }
+
+    // MARK: - Unified String-ID Helpers (Built-in + Hot-Loaded Themes)
+
+    /// Decodes persisted favorites into canonical string IDs (normalizing legacy aliases like `bmw`
+    /// and preserving `hot.*` theme install IDs).
+    public static func decodeIds(_ raw: String?) -> Set<String> {
+        guard let raw, !raw.isEmpty else { return [] }
+        var result = Set<String>()
+        for part in raw.split(separator: ",") {
+            let trimmed = String(part).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if let builtin = DashboardTheme.fromSaved(trimmed) {
+                result.insert(builtin.rawValue)
+            } else if trimmed.hasPrefix(ThemeSelection.hotPrefix) {
+                result.insert(trimmed)
+            }
+        }
+        return result
+    }
+
+    /// Serializes string-ID favorites deterministically following `orderedCatalogIds`,
+    /// preserving any offline/unloaded `hot.*` IDs alphabetically at the tail.
+    public static func encodeIds(_ favorites: Set<String>, orderedCatalogIds: [String]) -> String {
+        var orderedList: [String] = []
+        var seen = Set<String>()
+        for id in orderedCatalogIds where favorites.contains(id) {
+            if seen.insert(id).inserted { orderedList.append(id) }
+        }
+        for id in favorites.sorted() where !seen.contains(id) && id.hasPrefix(ThemeSelection.hotPrefix) {
+            orderedList.append(id)
+        }
+        return orderedList.joined(separator: ",")
+    }
+
+    public static func togglingId(_ id: String, in favorites: Set<String>) -> Set<String> {
+        var next = favorites
+        if next.contains(id) {
+            next.remove(id)
+        } else {
+            next.insert(id)
+        }
+        return next
+    }
 }

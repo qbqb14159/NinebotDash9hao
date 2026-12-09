@@ -339,4 +339,12 @@ public final class LightAppearanceDashCanvasProxy: DashCanvas {
             additive: false
         )
     }
+
+    public var hasCustomWallpaper: Bool {
+        base.hasCustomWallpaper
+    }
+
+    public func drawCustomWallpaper(rect: DashRect) {
+        base.drawCustomWallpaper(rect: rect)
+    }
 }

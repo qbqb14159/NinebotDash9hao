@@ -5,6 +5,7 @@
 package com.zyfzsi.ninebotdash.core.ble
 
 import com.zyfzsi.ninebotdash.core.telemetry.ThemeCapabilities
+import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -79,21 +80,21 @@ class NinebotBLETelemetryClient(
     companion object {
         /**
          * Pure cross-platform policy resolving the required Ninebot `DIS 0x01:0x09` polling mode from
-         * active theme capabilities, BLE advanced diagnostic visibility, and external-controller gear ownership.
+         * active theme capabilities and BLE advanced diagnostic visibility.
+         * Vehicle gear is strictly sourced from Ninebot BLE (never overridden by external controllers).
          */
         fun resolveGearPollingMode(
             themeCapabilities: ThemeCapabilities,
-            diagnosticProbeActive: Boolean,
-            externalControllerSuppliesGear: Boolean
+            diagnosticProbeActive: Boolean
         ): NinebotGearPollingMode {
             if (diagnosticProbeActive) {
-                return if (themeCapabilities.usesGear && themeCapabilities.requiresNinebotBLE && !externalControllerSuppliesGear) {
+                return if (themeCapabilities.usesGear && themeCapabilities.requiresNinebotBLE) {
                     NinebotGearPollingMode.FAST
                 } else {
                     NinebotGearPollingMode.STANDARD
                 }
             }
-            if (!themeCapabilities.usesGear || externalControllerSuppliesGear) {
+            if (!themeCapabilities.usesGear) {
                 return NinebotGearPollingMode.OFF
             }
             return if (themeCapabilities.requiresNinebotBLE) {
@@ -109,6 +110,9 @@ class NinebotBLETelemetryClient(
         val requestTimeoutSec: Double = 0.45,
         val pollIntervalSec: Double = 0.040,
         val backgroundStandbyPollIntervalSec: Double = 2.0,
+        val externalControllerYieldPollIntervalSec: Double = 1.2,
+        val tirePressureRefreshIntervalSec: Double = 30.0,
+        val tirePressureRetryCooldownSec: Double = 8.0,
         val registerCooldownSec: Double = 15.0,
         val maxRegisterCooldownSec: Double = 300.0,
         val maxConsecutiveTimeouts: Int = 4,
@@ -117,7 +121,8 @@ class NinebotBLETelemetryClient(
         val reconnectMaxDelaySec: Double = 15.0,
         val tftCommandTimeoutSec: Double = 1.5,
         val tftRetryDelaySec: Double = 1.5,
-        val tftMaxStartAttempts: Int = 3
+        val tftMaxStartAttempts: Int = 3,
+        val tftBootSettleDelaySec: Double = NinebotVehicleBootGuard.DEFAULT_SETTLE_DELAY_SEC
     ) {
         companion object {
             val STANDARD = TimingConfig()
@@ -193,6 +198,9 @@ class NinebotBLETelemetryClient(
     private var nextPollFuture: ScheduledFuture<*>? = null
     private var reconnectFuture: ScheduledFuture<*>? = null
     private var tftRetryFuture: ScheduledFuture<*>? = null
+    private var tftBootDeferFuture: ScheduledFuture<*>? = null
+    private var tftBootDeferScheduledUntil: Double = Double.NEGATIVE_INFINITY
+    private val tftBootGuard = NinebotVehicleBootGuard(settleDelaySec = timing.tftBootSettleDelaySec)
 
     private var tftProjectionEnabled = false
     private var tftProjectionDefaultMode = NinebotTFTProjectionMode.SIMPLE_NAVI
@@ -222,10 +230,15 @@ class NinebotBLETelemetryClient(
     private var reconnectAttempt = 0
     private var highFreqStep = 0
     private var lowFreqIndex = 0
+    private var yieldLowFreqIndex = 0
+    private var yieldLastPolledOverlay = false
+    private var lastYieldLowFreqUptime = 0.0
     private var pollsSinceLastLowFreq = 0
     private var externalControllerYieldMode = false
     private var backgroundStandbyMode = false
     private var standbyPollStep = 0
+    private var hasEverReceivedTireSamples = false
+    private var consecutiveEmptyTireReads = 0
     private var nitroPollingEnabled = false
     private var lastNosPollUptime = 0.0
     private var consecutiveZeroNosReads = 0
@@ -258,6 +271,9 @@ class NinebotBLETelemetryClient(
             } else if (previousMode == NinebotGearPollingMode.OFF) {
                 lastGearPollUptime = 0.0
                 lastGearChangeUptime = 0.0
+                if (externalControllerYieldMode && !backgroundStandbyMode && userWantsConnection && session?.isAuthenticated == true && inFlight == null) {
+                    scheduleNextPoll(delayOverrideSec = timing.pollIntervalSec)
+                }
             }
         }
     }
@@ -285,7 +301,9 @@ class NinebotBLETelemetryClient(
             if (externalControllerYieldMode == enabled) return@execute
             externalControllerYieldMode = enabled
             if (enabled) {
-                emitLog("外接控制器已接管车速与功率，九号蓝牙自动降频保活（保留自动开屏、锁车状态与原车电量/续航）")
+                yieldLastPolledOverlay = false
+                lastYieldLowFreqUptime = 0.0
+                emitLog("外接控制器已接管车速与功率，九号蓝牙自动降频保活（保留自动开屏、锁车状态、原厂胎压、原厂档位与原车电量/续航）")
             } else {
                 emitLog("外接控制器已离线或关闭车速接管，九号蓝牙恢复高频遥测轮询")
                 if (!backgroundStandbyMode && userWantsConnection && session?.isAuthenticated == true && inFlight == null) {
@@ -315,6 +333,12 @@ class NinebotBLETelemetryClient(
                     }
                 }
             } else {
+                // Clear stale TPMS cooldown/fail state left over from power-off standby so auto-cast wake probes immediately.
+                perFieldCooldownUntil.remove(NinebotTelemetryField.TIRE_PRESSURE)
+                perFieldFailCounts[NinebotTelemetryField.TIRE_PRESSURE] = 0
+                consecutiveEmptyTireReads = 0
+                yieldLastPolledOverlay = false
+                lastYieldLowFreqUptime = 0.0
                 if (isAuthed) {
                     emitLog("回到前台或开始推流，九号蓝牙已恢复正常遥测轮询")
                     if (inFlight == null) {
@@ -347,6 +371,16 @@ class NinebotBLETelemetryClient(
         NinebotTelemetryField.TIRE_PRESSURE,
         NinebotTelemetryField.TRIP_MAX_SPEED,
         NinebotTelemetryField.TRIP_AVG_SPEED,
+        NinebotTelemetryField.MAIN_POWER
+    )
+
+    private val yieldLowFreqOrder = listOf(
+        NinebotTelemetryField.DIS_STATUS,
+        NinebotTelemetryField.BATTERY,
+        NinebotTelemetryField.VOLTAGE,
+        NinebotTelemetryField.TIRE_PRESSURE,
+        NinebotTelemetryField.REMAINING_RANGE,
+        NinebotTelemetryField.ESTIMATED_RANGE,
         NinebotTelemetryField.MAIN_POWER
     )
 
@@ -393,6 +427,11 @@ class NinebotBLETelemetryClient(
             everSucceededFields.clear()
             voltageProbeIndex = 0
             lockedVoltageCandidateIndex = null
+            yieldLowFreqIndex = 0
+            yieldLastPolledOverlay = false
+            lastYieldLowFreqUptime = 0.0
+            hasEverReceivedTireSamples = false
+            consecutiveEmptyTireReads = 0
             lastGearPollUptime = 0.0
             lastGearChangeUptime = 0.0
             lastKnownSpeedKmh = 0.0
@@ -486,6 +525,11 @@ class NinebotBLETelemetryClient(
             everSucceededFields.clear()
             voltageProbeIndex = 0
             lockedVoltageCandidateIndex = null
+            yieldLowFreqIndex = 0
+            yieldLastPolledOverlay = false
+            lastYieldLowFreqUptime = 0.0
+            hasEverReceivedTireSamples = false
+            consecutiveEmptyTireReads = 0
             lastSpeedSuccessUptime = 0.0
             speedWindowStart = 0.0
             speedWindowCount = 0
@@ -540,6 +584,7 @@ class NinebotBLETelemetryClient(
             inFlight = null
             handshakePhase = HandshakePhase.IDLE
             isReconnectingDisconnect = false
+            tftBootGuard.resetPowerMemory()
             resetTFTProjectionSession()
             setState(NinebotBLEConnectionState.Connecting)
             if (validCandidates.size > 1) {
@@ -577,6 +622,7 @@ class NinebotBLETelemetryClient(
             setActiveCredentialSource(null)
             setActiveProtocolKind(null)
             isReconnectingDisconnect = false
+            tftBootGuard.resetAll()
             resetTFTProjectionSession()
             lastSpeedSuccessUptime = 0.0
             speedWindowStart = 0.0
@@ -587,6 +633,11 @@ class NinebotBLETelemetryClient(
             lastNosPollUptime = 0.0
             consecutiveZeroNosReads = 0
             loggedFactoryNosDetected = false
+            yieldLowFreqIndex = 0
+            yieldLastPolledOverlay = false
+            lastYieldLowFreqUptime = 0.0
+            hasEverReceivedTireSamples = false
+            consecutiveEmptyTireReads = 0
             lastGearPollUptime = 0.0
             lastGearChangeUptime = 0.0
             lastKnownSpeedKmh = 0.0
@@ -620,9 +671,30 @@ class NinebotBLETelemetryClient(
         }
     }
 
+    /**
+     * Defers all outgoing writes to the TFT board `0x23` (`0x23:0x71` start & `0x23:0x06/0xF7` font color)
+     * for at least [delaySec] so a booting dashboard SoC is never disturbed mid-startup.
+     */
+    fun deferTFTWrites(delaySec: Double, reason: String? = null) {
+        if (delaySec <= 0.0) return
+        executor.execute {
+            val now = uptimeSec()
+            val prevUntil = tftBootGuard.bootReadyAtUptime
+            tftBootGuard.armBootSettle(now, delayOverrideSec = delaySec)
+            if (tftBootGuard.bootReadyAtUptime > prevUntil + 0.05 && !reason.isNullOrBlank()) {
+                val remaining = tftBootGuard.remainingDelay(now)
+                emitLog(String.format(Locale.US, "TFT 0x23 写指令静默保护 %.1fs（%s）", remaining, reason))
+            }
+            if (pendingProjectionCommands.isNotEmpty() || pendingTFTNaviTheme != null) {
+                scheduleTFTBootFlushIfNeeded(now)
+            }
+        }
+    }
+
     fun requestTFTProjectionStart(
         mode: NinebotTFTProjectionMode? = null,
-        resetDashboardExit: Boolean = true
+        resetDashboardExit: Boolean = true,
+        delaySec: Double = 0.0
     ) {
         executor.execute {
             if (!tftProjectionEnabled) {
@@ -640,6 +712,21 @@ class NinebotBLETelemetryClient(
                 return@execute
             }
             val targetMode = mode ?: tftProjectionDefaultMode
+            val now = uptimeSec()
+            if (delaySec > 0.0) {
+                tftBootGuard.armBootSettle(now, delayOverrideSec = delaySec)
+            }
+            val remaining = tftBootGuard.remainingDelay(now)
+            if (remaining > 0.01) {
+                emitLog(
+                    String.format(
+                        Locale.US,
+                        "车机启动缓冲中，将在 %.1fs 后下发 0x23:0x71 开屏指令（%s）",
+                        remaining,
+                        targetMode.shortName
+                    )
+                )
+            }
             tftProjectionSessionEpoch += 1L
             tftRetryFuture?.cancel(false); tftRetryFuture = null
             enqueueProjectionCommand(
@@ -886,6 +973,12 @@ class NinebotBLETelemetryClient(
         lastSpeedSuccessUptime = 0.0
         speedWindowStart = 0.0
         speedWindowCount = 0
+        yieldLastPolledOverlay = false
+        lastYieldLowFreqUptime = 0.0
+        hasEverReceivedTireSamples = false
+        consecutiveEmptyTireReads = 0
+        perFieldCooldownUntil.remove(NinebotTelemetryField.TIRE_PRESSURE)
+        perFieldFailCounts[NinebotTelemetryField.TIRE_PRESSURE] = 0
         lastGearPollUptime = 0.0
         lastGearChangeUptime = 0.0
         lastKnownSpeedKmh = 0.0
@@ -1203,36 +1296,83 @@ class NinebotBLETelemetryClient(
 
             val nowUptime = uptimeSec()
             val hadPriorTireSamples = synchronized(stateLock) { _telemetry.tirePressure.hasSamples }
+            var preservedTransientEmptyTire = false
             var updatedSnap: VehicleBLETelemetry? = null
             val decodedOK = synchronized(stateLock) {
-                val (ok, nextTel) = _telemetry.applyDecodedPayload(
-                    payload = resp.payload,
-                    field = current.field,
-                    voltageScale = current.voltageScale,
-                    voltageSourceDesc = current.voltageLabel,
-                    powerDecodingMode = activeProfile.powerDecodingMode,
-                    uptimeSec = nowUptime
-                )
-                if (ok) {
-                    _telemetry = nextTel
-                    _successfulReads += 1
-                    updatedSnap = _telemetry
-                } else {
-                    _failedReads += 1
-                    if (current.field != NinebotTelemetryField.VOLTAGE) {
-                        _telemetry = _telemetry.clearField(current.field)
-                        updatedSnap = _telemetry
+                if (current.field == NinebotTelemetryField.TIRE_PRESSURE) {
+                    val decoded = TirePressureReading.decode(resp.payload)
+                    if (decoded == null) {
+                        _failedReads += 1
+                        if (!hasEverReceivedTireSamples || (perFieldFailCounts[NinebotTelemetryField.TIRE_PRESSURE] ?: 0) >= 1) {
+                            _telemetry = _telemetry.clearField(NinebotTelemetryField.TIRE_PRESSURE)
+                            updatedSnap = _telemetry
+                        }
+                        false
+                    } else {
+                        _successfulReads += 1
+                        if (decoded.hasSamples) {
+                            _telemetry = _telemetry.copy(
+                                tirePressure = decoded,
+                                lastTireUpdatedUptimeSec = nowUptime,
+                                lastUpdatedMs = System.currentTimeMillis()
+                            )
+                            updatedSnap = _telemetry
+                        } else if (hasEverReceivedTireSamples && hadPriorTireSamples && consecutiveEmptyTireReads == 0) {
+                            preservedTransientEmptyTire = true
+                        } else {
+                            _telemetry = _telemetry.copy(
+                                tirePressure = decoded,
+                                lastTireUpdatedUptimeSec = nowUptime,
+                                lastUpdatedMs = System.currentTimeMillis()
+                            )
+                            updatedSnap = _telemetry
+                        }
+                        true
                     }
+                } else {
+                    val (ok, nextTel) = _telemetry.applyDecodedPayload(
+                        payload = resp.payload,
+                        field = current.field,
+                        voltageScale = current.voltageScale,
+                        voltageSourceDesc = current.voltageLabel,
+                        powerDecodingMode = activeProfile.powerDecodingMode,
+                        uptimeSec = nowUptime
+                    )
+                    if (ok) {
+                        _telemetry = nextTel
+                        _successfulReads += 1
+                        updatedSnap = _telemetry
+                    } else {
+                        _failedReads += 1
+                        if (current.field != NinebotTelemetryField.VOLTAGE) {
+                            _telemetry = _telemetry.clearField(current.field)
+                            updatedSnap = _telemetry
+                        }
+                    }
+                    ok
                 }
-                ok
             }
             if (decodedOK) {
                 perFieldFailCounts[current.field] = 0
                 if (current.field == NinebotTelemetryField.TIRE_PRESSURE) {
-                    perFieldCooldownUntil[NinebotTelemetryField.TIRE_PRESSURE] = nowUptime + 30.0
                     val hasNow = synchronized(stateLock) { _telemetry.tirePressure.hasSamples }
-                    if (hasNow && !hadPriorTireSamples) {
-                        emitLog("原厂胎压与胎温 (0x04:0x8A) 已收到有效回包")
+                    val refreshSec = maxOf(timing.pollIntervalSec, timing.tirePressureRefreshIntervalSec)
+                    val retrySec = maxOf(timing.pollIntervalSec, timing.tirePressureRetryCooldownSec)
+                    if (hasNow && !preservedTransientEmptyTire) {
+                        hasEverReceivedTireSamples = true
+                        consecutiveEmptyTireReads = 0
+                        perFieldCooldownUntil[NinebotTelemetryField.TIRE_PRESSURE] = nowUptime + refreshSec
+                        if (!hadPriorTireSamples) {
+                            emitLog("原厂胎压与胎温 (0x04:0x8A) 已收到有效回包")
+                        }
+                    } else {
+                        consecutiveEmptyTireReads = min(consecutiveEmptyTireReads + 1, 100)
+                        val emptyCooldown = when {
+                            preservedTransientEmptyTire || (!hasEverReceivedTireSamples && consecutiveEmptyTireReads <= 3) -> retrySec
+                            consecutiveEmptyTireReads >= 6 -> maxOf(60.0, refreshSec * 2.0)
+                            else -> refreshSec
+                        }
+                        perFieldCooldownUntil[NinebotTelemetryField.TIRE_PRESSURE] = nowUptime + emptyCooldown
                     }
                 } else {
                     perFieldCooldownUntil.remove(current.field)
@@ -1307,19 +1447,42 @@ class NinebotBLETelemetryClient(
                         }
                         lastLoggedGearRaw = raw
                     }
+                } else if (current.field == NinebotTelemetryField.DIS_STATUS || current.field == NinebotTelemetryField.MAIN_POWER) {
+                    val powerOn = synchronized(stateLock) { _telemetry.effectiveVehiclePoweredOn }
+                    if (powerOn != null) {
+                        handleObservedPowerState(isOn = powerOn, now = nowUptime)
+                    }
                 }
             } else if (current.field == NinebotTelemetryField.VOLTAGE) {
                 advanceVoltageProbeCandidate("返回值不在主电瓶区间 (25V..115V)")
+            } else if (current.field == NinebotTelemetryField.TIRE_PRESSURE) {
+                val fails = (perFieldFailCounts[NinebotTelemetryField.TIRE_PRESSURE] ?: 0) + 1
+                perFieldFailCounts[NinebotTelemetryField.TIRE_PRESSURE] = fails
+                val retrySec = maxOf(timing.pollIntervalSec, timing.tirePressureRetryCooldownSec)
+                val cd = if (hasEverReceivedTireSamples) {
+                    if (fails == 1) {
+                        retrySec
+                    } else {
+                        min(60.0, timing.registerCooldownSec * 2.0.pow(min(fails - 2, 2).toDouble()))
+                    }
+                } else {
+                    when (fails) {
+                        1 -> timing.registerCooldownSec
+                        2 -> maxOf(60.0, timing.registerCooldownSec)
+                        else -> min(timing.maxRegisterCooldownSec, 300.0)
+                    }
+                }
+                perFieldCooldownUntil[NinebotTelemetryField.TIRE_PRESSURE] = nowUptime + cd
+                if (!hasEverReceivedTireSamples || fails >= 2) {
+                    emitLog("寄存器 ${current.field.displayName} 返回无效值或长度不足（${resp.payload.size}B），已降级显示 --")
+                } else {
+                    emitLog("原厂胎压回包异常（${resp.payload.size}B），保留当前读数并在 ${cd.toInt()}s 后重试")
+                }
             } else {
                 val fails = (perFieldFailCounts[current.field] ?: 0) + 1
                 perFieldFailCounts[current.field] = fails
-                if (current.field == NinebotTelemetryField.TIRE_PRESSURE || fails >= 2) {
-                    val cd = if (current.field == NinebotTelemetryField.TIRE_PRESSURE) {
-                        if (fails == 1) 60.0 else 300.0
-                    } else {
-                        timing.registerCooldownSec
-                    }
-                    perFieldCooldownUntil[current.field] = nowUptime + cd
+                if (fails >= 2) {
+                    perFieldCooldownUntil[current.field] = nowUptime + timing.registerCooldownSec
                 }
                 emitLog("寄存器 ${current.field.displayName} 返回无效值或长度不足（${resp.payload.size}B），已降级显示 --")
             }
@@ -1347,12 +1510,17 @@ class NinebotBLETelemetryClient(
         val intervalSec = if (delayOverrideSec != null) {
             delayOverrideSec.coerceAtLeast(0.001)
         } else {
-            val hasPendingTFT = pendingProjectionCommands.isNotEmpty() || pendingTFTNaviTheme != null
+            val now = uptimeSec()
+            val hasReadyTFT = hasReadyTFTWrites(now)
             when {
-                backgroundStandbyMode && !hasPendingTFT ->
+                backgroundStandbyMode && !hasReadyTFT ->
                     maxOf(timing.pollIntervalSec, timing.backgroundStandbyPollIntervalSec)
-                externalControllerYieldMode && !hasPendingTFT ->
-                    maxOf(timing.pollIntervalSec, 1.2)
+                externalControllerYieldMode && !hasReadyTFT ->
+                    if (gearPollingMode != NinebotGearPollingMode.OFF && isFieldReady(NinebotTelemetryField.GEAR, now)) {
+                        yieldGearPollInterval(now)
+                    } else {
+                        maxOf(timing.pollIntervalSec, timing.externalControllerYieldPollIntervalSec)
+                    }
                 else -> timing.pollIntervalSec
             }
         }
@@ -1378,18 +1546,30 @@ class NinebotBLETelemetryClient(
             return
         }
 
+        val isTFTDeferred = tftBootGuard.remainingDelay(now) > 0.0
+
         // Priority 1: Whitelisted TFT projection commands (`0x23:0x71`) execute strictly serialized ahead of polling.
-        if (pendingProjectionCommands.isNotEmpty()) {
-            val pending = pendingProjectionCommands.removeFirst()
+        // Start commands are held until the vehicle boot settle window completes; stop/keepaliveReply/exitAck never block.
+        val readyIdx = pendingProjectionCommands.indexOfFirst { item ->
+            if (item.command is NinebotTFTProjectionCommand.Start) !isTFTDeferred else true
+        }
+        if (readyIdx >= 0) {
+            val pending = pendingProjectionCommands.removeAt(readyIdx)
             sendProjectionCommand(pending, s)
             return
         }
 
         // Priority 2: Whitelisted 5-inch / 7-inch TFT overlay font color (`0x23:0x06 idx=0xF7`, `writeNR`).
-        pendingTFTNaviTheme?.let { pending ->
-            pendingTFTNaviTheme = null
-            sendTFTNaviTheme(pending.appearance, s)
-            return
+        if (!isTFTDeferred) {
+            pendingTFTNaviTheme?.let { pending ->
+                pendingTFTNaviTheme = null
+                sendTFTNaviTheme(pending.appearance, s)
+                return
+            }
+        }
+
+        if (isTFTDeferred && (pendingProjectionCommands.isNotEmpty() || pendingTFTNaviTheme != null)) {
+            scheduleTFTBootFlushIfNeeded(now)
         }
 
         val nextField = selectNextField(now)
@@ -1811,9 +1991,78 @@ class NinebotBLETelemetryClient(
         scheduleNextPoll()
     }
 
+    private fun hasReadyTFTWrites(now: Double): Boolean {
+        val deferred = tftBootGuard.remainingDelay(now) > 0.0
+        if (pendingProjectionCommands.any { item ->
+                if (item.command is NinebotTFTProjectionCommand.Start) !deferred else true
+            }
+        ) {
+            return true
+        }
+        return pendingTFTNaviTheme != null && !deferred
+    }
+
+    private fun handleObservedPowerState(isOn: Boolean, now: Double) {
+        when (tftBootGuard.observeVehiclePowerState(isOn, now)) {
+            is NinebotVehicleBootGuard.PowerTransition.Booted -> {
+                val wait = tftBootGuard.remainingDelay(now)
+                if (wait > 0.01) {
+                    emitLog(String.format(Locale.US, "检测到车辆开机，TFT 0x23 写指令静默保护 %.1fs（等待车机完成启动）", wait))
+                    if (pendingProjectionCommands.isNotEmpty() || pendingTFTNaviTheme != null) {
+                        scheduleTFTBootFlushIfNeeded(now)
+                    }
+                }
+            }
+            NinebotVehicleBootGuard.PowerTransition.PoweredOff -> {
+                val hadPendingStart = pendingProjectionCommands.any { it.command is NinebotTFTProjectionCommand.Start }
+                val hadRetry = tftRetryFuture != null
+                if (hadPendingStart || hadRetry) {
+                    tftProjectionSessionEpoch += 1L
+                    tftRetryFuture?.cancel(false); tftRetryFuture = null
+                    pendingProjectionCommands.removeAll { it.command is NinebotTFTProjectionCommand.Start }
+                    emitLog("检测到车辆关机/锁车，已取消待下发的 0x23:0x71 开屏指令")
+                }
+                if (pendingTFTNaviTheme?.isPostOpenRefresh == true) {
+                    pendingTFTNaviTheme = null
+                }
+                if (pendingProjectionCommands.isEmpty() && pendingTFTNaviTheme == null) {
+                    tftBootDeferFuture?.cancel(false); tftBootDeferFuture = null
+                    tftBootDeferScheduledUntil = Double.NEGATIVE_INFINITY
+                }
+            }
+            NinebotVehicleBootGuard.PowerTransition.InitialPowerOn,
+            NinebotVehicleBootGuard.PowerTransition.Unchanged -> Unit
+        }
+    }
+
+    private fun scheduleTFTBootFlushIfNeeded(now: Double) {
+        val remaining = tftBootGuard.remainingDelay(now)
+        if (remaining <= 0.0) return
+        val targetUntil = tftBootGuard.bootReadyAtUptime
+        if (tftBootDeferFuture != null && kotlin.math.abs(tftBootDeferScheduledUntil - targetUntil) <= 0.02) {
+            return
+        }
+        tftBootDeferFuture?.cancel(false)
+        tftBootDeferScheduledUntil = targetUntil
+        val delayMs = ((remaining + 0.015) * 1000.0).toLong().coerceAtLeast(15L)
+        tftBootDeferFuture = executor.schedule({
+            tftBootDeferFuture = null
+            tftBootDeferScheduledUntil = Double.NEGATIVE_INFINITY
+            if (!userWantsConnection || !isCurrentGenerationConnected() || session?.isAuthenticated != true) {
+                return@schedule
+            }
+            if (inFlight == null) {
+                nextPollFuture?.cancel(false); nextPollFuture = null
+                sendNextPollIfIdle()
+            }
+        }, delayMs, TimeUnit.MILLISECONDS)
+    }
+
     private fun resetTFTProjectionSession() {
         tftProjectionSessionEpoch += 1L
         tftRetryFuture?.cancel(false); tftRetryFuture = null
+        tftBootDeferFuture?.cancel(false); tftBootDeferFuture = null
+        tftBootDeferScheduledUntil = Double.NEGATIVE_INFINITY
         pendingProjectionCommands.clear()
         pendingTFTNaviTheme = null
         lastFireAndForgetTxUptime = Double.NEGATIVE_INFINITY
@@ -1833,14 +2082,29 @@ class NinebotBLETelemetryClient(
     private fun formatHex(data: ByteArray): String =
         if (data.isEmpty()) "<空>" else data.joinToString(" ") { String.format(Locale.US, "%02X", it.toInt() and 0xFF) }
 
-    private fun selectNextField(now: Double): NinebotTelemetryField? {
-        fun isReady(field: NinebotTelemetryField): Boolean {
-            val spec = activeProfile.spec(field)
-            if (!spec.enabled) return false
-            val until = perFieldCooldownUntil[field]
-            if (until != null && now < until) return false
-            return true
+    private fun isFieldReady(field: NinebotTelemetryField, now: Double): Boolean {
+        val spec = activeProfile.spec(field)
+        if (!spec.enabled) return false
+        val until = perFieldCooldownUntil[field]
+        if (until != null && now < until) return false
+        return true
+    }
+
+    private fun yieldGearPollInterval(now: Double): Double {
+        val baseYieldInterval = maxOf(timing.pollIntervalSec, timing.externalControllerYieldPollIntervalSec)
+        val inShiftBurst = lastGearChangeUptime > 0.0 && (now - lastGearChangeUptime) < 3.0
+        val target = if (everSucceededFields.contains(NinebotTelemetryField.GEAR) &&
+            (gearPollingMode == NinebotGearPollingMode.FAST || inShiftBurst)
+        ) {
+            0.25
+        } else {
+            0.45
         }
+        return maxOf(timing.pollIntervalSec, minOf(baseYieldInterval, target))
+    }
+
+    private fun selectNextField(now: Double): NinebotTelemetryField? {
+        fun isReady(field: NinebotTelemetryField): Boolean = isFieldReady(field, now)
 
         if (backgroundStandbyMode) {
             // Scheme A low-power background standby: poll power/lock status registers so auto-cast
@@ -1885,22 +2149,61 @@ class NinebotBLETelemetryClient(
         }
 
         if (externalControllerYieldMode) {
-            if (nitroPollingEnabled && isReady(NinebotTelemetryField.NOS) && (lastNosPollUptime == 0.0 || now - lastNosPollUptime >= 1.2)) {
-                lastNosPollUptime = now
-                return NinebotTelemetryField.NOS
+            fun nextReadyYieldLowFreq(): Pair<Int, NinebotTelemetryField>? {
+                for (offset in yieldLowFreqOrder.indices) {
+                    val idx = (yieldLowFreqIndex + offset) % yieldLowFreqOrder.size
+                    val candidate = yieldLowFreqOrder[idx]
+                    if (isReady(candidate)) {
+                        return idx to candidate
+                    }
+                }
+                return null
             }
-            if (gearPollingMode != NinebotGearPollingMode.OFF && isReady(NinebotTelemetryField.GEAR) && (lastGearPollUptime == 0.0 || now - lastGearPollUptime >= 2.4)) {
+
+            val baseYieldInterval = maxOf(timing.pollIntervalSec, timing.externalControllerYieldPollIntervalSec)
+            val nosInterval = if (!loggedFactoryNosDetected && consecutiveZeroNosReads >= 6) {
+                maxOf(5.0, baseYieldInterval * 4.0)
+            } else {
+                maxOf(baseYieldInterval * 2.0, timing.pollIntervalSec)
+            }
+            val gearInterval = yieldGearPollInterval(now)
+            val lowFreqDue = (lastYieldLowFreqUptime == 0.0 || (now - lastYieldLowFreqUptime) >= baseYieldInterval)
+
+            val readyLowFreq = nextReadyYieldLowFreq()
+            if (yieldLastPolledOverlay && lowFreqDue && readyLowFreq != null) {
+                yieldLastPolledOverlay = false
+                lastYieldLowFreqUptime = now
+                yieldLowFreqIndex = (readyLowFreq.first + 1) % yieldLowFreqOrder.size
+                pollsSinceLastLowFreq = 0
+                return readyLowFreq.second
+            }
+            val nosDue = nitroPollingEnabled && isReady(NinebotTelemetryField.NOS) && (lastNosPollUptime == 0.0 || now - lastNosPollUptime >= nosInterval)
+            val gearDue = gearPollingMode != NinebotGearPollingMode.OFF && isReady(NinebotTelemetryField.GEAR) && (lastGearPollUptime == 0.0 || now - lastGearPollUptime >= gearInterval)
+            if (nosDue && gearDue) {
+                if (lastGearPollUptime < lastNosPollUptime) {
+                    lastGearPollUptime = now
+                    yieldLastPolledOverlay = true
+                    return NinebotTelemetryField.GEAR
+                } else {
+                    lastNosPollUptime = now
+                    yieldLastPolledOverlay = true
+                    return NinebotTelemetryField.NOS
+                }
+            } else if (nosDue) {
+                lastNosPollUptime = now
+                yieldLastPolledOverlay = true
+                return NinebotTelemetryField.NOS
+            } else if (gearDue) {
                 lastGearPollUptime = now
+                yieldLastPolledOverlay = true
                 return NinebotTelemetryField.GEAR
             }
-            for (offset in lowFreqOrder.indices) {
-                val idx = (lowFreqIndex + offset) % lowFreqOrder.size
-                val candidate = lowFreqOrder[idx]
-                if (isReady(candidate)) {
-                    lowFreqIndex = (idx + 1) % lowFreqOrder.size
-                    pollsSinceLastLowFreq = 0
-                    return candidate
-                }
+            if (readyLowFreq != null) {
+                yieldLastPolledOverlay = false
+                lastYieldLowFreqUptime = now
+                yieldLowFreqIndex = (readyLowFreq.first + 1) % yieldLowFreqOrder.size
+                pollsSinceLastLowFreq = 0
+                return readyLowFreq.second
             }
             return null
         }
@@ -1921,7 +2224,7 @@ class NinebotBLETelemetryClient(
         }
 
         // Demand-driven adaptive gear polling (`DIS 0x01:0x09`):
-        // - OFF (default for non-gear themes or when external controller supplies live gear): 0 BLE reads!
+        // - OFF (default for non-gear themes): 0 BLE reads!
         // - STANDARD: ~0.42s (~2.3 Hz) + 3.0s post-shift burst (0.15s stationary / 0.20s riding);
         // - FAST (gear-FX themes like `gearshift`): 0.15s stationary / 0.20s riding (~3.5–5.5 Hz).
         if (gearPollingMode != NinebotGearPollingMode.OFF &&
@@ -2064,13 +2367,46 @@ class NinebotBLETelemetryClient(
             if (fieldFails == 2) {
                 emitLog("实时车速寄存器偶发超时，保持高优先重试（不降级冷却）")
             }
-        } else if (current.field == NinebotTelemetryField.TIRE_PRESSURE || fieldFails >= 2) {
-            val cooldown = if (current.field == NinebotTelemetryField.TIRE_PRESSURE) {
-                if (fieldFails == 1) maxOf(60.0, timing.registerCooldownSec) else min(timing.maxRegisterCooldownSec, 300.0)
+        } else if (current.field == NinebotTelemetryField.TIRE_PRESSURE) {
+            val retrySec = maxOf(timing.pollIntervalSec, timing.tirePressureRetryCooldownSec)
+            val cooldown: Double
+            val shouldClear: Boolean
+            if (hasEverReceivedTireSamples) {
+                if (fieldFails == 1) {
+                    cooldown = retrySec
+                    shouldClear = false
+                } else {
+                    val expPower = min(fieldFails - 2, 2).toDouble()
+                    cooldown = min(60.0, timing.registerCooldownSec * 2.0.pow(expPower))
+                    shouldClear = fieldFails >= 3
+                }
             } else {
-                val expPower = min(fieldFails - 2, 5).toDouble()
-                min(timing.maxRegisterCooldownSec, timing.registerCooldownSec * 2.0.pow(expPower))
+                cooldown = when (fieldFails) {
+                    1 -> timing.registerCooldownSec
+                    2 -> maxOf(60.0, timing.registerCooldownSec)
+                    else -> min(timing.maxRegisterCooldownSec, 300.0)
+                }
+                shouldClear = true
             }
+            perFieldCooldownUntil[NinebotTelemetryField.TIRE_PRESSURE] = uptimeSec() + cooldown
+            if (shouldClear) {
+                degradedSnap = synchronized(stateLock) {
+                    _telemetry = _telemetry.clearField(NinebotTelemetryField.TIRE_PRESSURE)
+                    _telemetry
+                }
+                emitLog(
+                    String.format(
+                        Locale.US,
+                        "寄存器 %s (0x%02X:0x%02X) 连续超时，已降级为 -- 并冷却 %ds",
+                        current.field.displayName, current.spec.board, current.spec.register, cooldown.toInt()
+                    )
+                )
+            } else {
+                emitLog("原厂胎压偶发超时（第 $fieldFails 次），保留当前读数并在 ${cooldown.toInt()}s 后重试")
+            }
+        } else if (fieldFails >= 2) {
+            val expPower = min(fieldFails - 2, 5).toDouble()
+            val cooldown = min(timing.maxRegisterCooldownSec, timing.registerCooldownSec * 2.0.pow(expPower))
             perFieldCooldownUntil[current.field] = uptimeSec() + cooldown
             if (current.field == NinebotTelemetryField.VOLTAGE) {
                 voltageProbeIndex = 0
@@ -2178,6 +2514,12 @@ class NinebotBLETelemetryClient(
         lastSpeedSuccessUptime = 0.0
         speedWindowStart = 0.0
         speedWindowCount = 0
+        yieldLastPolledOverlay = false
+        lastYieldLowFreqUptime = 0.0
+        hasEverReceivedTireSamples = false
+        consecutiveEmptyTireReads = 0
+        perFieldCooldownUntil.remove(NinebotTelemetryField.TIRE_PRESSURE)
+        perFieldFailCounts[NinebotTelemetryField.TIRE_PRESSURE] = 0
         lastGearPollUptime = 0.0
         lastGearChangeUptime = 0.0
         lastKnownSpeedKmh = 0.0
@@ -2232,6 +2574,8 @@ class NinebotBLETelemetryClient(
         nextPollFuture?.cancel(false); nextPollFuture = null
         reconnectFuture?.cancel(false); reconnectFuture = null
         tftRetryFuture?.cancel(false); tftRetryFuture = null
+        tftBootDeferFuture?.cancel(false); tftBootDeferFuture = null
+        tftBootDeferScheduledUntil = Double.NEGATIVE_INFINITY
     }
 
     private fun setState(newState: NinebotBLEConnectionState) {

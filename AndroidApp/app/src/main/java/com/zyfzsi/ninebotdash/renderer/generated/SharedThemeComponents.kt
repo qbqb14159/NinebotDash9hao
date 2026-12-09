@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -217,4 +218,52 @@ fun drawKeepoutDebugOverlay(canvas: DashCanvas) {
     for (extra in sp.extraKeepouts) {
         canvas.drawPill(rect = extra, fill = fill, stroke = stroke, radius = 6.0)
     }
+}
+
+/// Unified full-bleed theme backdrop + riding-safety readability scrim for themes declaring
+/// `// customWallpaper: true`.
+///
+/// - When no custom wallpaper is bound on `canvas`: paints `fallbackOuterColor` across `0..W x 0..H`
+///   (preserving bit-identical Spec v3.3 pure-black keepouts) and returns `false`.
+/// - When a custom wallpaper IS bound on `canvas`: draws the cropped wallpaper edge-to-edge across
+///   `0..W x 0..H`, applies luminance-compensated darkening (enforcing the >= 0.38 riding floor),
+///   smoothly transitions between parked showcase and riding protection (`ctx.fx.wallpaperRideMix`),
+///   and adds subtle top/bottom edge & central HUD readability vignettes. Returns `true` so callers
+///   with an opaque secondary `workRect` gradient can skip covering the photo.
+fun drawThemeBackdrop(canvas: DashCanvas, ctx: DashThemeContext, fallbackOuterColor: DashColor): Boolean {
+    val sp = ctx.screen
+    val fullRect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = sp.height)
+    if (!canvas.hasCustomWallpaper) {
+        canvas.fillRect(rect = fullRect, color = fallbackOuterColor)
+        return false
+    }
+
+    canvas.drawCustomWallpaper(rect = fullRect)
+
+    val wp = ctx.s.wallpaper
+    val dim = dClamp(wp.dimStrength, 0.38, 0.85)
+    val lumaBoost = dClamp((wp.imageLuminance - 0.35) / 0.65, 0.0, 1.0) * 0.18
+    val rideAlpha = dClamp(dim + lumaBoost, 0.38, 0.88)
+    val parkedAlpha = dClamp(rideAlpha - 0.20, 0.18, 0.72)
+    val rideEase = if (wp.dynamicRidingVeil) smoothstep(dClamp(ctx.fx.wallpaperRideMix, 0.0, 1.0)) else 1.0
+    val baseAlpha = dLerp(parkedAlpha, rideAlpha, rideEase)
+
+    // Layer 1: Uniform neutral dark veil calibrated for glanceable white/neon typography
+    canvas.fillRect(rect = fullRect, color = rgba(4.0, 6.0, 12.0, baseAlpha))
+
+    // Layer 2: Soft top & bottom edge vignettes (protects native Ninebot top icons & lower telemetry strip)
+    val topH = dMax(24.0, sp.height * 0.20)
+    canvas.fillLinearGradient( rect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = topH), x1 = sp.width * 0.5, y1 = 0.0, x2 = sp.width * 0.5, y2 = topH, colors = listOf(rgba(2.0, 4.0, 10.0, 0.26 + 0.10 * rideEase), rgba(2.0, 4.0, 10.0, 0.0)) )
+    val botH = dMax(32.0, sp.height * 0.28)
+    val botY = sp.height - botH
+    canvas.fillLinearGradient( rect = DashRect(x = 0.0, y = botY, width = sp.width, height = botH), x1 = sp.width * 0.5, y1 = botY, x2 = sp.width * 0.5, y2 = sp.height, colors = listOf(rgba(2.0, 4.0, 10.0, 0.0), rgba(2.0, 4.0, 10.0, 0.28 + 0.14 * rideEase)) )
+
+    // Layer 3: Gentle central HUD legibility cushion when moving (or on bright photos)
+    val centerVeil = 0.16 * rideEase + 0.08 * lumaBoost
+    if (centerVeil > 0.01) {
+        val rad = dMax(sp.width, sp.height) * 0.48
+        canvas.drawRadialGradient( cx = sp.width * 0.5, cy = sp.height * 0.48, radius = rad, colors = listOf(rgba(4.0, 6.0, 12.0, centerVeil), rgba(4.0, 6.0, 12.0, centerVeil * 0.45), rgba(4.0, 6.0, 12.0, 0.0)), locations = listOf(0.0, 0.55, 1.0) )
+    }
+
+    return true
 }

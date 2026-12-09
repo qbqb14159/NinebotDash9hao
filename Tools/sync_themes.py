@@ -419,8 +419,23 @@ def parse_theme_metadata(
     continuous_dynamic = parse_bool(kv.get("continuousDynamic", "false"), False)
     requires_ninebot_ble = parse_bool(kv.get("requiresNinebotBLE", "false"), False)
     uses_gear = parse_bool(kv.get("usesGear", "false"), False)
+    custom_wallpaper = parse_bool(kv.get("customWallpaper", "false"), False)
     nitro_entry_fn = kv.get("nitroEntry", "").strip()
     nitro_opaque_raw = kv.get("nitroOpaqueTakeover")
+
+    if custom_wallpaper:
+        if appearance == "light":
+            raise ValueError(
+                f"{rel_label}: `customWallpaper: true` is only allowed on dark themes (`appearance: dark`)"
+            )
+        if full_screen_map:
+            raise ValueError(
+                f"{rel_label}: `customWallpaper: true` cannot be combined with `fullScreenMap: true`"
+            )
+        if "drawThemeBackdrop(" not in source:
+            raise ValueError(
+                f"{rel_label}: theme declaring `customWallpaper: true` must call `drawThemeBackdrop(...)` to paint the backdrop and riding readability scrim"
+            )
 
     if nitro_entry_fn:
         if not SWIFT_IDENT_RE.match(nitro_entry_fn):
@@ -489,6 +504,7 @@ def parse_theme_metadata(
         "continuousDynamic": continuous_dynamic,
         "requiresNinebotBLE": requires_ninebot_ble,
         "usesGear": uses_gear,
+        "supportsCustomWallpaper": custom_wallpaper,
         "nitroEntry": nitro_entry_fn or None,
         "hasCustomNitroEffect": has_custom_nitro,
         "nitroOpaqueTakeover": nitro_opaque_takeover,
@@ -564,8 +580,9 @@ def render_swift_theme_registry(themes: list[dict]) -> str:
         ug_str = "true" if t["usesGear"] else "false"
         cn_str = "true" if t["hasCustomNitroEffect"] else "false"
         not_str = "true" if t["nitroOpaqueTakeover"] else "false"
+        cw_str = "true" if t["supportsCustomWallpaper"] else "false"
         lines.append(
-            f'        case .{t["swiftCase"]}: return ThemeCapabilities(isReactiveLayout: {r_str}, supportsNavigation: {n_str}, usesMapBackdrop: {m_str}, isContinuousDynamic: {c_str}, usesFullScreenMap: {fs_str}, requiresNinebotBLE: {rnb_str}, usesGear: {ug_str}, hasCustomNitroEffect: {cn_str}, nitroOpaqueTakeover: {not_str})'
+            f'        case .{t["swiftCase"]}: return ThemeCapabilities(isReactiveLayout: {r_str}, supportsNavigation: {n_str}, usesMapBackdrop: {m_str}, isContinuousDynamic: {c_str}, usesFullScreenMap: {fs_str}, requiresNinebotBLE: {rnb_str}, usesGear: {ug_str}, hasCustomNitroEffect: {cn_str}, nitroOpaqueTakeover: {not_str}, supportsCustomWallpaper: {cw_str})'
         )
     lines.extend([
         "        }",
@@ -792,8 +809,9 @@ def render_kotlin_core_registry(themes: list[dict]) -> str:
         ug_str = "true" if t["usesGear"] else "false"
         cn_str = "true" if t["hasCustomNitroEffect"] else "false"
         not_str = "true" if t["nitroOpaqueTakeover"] else "false"
+        cw_str = "true" if t["supportsCustomWallpaper"] else "false"
         lines.append(
-            f'            {t["kotlinCase"]} -> ThemeCapabilities(isReactiveLayout = {r_str}, supportsNavigation = {n_str}, usesMapBackdrop = {m_str}, isContinuousDynamic = {c_str}, usesFullScreenMap = {fs_str}, requiresNinebotBLE = {rnb_str}, usesGear = {ug_str}, hasCustomNitroEffect = {cn_str}, nitroOpaqueTakeover = {not_str})'
+            f'            {t["kotlinCase"]} -> ThemeCapabilities(isReactiveLayout = {r_str}, supportsNavigation = {n_str}, usesMapBackdrop = {m_str}, isContinuousDynamic = {c_str}, usesFullScreenMap = {fs_str}, requiresNinebotBLE = {rnb_str}, usesGear = {ug_str}, hasCustomNitroEffect = {cn_str}, nitroOpaqueTakeover = {not_str}, supportsCustomWallpaper = {cw_str})'
         )
     lines.extend([
         "        }",
@@ -1432,6 +1450,7 @@ def transpile_swift_theme(source: str, filename: str) -> str:
         "import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading",
         "import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading",
         "import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource",
+        "import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation",
         "import com.zyfzsi.ninebotdash.renderer.*",
         "",
     ])
@@ -1709,6 +1728,10 @@ def transpile_swift_theme(source: str, filename: str) -> str:
             vis = m_decl.group(1) or ""
             kw = "val" if m_decl.group(2) == "let" else "var"
             vname = m_decl.group(3)
+            if vname == "_" and m_decl.group(5) is not None:
+                out.append(f"{indent}{convert_expr(m_decl.group(5))}")
+                i += 1
+                continue
             if vname in kotlin_reserved:
                 raise ValueError(f"{filename}: Avoid Kotlin keyword {vname!r} as variable name")
             vtype = m_decl.group(4)

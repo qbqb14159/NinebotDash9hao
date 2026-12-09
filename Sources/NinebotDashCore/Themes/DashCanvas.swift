@@ -15,9 +15,9 @@ public let DASH_WIDTH: Double = 848.0
 public let DASH_HEIGHT: Double = 480.0
 public let DASH_PI: Double = 3.141592653589793
 
-public let NINEBOT_TOP_BAR = DashRect(x: 0.0, y: 0.0, width: 848.0, height: 48.0)
-public let NINEBOT_RIGHT_BOX = DashRect(x: 616.0, y: 48.0, width: 228.0, height: 220.0)
-public let NINEBOT_LEFT_NAV_BOX = DashRect(x: 4.0, y: 48.0, width: 228.0, height: 220.0)
+public let NINEBOT_TOP_BAR = DashRect(x: 0.0, y: 0.0, width: 848.0, height: 44.0)
+public let NINEBOT_RIGHT_BOX = DashRect(x: 642.0, y: 44.0, width: 202.0, height: 216.0)
+public let NINEBOT_LEFT_NAV_BOX = DashRect(x: 4.0, y: 44.0, width: 202.0, height: 216.0)
 
 public struct DashColor: Equatable, Sendable {
     public let r: Double
@@ -94,6 +94,20 @@ public struct DashScreenProfile: Equatable, Sendable {
     public let extraKeepouts: [DashRect]
     public let brand: DashboardBrand?
     public let screenSize: DashboardScreenSize?
+    /// HiDPI rasterization scale for local phone rendering (`1.0` for all vehicle casting profiles).
+    public let backingScale: Double
+
+    public var normalizedBackingScale: Double {
+        (backingScale.isFinite && backingScale > 0.0) ? min(3.0, max(1.0, backingScale)) : 1.0
+    }
+
+    public var backingPixelWidth: Int {
+        max(64, Int(((width * normalizedBackingScale) / 2.0).rounded()) * 2)
+    }
+
+    public var backingPixelHeight: Int {
+        max(64, Int(((height * normalizedBackingScale) / 2.0).rounded()) * 2)
+    }
 
     public init(
         id: String,
@@ -109,7 +123,8 @@ public struct DashScreenProfile: Equatable, Sendable {
         floatingKeepout: DashRect? = nil,
         extraKeepouts: [DashRect] = [],
         brand: DashboardBrand? = nil,
-        screenSize: DashboardScreenSize? = nil
+        screenSize: DashboardScreenSize? = nil,
+        backingScale: Double = 1.0
     ) {
         self.id = id
         self.displayName = displayName
@@ -125,6 +140,7 @@ public struct DashScreenProfile: Equatable, Sendable {
         self.extraKeepouts = extraKeepouts
         self.brand = brand
         self.screenSize = screenSize
+        self.backingScale = (backingScale.isFinite && backingScale > 0.0) ? min(3.0, max(1.0, backingScale)) : 1.0
     }
 
     /// Returns whether this screen topology is covered by a theme's declared `ThemeCompatibility`.
@@ -144,14 +160,14 @@ public struct DashScreenProfile: Equatable, Sendable {
         return brandOK && sizeOK
     }
 
-    /// Reference Ninebot 5-inch TFT (`848x480`, top status bar `0..48` + upper-right floating box `616..844 x 48..268`).
+    /// Reference Ninebot 5-inch TFT (`848x480`, top status bar `0..44` + upper-right floating box `642..844 x 44..260`).
     public static let fiveInch = DashScreenProfile(
         id: "5inch",
         displayName: "九号 5 寸 (848×480)",
         width: 848.0,
         height: 480.0,
         physicalInches: 5.0,
-        topInset: 48.0,
+        topInset: 44.0,
         floatingAnchor: .topRight,
         floatingKeepout: NINEBOT_RIGHT_BOX,
         brand: .ninebot,
@@ -270,12 +286,15 @@ public struct DashScreenProfile: Equatable, Sendable {
 
     /// Full-screen landscape phone dashboard preset (zero vehicle overlay keepouts;
     /// dynamically adapts canvas width and safe-area margins to the mounted phone screen).
+    /// When `targetPixelHeight` exceeds the `540` logical height, `backingScale` scales vector
+    /// rasterization up to native screen sharpness (capped at 1440px height) with zero layout drift.
     public static func phoneFullScreen(
         aspectRatio: Double = 16.0 / 9.0,
         leftSafeFraction: Double = 0.0,
         rightSafeFraction: Double = 0.0,
         topSafeFraction: Double = 0.0,
-        bottomSafeFraction: Double = 0.0
+        bottomSafeFraction: Double = 0.0,
+        targetPixelHeight: Double? = nil
     ) -> DashScreenProfile {
         let safeAspect = aspectRatio.isFinite ? aspectRatio : (16.0 / 9.0)
         let clampedAspect = min(2.25, max(1.55, safeAspect))
@@ -289,9 +308,18 @@ public struct DashScreenProfile: Equatable, Sendable {
         let rightInset = max(12.0, floor(evenW * rFrac + 0.5))
         let topInset = max(8.0, floor(baseH * tFrac + 0.5))
         let bottomInset = max(10.0, floor(baseH * bFrac + 0.5))
+        let maxPhonePixelH = 1440.0
+        let resolvedScale: Double
+        if let targetH = targetPixelHeight, targetH.isFinite, targetH > baseH {
+            resolvedScale = min(maxPhonePixelH, targetH) / baseH
+        } else {
+            resolvedScale = 1.0
+        }
+        let pixW = max(64, Int(((evenW * resolvedScale) / 2.0).rounded()) * 2)
+        let pixH = max(64, Int(((baseH * resolvedScale) / 2.0).rounded()) * 2)
         return DashScreenProfile(
             id: "phone_full",
-            displayName: "手机全屏仪表 (\(Int(evenW))×\(Int(baseH)))",
+            displayName: "手机全屏仪表 (\(pixW)×\(pixH))",
             width: evenW,
             height: baseH,
             physicalInches: 6.1,
@@ -300,7 +328,8 @@ public struct DashScreenProfile: Equatable, Sendable {
             leftInset: leftInset,
             rightInset: rightInset,
             floatingAnchor: .none,
-            floatingKeepout: nil
+            floatingKeepout: nil,
+            backingScale: resolvedScale
         )
     }
 
@@ -477,6 +506,10 @@ public protocol DashCanvas: AnyObject {
         alpha: Double,
         additive: Bool
     )
+    /// True when the renderer has an active static custom wallpaper bound for this frame.
+    var hasCustomWallpaper: Bool { get }
+    /// Draws the active custom wallpaper full-bleed inside `rect` with bounded AspectFill pan/zoom.
+    func drawCustomWallpaper(rect: DashRect)
 }
 
 public extension DashCanvas {
@@ -570,6 +603,10 @@ public extension DashCanvas {
             scaleX: scaleX, scaleY: scaleY, alpha: alpha, additive: additive
         )
     }
+
+    var hasCustomWallpaper: Bool { false }
+
+    func drawCustomWallpaper(rect: DashRect) {}
 }
 
 // MARK: - Platform-Agnostic Helpers (Identical Signatures in Swift & Kotlin)
@@ -676,4 +713,33 @@ public func hashUnit(_ i: Int, _ salt: Int) -> Double {
     x = (x ^ (x >> 13)) &* 1_274_126_177
     x = x ^ (x >> 16)
     return Double(x & 0xFFFF) / 65_536.0
+}
+
+/// Computes a bounded AspectFill destination rectangle for drawing a custom wallpaper image
+/// of size `imageWidth x imageHeight` inside `target` with `zoom` in `[1, 4]` and normalized
+/// pan `offsetX`/`offsetY` in `[-1, 1]`. Guarantees zero uncovered black gaps on any aspect ratio.
+public func computeWallpaperDrawRect(
+    imageWidth: Double,
+    imageHeight: Double,
+    target: DashRect,
+    zoom: Double,
+    offsetX: Double,
+    offsetY: Double
+) -> DashRect {
+    let safeImgW = dMax(1.0, imageWidth.isFinite ? imageWidth : 1.0)
+    let safeImgH = dMax(1.0, imageHeight.isFinite ? imageHeight : 1.0)
+    let safeTargetW = dMax(1.0, target.width.isFinite ? target.width : 1.0)
+    let safeTargetH = dMax(1.0, target.height.isFinite ? target.height : 1.0)
+    let safeZoom = dClamp(zoom.isFinite ? zoom : 1.0, CustomWallpaperConfig.minZoom, CustomWallpaperConfig.maxZoom)
+    let safeOx = dClamp(offsetX.isFinite ? offsetX : 0.0, -1.0, 1.0)
+    let safeOy = dClamp(offsetY.isFinite ? offsetY : 0.0, -1.0, 1.0)
+    let baseScale = dMax(safeTargetW / safeImgW, safeTargetH / safeImgH)
+    let scale = baseScale * safeZoom
+    let drawW = safeImgW * scale
+    let drawH = safeImgH * scale
+    let maxShiftX = dMax(0.0, (drawW - safeTargetW) * 0.5)
+    let maxShiftY = dMax(0.0, (drawH - safeTargetH) * 0.5)
+    let drawX = target.minX + (safeTargetW - drawW) * 0.5 + safeOx * maxShiftX
+    let drawY = target.minY + (safeTargetH - drawH) * 0.5 + safeOy * maxShiftY
+    return DashRect(x: drawX, y: drawY, width: drawW, height: drawH)
 }

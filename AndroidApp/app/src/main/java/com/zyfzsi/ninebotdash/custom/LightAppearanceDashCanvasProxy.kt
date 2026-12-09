@@ -451,4 +451,11 @@ class LightAppearanceDashCanvasProxy(private val base: DashCanvas) : DashCanvas 
             additive = false
         )
     }
+
+    override val hasCustomWallpaper: Boolean
+        get() = base.hasCustomWallpaper
+
+    override fun drawCustomWallpaper(rect: DashRect) {
+        base.drawCustomWallpaper(rect)
+    }
 }

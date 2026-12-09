@@ -25,6 +25,7 @@ import Foundation
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Apex Dial 钛曜巨盘 (Restrained Monochrome + Vermilion Redline — Spec v3.2 Frameless & Multi-Screen)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -292,11 +293,10 @@ public func drawApexDialTheme(
     let pal = makeApexPalette()
     let stage = resolveResponsiveStage(ctx: ctx, policy: UpperLayoutPolicy.expandHeroWhenNoNav)
     let lay = resolveApexLayout(ctx: ctx, stage: stage)
-    let sp = ctx.screen
     let pulse = 0.5 + 0.5 * dSin(ctx.now * 2.0 * DASH_PI * 2.0)
 
-    // 1. Pure OLED pitch-black canvas (strictly R+G+B == 0 in all keepouts, zero rectangular boundary seam)
-    canvas.fillRect(rect: DashRect(x: 0.0, y: 0.0, width: sp.width, height: sp.height), color: pal.bgPrimary)
+    // 1. Pure OLED pitch-black canvas (strictly R+G+B == 0 in all keepouts, zero rectangular boundary seam) or custom static wallpaper
+    let _ = drawThemeBackdrop(canvas: canvas, ctx: ctx, fallbackOuterColor: pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()

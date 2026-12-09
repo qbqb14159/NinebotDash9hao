@@ -898,6 +898,7 @@ class AndroidZeehoStreamer(private val appContext: Context) {
 
     private fun runSessionLoop(gen: Long) {
         var attempt = 0
+        val failedCandidates = LinkedHashSet<String>()
         while (isCurrent(gen)) {
             attempt += 1
             val params = synchronized(stateLock) {
@@ -984,7 +985,7 @@ class AndroidZeehoStreamer(private val appContext: Context) {
                     return
                 }
                 attempt = 0
-                streamFrames(conn, negotiated, resolvedLocal, model, gen)
+                streamFrames(conn, negotiated, resolvedLocal, model, gen, failedCandidates)
             } catch (t: Throwable) {
                 runCatching { conn.close() }
                 if (!isCurrent(gen)) return
@@ -1042,7 +1043,8 @@ class AndroidZeehoStreamer(private val appContext: Context) {
         negotiated: AndroidZeehoPxcConnection.NegotiatedSession,
         localIp: String,
         model: NinebotDashboardModel,
-        gen: Long
+        gen: Long,
+        failedCandidates: LinkedHashSet<String>
     ) {
         val size = negotiated.mediaSize
         val pixelScale = max(
@@ -1052,7 +1054,6 @@ class AndroidZeehoStreamer(private val appContext: Context) {
         )
 
         var encoder: AndroidH264Encoder? = null
-        val failedCandidates = LinkedHashSet<String>()
         val sessionStartNs = SystemClock.elapsedRealtimeNanos()
         var statsWindowStartSec = uptimeSec()
         var windowFrames = 0L
@@ -1169,7 +1170,8 @@ class AndroidZeehoStreamer(private val appContext: Context) {
                 // Every consumed 0x0072 pull request MUST receive a matching H.264 frame.
                 var encoded: EncodedH264Frame? = null
                 val forceIdr = !sentFirstFrame || !lastKeyframeSec.isFinite() || (nowSec - lastKeyframeSec) >= 1.0
-                for (attempt in 0 until 4) {
+                var emptyAttemptsOnCurrentCodec = 0
+                for (attempt in 0 until 8) {
                     if (!isCurrent(gen)) break
                     try {
                         if (encoder == null) {
@@ -1183,6 +1185,7 @@ class AndroidZeehoStreamer(private val appContext: Context) {
                                 excludedCandidateKeys = failedCandidates,
                                 onDiagnostic = { emitLog("极核编码器：$it") }
                             )
+                            emptyAttemptsOnCurrentCodec = 0
                             emitLog("极核 H.264 编码器已就绪：${encoder!!.activeCodecDescription} @ $curFps FPS / ${scaledBps / 1000} kbps")
                             lastKeyframeSec = Double.NEGATIVE_INFINITY
                             synchronized(stateLock) {
@@ -1195,11 +1198,48 @@ class AndroidZeehoStreamer(private val appContext: Context) {
                             encoded = out
                             break
                         }
-                        Thread.sleep(10)
+                        emptyAttemptsOnCurrentCodec += 1
+                        if (emptyAttemptsOnCurrentCodec >= 3) {
+                            val stalled = encoder
+                            val stalledKey = stalled?.activeCandidateKey
+                            val stalledDesc = stalled?.activeCodecDescription ?: "H.264"
+                            runCatching { stalled?.release() }
+                            encoder = null
+                            emptyAttemptsOnCurrentCodec = 0
+                            lastKeyframeSec = Double.NEGATIVE_INFINITY
+                            if (H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(
+                                    candidateKey = stalledKey,
+                                    failedBeforeFirstFrame = true,
+                                    candidateCrashCount = 2
+                                )
+                            ) {
+                                failedCandidates.add(stalledKey!!)
+                                emitLog("⚠️ 极核编码器 [$stalledDesc] 连续无输出，已自动排除并切换下一编码方案")
+                            } else {
+                                failedCandidates.clear()
+                                emitLog("⚠️ 极核编码器 [$stalledDesc] 连续无输出，正在重建编码器恢复")
+                            }
+                        } else {
+                            Thread.sleep(10)
+                        }
                     } catch (t: Throwable) {
-                        encoder?.activeCandidateKey?.let { failedCandidates.add(it) }
+                        val failedKey = encoder?.activeCandidateKey
+                        if (H264CodecSelectionPolicy.shouldExcludeCandidateAfterError(
+                                candidateKey = failedKey,
+                                failedBeforeFirstFrame = true,
+                                candidateCrashCount = 2
+                            )
+                        ) {
+                            failedCandidates.add(failedKey!!)
+                        } else if ((failedKey == null ||
+                                failedKey == "${H264CodecSelectionPolicy.DEFAULT_FALLBACK_CODEC}|${H264CodecSelectionPolicy.InputMode.SURFACE.name}") &&
+                            failedCandidates.isNotEmpty()
+                        ) {
+                            failedCandidates.clear()
+                        }
                         runCatching { encoder?.release() }
                         encoder = null
+                        emptyAttemptsOnCurrentCodec = 0
                         lastKeyframeSec = Double.NEGATIVE_INFINITY
                         emitLog("极核 H.264 编码恢复：${t.message ?: t.javaClass.simpleName}")
                         Thread.sleep(20)

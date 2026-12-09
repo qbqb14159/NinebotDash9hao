@@ -172,6 +172,110 @@ data class NinebotTFTNaviThemeStats(
     val lastEventSummary: String? = null
 )
 
+/**
+ * Cross-platform boot settle guard preventing premature auto-cast / BLE `0x23` TFT wake commands
+ * while a Ninebot dashboard SoC is still booting after unlock/power-on (which can crash/reboot the TFT).
+ */
+class NinebotVehicleBootGuard(
+    settleDelaySec: Double = DEFAULT_SETTLE_DELAY_SEC
+) {
+    companion object {
+        /** Default settle delay (seconds) after vehicle boot / dashboard link wake before auto-launching projection. */
+        const val DEFAULT_SETTLE_DELAY_SEC: Double = 3.0
+    }
+
+    sealed class PowerTransition {
+        data object Unchanged : PowerTransition()
+        data object InitialPowerOn : PowerTransition()
+        data object PoweredOff : PowerTransition()
+        data class Booted(val readyAt: Double) : PowerTransition()
+    }
+
+    val settleDelaySec: Double = settleDelaySec.coerceAtLeast(0.0)
+    var lastObservedPowerOn: Boolean? = null
+        private set
+    var activeLinkSessionKey: String? = null
+        private set
+    var bootReadyAtUptime: Double = Double.NEGATIVE_INFINITY
+        private set
+
+    /**
+     * Feeds observed vehicle power state (`DIS 0x01:0xB2` bit 1 == 0 or `VCU 0x09:0x03 != 0`).
+     * Only a confirmed `false -> true` boot transition arms a fresh settle window.
+     */
+    fun observeVehiclePowerState(isOn: Boolean, now: Double): PowerTransition {
+        val prev = lastObservedPowerOn
+        lastObservedPowerOn = isOn
+        if (!isOn) {
+            return PowerTransition.PoweredOff
+        }
+        if (prev == false) {
+            if (settleDelaySec > 0.0) {
+                bootReadyAtUptime = maxOf(bootReadyAtUptime, now + settleDelaySec)
+            }
+            return PowerTransition.Booted(bootReadyAtUptime)
+        }
+        if (prev == null) {
+            return PowerTransition.InitialPowerOn
+        }
+        return PowerTransition.Unchanged
+    }
+
+    /**
+     * Feeds the currently detected dashboard Wi-Fi / P2P link session key.
+     * When a brand-new link appears ([armSettleIfNew] == true), arms the settle window once
+     * without re-arming on periodic checks of the same active link.
+     */
+    fun observeDashboardLink(
+        sessionKey: String?,
+        now: Double,
+        armSettleIfNew: Boolean = true
+    ): Boolean {
+        val normalized = sessionKey?.takeIf { it.isNotEmpty() }
+        if (normalized == null) {
+            activeLinkSessionKey = null
+            return false
+        }
+        if (activeLinkSessionKey != normalized) {
+            activeLinkSessionKey = normalized
+            if (armSettleIfNew && settleDelaySec > 0.0) {
+                bootReadyAtUptime = maxOf(bootReadyAtUptime, now + settleDelaySec)
+            }
+            return true
+        }
+        return false
+    }
+
+    /** Explicitly arms or extends the boot settle window (e.g. 5013 idle probe `false -> true` recovery). */
+    fun armBootSettle(now: Double, delayOverrideSec: Double? = null) {
+        val delay = (delayOverrideSec ?: settleDelaySec).coerceAtLeast(0.0)
+        if (delay <= 0.0) return
+        bootReadyAtUptime = maxOf(bootReadyAtUptime, now + delay)
+    }
+
+    /** Seconds remaining until the dashboard is considered settled (`0.0` when ready). */
+    fun remainingDelay(now: Double): Double {
+        if (!bootReadyAtUptime.isFinite() || now >= bootReadyAtUptime) return 0.0
+        return bootReadyAtUptime - now
+    }
+
+    /** True when BLE has explicitly confirmed the vehicle is currently powered off / locked. */
+    val isConfirmedPoweredOff: Boolean
+        get() = lastObservedPowerOn == false
+
+    /** Clears remembered power state (call only on explicit disconnect or vehicle SN change). */
+    fun resetPowerMemory() {
+        lastObservedPowerOn = null
+    }
+
+    /** Resets all remembered power, link, and boot settle state. */
+    fun resetAll() {
+        lastObservedPowerOn = null
+        activeLinkSessionKey = null
+        bootReadyAtUptime = Double.NEGATIVE_INFINITY
+    }
+}
+
 data class NinebotRegisterResponse(
     val sourceBoard: Int,
     val destinationBoard: Int,

@@ -7,6 +7,7 @@ import CoreMedia
 import CoreVideo
 import Darwin
 import Foundation
+import ImageIO
 import VideoToolbox
 import XCTest
 @testable import NinebotDashCore
@@ -1488,10 +1489,10 @@ final class NinebotDashCoreTests: XCTestCase {
             let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
             let bpr = CVPixelBufferGetBytesPerRow(pb)
             var lit = 0
-            for y in stride(from: 0, to: 268, by: 2) {
+            for y in stride(from: 0, to: 260, by: 2) {
                 for x in stride(from: 0, to: 848, by: 2) {
-                    let inTop = y < 48
-                    let inBox = x >= 616 && x < 844 && y >= 48
+                    let inTop = y < 44
+                    let inBox = x >= 642 && x < 844 && y >= 44
                     guard inTop || inBox else { continue }
                     let o = y * bpr + x * 4
                     if Int(base[o]) + Int(base[o + 1]) + Int(base[o + 2]) > 12 { lit += 1 }
@@ -1562,10 +1563,10 @@ final class NinebotDashCoreTests: XCTestCase {
             let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
             let bpr = CVPixelBufferGetBytesPerRow(pb)
             var lit = 0
-            for y in stride(from: 0, to: 268, by: 2) {
+            for y in stride(from: 0, to: 260, by: 2) {
                 for x in stride(from: 0, to: 848, by: 2) {
-                    let inTop = y < 48
-                    let inBox = x >= 616 && x < 844 && y >= 48
+                    let inTop = y < 44
+                    let inBox = x >= 642 && x < 844 && y >= 44
                     guard inTop || inBox else { continue }
                     let o = y * bpr + x * 4
                     if Int(base[o]) + Int(base[o + 1]) + Int(base[o + 2]) > 12 { lit += 1 }
@@ -1635,10 +1636,10 @@ final class NinebotDashCoreTests: XCTestCase {
             let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
             let bpr = CVPixelBufferGetBytesPerRow(pb)
             var lit = 0
-            for y in stride(from: 0, to: 268, by: 2) {
+            for y in stride(from: 0, to: 260, by: 2) {
                 for x in stride(from: 0, to: 848, by: 2) {
-                    let inTop = y < 48
-                    let inBox = x >= 616 && x < 844 && y >= 48
+                    let inTop = y < 44
+                    let inBox = x >= 642 && x < 844 && y >= 44
                     guard inTop || inBox else { continue }
                     let o = y * bpr + x * 4
                     if Int(base[o]) + Int(base[o + 1]) + Int(base[o + 2]) > 12 { lit += 1 }
@@ -1735,10 +1736,10 @@ final class NinebotDashCoreTests: XCTestCase {
             let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
             let bpr = CVPixelBufferGetBytesPerRow(pb)
             var lit = 0
-            for y in stride(from: 0, to: 268, by: 2) {
+            for y in stride(from: 0, to: 260, by: 2) {
                 for x in stride(from: 0, to: 848, by: 2) {
-                    let inTop = y < 48
-                    let inBox = x >= 616 && x < 844 && y >= 48
+                    let inTop = y < 44
+                    let inBox = x >= 642 && x < 844 && y >= 44
                     guard inTop || inBox else { continue }
                     let o = y * bpr + x * 4
                     if Int(base[o]) + Int(base[o + 1]) + Int(base[o + 2]) > 12 { lit += 1 }
@@ -1781,10 +1782,10 @@ final class NinebotDashCoreTests: XCTestCase {
         let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pbRegen)).assumingMemoryBound(to: UInt8.self)
         let bpr = CVPixelBufferGetBytesPerRow(pbRegen)
         var keepoutLit = 0
-        for y in stride(from: 0, to: 268, by: 2) {
+        for y in stride(from: 0, to: 260, by: 2) {
             for x in stride(from: 0, to: 848, by: 2) {
-                let inTop = y < 48
-                let inBox = x >= 616 && x < 844 && y >= 48
+                let inTop = y < 44
+                let inBox = x >= 642 && x < 844 && y >= 44
                 guard inTop || inBox else { continue }
                 let o = y * bpr + x * 4
                 if Int(base[o]) + Int(base[o + 1]) + Int(base[o + 2]) > 12 {
@@ -2613,6 +2614,186 @@ final class NinebotDashCoreTests: XCTestCase {
         }
     }
 
+    func testVehicleBootGuardAndBLEBootSettleDelay() throws {
+        // 1. Default 3.0s settle delay constants
+        XCTAssertEqual(NinebotVehicleBootGuard.defaultSettleDelaySec, 3.0, accuracy: 0.001)
+        XCTAssertEqual(NinebotBLETelemetryClient.TimingConfig.standard.tftBootSettleDelaySec, 3.0, accuracy: 0.001)
+
+        // 2. Pure NinebotVehicleBootGuard state transitions
+        do {
+            var guardState = NinebotVehicleBootGuard()
+            XCTAssertEqual(guardState.remainingDelay(now: 10.0), 0.0, accuracy: 0.001)
+            XCTAssertFalse(guardState.isConfirmedPoweredOff)
+
+            // Initial ON reading without prior OFF does NOT force a manual boot delay
+            XCTAssertEqual(guardState.observeVehiclePowerState(isOn: true, now: 10.0), .initialPowerOn)
+            XCTAssertEqual(guardState.remainingDelay(now: 10.0), 0.0, accuracy: 0.001)
+            XCTAssertEqual(guardState.observeVehiclePowerState(isOn: true, now: 11.0), .unchanged)
+
+            // Power OFF -> ON opens a fresh 3.0s settle window
+            XCTAssertEqual(guardState.observeVehiclePowerState(isOn: false, now: 20.0), .poweredOff)
+            XCTAssertTrue(guardState.isConfirmedPoweredOff)
+            XCTAssertEqual(guardState.observeVehiclePowerState(isOn: true, now: 25.0), .booted(readyAt: 28.0))
+            XCTAssertFalse(guardState.isConfirmedPoweredOff)
+            XCTAssertEqual(guardState.remainingDelay(now: 25.5), 2.5, accuracy: 0.001)
+            XCTAssertEqual(guardState.remainingDelay(now: 28.0), 0.0, accuracy: 0.001)
+
+            // Brand-new dashboard link arms 3.0s once; repeated polls of same key do NOT reset countdown
+            XCTAssertTrue(guardState.observeDashboardLink(sessionKey: "192.168.49.1|en0", now: 30.0))
+            XCTAssertEqual(guardState.remainingDelay(now: 30.0), 3.0, accuracy: 0.001)
+            XCTAssertFalse(guardState.observeDashboardLink(sessionKey: "192.168.49.1|en0", now: 31.5))
+            XCTAssertEqual(guardState.remainingDelay(now: 31.5), 1.5, accuracy: 0.001)
+
+            // Link disconnect clears session key; armSettleIfNew=false avoids double-delaying BLE-initiated P2P
+            XCTAssertFalse(guardState.observeDashboardLink(sessionKey: nil, now: 35.0))
+            XCTAssertTrue(guardState.observeDashboardLink(sessionKey: "192.168.49.1|p2p0", now: 36.0, armSettleIfNew: false))
+            XCTAssertEqual(guardState.remainingDelay(now: 36.0), 0.0, accuracy: 0.001)
+
+            // Explicit armBootSettle (e.g. 5013 probe recovery) extends window cleanly
+            guardState.armBootSettle(now: 40.0)
+            XCTAssertEqual(guardState.remainingDelay(now: 41.0), 2.0, accuracy: 0.001)
+        }
+
+        // 3. Explicit delaySec + deferTFTWrites holds BOTH 0x23:0x71 and 0x23:0x06/0xF7 while telemetry keeps polling
+        do {
+            let transport = MockBLETransport()
+            let vehicle = try MockNinebotV2VehicleResponder(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16)
+            vehicle.setRegister(board: 0x01, register: 0x26, uint16LE: 185)
+            vehicle.attach(to: transport)
+            let timing = NinebotBLETelemetryClient.TimingConfig(
+                authTimeoutSec: 1.0, requestTimeoutSec: 0.15, pollIntervalSec: 0.015,
+                registerCooldownSec: 5.0, maxRegisterCooldownSec: 30.0,
+                maxConsecutiveTimeouts: 4, maxConsecutiveMACErrors: 2,
+                reconnectBaseDelaySec: 0.1, reconnectMaxDelaySec: 0.2,
+                tftCommandTimeoutSec: 0.15, tftRetryDelaySec: 0.15, tftMaxStartAttempts: 2,
+                tftBootSettleDelaySec: 0.28
+            )
+            let client = NinebotBLETelemetryClient(transport: transport, timing: timing)
+            client.configureTFTProjection(enabled: true, mode: .simpleNavi)
+            client.configureTFTNaviTheme(.nightWhite)
+            client.deferTFTWrites(for: 0.28, reason: "测试启动缓冲")
+            client.connect(credentials: NinebotBLECredentials(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16), profile: .defaultTwoWheeler)
+            let waitAuth = Date().addingTimeInterval(2.0)
+            while Date() < waitAuth && !client.state.isConnected {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertTrue(client.state.isConnected)
+            let requestIssuedAt = ProcessInfo.processInfo.systemUptime
+            client.requestTFTProjectionStart(mode: .simpleNavi, resetDashboardExit: true, delaySec: 0.28)
+            client.syncBarrier()
+
+            // Midway through settle delay: telemetry must keep advancing while ZERO 0x23 writes are emitted
+            Thread.sleep(forTimeInterval: 0.11)
+            XCTAssertGreaterThan(client.readStats.ok, 0, "Read-only telemetry polling must remain active during TFT boot settle")
+            XCTAssertEqual(client.tftProjectionState, .idle, "Deferred start must keep state .idle before wire transmission")
+            XCTAssertTrue(vehicle.auditedRequests.filter { $0.board == 0x23 }.isEmpty, "Zero 0x23 writes allowed during boot settle window")
+
+            // After settle window completes: 0x23:0x71 and 0x23:0x06/0xF7 must both flush cleanly
+            let waitFlush = Date().addingTimeInterval(2.0)
+            while Date() < waitFlush && (client.tftProjectionState != .active(mode: .simpleNavi, keepaliveReplies: 0) || client.tftNaviThemeStats.sentCount < 1) {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertEqual(client.tftProjectionState, .active(mode: .simpleNavi, keepaliveReplies: 0))
+            XCTAssertGreaterThanOrEqual(client.tftNaviThemeStats.sentCount, 1)
+            let firstStart = vehicle.auditedRequests.first(where: { $0.board == 0x23 && $0.command == 0x71 && $0.register == 0x00 })
+            XCTAssertNotNil(firstStart)
+            if let firstStart {
+                XCTAssertGreaterThanOrEqual(firstStart.receivedAtUptime - requestIssuedAt, 0.22, "0x23:0x71 start must wait for boot settle delay")
+            }
+
+            // Cancelling a deferred start before wire transmission emits ZERO 0x71 frames (not even 0x00 stop)
+            let tftCountBeforeCancel = vehicle.auditedRequests.filter { $0.board == 0x23 && $0.command == 0x71 }.count
+            client.requestTFTProjectionStop()
+            let waitStop = Date().addingTimeInterval(1.5)
+            while Date() < waitStop && client.tftProjectionState != .idle {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            let tftCountAfterStop = vehicle.auditedRequests.filter { $0.board == 0x23 && $0.command == 0x71 }.count
+            XCTAssertGreaterThan(tftCountAfterStop, tftCountBeforeCancel)
+
+            client.requestTFTProjectionStart(mode: .mapNavi, resetDashboardExit: true, delaySec: 0.40)
+            client.syncBarrier()
+            client.cancelPendingOrStopTFTProjection()
+            client.syncBarrier()
+            Thread.sleep(forTimeInterval: 0.12)
+            let tftCountAfterDeferredCancel = vehicle.auditedRequests.filter { $0.board == 0x23 && $0.command == 0x71 }.count
+            XCTAssertEqual(tftCountAfterDeferredCancel, tftCountAfterStop, "Cancelling a deferred start before transmission must send zero wire frames")
+
+            client.disconnect()
+            client.syncBarrier()
+        }
+
+        // 4. Observed DIS 0x01:0xB2 OFF -> ON transition auto-arms boot settle delay inside BLE client,
+        //    and flipping back to OFF during the settle window cancels pending 0x23:0x71 start automatically
+        do {
+            let transport = MockBLETransport()
+            let vehicle = try MockNinebotV2VehicleResponder(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16)
+            vehicle.setRegister(board: 0x01, register: 0x26, uint16LE: 0)
+            vehicle.setRegister(board: 0x01, register: 0xB2, uint16LE: 0xD803) // locked / powered off
+            vehicle.attach(to: transport)
+            let timing = NinebotBLETelemetryClient.TimingConfig(
+                authTimeoutSec: 1.0, requestTimeoutSec: 0.15, pollIntervalSec: 0.012,
+                backgroundStandbyPollIntervalSec: 0.02,
+                registerCooldownSec: 5.0, maxRegisterCooldownSec: 30.0,
+                maxConsecutiveTimeouts: 4, maxConsecutiveMACErrors: 2,
+                reconnectBaseDelaySec: 0.1, reconnectMaxDelaySec: 0.2,
+                tftCommandTimeoutSec: 0.15, tftRetryDelaySec: 0.15, tftMaxStartAttempts: 2,
+                tftBootSettleDelaySec: 0.28
+            )
+            let client = NinebotBLETelemetryClient(transport: transport, timing: timing)
+            client.configureTFTProjection(enabled: true, mode: .simpleNavi)
+            client.setBackgroundStandbyMode(true) // polls DIS 0x01:0xB2 immediately
+            client.connect(credentials: NinebotBLECredentials(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16), profile: .defaultTwoWheeler)
+            let waitOff = Date().addingTimeInterval(2.0)
+            while Date() < waitOff && client.telemetry.effectiveVehiclePoweredOn != false {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertEqual(client.telemetry.effectiveVehiclePoweredOn, false)
+
+            // Unlock vehicle -> DIS 0x01:0xB2 flips 0xD803 -> 0xD801
+            let bootTriggeredAt = ProcessInfo.processInfo.systemUptime
+            vehicle.setRegister(board: 0x01, register: 0xB2, uint16LE: 0xD801)
+            let waitOn = Date().addingTimeInterval(2.0)
+            while Date() < waitOn && client.telemetry.effectiveVehiclePoweredOn != true {
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            XCTAssertEqual(client.telemetry.effectiveVehiclePoweredOn, true)
+
+            // Even with delaySec: 0, internal boot guard holds 0x23:0x71 for tftBootSettleDelaySec
+            client.requestTFTProjectionStart(mode: .simpleNavi, resetDashboardExit: true, delaySec: 0)
+            client.syncBarrier()
+            Thread.sleep(forTimeInterval: 0.10)
+            XCTAssertTrue(vehicle.auditedRequests.filter { $0.board == 0x23 && $0.command == 0x71 }.isEmpty, "Internal OFF->ON boot guard must defer 0x23:0x71")
+
+            let waitActive = Date().addingTimeInterval(2.0)
+            while Date() < waitActive && client.tftProjectionState != .active(mode: .simpleNavi, keepaliveReplies: 0) {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            XCTAssertEqual(client.tftProjectionState, .active(mode: .simpleNavi, keepaliveReplies: 0))
+            if let bootStart = vehicle.auditedRequests.first(where: { $0.board == 0x23 && $0.command == 0x71 && $0.register == 0x00 }) {
+                XCTAssertGreaterThanOrEqual(bootStart.receivedAtUptime - bootTriggeredAt, 0.22, "Boot-guarded 0x23:0x71 must fire only after settle window")
+            } else {
+                XCTFail("Expected 0x23:0x71 start after boot settle window")
+            }
+
+            // Second check: power OFF during a deferred start cancels it with zero wire transmission
+            let countBeforeOffCancel = vehicle.auditedRequests.filter { $0.board == 0x23 && $0.command == 0x71 }.count
+            client.requestTFTProjectionStart(mode: .mapNavi, resetDashboardExit: true, delaySec: 0.45)
+            client.syncBarrier()
+            vehicle.setRegister(board: 0x01, register: 0xB2, uint16LE: 0xD803)
+            let waitBackOff = Date().addingTimeInterval(2.0)
+            while Date() < waitBackOff && client.telemetry.effectiveVehiclePoweredOn != false {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            Thread.sleep(forTimeInterval: 0.50)
+            let countAfterOffCancel = vehicle.auditedRequests.filter { $0.board == 0x23 && $0.command == 0x71 }.count
+            XCTAssertEqual(countAfterOffCancel, countBeforeOffCancel, "Powering OFF during boot settle must cancel pending 0x23:0x71 start")
+
+            client.disconnect()
+            client.syncBarrier()
+        }
+    }
+
     func testSpeedFusionTurnRealignmentConflictGuardAndCalmCruiseBias() {
         // Part A: 90° right turn + acceleration WITH GPS course in an arbitrarily rotated horizontal IMU plane
         do {
@@ -3340,8 +3521,8 @@ final class NinebotDashCoreTests: XCTestCase {
         let base = try XCTUnwrap(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
         let bpr = CVPixelBufferGetBytesPerRow(pb)
 
-        // Top forbidden bar (0..848 x 0..48) must be strictly pure black (0 non-black pixels)
-        for y in 0..<48 {
+        // Top forbidden bar (0..848 x 0..44) must be strictly pure black (0 non-black pixels)
+        for y in 0..<44 {
             for x in 0..<848 {
                 let off = y * bpr + x * 4
                 XCTAssertEqual(base[off], 0, "Top bar pixel (\(x),\(y)) B non-zero")
@@ -3349,19 +3530,19 @@ final class NinebotDashCoreTests: XCTestCase {
                 XCTAssertEqual(base[off + 2], 0, "Top bar pixel (\(x),\(y)) R non-zero")
             }
         }
-        // Right forbidden floating box (616..844 x 48..268) must be strictly pure black
-        for y in 48..<268 {
-            for x in 616..<844 {
+        // Right forbidden floating box (642..844 x 44..260) must be strictly pure black
+        for y in 44..<260 {
+            for x in 642..<844 {
                 let off = y * bpr + x * 4
                 XCTAssertEqual(base[off], 0, "Right box pixel (\(x),\(y)) B non-zero")
                 XCTAssertEqual(base[off + 1], 0, "Right box pixel (\(x),\(y)) G non-zero")
                 XCTAssertEqual(base[off + 2], 0, "Right box pixel (\(x),\(y)) R non-zero")
             }
         }
-        // Left symmetric navigation box (4..232 x 48..268) must have rich drawn content
+        // Left symmetric navigation box (4..206 x 44..260) must have rich drawn content
         var litLeftPixels = 0
-        for y in 48..<268 {
-            for x in 4..<232 {
+        for y in 44..<260 {
+            for x in 4..<206 {
                 let off = y * bpr + x * 4
                 if base[off] > 20 || base[off + 1] > 20 || base[off + 2] > 20 {
                     litLeftPixels += 1
@@ -3417,21 +3598,21 @@ final class NinebotDashCoreTests: XCTestCase {
         defer { CVPixelBufferUnlockBaseAddress(simplePB, .readOnly) }
         let simpleBase = try XCTUnwrap(CVPixelBufferGetBaseAddress(simplePB)).assumingMemoryBound(to: UInt8.self)
         let simpleBpr = CVPixelBufferGetBytesPerRow(simplePB)
-        for y in 0..<48 {
+        for y in 0..<44 {
             for x in 0..<848 {
                 let off = y * simpleBpr + x * 4
                 XCTAssertEqual(simpleBase[off] | simpleBase[off + 1] | simpleBase[off + 2], 0)
             }
         }
-        for y in 48..<268 {
-            for x in 616..<844 {
+        for y in 44..<260 {
+            for x in 642..<844 {
                 let off = y * simpleBpr + x * 4
                 XCTAssertEqual(simpleBase[off] | simpleBase[off + 1] | simpleBase[off + 2], 0)
             }
         }
         var litSimpleLeft = 0
-        for y in 52..<264 {
-            for x in 8..<228 {
+        for y in 48..<256 {
+            for x in 8..<202 {
                 let off = y * simpleBpr + x * 4
                 if simpleBase[off] > 25 || simpleBase[off + 1] > 25 || simpleBase[off + 2] > 25 {
                     litSimpleLeft += 1
@@ -3488,14 +3669,14 @@ final class NinebotDashCoreTests: XCTestCase {
         let mapBase = try XCTUnwrap(CVPixelBufferGetBaseAddress(mapPB)).assumingMemoryBound(to: UInt8.self)
         let mapBpr = CVPixelBufferGetBytesPerRow(mapPB)
         // Top keepout and right keepout remain strictly 0 non-black pixels even with rotated 512x512 backdrop
-        for y in 0..<48 {
+        for y in 0..<44 {
             for x in 0..<848 {
                 let off = y * mapBpr + x * 4
                 XCTAssertEqual(mapBase[off] | mapBase[off + 1] | mapBase[off + 2], 0)
             }
         }
-        for y in 48..<268 {
-            for x in 616..<844 {
+        for y in 44..<260 {
+            for x in 642..<844 {
                 let off = y * mapBpr + x * 4
                 XCTAssertEqual(mapBase[off] | mapBase[off + 1] | mapBase[off + 2], 0)
             }
@@ -4756,6 +4937,150 @@ final class NinebotDashCoreTests: XCTestCase {
         nbClient.syncBarrier()
     }
 
+    func testExternalControllerYieldModePreservesTPMSWithoutNosStarvationOrTransientDrop() throws {
+        // 1. Regression for Issue #85: Yield mode + active NOS + active gear must NEVER starve TPMS (0x04:0x8A)
+        let transport = MockBLETransport()
+        let vehicle = try MockNinebotV2VehicleResponder(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16)
+        vehicle.setRegister(board: 0x01, register: 0xB2, uint16LE: 0)      // unlocked / powered on
+        vehicle.setRegister(board: 0x01, register: 0xB5, uint16LE: 82)     // 82% battery
+        vehicle.setRegister(board: 0x01, register: 0x33, uint16LE: 7420)   // 74.20V
+        vehicle.setRegister(board: 0x01, register: 0x5E, uint16LE: 0x0132) // 50% NOS open
+        vehicle.setRegister(board: 0x01, register: 0x09, uint16LE: 2)      // Gear D
+        vehicle.setRawRegister(board: 0x04, register: 0x8A, data: Data([1, 0, 130, 120, 70, 65, 0, 0, 0, 0])) // F=2.4 R=2.6
+        vehicle.attach(to: transport)
+
+        let fastTiming = NinebotBLETelemetryClient.TimingConfig(
+            authTimeoutSec: 1.0,
+            requestTimeoutSec: 0.05,
+            pollIntervalSec: 0.01,
+            backgroundStandbyPollIntervalSec: 0.05,
+            externalControllerYieldPollIntervalSec: 0.015,
+            tirePressureRefreshIntervalSec: 0.06,
+            tirePressureRetryCooldownSec: 0.16,
+            registerCooldownSec: 0.40,
+            maxRegisterCooldownSec: 2.0,
+            maxConsecutiveTimeouts: 4,
+            maxConsecutiveMACErrors: 2,
+            reconnectBaseDelaySec: 0.1,
+            reconnectMaxDelaySec: 0.2
+        )
+        let client = NinebotBLETelemetryClient(transport: transport, timing: fastTiming)
+        client.setExternalControllerYieldMode(true)
+        client.setNitroPollingEnabled(true)
+        client.setGearPollingMode(.standard)
+        client.connect(credentials: NinebotBLECredentials(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16), profile: .defaultTwoWheeler)
+
+        let d1 = Date().addingTimeInterval(2.5)
+        while Date() < d1 && !(client.telemetry.tirePressure.hasSamples
+            && client.telemetry.nosPercent == 50
+            && client.telemetry.gearRaw == 2
+            && client.telemetry.batteryPercent == 82) {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        client.syncBarrier()
+        XCTAssertTrue(client.telemetry.tirePressure.hasSamples, "TPMS must not be starved by NOS/gear in external-controller yield mode")
+        XCTAssertEqual(client.telemetry.tirePressure.frontPressureBar ?? -1, 2.4, accuracy: 0.001)
+        XCTAssertEqual(client.telemetry.tirePressure.rearPressureBar ?? -1, 2.6, accuracy: 0.001)
+        XCTAssertEqual(client.telemetry.nosPercent, 50)
+        XCTAssertEqual(client.telemetry.gearRaw, 2)
+        let readReqs = vehicle.auditedRequests.filter { !$0.isHandshake && $0.command == 0x01 }
+        XCTAssertFalse(readReqs.contains { $0.board == 0x01 && ($0.register == 0x26 || $0.register == 0xBD) },
+                       "Yield mode must keep skipping Ninebot speed/power")
+        XCTAssertFalse(readReqs.contains { $0.board == 0x01 && ($0.register == 0xB9 || $0.register == 0xBA) },
+                       "Yield mode must skip controller-owned trip distance/duration registers")
+
+        // 2. Single transient TPMS timeout must preserve existing reading and recover on fast retry cooldown
+        let failsBefore = client.readStats.fail
+        vehicle.dropRegister(board: 0x04, register: 0x8A)
+        let dTimeout = Date().addingTimeInterval(1.5)
+        while Date() < dTimeout && client.readStats.fail <= failsBefore {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertGreaterThan(client.readStats.fail, failsBefore, "Expected simulated TPMS timeout")
+        XCTAssertTrue(client.telemetry.tirePressure.hasSamples, "Single transient TPMS timeout must not clear confirmed readings")
+        XCTAssertEqual(client.telemetry.tirePressure.frontPressureBar ?? -1, 2.4, accuracy: 0.001)
+
+        // Restore with updated values (F=2.5, R=2.7) and confirm recovery
+        vehicle.setRawRegister(board: 0x04, register: 0x8A, data: Data([1, 0, 135, 125, 72, 66, 0, 0, 0, 0]))
+        vehicle.restoreRegister(board: 0x04, register: 0x8A)
+        let dRecover = Date().addingTimeInterval(2.0)
+        while Date() < dRecover && abs((client.telemetry.tirePressure.frontPressureBar ?? 0) - 2.5) > 0.005 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(client.telemetry.tirePressure.frontPressureBar ?? -1, 2.5, accuracy: 0.001)
+        XCTAssertEqual(client.telemetry.tirePressure.rearPressureBar ?? -1, 2.7, accuracy: 0.001)
+
+        // Single transient all-zero TPMS payload must also preserve existing reading until verified
+        let tpReqsBeforeZero = vehicle.auditedRequests.filter { !$0.isHandshake && $0.board == 0x04 && $0.register == 0x8A }.count
+        vehicle.setRawRegister(board: 0x04, register: 0x8A, data: Data(repeating: 0, count: 10))
+        let dZero = Date().addingTimeInterval(1.5)
+        while Date() < dZero && vehicle.auditedRequests.filter({ !$0.isHandshake && $0.board == 0x04 && $0.register == 0x8A }).count <= tpReqsBeforeZero {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        client.syncBarrier()
+        XCTAssertEqual(client.telemetry.tirePressure.frontPressureBar ?? -1, 2.5, accuracy: 0.001,
+                       "Single transient all-zero TPMS reply must not wipe confirmed readings")
+
+        client.disconnect()
+        client.syncBarrier()
+
+        // 3. Cold-boot all-zero TPMS fast retry + standby wake clears stale TPMS cooldown immediately
+        let t2 = MockBLETransport()
+        let v2 = try MockNinebotV2VehicleResponder(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16)
+        v2.setRegister(board: 0x01, register: 0xB2, uint16LE: 0)
+        v2.setRegister(board: 0x01, register: 0xB5, uint16LE: 80)
+        v2.setRegister(board: 0x01, register: 0x33, uint16LE: 7300)
+        v2.setRawRegister(board: 0x04, register: 0x8A, data: Data(repeating: 0, count: 10))
+        v2.attach(to: t2)
+
+        let longRefreshTiming = NinebotBLETelemetryClient.TimingConfig(
+            authTimeoutSec: 1.0,
+            requestTimeoutSec: 0.05,
+            pollIntervalSec: 0.01,
+            backgroundStandbyPollIntervalSec: 0.05,
+            externalControllerYieldPollIntervalSec: 0.015,
+            tirePressureRefreshIntervalSec: 5.0,
+            tirePressureRetryCooldownSec: 0.04,
+            registerCooldownSec: 0.2,
+            maxRegisterCooldownSec: 2.0,
+            maxConsecutiveTimeouts: 4,
+            maxConsecutiveMACErrors: 2,
+            reconnectBaseDelaySec: 0.1,
+            reconnectMaxDelaySec: 0.2
+        )
+        let c2 = NinebotBLETelemetryClient(transport: t2, timing: longRefreshTiming)
+        c2.setExternalControllerYieldMode(true)
+        c2.connect(credentials: NinebotBLECredentials(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16), profile: .defaultTwoWheeler)
+
+        let dFirstZero = Date().addingTimeInterval(1.5)
+        while Date() < dFirstZero && v2.auditedRequests.filter({ !$0.isHandshake && $0.board == 0x04 && $0.register == 0x8A }).isEmpty {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertFalse(v2.auditedRequests.filter { !$0.isHandshake && $0.board == 0x04 && $0.register == 0x8A }.isEmpty)
+
+        // Sensor wakes up right after initial cold-boot all-zero frame -> must pick up well under 5.0s refresh interval
+        v2.setRawRegister(board: 0x04, register: 0x8A, data: Data([1, 0, 125, 115, 68, 63, 0, 0, 0, 0])) // F=2.3 R=2.5
+        let dWakeSample = Date().addingTimeInterval(1.5)
+        while Date() < dWakeSample && abs((c2.telemetry.tirePressure.frontPressureBar ?? 0) - 2.3) > 0.005 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(c2.telemetry.tirePressure.frontPressureBar ?? -1, 2.3, accuracy: 0.001)
+
+        // Leaving background standby clears the 5.0s TPMS cooldown so auto-cast wake refreshes immediately
+        v2.setRawRegister(board: 0x04, register: 0x8A, data: Data([1, 0, 120, 110, 66, 61, 0, 0, 0, 0])) // F=2.2 R=2.4
+        c2.setBackgroundStandbyMode(true)
+        c2.syncBarrier()
+        c2.setBackgroundStandbyMode(false)
+        let dStandbyWake = Date().addingTimeInterval(1.5)
+        while Date() < dStandbyWake && abs((c2.telemetry.tirePressure.frontPressureBar ?? 0) - 2.2) > 0.005 {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(c2.telemetry.tirePressure.frontPressureBar ?? -1, 2.2, accuracy: 0.001)
+
+        c2.disconnect()
+        c2.syncBarrier()
+    }
+
     func testReactiveMultiScreenKeepoutMirroringAndComponentHotPlug() throws {
         final class TopologyProbeCanvas: DashCanvas {
             var screen: DashScreenProfile
@@ -4820,8 +5145,14 @@ final class NinebotDashCoreTests: XCTestCase {
         let ctxFullNav = beginReactiveThemeFrame(themeKey: "blade", canvas: canvas5, state: fx, powerFX: pfx, s: navSnap)
         let stageFullNav = resolveResponsiveStage(ctx: ctxFullNav, policy: .expandHeroWhenNoNav)
         XCTAssertTrue(stageFullNav.navSlot.isVisible)
+        XCTAssertEqual(DashScreenProfile.fiveInch.topInset, 44.0, accuracy: 0.01)
+        XCTAssertEqual(DashScreenProfile.fiveInch.floatingKeepout, DashRect(x: 642.0, y: 44.0, width: 202.0, height: 216.0))
+        XCTAssertEqual(NINEBOT_TOP_BAR, DashRect(x: 0.0, y: 0.0, width: 848.0, height: 44.0))
+        XCTAssertEqual(NINEBOT_LEFT_NAV_BOX, DashRect(x: 4.0, y: 44.0, width: 202.0, height: 216.0))
         XCTAssertEqual(stageFullNav.navSlot.rect.x, 4.0, accuracy: 0.5)
-        XCTAssertEqual(stageFullNav.navSlot.rect.width, 228.0, accuracy: 0.5)
+        XCTAssertEqual(stageFullNav.navSlot.rect.y, 44.0, accuracy: 0.5)
+        XCTAssertEqual(stageFullNav.navSlot.rect.width, 202.0, accuracy: 0.5)
+        XCTAssertEqual(stageFullNav.navSlot.rect.height, 216.0, accuracy: 0.5)
         XCTAssertGreaterThan(stageFullNav.upperHeroSlot.rect.minX, stageFullNav.navSlot.rect.maxX)
 
         // 2. Future Vehicle Model with Top-Left Native Keepout + Bottom Dock -> Automatic Right-Side Nav Mirroring!
@@ -5068,6 +5399,8 @@ final class NinebotDashCoreTests: XCTestCase {
             var tpmsSizes: [Double] = []
             var texts: [String] = []
             var clipStack: [Bool] = [false]
+            var scaleYStack: [Double] = [1.0]
+            var measureScaledTPMS = false
             var unclippedTexts: [String] = []
             var lastSpeedX: Double = -1.0
             var lastSpeedSize: Double = 0.0
@@ -5079,20 +5412,25 @@ final class NinebotDashCoreTests: XCTestCase {
                 tpmsSizes.removeAll()
                 texts.removeAll()
                 clipStack = [false]
+                scaleYStack = [1.0]
                 unclippedTexts.removeAll()
                 lastSpeedX = -1.0
                 lastSpeedSize = 0.0
             }
             func save() {
                 clipStack.append(clipStack.last ?? false)
+                scaleYStack.append(scaleYStack.last ?? 1.0)
             }
             func restore() {
                 if clipStack.count > 1 {
                     clipStack.removeLast()
+                    scaleYStack.removeLast()
                 }
             }
             func translate(dx: Double, dy: Double) {}
-            func scale(sx: Double, sy: Double) {}
+            func scale(sx: Double, sy: Double) {
+                scaleYStack[scaleYStack.count - 1] *= sy
+            }
             func clipRect(rect: DashRect) {}
             func clipPath(path: DashPath, evenOdd: Bool) {}
             func clipStrokedPath(path: DashPath, lineWidth: Double, cap: DashLineCap, join: DashLineJoin) {}
@@ -5127,7 +5465,7 @@ final class NinebotDashCoreTests: XCTestCase {
                     unclippedTexts.append(text)
                 }
                 if text == "2.4" || text == "2.6" {
-                    tpmsSizes.append(size)
+                    tpmsSizes.append(measureScaledTPMS ? size * (scaleYStack.last ?? 1.0) : size)
                 }
                 if text == "52" {
                     lastSpeedX = x
@@ -5154,6 +5492,8 @@ final class NinebotDashCoreTests: XCTestCase {
         )
         for theme in DashboardTheme.allCases {
             canvas.reset()
+            // SIX STARS authors text in a 1024×600 grid and scales it to the physical 5-inch canvas.
+            canvas.measureScaledTPMS = theme == .sixStars
             dispatchRegisteredTheme(theme: theme, canvas: canvas, powerFX: PowerFXState(), reactiveFX: ReactiveThemeState(), snapshot: snap)
             XCTAssertEqual(canvas.solidCards, 0, "\(theme.rawValue) must not draw web-style solidCards in Spec v3.3")
             XCTAssertEqual(canvas.glassCards, 0, "\(theme.rawValue) must not draw web-style glassCards in Spec v3.3")
@@ -6265,11 +6605,11 @@ final class NinebotDashCoreTests: XCTestCase {
 
     func testPluggableNitroEffectDispatchDefaultAndCustomOverride() throws {
         // 1. Themes declaring `// nitroEntry:` opt into custom Nitro effects; others default to built-in Nitro
-        let customNitroThemes: Set<DashboardTheme> = [.freedom]
+        let customNitroThemes: Set<DashboardTheme> = [.freedom, .outProud, .sixStars]
         for theme in DashboardTheme.allCases {
             if customNitroThemes.contains(theme) {
                 XCTAssertTrue(theme.capabilities.hasCustomNitroEffect, "\(theme.rawValue) declares custom nitroEntry")
-                XCTAssertTrue(theme.capabilities.nitroOpaqueTakeover, "\(theme.rawValue) declares nitroOpaqueTakeover")
+                XCTAssertEqual(theme.capabilities.nitroOpaqueTakeover, theme == .freedom, theme.rawValue)
             } else {
                 XCTAssertFalse(theme.capabilities.hasCustomNitroEffect, "\(theme.rawValue) has no nitroEntry and must use default Nitro")
                 XCTAssertFalse(theme.capabilities.nitroOpaqueTakeover)
@@ -7917,7 +8257,7 @@ final class NinebotDashCoreTests: XCTestCase {
         XCTAssertTrue(DashboardTheme.gearShift.capabilities.requiresNinebotBLE)
         XCTAssertTrue(DashboardTheme.motoSport.capabilities.usesGear)
         XCTAssertFalse(DashboardTheme.motoSport.capabilities.requiresNinebotBLE)
-        let gearAwareThemes: Set<DashboardTheme> = [.gearShift, .motoSport, .freedom, .studio4580012345, .papaya720]
+        let gearAwareThemes: Set<DashboardTheme> = [.gearShift, .motoSport, .freedom, .studio4580012345, .papaya720, .outProud, .sixStars]
         for theme in gearAwareThemes {
             XCTAssertTrue(theme.capabilities.usesGear)
         }
@@ -7925,18 +8265,17 @@ final class NinebotDashCoreTests: XCTestCase {
             XCTAssertFalse(theme.capabilities.usesGear, "\(theme.rawValue) does not render gear and must stay usesGear=false")
         }
 
-        // 2. Policy truth table: non-gear themes & external-controller gear -> .off; BLE advanced diagnostics -> .standard; motoSport -> .standard; gearShift -> .fast
+        // 2. Policy truth table: non-gear themes -> .off; BLE advanced diagnostics -> .standard; motoSport -> .standard; gearShift -> .fast
         let nonGearCaps = DashboardTheme.cyberSport.capabilities
         let gearBadgeCaps = DashboardTheme.motoSport.capabilities
         let gearCinemaCaps = DashboardTheme.gearShift.capabilities
 
-        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: nonGearCaps, diagnosticProbeActive: false, externalControllerSuppliesGear: false), .off)
-        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: nonGearCaps, diagnosticProbeActive: true, externalControllerSuppliesGear: false), .standard)
-        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearBadgeCaps, diagnosticProbeActive: false, externalControllerSuppliesGear: false), .standard)
-        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearCinemaCaps, diagnosticProbeActive: false, externalControllerSuppliesGear: false), .fast)
-        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearCinemaCaps, diagnosticProbeActive: false, externalControllerSuppliesGear: true), .off)
-        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearCinemaCaps, diagnosticProbeActive: true, externalControllerSuppliesGear: true), .standard)
-        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearCinemaCaps, diagnosticProbeActive: true, externalControllerSuppliesGear: false), .fast)
+        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: nonGearCaps, diagnosticProbeActive: false), .off)
+        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: nonGearCaps, diagnosticProbeActive: true), .standard)
+        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearBadgeCaps, diagnosticProbeActive: false), .standard)
+        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearBadgeCaps, diagnosticProbeActive: true), .standard)
+        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearCinemaCaps, diagnosticProbeActive: false), .fast)
+        XCTAssertEqual(NinebotBLETelemetryClient.resolveGearPollingMode(themeCapabilities: gearCinemaCaps, diagnosticProbeActive: true), .fast)
 
         // 3. Default `.off` mode MUST send ZERO `0x01:0x09` reads even on a scooter that supports gear
         let transport = MockBLETransport()
@@ -8041,10 +8380,10 @@ final class NinebotDashCoreTests: XCTestCase {
         XCTAssertEqual(ctrlNoGear.snapshot.vehicleGear.label, "D")
         XCTAssertEqual(ctrlNoGear.snapshot.vehicleGear.source, .ninebotBLE)
 
-        // External controller online WITH valid gear takes priority
+        // External controller online WITH a gear value MUST NOT override Ninebot BLE gear
         var ext = ExternalControllerTelemetry()
         ext.gear = 4
-        let ctrlWins = TelemetrySourceArbiter.merge(
+        let nbStillWins = TelemetrySourceArbiter.merge(
             baseGpsSnapshot: TelemetrySnapshot(),
             nowUptime: 51.0,
             preferNinebotBLE: true,
@@ -8059,9 +8398,28 @@ final class NinebotDashCoreTests: XCTestCase {
             speedHistory: &history,
             lastHistoryUptime: &lastHistory
         )
-        XCTAssertEqual(ctrlWins.snapshot.vehicleGear.rawValue, 4)
-        XCTAssertEqual(ctrlWins.snapshot.vehicleGear.label, "4")
-        XCTAssertEqual(ctrlWins.snapshot.vehicleGear.source, .externalController)
+        XCTAssertEqual(nbStillWins.snapshot.vehicleGear.rawValue, 2)
+        XCTAssertEqual(nbStillWins.snapshot.vehicleGear.label, "D")
+        XCTAssertEqual(nbStillWins.snapshot.vehicleGear.source, .ninebotBLE)
+
+        // External controller online alone (Ninebot BLE disconnected) MUST leave vehicleGear empty
+        let ctrlAloneNoGear = TelemetrySourceArbiter.merge(
+            baseGpsSnapshot: TelemetrySnapshot(),
+            nowUptime: 51.0,
+            preferNinebotBLE: true,
+            ninebotConnected: false,
+            ninebotTelemetry: VehicleBLETelemetry(),
+            ninebotSpeedHz: 0,
+            controllerEnabled: true,
+            useControllerSpeed: true,
+            controllerConnected: true,
+            controllerTelemetry: ext,
+            controllerSpeedHz: 10.0,
+            speedHistory: &history,
+            lastHistoryUptime: &lastHistory
+        )
+        XCTAssertFalse(ctrlAloneNoGear.snapshot.vehicleGear.hasData)
+        XCTAssertEqual(ctrlAloneNoGear.snapshot.vehicleGear.source, .none)
 
         // Frame gate must immediately emit AND hold full FPS for 0.90s on a parked gear transition
         let gate = DashboardFrameGate(idleKeepaliveInterval: 0.5)
@@ -8734,6 +9092,52 @@ final class NinebotDashCoreTests: XCTestCase {
             XCTAssertEqual(CVPixelBufferGetWidth(pb), 1170)
             XCTAssertEqual(CVPixelBufferGetHeight(pb), 540)
         }
+
+        // 4. Native HiDPI backing scale (Issue #117): logical layout stays at 540px while backing rasterizes crisply
+        XCTAssertEqual(p169.backingScale, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(p169.backingPixelWidth, 960)
+        XCTAssertEqual(p169.backingPixelHeight, 540)
+        for castProfile in [DashScreenProfile.fourThreeInch, .fiveInch, .sevenInch, .zeehoSixTwoInch, .zeehoAE3FiveInch] {
+            XCTAssertEqual(castProfile.backingScale, 1.0, accuracy: 1e-6)
+            XCTAssertEqual(castProfile.backingPixelWidth, Int(castProfile.width))
+            XCTAssertEqual(castProfile.backingPixelHeight, Int(castProfile.height))
+        }
+
+        let pRetinaAir = DashScreenProfile.phoneFullScreen(
+            aspectRatio: 2736.0 / 1260.0,
+            leftSafeFraction: 0.06,
+            rightSafeFraction: 0.02,
+            bottomSafeFraction: 0.05,
+            targetPixelHeight: 1260.0
+        )
+        XCTAssertEqual(pRetinaAir.height, 540.0)
+        XCTAssertEqual(pRetinaAir.backingPixelHeight, 1260)
+        XCTAssertEqual(pRetinaAir.backingPixelWidth % 2, 0)
+        XCTAssertGreaterThanOrEqual(pRetinaAir.backingPixelWidth, 2730)
+        XCTAssertEqual(pRetinaAir.backingScale, 1260.0 / 540.0, accuracy: 1e-4)
+
+        let pCapped4K = DashScreenProfile.phoneFullScreen(aspectRatio: 16.0 / 9.0, targetPixelHeight: 2400.0)
+        XCTAssertEqual(pCapped4K.backingPixelHeight, 1440)
+        XCTAssertEqual(pCapped4K.backingPixelWidth, 2560)
+
+        let pSub540 = DashScreenProfile.phoneFullScreen(aspectRatio: 16.0 / 9.0, targetPixelHeight: 320.0)
+        XCTAssertEqual(pSub540.backingScale, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(pSub540.backingPixelHeight, 540)
+        let pNaNTarget = DashScreenProfile.phoneFullScreen(aspectRatio: 16.0 / 9.0, targetPixelHeight: .nan)
+        XCTAssertEqual(pNaNTarget.backingScale, 1.0, accuracy: 1e-6)
+
+        let hiDpiPB = try XCTUnwrap(renderer.renderPixelBuffer(snapshot: snap, theme: .outProud, screenProfile: pRetinaAir))
+        XCTAssertEqual(CVPixelBufferGetWidth(hiDpiPB), pRetinaAir.backingPixelWidth)
+        XCTAssertEqual(CVPixelBufferGetHeight(hiDpiPB), 1260)
+        let hiDpiCG = try XCTUnwrap(renderer.makeCGImage(from: hiDpiPB))
+        XCTAssertEqual(hiDpiCG.width, pRetinaAir.backingPixelWidth)
+        XCTAssertEqual(hiDpiCG.height, 1260)
+
+        // Casting profile stays unaffected at exact 848x480 and oversized HiDPI pools release cleanly
+        renderer.releaseOversizedPixelBufferPools()
+        let castPB = try XCTUnwrap(renderer.renderPixelBuffer(snapshot: snap, theme: .outProud, screenProfile: .fiveInch))
+        XCTAssertEqual(CVPixelBufferGetWidth(castPB), 848)
+        XCTAssertEqual(CVPixelBufferGetHeight(castPB), 480)
     }
 
     func testFreedomGundamThemeBootShiftOverdriveRegenAndCustomNitro() throws {
@@ -9186,6 +9590,182 @@ final class NinebotDashCoreTests: XCTestCase {
             navSnap.timestamp = Date(timeIntervalSince1970: baseT + 200.0)
             try saveFrame("15_nav_5inch", rNav, navSnap, .fiveInch)
         }
+    }
+
+    func testCustomWallpaperGeometryStoreScrimAndPerThemeIsolation() throws {
+        // 1. Registry capability matrix: exactly 9 dark official themes opt in, all light/scene/community stay false.
+        let expectedSupported: Set<DashboardTheme> = [
+            .apexDial, .bladeSport, .cyberSport, .hyperdrive, .kinetikRace,
+            .motoSport, .navHud, .trackPro, .virtualCockpit
+        ]
+        let actualSupported = Set(DashboardTheme.allCases.filter { $0.capabilities.supportsCustomWallpaper })
+        XCTAssertEqual(actualSupported, expectedSupported)
+        for t in actualSupported {
+            XCTAssertFalse(t.isLightAppearance)
+            XCTAssertFalse(t.capabilities.usesFullScreenMap)
+        }
+
+        // 2. Clamping & safety floor enforcement
+        let unsafeCfg = CustomWallpaperConfig(
+            isEnabled: true,
+            zoom: 9.0,
+            offsetX: -5.0,
+            offsetY: .nan,
+            dimStrength: 0.0,
+            dynamicRidingVeil: true,
+            imageLuminance: 2.5,
+            revision: -4
+        ).clamped()
+        XCTAssertEqual(unsafeCfg.zoom, CustomWallpaperConfig.maxZoom, accuracy: 1e-6)
+        XCTAssertEqual(unsafeCfg.offsetX, -1.0, accuracy: 1e-6)
+        XCTAssertEqual(unsafeCfg.offsetY, 0.0, accuracy: 1e-6)
+        XCTAssertEqual(unsafeCfg.dimStrength, CustomWallpaperConfig.minDimStrength, accuracy: 1e-6)
+        XCTAssertEqual(unsafeCfg.imageLuminance, 1.0, accuracy: 1e-6)
+        XCTAssertEqual(unsafeCfg.revision, 0)
+
+        // 3. computeWallpaperDrawRect guarantees zero uncovered margins across all screen profiles, orientations, zoom & pan
+        let imageDims: [(Double, Double)] = [(1600, 900), (900, 1600), (1000, 1000), (480, 272)]
+        let profiles: [DashScreenProfile] = [.fourThreeInch, .fiveInch, .sevenInch, .zeehoSixTwoInch, .zeehoAE3FiveInch, .phoneFullScreen(aspectRatio: 21.0 / 9.0)]
+        for (iw, ih) in imageDims {
+            for sp in profiles {
+                let target = DashRect(x: 0, y: 0, width: sp.width, height: sp.height)
+                for z in [1.0, 1.75, 4.0] {
+                    for ox in [-1.0, 0.0, 1.0] {
+                        for oy in [-1.0, 0.0, 1.0] {
+                            let r = computeWallpaperDrawRect(
+                                imageWidth: iw, imageHeight: ih,
+                                target: target, zoom: z, offsetX: ox, offsetY: oy
+                            )
+                            XCTAssertLessThanOrEqual(r.minX, target.minX + 1e-6)
+                            XCTAssertLessThanOrEqual(r.minY, target.minY + 1e-6)
+                            XCTAssertGreaterThanOrEqual(r.maxX, target.maxX - 1e-6)
+                            XCTAssertGreaterThanOrEqual(r.maxY, target.maxY - 1e-6)
+                            XCTAssertEqual(r.width / r.height, iw / ih, accuracy: 1e-4)
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Per-theme CustomWallpaperStore sanitization (downsample <=1600, transparent PNG -> black, luminance, isolation)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NinebotDashWallpaperTest-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let store = CustomWallpaperStore(baseDirectory: tempDir)
+
+        func makeEncodedImage(width: Int, height: Int, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat, asPNG: Bool) throws -> Data {
+            let srgb = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+            let ctx = try XCTUnwrap(CGContext(
+                data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                space: srgb,
+                bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.clear(CGRect(x: 0, y: 0, width: width, height: height))
+            ctx.setFillColor(red: r, green: g, blue: b, alpha: a)
+            ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+            let cg = try XCTUnwrap(ctx.makeImage())
+            let out = NSMutableData()
+            let uti = (asPNG ? "public.png" : "public.jpeg") as CFString
+            let dest = try XCTUnwrap(CGImageDestinationCreateWithData(out, uti, 1, nil))
+            CGImageDestinationAddImage(dest, cg, nil)
+            XCTAssertTrue(CGImageDestinationFinalize(dest))
+            return out as Data
+        }
+
+        // Reject unsupported light theme
+        let whiteLarge = try makeEncodedImage(width: 2400, height: 1200, r: 1, g: 1, b: 1, a: 1, asPNG: false)
+        XCTAssertThrowsError(try store.saveImportedImage(data: whiteLarge, for: .daylightClean))
+
+        // Import oversized white photo for cyberSport -> downsampled to <=1600, luminance ~1.0
+        let savedCyber = try store.saveImportedImage(data: whiteLarge, for: .cyberSport)
+        XCTAssertEqual(max(savedCyber.image.width, savedCyber.image.height), CustomWallpaperStore.maxPixelDimension)
+        XCTAssertGreaterThan(savedCyber.config.imageLuminance, 0.95)
+        XCTAssertTrue(store.hasImage(for: .cyberSport))
+        XCTAssertFalse(store.hasImage(for: .navHud))
+
+        // Import fully transparent PNG for navHud -> flattened onto pure black, luminance ~0.0
+        let transparentPNG = try makeEncodedImage(width: 400, height: 300, r: 0, g: 0, b: 0, a: 0, asPNG: true)
+        let savedNav = try store.saveImportedImage(data: transparentPNG, for: .navHud)
+        XCTAssertLessThan(savedNav.config.imageLuminance, 0.02)
+        XCTAssertEqual(store.themesWithImage(), Set([.cyberSport, .navHud]))
+
+        // Reload store from disk and confirm per-theme persistence
+        let reloadedStore = CustomWallpaperStore(baseDirectory: tempDir)
+        XCTAssertEqual(reloadedStore.themesWithImage(), Set([.cyberSport, .navHud]))
+        XCTAssertGreaterThan(reloadedStore.config(for: .cyberSport).imageLuminance, 0.95)
+        XCTAssertLessThan(reloadedStore.config(for: .navHud).imageLuminance, 0.02)
+        XCTAssertNotNil(reloadedStore.loadImage(for: .cyberSport))
+
+        // 5. Render verification across all 9 themes on 4.3" & 5":
+        //    - Pure white wallpaper under minimum dimming (0.38) while riding keeps corner/backdrop safely attenuated
+        //    - Parked (0 km/h, dynamicRidingVeil=true) is visibly brighter than riding (48 km/h)
+        //    - Binding wallpaper for theme A never leaks to theme B
+        let renderer = DashboardRenderer()
+        let minDimCfg = CustomWallpaperConfig(
+            isEnabled: true, zoom: 1.0, offsetX: 0.0, offsetY: 0.0,
+            dimStrength: CustomWallpaperConfig.minDimStrength,
+            dynamicRidingVeil: true, imageLuminance: 1.0, revision: 2
+        )
+        func cornerLuma(_ pb: CVPixelBuffer) -> Double {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            guard let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self) else { return 0 }
+            let bpr = CVPixelBufferGetBytesPerRow(pb)
+            let off = 10 * bpr + 12 * 4
+            let b = Double(base[off]) / 255.0
+            let g = Double(base[off + 1]) / 255.0
+            let r = Double(base[off + 2]) / 255.0
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+        }
+
+        for theme in expectedSupported {
+            renderer.setCustomWallpaper(savedCyber.image, for: theme, config: minDimCfg)
+            let parkedSnap = TelemetrySnapshot(
+                speedKmh: 0.0, timestamp: Date(timeIntervalSinceReferenceDate: 1000.0),
+                wallpaper: minDimCfg.toPresentation(hasImage: true)
+            )
+            let ridingSnap = TelemetrySnapshot(
+                speedKmh: 48.0, timestamp: Date(timeIntervalSinceReferenceDate: 1010.0),
+                wallpaper: minDimCfg.toPresentation(hasImage: true)
+            )
+            let pbParked = try XCTUnwrap(renderer.renderPixelBuffer(snapshot: parkedSnap, theme: theme, screenProfile: .fourThreeInch))
+            let pbRiding = try XCTUnwrap(renderer.renderPixelBuffer(snapshot: ridingSnap, theme: theme, screenProfile: .fourThreeInch))
+            let lumaParked = cornerLuma(pbParked)
+            let lumaRiding = cornerLuma(pbRiding)
+            XCTAssertGreaterThan(lumaParked, 0.12, "\(theme.rawValue) parked wallpaper must be visibly present in full-bleed backdrop")
+            XCTAssertGreaterThan(lumaRiding, 0.05, "\(theme.rawValue) riding wallpaper must remain visible")
+            XCTAssertLessThan(lumaRiding, 0.45, "\(theme.rawValue) pure-white wallpaper must be attenuated by safety scrim while riding")
+            XCTAssertGreaterThan(lumaParked, lumaRiding + 0.04, "\(theme.rawValue) parked showcase must be brighter than riding protection")
+        }
+
+        // Theme isolation: wallpaper bound for cyberSport must NOT render on navHud
+        renderer.setCustomWallpaper(savedCyber.image, for: .cyberSport, config: minDimCfg)
+        let navSnap = TelemetrySnapshot(speedKmh: 48.0, timestamp: Date(timeIntervalSinceReferenceDate: 2000.0))
+        let pbNavClean = try XCTUnwrap(renderer.renderPixelBuffer(snapshot: navSnap, theme: .navHud, screenProfile: .fiveInch))
+        XCTAssertEqual(cornerLuma(pbNavClean), 0.0, accuracy: 0.001, "Wallpaper bound for cyberSport must not leak to navHud")
+
+        // Clearing removes file & config
+        store.clearWallpaper(for: .cyberSport)
+        XCTAssertFalse(store.hasImage(for: .cyberSport))
+        XCTAssertTrue(store.hasImage(for: .navHud))
+
+        // 6. DashboardFrameGate wakes immediately on wallpaper revision change & keeps smooth parked<->riding veil transition
+        let gate = DashboardFrameGate(idleKeepaliveInterval: 0.5)
+        var wpSnap = TelemetrySnapshot(
+            speedKmh: 0.0,
+            wallpaper: WallpaperPresentation(hasWallpaper: true, dimStrength: 0.55, dynamicRidingVeil: true, imageLuminance: 0.5, revision: 1)
+        )
+        XCTAssertTrue(gate.shouldSend(snapshot: wpSnap, theme: .cyberSport, uptime: 10.0))
+        XCTAssertFalse(gate.shouldSend(snapshot: wpSnap, theme: .cyberSport, uptime: 10.1))
+        wpSnap.wallpaper.revision = 2
+        XCTAssertTrue(gate.shouldSend(snapshot: wpSnap, theme: .cyberSport, uptime: 10.12), "Wallpaper revision bump must wake parked frame gate immediately")
+        wpSnap.speedKmh = 20.0
+        XCTAssertTrue(gate.shouldSend(snapshot: wpSnap, theme: .cyberSport, uptime: 11.0))
+        wpSnap.speedKmh = 0.0
+        XCTAssertTrue(gate.shouldSend(snapshot: wpSnap, theme: .cyberSport, uptime: 12.0))
+        XCTAssertTrue(gate.shouldSend(snapshot: wpSnap, theme: .cyberSport, uptime: 12.1), "Veil ease window should allow smooth parked reveal frames")
+        XCTAssertTrue(gate.shouldSend(snapshot: wpSnap, theme: .cyberSport, uptime: 15.0))
+        XCTAssertFalse(gate.shouldSend(snapshot: wpSnap, theme: .cyberSport, uptime: 15.1), "After 2.6s veil ease window completes, parked gate must throttle back to idle")
     }
 }
 

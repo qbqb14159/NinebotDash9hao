@@ -328,7 +328,7 @@ public final class AUSIControllerDriver: ExternalControllerDriver {
     }
 
     public func matchesDiscoveredDevice(_ device: BLEDiscoveredDevice) -> Bool {
-        if device.advertisesNUS || device.looksLikeNinebotSN {
+        if device.isNinebotCandidate {
             return false
         }
         let rawName = device.nameSource == .placeholder ? "" : device.name

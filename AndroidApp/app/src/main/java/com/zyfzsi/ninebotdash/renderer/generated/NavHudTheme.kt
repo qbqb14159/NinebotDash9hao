@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -37,6 +38,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - 战机导航 (Aero-T Stealth HUD) — Multi-Screen & Pluggable Reactive Theme (Spec v3.1)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -49,10 +51,9 @@ fun drawNavHudTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: React
     val ctx = beginReactiveThemeFrame( themeKey = "navhud", canvas = canvas, state = reactiveFX, powerFX = powerFX, s = s )
     val pal = makeAeroThemePalette()
     val stage = resolveResponsiveStage(ctx = ctx, policy = UpperLayoutPolicy.SWAP_UPPER_LEFT_WIDGET)
-    val sp = ctx.screen
 
-    // Pure OLED black across entire target screen (keepouts stay strictly R=G=B=0)
-    canvas.fillRect(rect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = sp.height), color = pal.bgPrimary)
+    // Pure OLED black across entire target screen (keepouts stay strictly R=G=B=0) or full-bleed custom static wallpaper
+    drawThemeBackdrop(canvas = canvas, ctx = ctx, fallbackOuterColor = pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()

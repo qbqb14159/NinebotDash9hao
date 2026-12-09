@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -38,6 +39,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // mapBackdrop: true
 // continuousDynamic: false
 // usesGear: true
+// customWallpaper: true
 // legacyAliases: bmw
 
 // MARK: - Theme 4: Moto Sport TFT (Enlarged Center Gauges + Collapsible Left Energy Ladder + Original Speed Band)
@@ -73,14 +75,16 @@ fun drawMotoSportTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Re
     val m = ctx.metrics
     val sp = ctx.screen
 
-    // Pure black outer canvas keeps native keepouts strictly R+G+B == 0
-    canvas.fillRect( rect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = sp.height), color = rgba(0.0, 0.0, 0.0) )
+    // Pure black outer canvas keeps native keepouts strictly R+G+B == 0 (or full-bleed custom static wallpaper)
+    val hasWallpaper = drawThemeBackdrop(canvas = canvas, ctx = ctx, fallbackOuterColor = rgba(0.0, 0.0, 0.0))
 
     canvas.save()
     canvas.clipOutKeepouts()
 
     val wr = stage.workRect
-    canvas.fillLinearGradient( rect = wr, x1 = wr.midX, y1 = wr.minY, x2 = wr.midX, y2 = wr.maxY, colors = listOf(rgba(14.0, 19.0, 26.0), rgba(8.0, 11.0, 16.0), rgba(12.0, 16.0, 23.0)) )
+    if (!hasWallpaper) {
+        canvas.fillLinearGradient( rect = wr, x1 = wr.midX, y1 = wr.minY, x2 = wr.midX, y2 = wr.maxY, colors = listOf(rgba(14.0, 19.0, 26.0), rgba(8.0, 11.0, 16.0), rgba(12.0, 16.0, 23.0)) )
+    }
     canvas.drawRadialGlow( cx = stage.upperHeroSlot.rect.minX + stage.upperHeroSlot.rect.width * 0.50, cy = wr.minY + mHy(m, 146.0), radius = mPx(m, 320.0), innerColor = rgba(30.0, 64.0, 96.0, 0.22), outerColor = rgba(8.0, 11.0, 16.0, 0.0) )
 
     // 1. Dynamic Navigation Viewport (mounts in-place & mirrors automatically on top-left keepout)

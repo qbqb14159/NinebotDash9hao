@@ -505,4 +505,92 @@ final class AccessoryScanTests: XCTestCase {
         driver.recomputeDerivedMetrics(into: &tel, config: manualCfg)
         XCTAssertEqual(try XCTUnwrap(tel.speedKmh), 90.0, accuracy: 0.05)
     }
+
+    func testLanbaoAnd14CharAccessoryNamesAreNeverFilteredAsNinebotVehicles() {
+        // Real-world Lanbao metering module name from Issue #29/#112 (14-char mixed case)
+        let realLanbaoNoSvc = device("lb-real-1", "BlueBabeQC6977")
+        let realLanbaoWithFFE0 = device("lb-real-2", "BlueBabeQC6977", services: ["FFE0"])
+        for dev in [realLanbaoNoSvc, realLanbaoWithFFE0] {
+            XCTAssertFalse(dev.looksLikeNinebotSN, "BlueBabeQC6977 must not match Ninebot SN heuristic")
+            XCTAssertFalse(dev.isNinebotCandidate, "BlueBabeQC6977 must pass BMS/accessory scan gate")
+            XCTAssertFalse(dev.supportsOneClickPairing)
+            XCTAssertEqual(BMSDriverRegistry.inferKind(for: dev)?.kind, .lanbao)
+        }
+
+        // Simulate transport `!device.isNinebotCandidate` gate feeding BMS AccessoryScanResults
+        var bmsScan = AccessoryScanResults { BMSDriverRegistry.inferKind(for: $0) != nil }
+        for cand in [realLanbaoNoSvc, device("nb-real", "N4GSD2501A1234")] where !cand.isNinebotCandidate {
+            bmsScan.record(cand)
+        }
+        XCTAssertEqual(bmsScan.matchingDevices.map(\.id), ["lb-real-1"])
+
+        // Other 14-char uppercase/mixed-case BMS, controller, Xiaoha, and pure-alpha/digit names
+        let nonNinebot14CharNames = [
+            "BLUEBABEQC6977",
+            "BLUEBABE123456",
+            "BLUE1234567890",
+            "LB010203040506",
+            "JKBMS123456789",
+            "JIKONG12345678",
+            "ANTBMS12345678",
+            "YYBMS123456789",
+            "DALY0102030405",
+            "JIABAIDA123456",
+            "TIANPWR1234567",
+            "EM2APP12345678",
+            "EM020102030405",
+            "HBB12345SOC085",
+            "FarDriver12345",
+            "FARDRIVER12345",
+            "APTNeoPolo1234",
+            "APTA8123456789",
+            "LBMC0102030405",
+            "BLUETOOTH00001",
+            "ABCDEFGHIJKLMN",
+            "12345678901234"
+        ]
+        for rawName in nonNinebot14CharNames {
+            let dev = device("non-\(rawName)", rawName)
+            XCTAssertFalse(dev.looksLikeNinebotSN, "\(rawName) must not be treated as a Ninebot SN")
+            XCTAssertFalse(dev.isNinebotCandidate, "\(rawName) must not be treated as a Ninebot candidate")
+        }
+
+        // Arbitrary 14-char uppercase renamed accessory advertising non-NUS BMS/controller service or BMS mfg ID
+        let renamedFFE0 = device("ren-1", "MYMETER1234567", services: ["FFE0"])
+        XCTAssertFalse(renamedFFE0.isNinebotCandidate)
+        XCTAssertFalse(renamedFFE0.supportsOneClickPairing)
+
+        let renamedJKMfg = device("ren-2", "CUSTOMPACK1234", manufacturers: [0x0B65])
+        XCTAssertFalse(renamedJKMfg.isNinebotCandidate)
+        XCTAssertFalse(renamedJKMfg.supportsOneClickPairing)
+
+        // Genuine 14-char uppercase Ninebot vehicle SNs remain recognized and excluded from accessory pickers
+        let genuineNinebotSNs = ["N4GSD2501A1234", "N2GTR2500B9999", "N3GTC2345A1234", "01GX1234567890", "B2GTC2401A1234"]
+        for sn in genuineNinebotSNs {
+            let dev = device("nb-\(sn)", sn)
+            XCTAssertTrue(dev.looksLikeNinebotSN, "\(sn) must remain recognized as Ninebot SN")
+            XCTAssertTrue(dev.isNinebotCandidate, "\(sn) must remain a Ninebot candidate")
+            XCTAssertTrue(dev.supportsOneClickPairing)
+            XCTAssertNil(ExternalControllerRegistry.matchedKind(for: dev))
+        }
+
+        // Verified NUS or Ninebot manufacturer advertisement always marks Ninebot regardless of device name
+        let nusRenamed = BLEDiscoveredDevice(
+            id: "nb-nus",
+            name: "BlueBabeQC6977",
+            rssi: -58,
+            advertisesNUS: true,
+            advertisedServiceUUIDs: [NinebotNUSConstants.serviceUUID]
+        )
+        XCTAssertTrue(nusRenamed.isNinebotCandidate)
+        let mfgOnly = BLEDiscoveredDevice(
+            id: "nb-mfg",
+            name: "APT-F750",
+            rssi: -58,
+            advertisesNUS: false,
+            ninebotAdvertisement: NinebotBLEAdvertisement(manufacturerIDOnAir: 0x4E42, protocolVersion: 2)
+        )
+        XCTAssertTrue(mfgOnly.isNinebotCandidate)
+        XCTAssertNil(ExternalControllerRegistry.matchedKind(for: mfgOnly))
+    }
 }

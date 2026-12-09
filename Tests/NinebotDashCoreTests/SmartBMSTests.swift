@@ -408,9 +408,9 @@ final class SmartBMSTests: XCTestCase {
                               Characteristic(uuid: "FFE5", canWrite: false, canNotify: true)]
             XCTAssertTrue(profile.endpoints(forService: "FFE0", characteristics: incomplete).isEmpty)
         }
-        XCTAssertEqual(ANTBMSDriver.bleProfileStatic.allCandidateServiceUUIDs, ["FFE0", "FFE2", "FFE4"])
+        XCTAssertEqual(ANTBMSDriver.bleProfileStatic.allCandidateServiceUUIDs, ["FFE0", "FFE2", "FFE4", "FFF0", "FFF3"])
         let ffe2Preferred = AutoDetectBMSDriver().bleProfile(forDeviceNameHint: "BLUE-ANT")
-        XCTAssertEqual(ffe2Preferred.allCandidateServiceUUIDs, ["FFE0", "FF00", "FFF0", "FFE2", "FFE4"])
+        XCTAssertEqual(ffe2Preferred.allCandidateServiceUUIDs, ["FFE0", "FF00", "FFF0", "FFE2", "FFE4", "FFF3"])
         XCTAssertEqual(
             ffe2Preferred.endpoints(
                 forService: "FFE0",
@@ -434,6 +434,98 @@ final class SmartBMSTests: XCTestCase {
                                             advertisedServiceUUIDs: ["FFE4"])
         XCTAssertNil(BMSDriverRegistry.inferKind(for: anonymous))
         XCTAssertFalse(JikongBMSDriver.bleProfileStatic.allCandidateServiceUUIDs.contains("FFE4"))
+    }
+
+    func testANTFFF0AndFFF3AlternateChannelsAndExpandedNameMatching() {
+        typealias Characteristic = BMSBLECharacteristic
+        typealias Endpoints = BMSBLEEndpoints
+
+        for profile in [ANTBMSDriver.bleProfileStatic, AutoDetectBMSDriver.bleProfileStatic] {
+            // FFF0 service with FFF3/FFF4 in either direction or duplex
+            let fff3Write = Characteristic(uuid: "FFF3", canWrite: true, canNotify: false)
+            let fff4Notify = Characteristic(uuid: "FFF4", canWrite: false, canNotify: true)
+            XCTAssertEqual(
+                profile.endpoints(forService: "FFF0", characteristics: [fff4Notify, fff3Write]),
+                [Endpoints(write: 1, notify: 0)]
+            )
+            let fff3Notify = Characteristic(uuid: "FFF3", canWrite: false, canNotify: true)
+            let fff4Write = Characteristic(uuid: "FFF4", canWrite: true, canNotify: false)
+            XCTAssertEqual(
+                profile.endpoints(forService: "FFF0", characteristics: [fff3Notify, fff4Write]),
+                [Endpoints(write: 1, notify: 0)]
+            )
+            let fff4Duplex = Characteristic(uuid: "FFF4", canWrite: true, canNotify: true)
+            XCTAssertEqual(
+                profile.endpoints(forService: "FFF3", characteristics: [fff4Duplex]),
+                [Endpoints(write: 0, notify: 0)]
+            )
+            XCTAssertEqual(
+                profile.endpoints(forService: "FFF3", characteristics: [fff3Write, fff4Notify]),
+                [Endpoints(write: 0, notify: 1)]
+            )
+        }
+
+        // AutoDetect keeps primary FFF1/FFF2 first on FFF0 and queues FFF3/FFF4 as fallback
+        let fff0Combined = [
+            Characteristic(uuid: "FFF1", canWrite: false, canNotify: true),
+            Characteristic(uuid: "FFF2", canWrite: true, canNotify: false),
+            Characteristic(uuid: "FFF3", canWrite: true, canNotify: false),
+            Characteristic(uuid: "FFF4", canWrite: false, canNotify: true)
+        ]
+        XCTAssertEqual(
+            AutoDetectBMSDriver.bleProfileStatic.endpoints(forService: "FFF0", characteristics: fff0Combined),
+            [Endpoints(write: 1, notify: 0), Endpoints(write: 2, notify: 3)]
+        )
+
+        // Expanded ANT name matching (screen/new-protocol variants) while rejecting unrelated words
+        XCTAssertTrue(ANTBMSDriver.looksLikeANTDeviceName("ANT-BLE24PHUB"))
+        XCTAssertTrue(ANTBMSDriver.looksLikeANTDeviceName("ANT-24S100A"))
+        XCTAssertTrue(ANTBMSDriver.looksLikeANTDeviceName("ANT24P"))
+        XCTAssertTrue(ANTBMSDriver.looksLikeANTDeviceName("蚂蚁保护板"))
+        XCTAssertFalse(ANTBMSDriver.looksLikeANTDeviceName("ANTENNA"))
+        XCTAssertFalse(ANTBMSDriver.looksLikeANTDeviceName("PLANT-01"))
+        XCTAssertFalse(ANTBMSDriver.looksLikeANTDeviceName(""))
+
+        let antFFF0Device = BLEDiscoveredDevice(
+            id: "ant-fff0",
+            name: "ANT24S-BT",
+            rssi: -62,
+            advertisesNUS: false,
+            advertisedServiceUUIDs: ["FFF0"]
+        )
+        XCTAssertEqual(BMSDriverRegistry.inferKind(for: antFFF0Device)?.kind, .ant)
+
+        // AutoDetect on FFF0 with ANT name probes ANT first; unknown name on FFF0 still reaches ANT
+        let autoNamed = AutoDetectBMSDriver()
+        autoNamed.onConnected(deviceName: "ANT24S-BT", activeServiceUUID: "FFF0")
+        XCTAssertEqual(autoNamed.initialHandshakeFrames(), [ANTBMSDriver.modernStatusCommand])
+
+        let autoStandaloneFFF3 = AutoDetectBMSDriver()
+        autoStandaloneFFF3.onConnected(deviceName: "", activeServiceUUID: "FFF3")
+        XCTAssertEqual(autoStandaloneFFF3.initialHandshakeFrames(), [ANTBMSDriver.modernStatusCommand])
+
+        let autoUnnamedFFF0 = AutoDetectBMSDriver()
+        autoUnnamedFFF0.onConnected(deviceName: "CustomScreen", activeServiceUUID: "FFF0")
+        var probedAnt = false
+        for t in stride(from: 2.5, through: 14.0, by: 2.1) {
+            let frames = autoUnnamedFFF0.nextPollFrames(
+                uptime: t,
+                connectedAtUptime: 0.0,
+                lastValidFrameUptime: nil,
+                lastPollUptime: t - 2.1,
+                pollIntervalSec: 1.5
+            )
+            if frames.contains(ANTBMSDriver.modernStatusCommand) {
+                probedAnt = true
+                break
+            }
+        }
+        XCTAssertTrue(probedAnt, "AutoDetect on FFF0 must probe ANT even when device name was renamed")
+        var tel = BMSTelemetry()
+        let res = autoUnnamedFFF0.ingestNotification(Self.makeLegacyANTFrame(), into: &tel, now: Date(), uptime: 15.0)
+        XCTAssertEqual(res.validFrames, 1)
+        XCTAssertEqual(tel.detectedKind, .ant)
+        XCTAssertEqual(tel.socPercent, 41)
     }
 
     func testANTFragmentStartingWithHeaderBytesPreservesThePendingStatusFrame() {

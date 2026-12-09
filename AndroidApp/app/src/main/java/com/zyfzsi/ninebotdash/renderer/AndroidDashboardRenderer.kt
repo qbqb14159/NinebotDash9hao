@@ -10,7 +10,10 @@ import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
+import com.zyfzsi.ninebotdash.core.hottheme.AnyThemeDescriptor
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeSelection
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
+import com.zyfzsi.ninebotdash.core.telemetry.CustomWallpaperConfig
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.renderer.generated.NitroEffectContext
@@ -20,6 +23,7 @@ import com.zyfzsi.ninebotdash.renderer.generated.ReactiveThemeState
 import com.zyfzsi.ninebotdash.renderer.generated.defaultNitroEffectIsFullyOpaque
 import com.zyfzsi.ninebotdash.renderer.generated.dispatchGeneratedNitroEffect
 import com.zyfzsi.ninebotdash.renderer.generated.dispatchGeneratedTheme
+import com.zyfzsi.ninebotdash.renderer.generated.drawDefaultNitroEffect
 import com.zyfzsi.ninebotdash.renderer.generated.drawKeepoutDebugOverlay
 import com.zyfzsi.ninebotdash.custom.GlobalDashboardLightMode
 import com.zyfzsi.ninebotdash.custom.LightAppearanceDashCanvasProxy
@@ -29,6 +33,8 @@ import com.zyfzsi.ninebotdash.renderer.generated.isNitroOverlayFXVisible
 import com.zyfzsi.ninebotdash.renderer.generated.makeNitroEffectContext
 import com.zyfzsi.ninebotdash.renderer.generated.shouldSkipBaseThemeForNitro
 import com.zyfzsi.ninebotdash.renderer.generated.stepNitroOverlayFX
+import com.zyfzsi.ninebotdash.renderer.hottheme.AndroidHotThemeStore
+import com.zyfzsi.ninebotdash.renderer.hottheme.FluxRuntime
 import java.io.ByteArrayOutputStream
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -51,7 +57,8 @@ data class NitroEffectOverride(
  */
 class AndroidDashboardRenderer(
     private val appContext: Context? = null,
-    spriteCacheByteLimit: Int = DEFAULT_SPRITE_CACHE_BYTE_LIMIT
+    spriteCacheByteLimit: Int = DEFAULT_SPRITE_CACHE_BYTE_LIMIT,
+    var hotThemeStore: AndroidHotThemeStore? = null
 ) {
     companion object {
         const val WIDTH = 848
@@ -72,6 +79,13 @@ class AndroidDashboardRenderer(
     var nitroEffectOverride: NitroEffectOverride? = null
     @Volatile
     private var dynamicMapBackdrop: Bitmap? = null
+    private data class BoundWallpaper(
+        val themeId: String,
+        val bitmap: Bitmap,
+        val config: CustomWallpaperConfig
+    )
+    @Volatile
+    private var activeWallpaper: BoundWallpaper? = null
     private val spriteCache = LinkedHashMap<String, Bitmap>(32, 0.75f, true)
     private var spriteCacheBytes: Int = 0
     private var spriteAssetIndex: Map<String, String>? = null
@@ -111,8 +125,53 @@ class AndroidDashboardRenderer(
         missingSprites.clear()
     }
 
+    fun evictHotThemeSprites(installId: String) {
+        val prefix = "__hot__/$installId/"
+        val it = spriteCache.entries.iterator()
+        while (it.hasNext()) {
+            val e = it.next()
+            if (e.key.startsWith(prefix)) {
+                spriteCacheBytes = max(0, spriteCacheBytes - estimateBitmapBytes(e.value))
+                it.remove()
+            }
+        }
+        missingSprites.removeAll { it.startsWith(prefix) }
+    }
+
     fun setDynamicMapBackdrop(bitmap: Bitmap?) {
         dynamicMapBackdrop = bitmap
+    }
+
+    /**
+     * Thread-safely binds a single active static custom wallpaper for [theme].
+     * Retains at most one decoded wallpaper Bitmap in memory and validates theme identity per frame
+     * so switching themes never flashes a previous theme's wallpaper.
+     */
+    fun setCustomWallpaper(
+        bitmap: Bitmap?,
+        theme: DashboardTheme?,
+        config: CustomWallpaperConfig = CustomWallpaperConfig()
+    ) {
+        setCustomWallpaper(
+            bitmap = bitmap,
+            themeId = theme?.rawValue,
+            supportsCustomWallpaper = theme?.capabilities?.supportsCustomWallpaper == true,
+            config = config
+        )
+    }
+
+    fun setCustomWallpaper(
+        bitmap: Bitmap?,
+        themeId: String?,
+        supportsCustomWallpaper: Boolean,
+        config: CustomWallpaperConfig = CustomWallpaperConfig()
+    ) {
+        val safeConfig = config.clamped()
+        activeWallpaper = if (bitmap != null && !bitmap.isRecycled && themeId != null && supportsCustomWallpaper) {
+            BoundWallpaper(themeId = themeId, bitmap = bitmap, config = safeConfig)
+        } else {
+            null
+        }
     }
 
     private fun estimateBitmapBytes(bmp: Bitmap): Int {
@@ -172,6 +231,19 @@ class AndroidDashboardRenderer(
         if (name == "__nav_map_backdrop") return dynamicMapBackdrop
         spriteCache[name]?.let { return it }
         if (missingSprites.contains(name)) return null
+        if (name.startsWith("__hot__/")) {
+            val file = hotThemeStore?.resolveAssetFile(name)
+            val decoded = file?.let { f ->
+                runCatching { BitmapFactory.decodeFile(f.absolutePath) }.getOrNull()
+            }
+            if (decoded != null) {
+                cacheSprite(name, decoded)
+                return decoded
+            }
+            if (missingSprites.size > 256) missingSprites.clear()
+            missingSprites.add(name)
+            return null
+        }
         val assets = appContext?.assets ?: return null
         val index = spriteAssetIndex ?: buildSpriteAssetIndex().also { spriteAssetIndex = it }
         val assetPath = index[name] ?: "$THEME_ASSETS_ROOT/$name.png"
@@ -209,15 +281,45 @@ class AndroidDashboardRenderer(
         screenProfile: DashScreenProfile = DashScreenProfile.FIVE_INCH,
         drawKeepoutGuides: Boolean = false
     ): Bitmap {
-        val renderW = max(64, screenProfile.width.roundToInt())
-        val renderH = max(64, screenProfile.height.roundToInt())
+        val logicalW = max(64, screenProfile.width.roundToInt())
+        val logicalH = max(64, screenProfile.height.roundToInt())
+        val renderW = screenProfile.backingPixelWidth
+        val renderH = screenProfile.backingPixelHeight
         ensureBitmapSize(renderW, renderH)
 
         val effectiveLight = theme.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
         rawCanvas.drawColor(if (effectiveLight) Color.rgb(252, 253, 254) else Color.BLACK)
-        dashCanvas.bind(rawCanvas, screenProfile)
+        val scaleX = (renderW.toDouble() / max(1.0, screenProfile.width)).toFloat()
+        val scaleY = (renderH.toDouble() / max(1.0, screenProfile.height)).toFloat()
+        rawCanvas.save()
+        if (scaleX != 1f || scaleY != 1f) {
+            rawCanvas.scale(scaleX, scaleY)
+        }
+        val boundWp = activeWallpaper?.takeIf {
+            theme.capabilities.supportsCustomWallpaper &&
+                it.themeId == theme.rawValue &&
+                it.config.isEnabled &&
+                !it.bitmap.isRecycled
+        }
+        val effectiveSnapshot = if (boundWp != null) {
+            if (snapshot.wallpaper.hasWallpaper) {
+                snapshot
+            } else {
+                snapshot.copy(wallpaper = boundWp.config.toPresentation(hasImage = true))
+            }
+        } else if (snapshot.wallpaper.hasWallpaper) {
+            snapshot.copy(wallpaper = snapshot.wallpaper.copy(hasWallpaper = false))
+        } else {
+            snapshot
+        }
+        dashCanvas.bind(
+            newCanvas = rawCanvas,
+            newScreen = screenProfile,
+            wallpaperBitmap = boundWp?.bitmap,
+            wallpaperConfig = boundWp?.config
+        )
 
-        stepNitroOverlayFX(nitroFX, snapshot, theme.rawValue)
+        stepNitroOverlayFX(nitroFX, effectiveSnapshot, theme.rawValue)
         val override = nitroEffectOverride
         val nitroFullyOpaque = if (override != null) {
             override.opaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
@@ -226,7 +328,7 @@ class AndroidDashboardRenderer(
         }
         if (!nitroFullyOpaque) {
             val needsZeehoViewport = screenProfile.id == DashScreenProfile.ZEEHO_SIX_TWO_INCH.id
-            val needsLegacyViewport = !needsZeehoViewport && !theme.capabilities.isReactiveLayout && (renderW != WIDTH || renderH != HEIGHT)
+            val needsLegacyViewport = !needsZeehoViewport && !theme.capabilities.isReactiveLayout && (logicalW != WIDTH || logicalH != HEIGHT)
             if (needsZeehoViewport) {
                 // Render themes in their native 16:9 reference coordinate space (848x480 with 48px top bar
                 // cropped away since ZEEHO 6.2" draws its own native top/bottom bars outside the 1024x480
@@ -236,11 +338,11 @@ class AndroidDashboardRenderer(
                 val srcH = HEIGHT.toDouble()
                 val cropTop = 48.0
                 val activeH = srcH - cropTop
-                val s = kotlin.math.min(renderW.toDouble() / srcW, renderH.toDouble() / activeH)
+                val s = kotlin.math.min(logicalW.toDouble() / srcW, logicalH.toDouble() / activeH)
                 val fitW = srcW * s
                 val fitH = activeH * s
-                val dx = (renderW.toDouble() - fitW) * 0.5
-                val dy = (renderH.toDouble() - fitH) * 0.5
+                val dx = (logicalW.toDouble() - fitW) * 0.5
+                val dy = (logicalH.toDouble() - fitH) * 0.5
                 val virtualProfile = DashScreenProfile(
                     id = screenProfile.id,
                     displayName = screenProfile.displayName,
@@ -259,7 +361,7 @@ class AndroidDashboardRenderer(
                 dashCanvas.scale(s, s)
                 dashCanvas.screen = virtualProfile
             } else if (needsLegacyViewport) {
-                val fit = NinebotDashboardModel.aspectFitRect(WIDTH, HEIGHT, renderW, renderH)
+                val fit = NinebotDashboardModel.aspectFitRect(WIDTH, HEIGHT, logicalW, logicalH)
                 val s = fit.width.toDouble() / WIDTH.toDouble()
                 dashCanvas.save()
                 dashCanvas.clipRect(DashRect(fit.x.toDouble(), fit.y.toDouble(), fit.width.toDouble(), fit.height.toDouble()))
@@ -273,9 +375,9 @@ class AndroidDashboardRenderer(
             } else {
                 dashCanvas
             }
-            dispatchGeneratedTheme(theme, activeCanvas, powerFX, reactiveFX, snapshot)
+            dispatchGeneratedTheme(theme, activeCanvas, powerFX, reactiveFX, effectiveSnapshot)
             // Shared rain alert strip on top of every theme (Spec §3.4).
-            drawWeatherAlertBanner(activeCanvas, snapshot)
+            drawWeatherAlertBanner(activeCanvas, effectiveSnapshot)
 
             if (needsZeehoViewport || needsLegacyViewport) {
                 dashCanvas.restore()
@@ -309,12 +411,162 @@ class AndroidDashboardRenderer(
         if (drawKeepoutGuides) {
             drawKeepoutDebugOverlay(dashCanvas)
         }
+        rawCanvas.restore()
         return bitmap
     }
 
     /**
      * Renders into a freshly allocated Bitmap matching [screenProfile] (safe for independent ownership / snapshots).
      */
+    fun renderFrame(
+        snapshot: TelemetrySnapshot,
+        selection: ThemeSelection,
+        screenProfile: DashScreenProfile = DashScreenProfile.FIVE_INCH,
+        drawKeepoutGuides: Boolean = false
+    ): Bitmap = when (selection) {
+        is ThemeSelection.Builtin -> renderFrame(snapshot, selection.theme, screenProfile, drawKeepoutGuides)
+        is ThemeSelection.Hot -> renderHotFrame(snapshot, selection.installId, screenProfile, drawKeepoutGuides)
+    }
+
+    private fun renderHotFrame(
+        snapshot: TelemetrySnapshot,
+        installId: String,
+        screenProfile: DashScreenProfile,
+        drawKeepoutGuides: Boolean
+    ): Bitmap {
+        val store = hotThemeStore
+        val installed = store?.installedTheme(installId)
+            ?: return renderFrame(snapshot, DashboardTheme.CYBER_SPORT, screenProfile, drawKeepoutGuides)
+        val desc = AnyThemeDescriptor.fromHot(installed)
+        val logicalW = max(64, screenProfile.width.roundToInt())
+        val logicalH = max(64, screenProfile.height.roundToInt())
+        val renderW = screenProfile.backingPixelWidth
+        val renderH = screenProfile.backingPixelHeight
+        ensureBitmapSize(renderW, renderH)
+
+        val effectiveLight = desc.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
+        rawCanvas.drawColor(if (effectiveLight) Color.rgb(252, 253, 254) else Color.BLACK)
+        val scaleX = (renderW.toDouble() / max(1.0, screenProfile.width)).toFloat()
+        val scaleY = (renderH.toDouble() / max(1.0, screenProfile.height)).toFloat()
+        rawCanvas.save()
+        if (scaleX != 1f || scaleY != 1f) {
+            rawCanvas.scale(scaleX, scaleY)
+        }
+        val boundWp = activeWallpaper?.takeIf {
+            desc.capabilities.supportsCustomWallpaper &&
+                it.themeId == installId &&
+                it.config.isEnabled &&
+                !it.bitmap.isRecycled
+        }
+        val effectiveSnapshot = if (boundWp != null) {
+            if (snapshot.wallpaper.hasWallpaper) snapshot
+            else snapshot.copy(wallpaper = boundWp.config.toPresentation(hasImage = true))
+        } else if (snapshot.wallpaper.hasWallpaper) {
+            snapshot.copy(wallpaper = snapshot.wallpaper.copy(hasWallpaper = false))
+        } else {
+            snapshot
+        }
+        dashCanvas.bind(
+            newCanvas = rawCanvas,
+            newScreen = screenProfile,
+            wallpaperBitmap = boundWp?.bitmap,
+            wallpaperConfig = boundWp?.config
+        )
+
+        stepNitroOverlayFX(nitroFX, effectiveSnapshot, installId)
+        val override = nitroEffectOverride
+        val nitroFullyOpaque = when {
+            override != null -> override.opaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
+            !desc.capabilities.hasCustomNitroEffect -> defaultNitroEffectIsFullyOpaque(nitroFX)
+            else -> desc.capabilities.nitroOpaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
+        }
+        val instance = store.executable(installId)
+        if (!nitroFullyOpaque) {
+            val needsZeehoViewport = screenProfile.id == DashScreenProfile.ZEEHO_SIX_TWO_INCH.id
+            val needsLegacyViewport = !needsZeehoViewport && !desc.capabilities.isReactiveLayout && (logicalW != WIDTH || logicalH != HEIGHT)
+            if (needsZeehoViewport) {
+                val srcW = WIDTH.toDouble()
+                val srcH = HEIGHT.toDouble()
+                val cropTop = 48.0
+                val activeH = srcH - cropTop
+                val s = kotlin.math.min(logicalW.toDouble() / srcW, logicalH.toDouble() / activeH)
+                val fitW = srcW * s
+                val fitH = activeH * s
+                val dx = (logicalW.toDouble() - fitW) * 0.5
+                val dy = (logicalH.toDouble() - fitH) * 0.5
+                val virtualProfile = DashScreenProfile(
+                    id = screenProfile.id, displayName = screenProfile.displayName,
+                    width = srcW, height = srcH, physicalInches = screenProfile.physicalInches,
+                    topInset = cropTop, floatingAnchor = KeepoutAnchor.NONE, floatingKeepout = null,
+                    brand = screenProfile.brand, screenSize = screenProfile.screenSize
+                )
+                dashCanvas.save()
+                dashCanvas.clipRect(DashRect(dx, dy, fitW, fitH))
+                dashCanvas.translate(dx, dy - cropTop * s)
+                dashCanvas.scale(s, s)
+                dashCanvas.screen = virtualProfile
+            } else if (needsLegacyViewport) {
+                val fit = NinebotDashboardModel.aspectFitRect(WIDTH, HEIGHT, logicalW, logicalH)
+                val s = fit.width.toDouble() / WIDTH.toDouble()
+                dashCanvas.save()
+                dashCanvas.clipRect(DashRect(fit.x.toDouble(), fit.y.toDouble(), fit.width.toDouble(), fit.height.toDouble()))
+                dashCanvas.translate(fit.x.toDouble(), fit.y.toDouble())
+                dashCanvas.scale(s, s)
+                dashCanvas.screen = DashScreenProfile.FIVE_INCH
+            }
+
+            val activeCanvas: DashCanvas = if (effectiveLight && !desc.isLightAppearance) {
+                LightAppearanceDashCanvasProxy(dashCanvas)
+            } else {
+                dashCanvas
+            }
+            if (instance != null) {
+                val err = FluxRuntime.renderTheme(instance, installId, activeCanvas, powerFX, reactiveFX, effectiveSnapshot)
+                if (err != null) store.recordRuntimeError(installId, err.message)
+            } else {
+                FluxRuntime.drawFailSafeSpeedHUD(activeCanvas, effectiveSnapshot, store.lastRuntimeError(installId) ?: "主题加载失败")
+            }
+            drawWeatherAlertBanner(activeCanvas, effectiveSnapshot)
+
+            if (needsZeehoViewport || needsLegacyViewport) {
+                dashCanvas.restore()
+                dashCanvas.screen = screenProfile
+            }
+            powerWaveformFX.recordAndDrawIfEnabled(dashCanvas, snapshot, effectiveLight)
+        }
+
+        if (override != null) {
+            if (isNitroOverlayFXVisible(nitroFX)) {
+                val nitroCtx = makeNitroEffectContext(dashCanvas, nitroFX, powerFX, reactiveFX, snapshot, desc.isLightAppearance)
+                override.draw(dashCanvas, nitroCtx)
+            }
+        } else if (isNitroOverlayFXVisible(nitroFX)) {
+            val nitroCtx = makeNitroEffectContext(dashCanvas, nitroFX, powerFX, reactiveFX, snapshot, desc.isLightAppearance)
+            if (desc.capabilities.hasCustomNitroEffect && instance != null) {
+                val err = FluxRuntime.renderNitro(instance, installId, dashCanvas, nitroCtx)
+                if (err != null) store.recordRuntimeError(installId, err.message)
+            } else {
+                drawDefaultNitroEffect(dashCanvas, nitroCtx)
+            }
+        }
+
+        if (drawKeepoutGuides) {
+            drawKeepoutDebugOverlay(dashCanvas)
+        }
+        rawCanvas.restore()
+        return bitmap
+    }
+
+    fun renderStandaloneBitmap(
+        snapshot: TelemetrySnapshot,
+        selection: ThemeSelection,
+        screenProfile: DashScreenProfile = DashScreenProfile.FIVE_INCH,
+        drawKeepoutGuides: Boolean = false
+    ): Bitmap {
+        renderFrame(snapshot, selection, screenProfile, drawKeepoutGuides)
+        return bitmap.copy(Bitmap.Config.ARGB_8888, false)
+    }
+
     fun renderStandaloneBitmap(
         snapshot: TelemetrySnapshot,
         theme: DashboardTheme,

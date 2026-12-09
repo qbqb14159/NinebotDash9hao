@@ -490,7 +490,7 @@ struct BLESettingsView: View {
                         .foregroundStyle(appearance == .nightWhite ? DS.accentText : DS.amber)
                     Text(
                         controller.bleTFTNaviThemeMode == .followTheme
-                            ? "当前自动匹配：\(appearance.displayName)（跟随「\(controller.selectedTheme.displayName)」）"
+                            ? "当前自动匹配：\(appearance.displayName)（跟随「\(controller.activeThemeDescriptor.displayName)」）"
                             : "当前设定：\(appearance.displayName)"
                     )
                     .font(.caption)

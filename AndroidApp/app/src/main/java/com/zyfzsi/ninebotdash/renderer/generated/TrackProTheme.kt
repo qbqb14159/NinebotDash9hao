@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -37,6 +38,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Theme 2: Track Pro 赛道遥测 (Spec v3.1 Reactive & Multi-Vehicle Source)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -57,16 +59,17 @@ fun drawTrackProTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Rea
     val ctx = beginReactiveThemeFrame( themeKey = "track", canvas = canvas, state = reactiveFX, powerFX = powerFX, s = s )
     val stage = resolveResponsiveStage(ctx = ctx, policy = UpperLayoutPolicy.EXPAND_HERO_WHEN_NO_NAV)
     val m = ctx.metrics
-    val sp = ctx.screen
 
-    // Pure black outer canvas keeps native keepouts strictly R+G+B == 0
-    canvas.fillRect( rect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = sp.height), color = rgba(0.0, 0.0, 0.0) )
+    // Pure black outer canvas keeps native keepouts strictly R+G+B == 0 (or full-bleed custom static wallpaper)
+    val hasWallpaper = drawThemeBackdrop(canvas = canvas, ctx = ctx, fallbackOuterColor = rgba(0.0, 0.0, 0.0))
 
     canvas.save()
     canvas.clipOutKeepouts()
 
     val wr = stage.workRect
-    canvas.fillLinearGradient( rect = wr, x1 = wr.minX, y1 = wr.minY, x2 = wr.maxX, y2 = wr.maxY, colors = listOf(rgba(10.0, 11.0, 14.0), rgba(4.0, 5.0, 7.0)) )
+    if (!hasWallpaper) {
+        canvas.fillLinearGradient( rect = wr, x1 = wr.minX, y1 = wr.minY, x2 = wr.maxX, y2 = wr.maxY, colors = listOf(rgba(10.0, 11.0, 14.0), rgba(4.0, 5.0, 7.0)) )
+    }
 
     // 1. Dynamic Navigation Viewport (mounts in-place & mirrors automatically on top-left keepout!)
     drawNavViewportWidget( canvas = canvas, slot = stage.navSlot, slideOffsetX = stage.navSlideOffsetX, ctx = ctx, pal = pal, frameStyle = NavFrameStyle.SPORT_BEZEL )

@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearSource
+import com.zyfzsi.ninebotdash.core.telemetry.WallpaperPresentation
 import com.zyfzsi.ninebotdash.renderer.*
 
 
@@ -37,6 +38,7 @@ import com.zyfzsi.ninebotdash.renderer.*
 // navigation: true
 // mapBackdrop: true
 // continuousDynamic: false
+// customWallpaper: true
 
 // MARK: - Apex Dial 钛曜巨盘 (Restrained Monochrome + Vermilion Redline — Spec v3.2 Frameless & Multi-Screen)
 // Auto-synced to Android Kotlin via `Tools/sync_themes.py`.
@@ -261,11 +263,10 @@ fun drawApexDialTheme(canvas: DashCanvas, powerFX: PowerFXState, reactiveFX: Rea
     val pal = makeApexPalette()
     val stage = resolveResponsiveStage(ctx = ctx, policy = UpperLayoutPolicy.EXPAND_HERO_WHEN_NO_NAV)
     val lay = resolveApexLayout(ctx = ctx, stage = stage)
-    val sp = ctx.screen
     val pulse = 0.5 + 0.5 * dSin(ctx.now * 2.0 * DASH_PI * 2.0)
 
-    // 1. Pure OLED pitch-black canvas (strictly R+G+B == 0 in all keepouts, zero rectangular boundary seam)
-    canvas.fillRect(rect = DashRect(x = 0.0, y = 0.0, width = sp.width, height = sp.height), color = pal.bgPrimary)
+    // 1. Pure OLED pitch-black canvas (strictly R+G+B == 0 in all keepouts, zero rectangular boundary seam) or custom static wallpaper
+    drawThemeBackdrop(canvas = canvas, ctx = ctx, fallbackOuterColor = pal.bgPrimary)
 
     canvas.save()
     canvas.clipOutKeepouts()

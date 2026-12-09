@@ -8,53 +8,35 @@ import Foundation
 
 public enum WhatsNewCatalog {
     public static let current = WhatsNewRelease(
-        version: "1.6.8",
-        releaseKey: "1.6.8",
+        version: "1.7.0",
+        releaseKey: "1.7.0",
         title: "版本更新",
-        subtitle: "合并 1.6.7.1 与 1.6.8 全部更新，先来看看社区大佬们带来的新作品和新功能！",
+        subtitle: "主题市场和自定义壁纸正式上线，先来看看社区大佬们带来的新作品和新功能！",
         authorWorks: [
             WhatsNewAuthorWork(
-                author: "chang797",
-                authorURL: "https://github.com/chang797",
-                thanks: "非常感谢 chang797 带来迈凯伦 720S 机械功率表主题，还顺手把超跑主题的实车档位显示和测速切换体验都打磨了一遍！",
+                author: "dowevip",
+                authorURL: "https://github.com/dowevip",
+                thanks: "非常感谢 dowevip 带来两套诚意满满的社区大作，既有撞色竞速范儿，又有致敬 GTA VI 的六星通缉座舱！",
                 works: [
-                    WhatsNewWorkItem(title: "McLaren 720S", summary: "银环开放式大表盘配木瓜橙虚拟挡位，支持实车骑行档位和胎压胎温（°C）显示，无蓝牙自动切加减速 G 值表，导航自动让位。", themeID: "papaya720"),
-                    WhatsNewWorkItem(title: "Ferrari Giallo 实车档位升级", summary: "同步加上实车骑行档位显示，并优化了切换测速源时表针归零的跟手度。", themeID: "studio4580012345")
-                ]
-            ),
-            WhatsNewAuthorWork(
-                author: "NYK555",
-                authorURL: "https://github.com/NYK555",
-                thanks: "非常感谢 NYK555 为双端高德导航贡献语音播报和北向朝上地图切换，骑行听导航、看地图都顺手多了！",
-                works: [
-                    WhatsNewWorkItem(title: "双端高德导航语音播报", summary: "iOS 和 Android 同步支持高德骑行语音提醒，可调音量和语速，播报时自动压低背景音乐、说完自动恢复。", themeID: nil),
-                    WhatsNewWorkItem(title: "地图北向朝上 / 车头朝上切换", summary: "导航和日常巡航都支持切到地图正北朝上、自车箭头随车头方向旋转，习惯看固定方向地图的车友一眼就能辨向。", themeID: nil)
+                    WhatsNewWorkItem(title: "六星通缉 SIX STARS", summary: "迈阿密落日配漫画座舱与斜切导航窗口，内置专属六星通缉氮气特效：六颗星依次点亮、落日切午夜，还藏了游戏 HUD 彩蛋图标。", themeID: "sixstars"),
+                    WhatsNewWorkItem(title: "OUT & PROUD", summary: "六色光谱斜切竞速风格，分段彩色功率与 G 值条一眼看清，自带专属彩色流光氮气特效，开导航时自动让位。", themeID: "outproud")
                 ]
             ),
             WhatsNewAuthorWork(
                 author: "SilenceXSJ",
                 authorURL: "https://github.com/SilenceXSJ",
-                thanks: "非常感谢 SilenceXSJ 为「明日香 · 贰号机」补齐整套座舱动效，还顺手修了九号蓝牙重连兼容！",
+                thanks: "非常感谢 SilenceXSJ 率先投稿官方「主题市场」，带来首款免更新热加载的社区大作！",
                 works: [
-                    WhatsNewWorkItem(title: "明日香 · 贰号机", summary: "新增角色呼吸、发梢随风飘动、自然眨眼与座舱火焰星火光效，同步率光轨也修准了从零起跳。", themeID: "asuka"),
-                    WhatsNewWorkItem(title: "九号蓝牙连接自动重试兼容", summary: "部分车机首次握手被拒时会自动新建干净链路重试连接，连车更稳。", themeID: nil)
-                ]
-            ),
-            WhatsNewAuthorWork(
-                author: "NaCIZil",
-                authorURL: "https://github.com/NaCIZil",
-                thanks: "感谢 NaCIZil 提出把手机直接横屏当大屏仪表的好思路！",
-                works: [
-                    WhatsNewWorkItem(title: "手机全屏横屏仪表模式", summary: "不投屏也能把手机横过来当全屏仪表用，装在车把支架上直接看大号车速、功率和导航。", themeID: nil)
+                    WhatsNewWorkItem(title: "EVA 六档座舱（官方主题市场）", summary: "六个档位对应不同角色与机甲画面（绫波零 / 明日香 / 碇真嗣 / 初号机 / 贰号机），进「主题库 → 主题市场」就能一键下载体验。", themeID: nil)
                 ]
             )
         ],
         features: [
-            WhatsNewFeatureItem(icon: .sparkles, title: "新增「自由高达 · X10A」动态主题", summary: "3/4 光之翼蓝粉火焰动态壁纸、随档位变色双目、投屏开机自检，配专属「虚空锁定 → 五彩大炮」氮气爆发特效。"),
-            WhatsNewFeatureItem(icon: .bolt, title: "Moto Sport 恢复右上角档位显示", summary: "右上角斜切档位徽章回归，九号连蓝牙或外接控制器切档时带流畅换挡动效。"),
-            WhatsNewFeatureItem(icon: .navigation, title: "全屏地图留出更大地图视野", summary: "把全屏地图主题左侧信息栏和渐变边都收窄了些，地图能看得更宽更清爽。"),
-            WhatsNewFeatureItem(icon: .palette, title: "氮气特效支持主题自定义", summary: "现在各个主题都可以自带专属氮气特效，没单独声明的主题会继续用默认特效。")
+            WhatsNewFeatureItem(icon: .cloud, title: "全新「主题市场」上线，支持免发版热加载", summary: "在「主题库 → 主题市场」就能直接安装社区热加载主题，也支持填仓库链接或导入离线包；内置国内加速，以后新主题不用等软件更新，启动还会自动提醒升级。"),
+            WhatsNewFeatureItem(icon: .palette, title: "主题支持自定义静态壁纸", summary: "内置深色主题和热加载主题都可以选一张自己的照片当背景，自带裁剪缩放和骑行压暗遮罩，好看又不挡车速。"),
+            WhatsNewFeatureItem(icon: .sparkles, title: "手机全屏横屏仪表更清晰", summary: "不投屏把手机横放当仪表时，现在直接按手机屏幕原画质渲染，大号数字和刻度锐利得多。"),
+            WhatsNewFeatureItem(icon: .battery, title: "蓝牙 BMS 识别兼容更广", summary: "新增备用蓝牙通道、拓宽蚂蚁 BMS 识别，也不再误拦部分蓝宝计量板等外设。")
         ],
-        bugfixSummary: "顺手修掉了导航路线偶发偏移、小米机型投屏闪退等若干 bug（笑），用起来更稳了。"
+        bugfixSummary: "顺手修了安卓投屏编码卡顿、九号 5 寸避让区微调、开机防抢连与原厂胎压偶发丢失等若干 bug（笑），还把安卓热加载性能提了一大截，用起来更稳更顺了。"
     )
 }

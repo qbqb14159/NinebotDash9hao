@@ -1,13 +1,22 @@
 # NinebotDash 社区仪表主题开发与投稿指南
 
 欢迎为 **NinebotDash** 创作自定义仪表盘主题！  
-基于自研的 **FluxCluster（流光座舱引擎）**，你只需编写 **1 个纯矢量 Swift 主题文件**，经由 `Tools/sync_themes.py` 自动转译与注册后，即可原生运行在 **iOS / Android / macOS** 全平台，并在 App 内的 **「仪表主题画廊 → 社区主题」** 中展示你的署名、简介、适配范围与实时预览效果。
+基于自研的 **FluxCluster（流光座舱引擎）** 与内置 **FluxVM 双端原生热加载沙盒**，你只需编写 **1 个 Swift 主题文件**（可附可选贴图），即可原生运行在 **iOS / Android / macOS** 全平台。
 
-> 阅读本指南前，请先通读核心设计规范：[仪表盘设计规范 v3.5](DASHBOARD_DESIGN_SPEC.md)（包含 5 寸实车人因字高建议、车机无框设计原则、原生遮挡避让与动态主题全屏扩散动效规范、胎压省略 `bar` 适度放大优显、实车档位与切档动效总线、可插拔专属氮气特效 `nitroEntry`，以及功率 ↔ 纵向 G 同组件复用建议）。
+目前社区主题支持 **两种投稿与发布路线（推荐使用路线 A，免等待主 App 发版）**：
+
+| 投稿路线 | 适用场景 | 代码存放位置 | 发版与更新方式 | 详细文档 |
+| :--- | :--- | :--- | :--- | :--- |
+| **路线 A：官方热加载主题市场（推荐）** | 想独立维护仓库、**免等待主 App 发版**、随时自己推送更新给全网车友 | **留在你自己的独立 Git 仓库**（GitHub / Gitee / GitCode / AtomGit） | 向 [`zyfzsi/NinebotDash-Themes`](https://github.com/zyfzsi/NinebotDash-Themes) 的 `repos/` 提交一个 5–10 行 JSON 注册 PR（无需提交代码或贴图到官方仓）；合并后 CI 自动校验发布，车友在 App「主题库 → 主题市场」一键安装，且每次启动 App 自动提示更新 | 👉 [**热加载主题仓库与主题市场规范（`HOT_THEME_REPO_SPEC.md`）**](HOT_THEME_REPO_SPEC.md) |
+| **路线 B：合入主仓库随安装包内置** | 希望随 NinebotDash 安装包（iOS IPA / Android APK）离线开箱内置分发 | 提交到本仓库 `Sources/NinebotDashCore/Themes/Community/` | 按下文 5 步向 `zyfzsi/NinebotDash` 提交 PR，审核合并后随下一个正式版内置发布 | 本文下方「一～四」完整说明 |
+
+> 无论选择路线 A（热加载主题市场）还是路线 B（主仓内置），**Swift 主题代码语法与 `DashCanvas` / `ReactiveLayout` / `NavViewportWidget` / `NitroEffectCore` API 均 100% 一致**；建议先通读核心设计规范：[仪表盘设计规范 v3.5](DASHBOARD_DESIGN_SPEC.md)（包含 5 寸实车人因字高建议、车机无框设计原则、原生遮挡避让与动态主题全屏扩散动效规范、胎压省略 `bar` 适度放大优显、实车档位与切档动效总线、可插拔专属氮气特效 `nitroEntry`，以及功率 ↔ 纵向 G 同组件复用建议）。
 
 ---
 
-## 一、收录机制与基本红线
+## 一、内置主题（路线 B）收录机制与基本红线
+
+> 如选择 **路线 A（官方热加载主题市场）**，可直接跳转阅读 [**HOT_THEME_REPO_SPEC.md**](HOT_THEME_REPO_SPEC.md) 与官方索引仓 [**`zyfzsi/NinebotDash-Themes`**](https://github.com/zyfzsi/NinebotDash-Themes)（路线 A 代码留在作者独立仓库，允许 `UNLICENSED` 及同人/第三方 IP 题材；以下规范仅适用于合入本主仓库随安装包内置分发的路线 B）：
 
 | 规则项 | 要求说明 |
 | :--- | :--- |
@@ -126,7 +135,7 @@ NinebotDash 的主题层与数据源完全解耦：你只需从 `TelemetrySnapsh
    - **仅手机测速态（GPS+IMU，无蓝牙）**：功率组件自动切纵向 `±G`；**不要把手机电量（`99%`）误标为车辆电量**；无胎压与无档位数据时建议 0 像素隐藏（尽量不要常驻 `--` 占位，且胎压数值省略 `bar` 单位）。
    - **跨品牌 / 改装车混合态（电压估算 / 蓝牙 BMS / 小哈锂电）**：只要存在有效电压（`ctx.battery.voltageText != nil`），**推荐展示实时电压（如 `73.9V`）**；里程统一读取 `s.displayedTripDistanceKm`（或 `MetricKind.tripDistance`）。
    - **推荐显示与精简建议**：推荐显示当前时间（`snapshotClockText(s)` / `MetricKind.clock`）；尽量不要在仪表画面中堆砌「骑行时长」「海拔」以及无真实数据源的硬编码静态假档位占位，并尽量避免网页式卡片容器（`drawSolidCard` / `drawGlassCard` / 带描边 `drawPill` 目前由自动化门禁默认拦截）。
-   - **实车档位与切档动效（已适配，按需开启）**：凡是准备读取/展示实车档位的主题，请在头部声明 `// usesGear: true`（未声明的主题默认关闭九号 `0x01:0x09` 轮询以节省蓝牙空口；外接控制器若本身上报档位，则自动优先采用外控档位）。当 `s.vehicleGear.hasData == true`（`ctx.signals.hasVehicleGear`）时，可直接读取实车档位（`s.vehicleGear.label` 如九号原厂 `A / E / D / S / 4 / X1 / X2` 或外接控制器 `R / N / 1..15`、`s.vehicleGear.rawValue`、`s.vehicleGear.source`）；`ctx.fx`（`ReactiveThemeState`）已内置跨端 dt 解耦的切档动效总线：
+   - **实车档位与切档动效（已适配，按需开启）**：凡是准备读取/展示实车档位的主题，请在头部声明 `// usesGear: true`（未声明的主题默认关闭九号 `0x01:0x09` 轮询以节省蓝牙空口；实车档位仅读取九号原厂 BLE `DIS 0x01:0x09`，不从外接控制器读取）。当 `s.vehicleGear.hasData == true`（`ctx.signals.hasVehicleGear`）时，可直接读取实车档位（`s.vehicleGear.label` 如九号原厂 `A / E / D / S / 4 / X1 / X2`、`s.vehicleGear.rawValue`、`s.vehicleGear.source`）；`ctx.fx`（`ReactiveThemeState`）已内置跨端 dt 解耦的切档动效总线：
      - `ctx.fx.gearMix`（`0.0...1.0` 出现/消失淡入淡出）与 `ctx.effectiveGear`（淡出期间保底显示上一有效档位）
      - `ctx.fx.previousGearLabel` → `ctx.fx.activeGearLabel`（旧档位滑出 / 新档位滑入）
      - `ctx.fx.gearShiftDirection`（`+1` 升档 / `-1` 降档 / `0` 静止）
@@ -335,6 +344,11 @@ python3 Tools/sync_themes.py && python3 Tools/sync_themes.py --check
 
 # 2. （macOS）启动实时网页预览台，在浏览器里边改边看（http://127.0.0.1:9888）
 swift run NinebotDashPreview --theme neonpulse --fps 30
+
+#    提示：若以热加载主题目录开发（路线 A），用 --hot-theme 可在保存 .swift 后 0.5 秒自动热重载，无需重新编译！
+swift run NinebotDashPreview --hot-theme /path/to/my-theme-dir --port 9888
+python3 Tools/theme_pkg.py validate /path/to/my-theme-dir
+python3 Tools/theme_pkg.py pack /path/to/my-theme-dir -o ./my_theme.ndtheme
 
 # 3. （macOS）导出 9 张标准多尺寸/多态单图 + 3×3 评审总览拼图
 swift run NinebotDashPreview --dump-review ./review_out --theme neonpulse

@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.BatterySaver
 import androidx.compose.material.icons.filled.Bluetooth
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -107,6 +108,7 @@ fun SettingsSheet(
     onOpenControllerSettings: () -> Unit,
     onOpenBatterySettings: () -> Unit,
     onOpenNavigationSettings: () -> Unit,
+    onOpenWallpaperSettings: () -> Unit,
     onManualTargetIpChange: (String) -> Unit,
     onDashboardModelChange: (NinebotDashboardModel) -> Unit,
     onTargetFpsChange: (Int) -> Unit,
@@ -434,6 +436,33 @@ fun SettingsSheet(
                     onCheckedChange = onWeatherAlertChange
                 )
                 RowDivider(startInset = 16.dp)
+                val supportedWallpapers = state.allThemeDescriptors.filter { it.capabilities.supportsCustomWallpaper }
+                val supportedWallpaperCount = supportedWallpapers.count()
+                val activeWallpaperCount = supportedWallpapers.count { d ->
+                    d.id in state.wallpaperThemeIdsWithImage && (state.wallpaperConfigsById[d.id]?.isEnabled != false)
+                }
+                val activeDesc = state.activeThemeDescriptor
+                val currentWallpaperActive = activeDesc.capabilities.supportsCustomWallpaper &&
+                    activeDesc.id in state.wallpaperThemeIdsWithImage &&
+                    (state.wallpaperConfigsById[activeDesc.id]?.isEnabled != false)
+                val wallpaperSubtitle = when {
+                    activeDesc.capabilities.supportsCustomWallpaper && currentWallpaperActive ->
+                        "当前「${activeDesc.displayName}」已启用壁纸 · 共 $activeWallpaperCount 款主题生效"
+                    activeDesc.capabilities.supportsCustomWallpaper ->
+                        "为「${activeDesc.displayName}」等 $supportedWallpaperCount 款暗色主题分别设置静态照片壁纸"
+                    activeWallpaperCount > 0 ->
+                        "已为 $activeWallpaperCount 款暗色主题配置壁纸（当前主题使用专属背景）"
+                    else ->
+                        "支持为 $supportedWallpaperCount 款暗色主题独立配置静态壁纸，带避让框裁切与骑行护读遮罩"
+                }
+                ListRow(
+                    title = "主题自定义壁纸",
+                    subtitle = wallpaperSubtitle,
+                    icon = Icons.Default.Image,
+                    iconTint = if (activeWallpaperCount > 0) DashColors.Green else DashColors.Cyan,
+                    onClick = onOpenWallpaperSettings
+                )
+                RowDivider(startInset = 16.dp)
                 val nitroAccent = Color(state.nitroColorPreset.swatchArgb)
                 var nitroStrobeDelayDraft by remember(state.nitroStrobeDelaySec) {
                     mutableFloatStateOf(state.nitroStrobeDelaySec.toFloat())
@@ -441,7 +470,7 @@ fun SettingsSheet(
                 val displayDelaySec = ((nitroStrobeDelayDraft * 10f).roundToInt() / 10.0)
                     .coerceIn(NitroBoostConfig.MIN_STROBE_DELAY_SEC, NitroBoostConfig.MAX_STROBE_DELAY_SEC)
                 val nitroImmediate = displayDelaySec <= 0.01
-                val nitroDelayBrief = if (state.selectedTheme.capabilities.hasCustomNitroEffect) {
+                val nitroDelayBrief = if (activeDesc.capabilities.hasCustomNitroEffect) {
                     "当前主题内置专属氮气特效（其他主题使用默认氮气）"
                 } else if (nitroImmediate) {
                     "检测到触发立即进入纯氮气"

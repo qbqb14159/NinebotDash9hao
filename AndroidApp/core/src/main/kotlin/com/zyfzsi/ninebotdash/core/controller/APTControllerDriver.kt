@@ -990,7 +990,7 @@ class APTControllerDriver(
     }
 
     override fun matchesDiscoveredDevice(device: BLEDiscoveredDevice): Boolean {
-        if (device.advertisesNUS || device.looksLikeNinebotSN) return false
+        if (device.isNinebotCandidate) return false
         if (!looksLikeAPTBrand(device.name)) return false
         val explicit = explicitVariant(device.name)
         return when (kind) {

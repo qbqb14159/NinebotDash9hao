@@ -7,8 +7,11 @@ package com.zyfzsi.ninebotdash.core
 
 import com.zyfzsi.ninebotdash.core.ble.AccessoryScanResults
 import com.zyfzsi.ninebotdash.core.ble.BLEDiscoveredDevice
+import com.zyfzsi.ninebotdash.core.ble.NinebotBLEAdvertisement
+import com.zyfzsi.ninebotdash.core.ble.NinebotNUSConstants
 import com.zyfzsi.ninebotdash.core.ble.VehicleBLETelemetry
 import com.zyfzsi.ninebotdash.core.bms.BMSDriverRegistry
+import com.zyfzsi.ninebotdash.core.bms.BMSKind
 import com.zyfzsi.ninebotdash.core.controller.APTBLEConstants
 import com.zyfzsi.ninebotdash.core.controller.APTControllerDriver
 import com.zyfzsi.ninebotdash.core.controller.AUSIBLEConstants
@@ -591,5 +594,89 @@ class AccessoryScanTest {
         val manualCfg = cfg.copy(manualOverrideGearRatio = true, gearRatio = 21.77)
         tel = driver.recomputeDerivedMetrics(tel, manualCfg)
         assertEquals(90.0, tel.speedKmh ?: 0.0, 0.05)
+    }
+
+    @Test
+    fun lanbaoAnd14CharAccessoryNamesAreNeverFilteredAsNinebotVehicles() {
+        val realLanbaoNoSvc = device("lb-real-1", "BlueBabeQC6977")
+        val realLanbaoWithFFE0 = device("lb-real-2", "BlueBabeQC6977", services = listOf("FFE0"))
+        for (dev in listOf(realLanbaoNoSvc, realLanbaoWithFFE0)) {
+            assertFalse("BlueBabeQC6977 must not match Ninebot SN heuristic", dev.looksLikeNinebotSN)
+            assertFalse("BlueBabeQC6977 must pass BMS/accessory scan gate", dev.isNinebotCandidate)
+            assertFalse(dev.supportsOneClickPairing)
+            assertEquals(BMSKind.LANBAO, BMSDriverRegistry.inferKind(dev)?.first)
+        }
+
+        val bmsScan = AccessoryScanResults { BMSDriverRegistry.inferKind(it) != null }
+        for (cand in listOf(realLanbaoNoSvc, device("nb-real", "N4GSD2501A1234"))) {
+            if (!cand.isNinebotCandidate) bmsScan.record(cand)
+        }
+        assertEquals(listOf("lb-real-1"), bmsScan.matchingDevices.map { it.id })
+
+        val nonNinebot14CharNames = listOf(
+            "BLUEBABEQC6977",
+            "BLUEBABE123456",
+            "BLUE1234567890",
+            "LB010203040506",
+            "JKBMS123456789",
+            "JIKONG12345678",
+            "ANTBMS12345678",
+            "YYBMS123456789",
+            "DALY0102030405",
+            "JIABAIDA123456",
+            "TIANPWR1234567",
+            "EM2APP12345678",
+            "EM020102030405",
+            "HBB12345SOC085",
+            "FarDriver12345",
+            "FARDRIVER12345",
+            "APTNeoPolo1234",
+            "APTA8123456789",
+            "LBMC0102030405",
+            "BLUETOOTH00001",
+            "ABCDEFGHIJKLMN",
+            "12345678901234"
+        )
+        for (rawName in nonNinebot14CharNames) {
+            val dev = device("non-$rawName", rawName)
+            assertFalse("$rawName must not be treated as a Ninebot SN", dev.looksLikeNinebotSN)
+            assertFalse("$rawName must not be treated as a Ninebot candidate", dev.isNinebotCandidate)
+        }
+
+        val renamedFFE0 = device("ren-1", "MYMETER1234567", services = listOf("FFE0"))
+        assertFalse(renamedFFE0.isNinebotCandidate)
+        assertFalse(renamedFFE0.supportsOneClickPairing)
+
+        val renamedJKMfg = device("ren-2", "CUSTOMPACK1234", manufacturers = listOf(0x0B65))
+        assertFalse(renamedJKMfg.isNinebotCandidate)
+        assertFalse(renamedJKMfg.supportsOneClickPairing)
+
+        val genuineNinebotSNs = listOf("N4GSD2501A1234", "N2GTR2500B9999", "N3GTC2345A1234", "01GX1234567890", "B2GTC2401A1234")
+        for (sn in genuineNinebotSNs) {
+            val dev = device("nb-$sn", sn)
+            assertTrue("$sn must remain recognized as Ninebot SN", dev.looksLikeNinebotSN)
+            assertTrue("$sn must remain a Ninebot candidate", dev.isNinebotCandidate)
+            assertTrue(dev.supportsOneClickPairing)
+            assertNull(ExternalControllerRegistry.matchedKind(dev))
+        }
+
+        val nusRenamed = BLEDiscoveredDevice(
+            id = "nb-nus",
+            name = "BlueBabeQC6977",
+            rssi = -58,
+            advertisesNUS = true,
+            advertisedServiceUUIDs = listOf(NinebotNUSConstants.SERVICE_UUID)
+        )
+        assertTrue(nusRenamed.isNinebotCandidate)
+
+        val mfgOnly = BLEDiscoveredDevice(
+            id = "nb-mfg",
+            name = "APT-F750",
+            rssi = -58,
+            advertisesNUS = false,
+            ninebotAdvertisement = NinebotBLEAdvertisement(manufacturerIDOnAir = 0x4E42, protocolVersion = 2)
+        )
+        assertTrue(mfgOnly.isNinebotCandidate)
+        assertNull(ExternalControllerRegistry.matchedKind(mfgOnly))
     }
 }

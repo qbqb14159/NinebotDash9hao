@@ -124,6 +124,9 @@ import com.zyfzsi.ninebotdash.core.controller.ExternalControllerConnectionState
 import com.zyfzsi.ninebotdash.core.navigation.NavigationStatus
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardBrand
+import com.zyfzsi.ninebotdash.core.hottheme.AnyThemeDescriptor
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeRegistryEntry
+import com.zyfzsi.ninebotdash.core.hottheme.ThemeSelection
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
@@ -131,6 +134,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.ThemeFavorites
 import com.zyfzsi.ninebotdash.core.update.AppReleaseInfo
 import com.zyfzsi.ninebotdash.core.update.AppUpdateChecker
 import com.zyfzsi.ninebotdash.core.whatsnew.WhatsNewCatalog
+import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
 import com.zyfzsi.ninebotdash.service.DashboardRuntime
 import com.zyfzsi.ninebotdash.service.DashboardUiState
 import com.zyfzsi.ninebotdash.stream.LinkMode
@@ -165,6 +169,10 @@ fun MainScreen(
     var showControllerSettings by remember { mutableStateOf(false) }
     var showBatterySettings by remember { mutableStateOf(false) }
     var showNavigationSheet by remember { mutableStateOf(false) }
+    var showWallpaperEditor by remember { mutableStateOf(false) }
+    var wallpaperEditorSelection by remember { mutableStateOf<ThemeSelection>(ThemeSelection.Builtin(DashboardTheme.CYBER_SPORT)) }
+    var wallpaperEditorProfile by remember { mutableStateOf<DashScreenProfile?>(null) }
+    var wallpaperEditorAllowSwitch by remember { mutableStateOf(false) }
     var showP2pScanner by remember { mutableStateOf(false) }
     var showLogs by remember { mutableStateOf(false) }
     var confirmResetTrip by remember { mutableStateOf(false) }
@@ -227,12 +235,26 @@ fun MainScreen(
     ) { padding ->
         if (primaryTab == MainPrimaryTab.THEMES) {
             ThemeGalleryPage(
-                selectedTheme = state.selectedTheme,
-                favoriteThemes = state.favoriteThemes,
+                runtime = runtime,
+                activeSelection = state.activeThemeSelection,
+                allDescriptors = state.allThemeDescriptors,
+                favoriteThemeIds = state.favoriteThemeIds,
+                availableHotThemeUpdates = state.availableHotThemeUpdates,
+                hotThemeChangeCounter = state.hotThemeChangeCounter,
                 currentDashboardModel = state.dashboardModel,
+                wallpaperStore = runtime.wallpaperStore,
+                wallpaperThemeIdsWithImage = state.wallpaperThemeIdsWithImage,
+                wallpaperConfigsById = state.wallpaperConfigsById,
+                wallpaperChangeCounter = state.wallpaperChangeCounter,
                 isActiveTab = true,
-                onApplyTheme = { runtime.selectTheme(it) },
-                onToggleFavorite = { runtime.toggleFavoriteTheme(it) },
+                onApplySelection = { runtime.selectThemeSelection(it) },
+                onToggleFavoriteId = { runtime.toggleFavoriteThemeId(it) },
+                onEditWallpaper = { selection, profile ->
+                    wallpaperEditorSelection = selection
+                    wallpaperEditorProfile = profile
+                    wallpaperEditorAllowSwitch = false
+                    showWallpaperEditor = true
+                },
                 onOpenUrl = onOpenUrl,
                 modifier = Modifier
                     .fillMaxSize()
@@ -257,6 +279,15 @@ fun MainScreen(
                         onDismiss = { runtime.dismissUpdateBanner() }
                     )
                 }
+                if (state.availableHotThemeUpdates.isNotEmpty() && !state.hotThemeUpdateBannerDismissed) {
+                    HotThemeUpdateNotificationBanner(
+                        updates = state.availableHotThemeUpdates,
+                        isUpdating = state.isUpdatingHotThemes,
+                        onUpdateAll = { runtime.triggerUpdateAllHotThemes() },
+                        onOpenThemes = { primaryTab = MainPrimaryTab.THEMES },
+                        onDismiss = { runtime.dismissHotThemeUpdateBanner() }
+                    )
+                }
 
                 HeroCard(
                     runtime = runtime,
@@ -271,11 +302,14 @@ fun MainScreen(
                     onSwitchSuggestedModel = { runtime.setDashboardModel(it) }
                 )
 
-                if (state.favoriteThemes.isNotEmpty()) {
+                val favDescriptors = remember(state.allThemeDescriptors, state.favoriteThemeIds) {
+                    state.allThemeDescriptors.filter { it.id in state.favoriteThemeIds }
+                }
+                if (favDescriptors.isNotEmpty()) {
                     FavoriteThemeQuickStrip(
-                        selected = state.selectedTheme,
-                        favorites = state.favoriteThemes,
-                        onSelect = { runtime.selectTheme(it) },
+                        selectedId = state.activeThemeDescriptor.id,
+                        favorites = favDescriptors,
+                        onSelect = { runtime.selectThemeSelection(it.selection) },
                         onOpenGallery = { primaryTab = MainPrimaryTab.THEMES }
                     )
                 }
@@ -531,6 +565,13 @@ fun MainScreen(
                 runtime.clearNavigationMessages()
                 showNavigationSheet = true
             },
+            onOpenWallpaperSettings = {
+                showSettings = false
+                wallpaperEditorSelection = state.activeThemeSelection
+                wallpaperEditorProfile = null
+                wallpaperEditorAllowSwitch = true
+                showWallpaperEditor = true
+            },
             onManualTargetIpChange = { runtime.setManualTargetIp(it) },
             onDashboardModelChange = { runtime.setDashboardModel(it) },
             onTargetFpsChange = { runtime.setTargetFps(it) },
@@ -683,6 +724,16 @@ fun MainScreen(
             },
             onStopScan = { runtime.stopBleScan() },
             onGearDiagnosticProbeChange = { runtime.setBleGearDiagnosticProbeActive(it) }
+        )
+    }
+
+    if (showWallpaperEditor) {
+        CustomWallpaperEditorSheet(
+            runtime = runtime,
+            initialSelection = wallpaperEditorSelection,
+            initialScreenProfile = wallpaperEditorProfile,
+            allowThemeSwitching = wallpaperEditorAllowSwitch,
+            onDismiss = { showWallpaperEditor = false }
         )
     }
 
@@ -1029,7 +1080,7 @@ private fun HeroCard(
                     horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     Text(
-                        state.selectedTheme.displayName,
+                        state.activeThemeDescriptor.displayName,
                         color = DashColors.Cyan,
                         fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
@@ -1208,12 +1259,11 @@ private fun DashboardLinkCard(
 
 @Composable
 private fun FavoriteThemeQuickStrip(
-    selected: DashboardTheme,
-    favorites: Set<DashboardTheme>,
-    onSelect: (DashboardTheme) -> Unit,
+    selectedId: String,
+    favorites: List<AnyThemeDescriptor>,
+    onSelect: (AnyThemeDescriptor) -> Unit,
     onOpenGallery: () -> Unit
 ) {
-    val ordered = ThemeFavorites.ordered(favorites)
     LazyRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         contentPadding = PaddingValues(horizontal = 16.dp),
@@ -1234,15 +1284,15 @@ private fun FavoriteThemeQuickStrip(
                 Text("收藏", color = DashColors.TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
-        items(ordered, key = { it.name }) { theme ->
-            val isSel = theme == selected
+        items(favorites, key = { it.id }) { item ->
+            val isSel = item.id == selectedId
             val border by animateColorAsState(if (isSel) DashColors.Cyan else DashColors.CardBorder, label = "favPillBorder")
             Row(
                 modifier = Modifier
                     .clip(DashShapes.Pill)
                     .background(if (isSel) DashColors.Cyan.copy(alpha = 0.12f) else DashColors.CardSurface)
                     .border(if (isSel) 1.3.dp else 1.dp, border, DashShapes.Pill)
-                    .clickable { onSelect(theme) }
+                    .clickable { onSelect(item) }
                     .padding(horizontal = 11.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -1251,7 +1301,7 @@ private fun FavoriteThemeQuickStrip(
                     Box(Modifier.size(6.dp).clip(CircleShape).background(DashColors.Cyan))
                 }
                 Text(
-                    theme.displayName,
+                    item.displayName,
                     color = if (isSel) DashColors.Cyan else DashColors.TextPrimary,
                     fontWeight = if (isSel) FontWeight.Bold else FontWeight.Medium,
                     fontSize = 12.sp,
@@ -1411,7 +1461,7 @@ private fun NavigationRow(
             ) {
                 Text(state.navigationSummaryLine, color = tint, fontSize = 13.sp, fontWeight = FontWeight.Medium)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                    if (!state.selectedTheme.capabilities.supportsNavigation) {
+                    if (!state.activeThemeDescriptor.capabilities.supportsNavigation) {
                         OutlinedButton(
                             onClick = onSwitchToNavTheme,
                             modifier = Modifier.weight(1f),
@@ -1760,6 +1810,66 @@ private fun UpdateNotificationBanner(
             PillButton("更新", onOpenReleasePage)
             IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
                 Icon(Icons.Default.Close, contentDescription = "关闭更新提示", tint = DashColors.TextTertiary, modifier = Modifier.size(18.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun HotThemeUpdateNotificationBanner(
+    updates: Map<String, ThemeRegistryEntry>,
+    isUpdating: Boolean,
+    onUpdateAll: () -> Unit,
+    onOpenThemes: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val sorted = remember(updates) {
+        updates.values.sortedBy { it.name.lowercase() }
+    }
+    val summaryText = remember(sorted) {
+        when {
+            sorted.isEmpty() -> ""
+            sorted.size == 1 -> "${sorted.first().name} → v${sorted.first().version}"
+            sorted.size == 2 -> sorted.joinToString("、") { "${it.name} v${it.version}" }
+            else -> "${sorted.take(2).joinToString("、") { "${it.name} v${it.version}" }} 等 ${sorted.size} 个主题"
+        }
+    }
+    Surface(
+        color = DashColors.CardSurface,
+        shape = DashShapes.Card,
+        border = BorderStroke(1.dp, DashColors.Purple.copy(alpha = 0.42f))
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 6.dp, top = 12.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            IconTile(Icons.Default.Palette, DashColors.Purple)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clickable(onClick = onOpenThemes)
+            ) {
+                Text(
+                    "发现 ${sorted.size} 个主题有更新",
+                    color = DashColors.TextPrimary,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp
+                )
+                Text(
+                    summaryText,
+                    color = DashColors.TextSecondary,
+                    fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            PillButton(
+                text = if (isUpdating) "更新中…" else "一键更新",
+                onClick = { if (!isUpdating) onUpdateAll() }
+            )
+            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                Icon(Icons.Default.Close, contentDescription = "关闭主题更新提示", tint = DashColors.TextTertiary, modifier = Modifier.size(18.dp))
             }
         }
     }
