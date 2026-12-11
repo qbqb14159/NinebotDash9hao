@@ -1,6 +1,16 @@
-## NinebotDash v1.7.0 (Build 33) 更新说明
+## 九号仪表投屏 v1.7.0 (Build 34) 更新说明
 
-### 特别感谢 · 社区大佬贡献
+### NinebotDash9hao Build 34 定制新增
+
+- **两套独家 FluxVM 主题静默预装**（零改动上游主题源码，支持导航热插拔）：
+  - **「复古双盘」（`classic_twin_dial`）**：暖金经典双表盘与 1.4s 指针扫表自检。
+  - **「跃马黄表」（`scuderia_yellow`）**：Giallo Modena 跃马黄底高对比刻度、红色悬浮指针与 24 段斜切能量条。
+- **通用外挂浮窗 Hub 与 4-Tab CustomUI 增强**：双端统一外挂浮窗调度（实时功率波形等）及仪表/导航/连接/设置四栏交互打磨。
+- **0-Token 上游同步与不变量校验闭环**：内置双端不变量守卫与自动发版脚本，持续零冲突跟进上游更新。
+
+---
+
+### 上游 v1.7.0 核心更新 · 特别感谢社区大佬贡献
 
 - **[@dowevip](https://github.com/dowevip)（#110、#120）—— 两套全新内置社区主题**：
   - **「六星通缉 SIX STARS」（`sixstars`）**：致敬《GTA VI》的游戏风格仪表主题，迈阿密海岸落日与复古漫画人物配深紫斜切座舱、自绘街机数字车速、自定义斜切高德导航视口与实车档位/胎压底栏；自带专属 `SIX STAR MODE` 渐进叠加氮气特效（六星依次激活、落日→午夜双场景切换、动态速度线与游戏 HUD 彩蛋图标）。
@@ -27,7 +37,7 @@
 
 ## 安装与使用指引
 
-1. **iOS（`iOS 16.0+` arm64）**：下载 **`NinebotDash-1.7.0-build33-unsigned.ipa`**（Bundle ID：`com.zyfzsi.ninebotdash`），通过 **TrollStore** 直接安装，或使用 **Sideloadly / AltStore / SideStore / 爱思助手** 签名安装。
-2. **Android / 鸿蒙（`Android 8.0+`）**：下载 **`NinebotDash-Android-1.7.0-build33-release.apk`** 直接安装（同签名支持无缝覆盖升级），授予位置（建议「始终允许」）、附近设备/蓝牙及通知权限即可。
+1. **iOS（`iOS 16.0+` arm64）**：下载 **`NinebotDash9hao-1.7.0-build34-unsigned.ipa`**（Bundle ID：`com.zyfzsi.ninebotdash`），通过 **TrollStore** 直接安装，或使用 **Sideloadly / AltStore / SideStore / 爱思助手** 签名安装。
+2. **Android / 鸿蒙（`Android 8.0+`）**：下载 **`NinebotDash9hao-Android-1.7.0-build34-release.apk`** 直接安装（同签名支持无缝覆盖升级），授予位置（建议「始终允许」）、附近设备/蓝牙及通知权限即可。
 3. **九号一键配对免开官方 App**：彻底关闭官方「九号出行」后台，车辆通电靠近车头，在首页进入「九号车辆蓝牙 → 扫描并一键配对」，待提示车机就绪后短按车上 P 键即可完成配对并自动开启投屏开屏联动；如已备好离线凭证也可手动导入（优先读取）。不配对蓝牙时同样支持手机 GPS + 惯导测速。
 4. **极核仪表、主题市场与投屏提示**：九号连上仪表 Wi-Fi（Android 支持 Wi-Fi Direct 直连）后点击「开始投屏」即可；极核 6.2 寸与 AE3 5 寸用户在「设置 → 仪表尺寸」选择对应型号、连上仪表 Wi-Fi 即可投屏（极核 6.2 寸支持 `60 FPS`）。打开「主题库 → 主题市场 / 导入」可随时热加载新主题，不投屏时也可直接切换为 **手机全屏横屏仪表模式** 使用。

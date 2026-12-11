@@ -1,5 +1,14 @@
 # 版本更新日志（Changelog）
 
+## v1.7.0 (Build 34 · NinebotDash9hao 定制移植版) - 2026-12-11
+- **阶段 1 · 通用外挂浮窗 Hub（双端零冲突）**：
+  - 新增 `CustomOverlayHub` 统一渲染调度，集成实时功率波形浮窗、骑行状态角标与自定义浮窗配置。
+- **阶段 2 · 4-Tab CustomUI 深度增强（双端）**：
+  - 强化仪表页、导航页、连接页（九号离线密钥 + 彦阳 BMS）与设置页的交互体验和状态联动。
+- **阶段 3 · 私有 FluxVM 主题静默预装与 0-Token 自动发版闭环**：
+  - 新增 **「复古双盘」（`classic_twin_dial`）** 与 **「跃马黄表」（`scuderia_yellow`）** 两套私有 FluxVM `.ndtheme` 主题，首次启动静默预装至双端热加载主题库（零改动上游 `Themes/*` 源码，尊重用户手动卸载）。
+  - 落地 `Tools/verify_fork_invariants.py` 与 `Tools/auto_release.sh` 全自动同步校验与发版流水线。
+
 ## v1.7.0 (Build 33 · NinebotDash9hao 定制移植版) - 2026-12-09
 - **同步上游 v1.7.0 (Build 33)**：
   - 合入上游 `zyfzsi/NinebotDash` v1.7.0 (Build 33) 全部新特性：原生 FluxVM 热加载主题引擎与官方主题市场（国内多源加速与启动自动检测更新）、主题自定义静态壁纸编辑器与压暗遮罩、手机全屏横屏原生 HiDPI 矢量渲染、社区新主题「六星通缉 SIX STARS」（`sixstars`）与「OUT & PROUD」（`outproud`）、九号 5 寸避让区实机重校准、Android 硬件 H.264 EGL14 Input Surface 编码优化、车辆通电 3 秒稳定保护与原车档位严格读取九号车机蓝牙等。
