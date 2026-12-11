@@ -1,4 +1,9 @@
-## 九号仪表投屏 v1.7.0 (Build 35) 更新说明
+## 九号仪表投屏 v1.7.0 (Build 36) 更新说明
+
+### NinebotDash9hao Build 36 签名升级说明
+
+- **切换为固定 Android Release 正式签名证书**：功能与代码逻辑与 Build 35 完全一致，仅启用固定 Release 签名证书（V1+V2+V3 签名）。
+- **升级提示**：从 Build 35 升级本版需**最后一次卸载重装**，今后所有后续版本均可直接覆盖升级。
 
 ### NinebotDash9hao Build 35 修复与优化
 

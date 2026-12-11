@@ -1,5 +1,10 @@
 # 版本更新日志（Changelog）
 
+## v1.7.0 (Build 36 · NinebotDash9hao 定制移植版) - 2026-12-11
+- **Android 正式签名切换**：
+  - 功能与代码逻辑与 Build 35 完全一致，仅切换为固定 Android Release 正式签名证书（启用 V1+V2+V3 签名）。
+  - 从 Build 35 升级本版需最后一次卸载重装，之后所有版本可直接覆盖升级。
+
 ## v1.7.0 (Build 35 · NinebotDash9hao 定制移植版) - 2026-12-11
 - **Android 端交互与投屏修复**：
   - 修复主题画廊全屏弹窗底部「应用主题」确认按钮在 Edge-to-Edge 模式下被系统导航栏遮挡的问题（改为 Activity 内全屏覆盖层）。
