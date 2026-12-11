@@ -64,6 +64,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -316,6 +317,7 @@ fun CustomRootScreen(
                                 showP2pScanner = true
                             }
                         },
+                        onRequestP2pPermissions = onRequestP2pPermissions,
                         onRequestLocation = onRequestLocationPermissions,
                         onOpenTripHistory = { showTripHistory = true },
                         onConfirmResetTrip = { confirmResetTrip = true }
@@ -477,58 +479,53 @@ fun CustomRootScreen(
             )
         }
 
-        // 完整主题画廊弹窗（复用上游 ThemeGalleryPage）
+        // 完整主题画廊全屏覆盖层（复用上游 ThemeGalleryPage；使用 Activity 内全屏 Surface 避免 Dialog 窗口裁切底部确认按钮）
         if (showThemeGallery) {
-            Dialog(
-                onDismissRequest = { showThemeGallery = false },
-                properties = DialogProperties(usePlatformDefaultWidth = false)
+            Surface(
+                modifier = Modifier.fillMaxSize(),
+                color = Color(0xFF0A0D14)
             ) {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = Color(0xFF0A0D14)
-                ) {
-                    Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "主题画廊",
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 18.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                            TextButton(onClick = { showThemeGallery = false }) {
-                                Text("完成", color = Color(0xFF38BDF8), fontWeight = FontWeight.SemiBold)
-                            }
-                        }
-                        ThemeGalleryPage(
-                            runtime = runtime,
-                            activeSelection = state.activeThemeSelection,
-                            allDescriptors = state.allThemeDescriptors,
-                            favoriteThemeIds = state.favoriteThemeIds,
-                            availableHotThemeUpdates = state.availableHotThemeUpdates,
-                            hotThemeChangeCounter = state.hotThemeChangeCounter,
-                            currentDashboardModel = state.dashboardModel,
-                            wallpaperStore = runtime.wallpaperStore,
-                            wallpaperThemeIdsWithImage = state.wallpaperThemeIdsWithImage,
-                            wallpaperConfigsById = state.wallpaperConfigsById,
-                            wallpaperChangeCounter = state.wallpaperChangeCounter,
-                            isActiveTab = true,
-                            onApplySelection = { runtime.selectThemeSelection(it) },
-                            onToggleFavoriteId = { runtime.toggleFavoriteThemeId(it) },
-                            onEditWallpaper = { selection, profile ->
-                                wallpaperEditorSelection = selection
-                                wallpaperEditorProfile = profile
-                                showWallpaperEditor = true
-                            },
-                            onOpenUrl = onOpenUrl,
+                Column(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "主题画廊",
+                            color = Color.White,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 18.sp,
                             modifier = Modifier.weight(1f)
                         )
+                        TextButton(onClick = { showThemeGallery = false }) {
+                            Text("完成", color = Color(0xFF38BDF8), fontWeight = FontWeight.SemiBold)
+                        }
                     }
+                    ThemeGalleryPage(
+                        runtime = runtime,
+                        activeSelection = state.activeThemeSelection,
+                        allDescriptors = state.allThemeDescriptors,
+                        favoriteThemeIds = state.favoriteThemeIds,
+                        availableHotThemeUpdates = state.availableHotThemeUpdates,
+                        hotThemeChangeCounter = state.hotThemeChangeCounter,
+                        currentDashboardModel = state.dashboardModel,
+                        wallpaperStore = runtime.wallpaperStore,
+                        wallpaperThemeIdsWithImage = state.wallpaperThemeIdsWithImage,
+                        wallpaperConfigsById = state.wallpaperConfigsById,
+                        wallpaperChangeCounter = state.wallpaperChangeCounter,
+                        isActiveTab = true,
+                        onApplySelection = { runtime.selectThemeSelection(it) },
+                        onToggleFavoriteId = { runtime.toggleFavoriteThemeId(it) },
+                        onEditWallpaper = { selection, profile ->
+                            wallpaperEditorSelection = selection
+                            wallpaperEditorProfile = profile
+                            showWallpaperEditor = true
+                        },
+                        onOpenUrl = onOpenUrl,
+                        modifier = Modifier.weight(1f)
+                    )
                 }
             }
         }
@@ -739,10 +736,12 @@ private fun CockpitTabContent(
     onOpenThemeGallery: () -> Unit,
     onOpenBleSettings: () -> Unit,
     onOpenP2pScanner: () -> Unit,
+    onRequestP2pPermissions: () -> Unit,
     onRequestLocation: () -> Unit,
     onOpenTripHistory: () -> Unit,
     onConfirmResetTrip: () -> Unit
 ) {
+    val context = LocalContext.current
     val previewBmp by runtime.previewBitmap.collectAsState()
     val aspectRatio = remember(state.dashboardModel) {
         state.dashboardModel.width.toFloat() / state.dashboardModel.height.coerceAtLeast(1).toFloat()
@@ -920,11 +919,29 @@ private fun CockpitTabContent(
             )
         }
 
-        // 3. 一键投屏主按钮 + 链接扫描
+        // 3. 一键投屏主按钮 + 连接方式切换与链接扫描
+        val isAutoConnectingP2p = state.isAutoConnectingP2p && !state.isStreamingToNinebot
+        val needsNinebotP2pSetup = !isZeeho &&
+            state.linkMode == LinkMode.WIFI_DIRECT_P2P &&
+            !state.p2pState.isGroupFormed
         Button(
             onClick = {
-                if (!state.isStreamingToNinebot && !state.hasFineLocationPermission) {
+                if (state.isStreamingToNinebot || isAutoConnectingP2p) {
+                    runtime.toggleNinebotStreaming()
+                    return@Button
+                }
+                if (!state.hasFineLocationPermission) {
                     onRequestLocation()
+                }
+                if (needsNinebotP2pSetup) {
+                    if (!NinebotP2pManager.hasPermissions(context)) {
+                        onRequestP2pPermissions()
+                        return@Button
+                    }
+                    if (state.p2pState.savedDashboard == null) {
+                        onOpenP2pScanner()
+                        return@Button
+                    }
                 }
                 runtime.toggleNinebotStreaming()
             },
@@ -933,37 +950,116 @@ private fun CockpitTabContent(
                 .height(54.dp),
             shape = RoundedCornerShape(16.dp),
             colors = ButtonDefaults.buttonColors(
-                containerColor = if (state.isStreamingToNinebot) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary
+                containerColor = when {
+                    state.isStreamingToNinebot -> MaterialTheme.colorScheme.error
+                    isAutoConnectingP2p -> Color(0xFFFF9500)
+                    else -> MaterialTheme.colorScheme.primary
+                }
             )
         ) {
-            Icon(
-                imageVector = if (state.isStreamingToNinebot) Icons.Default.Stop else Icons.Default.PlayArrow,
-                contentDescription = null
-            )
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = if (state.isStreamingToNinebot) "停止投屏" else "开始投屏到仪表",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold
-            )
+            if (isAutoConnectingP2p) {
+                CircularProgressIndicator(
+                    color = Color.White,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "正在连接仪表…（点击取消）",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color.White
+                )
+            } else {
+                Icon(
+                    imageVector = if (state.isStreamingToNinebot) Icons.Default.Stop else Icons.Default.PlayArrow,
+                    contentDescription = null
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (state.isStreamingToNinebot) "停止投屏" else "开始投屏到仪表",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+            }
         }
 
-        if (!isZeeho && state.linkMode == LinkMode.WIFI_DIRECT_P2P) {
-            OutlinedButton(
-                onClick = onOpenP2pScanner,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp)
-            ) {
-                Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = if (state.p2pState.connectedDeviceName != null) {
-                        "已连仪表 P2P：${state.p2pState.connectedDeviceName}（重扫）"
-                    } else {
-                        "扫描附近九号仪表（Wi-Fi Direct）"
-                    },
-                    fontSize = 13.sp
-                )
+        if (!isZeeho) {
+            CustomSectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("投屏连接方式", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        text = when {
+                            state.linkMode == LinkMode.WIFI_MANUAL_IP -> "目标 ${state.manualTargetIp.ifBlank { "192.168.1.1" }}"
+                            state.p2pState.isGroupFormed -> "已直连 ${state.p2pState.connectedDeviceName ?: "仪表"}"
+                            state.p2pState.savedDashboard != null -> "待重连 ${state.p2pState.savedDashboard.name}"
+                            else -> "未配对直连仪表"
+                        },
+                        fontSize = 11.5.sp,
+                        color = if (state.linkMode == LinkMode.WIFI_MANUAL_IP || state.p2pState.isGroupFormed) {
+                            MaterialTheme.colorScheme.tertiary
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    LinkMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = state.linkMode == mode,
+                            onClick = { runtime.setLinkMode(mode) },
+                            label = { Text(mode.displayName, fontSize = 12.sp, maxLines = 1) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                if (state.linkMode == LinkMode.WIFI_DIRECT_P2P) {
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onOpenP2pScanner,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (state.p2pState.connectedDeviceName != null) {
+                                "已连仪表 P2P：${state.p2pState.connectedDeviceName}（重扫）"
+                            } else {
+                                "扫描附近九号仪表（Wi-Fi Direct）"
+                            },
+                            fontSize = 13.sp
+                        )
+                    }
+                    if (state.p2pState.isGroupFormed && !state.p2pState.isVerifiedNinebotGo) {
+                        Spacer(Modifier.height(6.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "当前 P2P 设备未识别为九号仪表，请确认后点击信任。",
+                                fontSize = 11.5.sp,
+                                color = Color(0xFFFF9500),
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { runtime.trustCurrentP2pGroup() }) {
+                                Text("信任并允许推流", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "请先在系统 Wi-Fi 中连接仪表热点，再点上方「开始投屏到仪表」。",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
