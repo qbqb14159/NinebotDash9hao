@@ -131,7 +131,8 @@ jobs:
         run: |
           cd AndroidApp
           chmod +x gradlew
-          ./gradlew :core:test :app:testDebugUnitTest :app:assembleRelease --no-daemon
+          ./gradlew :core:test :app:testDebugUnitTest --no-daemon
+          ./gradlew :app:assembleRelease --no-daemon
 
       - name: Package Android APK & SHA-256
         id: package_apk
