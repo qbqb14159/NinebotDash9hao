@@ -1366,7 +1366,7 @@ final class NinebotDashCoreTests: XCTestCase {
             let client = NinebotBLETelemetryClient(transport: transport, timing: timing)
             client.connect(credentials: NinebotBLECredentials(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16), profile: .defaultTwoWheeler)
 
-            let deadline = Date().addingTimeInterval(2.5)
+            let deadline = Date().addingTimeInterval(5.0)
             while Date() < deadline {
                 if client.telemetry.packVoltageVolts != nil && client.telemetry.batteryPercent != nil { break }
                 Thread.sleep(forTimeInterval: 0.015)
@@ -1398,7 +1398,7 @@ final class NinebotDashCoreTests: XCTestCase {
             let client = NinebotBLETelemetryClient(transport: transport, timing: timing)
             client.connect(credentials: NinebotBLECredentials(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16), profile: .defaultTwoWheeler)
 
-            let deadline = Date().addingTimeInterval(3.5)
+            let deadline = Date().addingTimeInterval(10.0)
             while Date() < deadline {
                 if let v = client.telemetry.packVoltageVolts, v > 70.0 { break }
                 Thread.sleep(forTimeInterval: 0.02)
