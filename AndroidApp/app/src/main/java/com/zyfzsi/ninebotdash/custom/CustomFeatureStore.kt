@@ -8,10 +8,19 @@ import android.os.SystemClock
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
+import com.zyfzsi.ninebotdash.service.DashboardRuntime
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import java.io.File
 import java.lang.ref.WeakReference
 import kotlin.math.max
 
@@ -35,6 +44,15 @@ data class CustomFeatureUiState(
     val colorSchemePreference: CustomColorSchemePreference = CustomColorSchemePreference.SYSTEM,
     val dashboardLightModeEnabled: Boolean = false,
     val powerWaveformOverlayEnabled: Boolean = false,
+    val safetyGuardianEnabled: Boolean = true,
+    val safetyCellDeltaThresholdMv: Int = 50,
+    val safetyCellTempThresholdC: Double = 55.0,
+    val safetyMosTempThresholdC: Double = 75.0,
+    val safetyTireLowBar: Double = 1.8,
+    val safetyTireHighBar: Double = 3.2,
+    val autoStopOnPowerOffEnabled: Boolean = true,
+    val lastAutoArchivedTrip: CustomTripArchiveSummary? = null,
+    val recordedTrips: List<RecordedTrip> = emptyList(),
     val pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = null
 )
 
@@ -55,10 +73,15 @@ class CustomFeatureStore private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val tripRecorderStore: TripRecorderStore = TripRecorderStore(File(appContext.filesDir, "CustomTrips"))
     private val lock = Any()
     private val calibrator = HallGPSSpeedCalibrator()
     private val amapHDFetcher = AmapHDTileFetcher(appContext)
     private var boundTileManagerRef: WeakReference<AndroidDarkMapTileManager>? = null
+    private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var boundRuntimeRef: WeakReference<DashboardRuntime>? = null
+    private var runtimeObserverJob: Job? = null
+    private var powerOffWatchdogJob: Job? = null
 
     @Volatile
     private var liveParams: LiveCalibrationParams
@@ -88,6 +111,13 @@ class CustomFeatureStore private constructor(context: Context) {
         GlobalDashboardLightMode.isEnabled = savedLightMode
         val savedWaveformOverlay = prefs.getBoolean(KEY_POWER_WAVEFORM_OVERLAY, false)
         GlobalPowerWaveformOverlay.isEnabled = savedWaveformOverlay
+        val savedSafetyEnabled = prefs.getBoolean(KEY_SAFETY_GUARDIAN_ENABLED, true)
+        val savedCellDelta = prefs.getInt(KEY_SAFETY_CELL_DELTA_MV, 50).coerceIn(20, 300)
+        val savedCellTemp = prefs.getFloat(KEY_SAFETY_CELL_TEMP_C, 55.0f).toDouble().coerceIn(35.0, 85.0)
+        val savedMosTemp = prefs.getFloat(KEY_SAFETY_MOS_TEMP_C, 75.0f).toDouble().coerceIn(45.0, 110.0)
+        val savedTireLow = prefs.getFloat(KEY_SAFETY_TIRE_LOW_BAR, 1.8f).toDouble().coerceIn(1.0, 2.5)
+        val savedTireHigh = prefs.getFloat(KEY_SAFETY_TIRE_HIGH_BAR, 3.2f).toDouble().coerceIn(2.4, 4.5)
+        val savedAutoStop = prefs.getBoolean(KEY_AUTO_STOP_ON_POWER_OFF, true)
 
         liveParams = LiveCalibrationParams(
             multiplier = savedMult,
@@ -106,10 +136,20 @@ class CustomFeatureStore private constructor(context: Context) {
                 mapTileProvider = savedProvider,
                 colorSchemePreference = savedScheme,
                 dashboardLightModeEnabled = savedLightMode,
-                powerWaveformOverlayEnabled = savedWaveformOverlay
+                powerWaveformOverlayEnabled = savedWaveformOverlay,
+                safetyGuardianEnabled = savedSafetyEnabled,
+                safetyCellDeltaThresholdMv = savedCellDelta,
+                safetyCellTempThresholdC = savedCellTemp,
+                safetyMosTempThresholdC = savedMosTemp,
+                safetyTireLowBar = savedTireLow,
+                safetyTireHighBar = savedTireHigh,
+                autoStopOnPowerOffEnabled = savedAutoStop
             )
         )
         uiState = _uiState.asStateFlow()
+        syncSafetyGuardianConfig()
+        syncRideSessionConfig()
+        reloadRecordedTrips()
     }
 
     fun liveCalibrationParams(): LiveCalibrationParams = liveParams
@@ -187,9 +227,226 @@ class CustomFeatureStore private constructor(context: Context) {
         _uiState.update { it.copy(powerWaveformOverlayEnabled = enabled) }
     }
 
+    fun setSafetyGuardianEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_SAFETY_GUARDIAN_ENABLED, enabled).apply()
+        _uiState.update { it.copy(safetyGuardianEnabled = enabled) }
+        syncSafetyGuardianConfig()
+    }
+
+    fun setSafetyCellDeltaThresholdMv(mv: Int) {
+        val clamped = mv.coerceIn(20, 300)
+        prefs.edit().putInt(KEY_SAFETY_CELL_DELTA_MV, clamped).apply()
+        _uiState.update { it.copy(safetyCellDeltaThresholdMv = clamped) }
+        syncSafetyGuardianConfig()
+    }
+
+    fun setSafetyCellTempThresholdC(tempC: Double) {
+        val clamped = tempC.coerceIn(35.0, 85.0)
+        prefs.edit().putFloat(KEY_SAFETY_CELL_TEMP_C, clamped.toFloat()).apply()
+        _uiState.update { it.copy(safetyCellTempThresholdC = clamped) }
+        syncSafetyGuardianConfig()
+    }
+
+    fun setSafetyMosTempThresholdC(tempC: Double) {
+        val clamped = tempC.coerceIn(45.0, 110.0)
+        prefs.edit().putFloat(KEY_SAFETY_MOS_TEMP_C, clamped.toFloat()).apply()
+        _uiState.update { it.copy(safetyMosTempThresholdC = clamped) }
+        syncSafetyGuardianConfig()
+    }
+
+    fun setSafetyTireLowBar(bar: Double) {
+        val clamped = bar.coerceIn(1.0, 2.5)
+        prefs.edit().putFloat(KEY_SAFETY_TIRE_LOW_BAR, clamped.toFloat()).apply()
+        _uiState.update { it.copy(safetyTireLowBar = clamped) }
+        syncSafetyGuardianConfig()
+    }
+
+    fun setSafetyTireHighBar(bar: Double) {
+        val clamped = bar.coerceIn(2.4, 4.5)
+        prefs.edit().putFloat(KEY_SAFETY_TIRE_HIGH_BAR, clamped.toFloat()).apply()
+        _uiState.update { it.copy(safetyTireHighBar = clamped) }
+        syncSafetyGuardianConfig()
+    }
+
+    fun setAutoStopOnPowerOffEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_AUTO_STOP_ON_POWER_OFF, enabled).apply()
+        _uiState.update { it.copy(autoStopOnPowerOffEnabled = enabled) }
+        syncRideSessionConfig()
+    }
+
+    private fun syncSafetyGuardianConfig() {
+        val cur = _uiState.value
+        GlobalSafetyGuardian.config = GlobalSafetyGuardian.config.copy(
+            isEnabled = cur.safetyGuardianEnabled,
+            cellDeltaThresholdMv = cur.safetyCellDeltaThresholdMv,
+            cellTempThresholdC = cur.safetyCellTempThresholdC,
+            mosTempThresholdC = cur.safetyMosTempThresholdC,
+            tireLowBar = cur.safetyTireLowBar,
+            tireHighBar = cur.safetyTireHighBar
+        )
+    }
+
+    private fun syncRideSessionConfig() {
+        val cur = _uiState.value
+        CustomRideSessionHub.shared.config = CustomRideSessionHub.shared.config.copy(
+            autoStopOnPowerOffEnabled = cur.autoStopOnPowerOffEnabled
+        )
+    }
+
+    /**
+     * 单向观察上游 [DashboardRuntime] 的已发布遥测与连接态（零侵入上游 Core/Runtime）：
+     * - 同步彦阳 YYBMS 实时数据到 [CustomRideSessionHub]（供 #2 安全告警条与 #4 动态续航使用）
+     * - 监听九号原车 BLE 断连或熄火状态，执行 #10 熄火 5 秒防抖停流与行程归档（绝不做上车自动拉起投屏）
+     */
+    fun bindRuntime(runtime: DashboardRuntime) {
+        synchronized(lock) {
+            if (boundRuntimeRef?.get() === runtime && runtimeObserverJob?.isActive == true) {
+                return
+            }
+            boundRuntimeRef = WeakReference(runtime)
+            runtimeObserverJob?.cancel()
+            powerOffWatchdogJob?.cancel()
+
+            runtimeObserverJob = storeScope.launch {
+                var wasStreaming = false
+                runtime.uiState.collect { ui ->
+                    CustomRideSessionHub.shared.updateBMSTelemetry(
+                        telemetry = ui.bmsTelemetry,
+                        connected = ui.bmsState.isConnected
+                    )
+                    if (wasStreaming && !ui.isStreamingToNinebot && !ui.isDemoMode) {
+                        archiveCurrentRideNow(reason = "stop_streaming")
+                    }
+                    wasStreaming = ui.isStreamingToNinebot
+                    evaluatePowerOffAutoStop(
+                        runtime = runtime,
+                        isStreaming = ui.isStreamingToNinebot,
+                        bleConnected = ui.bleState.isConnected,
+                        vehicleMainPowerOn = ui.bleTelemetry.effectiveVehiclePoweredOn,
+                        isSimulated = ui.isDemoMode
+                    )
+                }
+            }
+
+            // 1 Hz watchdog to complete the 5-second debounce even when no new BLE events arrive after disconnect.
+            powerOffWatchdogJob = storeScope.launch {
+                while (isActive) {
+                    delay(1000L)
+                    if (!CustomRideSessionHub.shared.isPowerOffCountdownActive) continue
+                    val ui = runtime.uiState.value
+                    evaluatePowerOffAutoStop(
+                        runtime = runtime,
+                        isStreaming = ui.isStreamingToNinebot,
+                        bleConnected = ui.bleState.isConnected,
+                        vehicleMainPowerOn = ui.bleTelemetry.effectiveVehiclePoweredOn,
+                        isSimulated = ui.isDemoMode
+                    )
+                }
+            }
+        }
+    }
+
+    private fun evaluatePowerOffAutoStop(
+        runtime: DashboardRuntime,
+        isStreaming: Boolean,
+        bleConnected: Boolean,
+        vehicleMainPowerOn: Boolean?,
+        isSimulated: Boolean
+    ) {
+        val now = System.currentTimeMillis() / 1000.0
+        val action = CustomRideSessionHub.shared.evaluatePowerOffAutoStop(
+            isStreaming = isStreaming,
+            bleConnected = bleConnected,
+            vehicleMainPowerOn = vehicleMainPowerOn,
+            isSimulated = isSimulated,
+            atTimestampSec = now
+        ) ?: return
+
+        if (action.shouldStopStreaming && runtime.uiState.value.isStreamingToNinebot) {
+            runtime.stopNinebotStreaming(
+                sendBleStop = true,
+                recordManualStop = false,
+                fromDashboardExit = false
+            )
+            runtime.appendLog(
+                "检测到${action.reason.displayText}已持续 5 秒，已自动停止投屏并归档本趟骑行",
+                "CUSTOM"
+            )
+        } else if (action.archivedTrip != null) {
+            runtime.appendLog(
+                "检测到${action.reason.displayText}已持续 5 秒，已自动归档本趟骑行",
+                "CUSTOM"
+            )
+        }
+
+        val recorded = action.recordedTrip
+        val archived = action.archivedTrip
+        if (recorded != null) {
+            _uiState.update { it.copy(lastAutoArchivedTrip = recorded.summary) }
+            persistRecordedTripAsync(recorded)
+        } else if (archived != null) {
+            _uiState.update { it.copy(lastAutoArchivedTrip = archived) }
+            persistRecordedTripAsync(RecordedTrip(summary = archived, trackPoints = emptyList()))
+        }
+    }
+
+    /** Reloads all persisted trips from `filesDir/CustomTrips/` on an IO thread. */
+    fun reloadRecordedTrips() {
+        storeScope.launch(Dispatchers.IO) {
+            val loaded = runCatching { tripRecorderStore.loadAll() }.getOrDefault(emptyList())
+            _uiState.update { it.copy(recordedTrips = loaded) }
+        }
+    }
+
+    /** Manually archives the active ride session (if >= 0.10 km) and refreshes [recordedTrips]. */
+    fun archiveCurrentRideNow(reason: String = "manual"): RecordedTrip? {
+        val recorded = CustomRideSessionHub.shared.finalizeAndArchiveRecordedTrip(reason = reason) ?: return null
+        _uiState.update { it.copy(lastAutoArchivedTrip = recorded.summary) }
+        persistRecordedTripAsync(recorded)
+        return recorded
+    }
+
+    /** Deletes a persisted trip by id and refreshes [recordedTrips]. */
+    fun deleteRecordedTrip(tripId: String) {
+        _uiState.update { cur ->
+            cur.copy(recordedTrips = cur.recordedTrips.filterNot { it.id == tripId })
+        }
+        storeScope.launch(Dispatchers.IO) {
+            runCatching { tripRecorderStore.delete(tripId) }
+            val loaded = runCatching { tripRecorderStore.loadAll() }.getOrDefault(emptyList())
+            _uiState.update { it.copy(recordedTrips = loaded) }
+        }
+    }
+
+    /** Exports a trip to `cacheDir/exports/` (covered by `file_paths.xml`) for FileProvider sharing. */
+    fun exportTripFile(trip: RecordedTrip, isGpx: Boolean): File {
+        val exportDir = File(appContext.cacheDir, "exports")
+        return if (isGpx) {
+            tripRecorderStore.exportGPXFile(trip, exportDir)
+        } else {
+            tripRecorderStore.exportCSVFile(trip, exportDir)
+        }
+    }
+
+    private fun persistRecordedTripAsync(trip: RecordedTrip) {
+        storeScope.launch(Dispatchers.IO) {
+            runCatching { tripRecorderStore.save(trip) }
+            val loaded = runCatching { tripRecorderStore.loadAll() }.getOrDefault(emptyList())
+            _uiState.update { it.copy(recordedTrips = loaded) }
+        }
+    }
+
     fun bind(tileManager: AndroidDarkMapTileManager) {
         boundTileManagerRef = WeakReference(tileManager)
         applyTileManagerBinding()
+    }
+
+    fun ensurePreinstalledThemes(hotThemeStore: com.zyfzsi.ninebotdash.renderer.hottheme.AndroidHotThemeStore) {
+        CustomPreinstalledThemeInstaller.installBundledIfNeeded(
+            context = appContext,
+            store = hotThemeStore,
+            prefs = prefs
+        )
     }
 
     private fun applyTileManagerBinding() {
@@ -292,6 +549,13 @@ class CustomFeatureStore private constructor(context: Context) {
         private const val KEY_COLOR_SCHEME = "custom.colorSchemePreference"
         private const val KEY_DASHBOARD_LIGHT_MODE = "custom.dashboardLightModeEnabled"
         private const val KEY_POWER_WAVEFORM_OVERLAY = "custom.powerWaveformOverlayEnabled"
+        private const val KEY_SAFETY_GUARDIAN_ENABLED = "custom.safetyGuardianEnabled"
+        private const val KEY_SAFETY_CELL_DELTA_MV = "custom.safetyCellDeltaThresholdMv"
+        private const val KEY_SAFETY_CELL_TEMP_C = "custom.safetyCellTempThresholdC"
+        private const val KEY_SAFETY_MOS_TEMP_C = "custom.safetyMosTempThresholdC"
+        private const val KEY_SAFETY_TIRE_LOW_BAR = "custom.safetyTireLowBar"
+        private const val KEY_SAFETY_TIRE_HIGH_BAR = "custom.safetyTireHighBar"
+        private const val KEY_AUTO_STOP_ON_POWER_OFF = "custom.autoStopOnPowerOffEnabled"
 
         @Volatile
         private var instance: CustomFeatureStore? = null

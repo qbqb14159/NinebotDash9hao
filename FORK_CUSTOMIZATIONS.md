@@ -39,7 +39,7 @@
   - Android：`custom/AmapHDTileFetcher.kt`、`nav/AndroidDarkMapTileManager.kt`
 
 ### 3.3 九号原车蓝牙离线密钥握手修复（双端）
-- **目标**：确保在原 App（`九号仪表投屏计划`）可用的 32/64 位 Hex 离线密钥，在 NinebotDash9hao 上同样可稳定握手连接。
+- **目标**：确保在原自研版 App（`九号仪表投屏计划`，已弃用）可用的 32/64 位 Hex 离线密钥，在 NinebotDash9hao 上同样可稳定握手连接。
 - **关键修复点（同步上游时务必核对不被覆盖）**：
   1. `BLETransport` 暴露当前实际连接的 `connectedPeripheralName`（iOS `CoreBluetoothTransport.swift`、Android `AndroidBleTransport.kt`），在 `NinebotBLETelemetryClient` 计算 `0x5B PRE_COMM` 会话密钥时优先使用真实外设蓝牙名。
   2. 保存离线密钥时不再因 `name.uppercased() != validSN` 而丢弃 `selectedDeviceName`。

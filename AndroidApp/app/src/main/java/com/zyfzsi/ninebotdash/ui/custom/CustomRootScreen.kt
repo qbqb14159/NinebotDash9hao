@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Navigation
@@ -117,6 +118,7 @@ import com.zyfzsi.ninebotdash.custom.CustomColorSchemePreference
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomFeatureUiState
 import com.zyfzsi.ninebotdash.custom.MapTileProviderMode
+import com.zyfzsi.ninebotdash.custom.RecordedTrip
 import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
 import com.zyfzsi.ninebotdash.service.DashboardRuntime
 import com.zyfzsi.ninebotdash.service.DashboardUiState
@@ -173,10 +175,18 @@ fun CustomRootScreen(
     var showBatterySettings by remember { mutableStateOf(false) }
     var showNavigationSheet by remember { mutableStateOf(false) }
     var showP2pScanner by remember { mutableStateOf(false) }
+    var showYYBMSHealth by remember { mutableStateOf(false) }
+    var showTripHistory by remember { mutableStateOf(false) }
+    var selectedTrip by remember { mutableStateOf<RecordedTrip?>(null) }
     var confirmResetTrip by remember { mutableStateOf(false) }
 
     val selectedTab = CustomTab.entries[selectedTabIndex.coerceIn(0, CustomTab.entries.lastIndex)]
     val isZeeho = state.dashboardModel.brand == DashboardBrand.ZEEHO
+
+    // 单向绑定 DashboardRuntime 遥测与连接态（驱动 #2 安全告警、#4 动态续航与 #10 熄火 5s 自动停流归档）
+    LaunchedEffect(runtime) {
+        customStore.bindRuntime(runtime)
+    }
 
     // 启动即锁定彦阳 BMS 协议，避免旧配置残留其他协议导致扫描/解析不匹配
     LaunchedEffect(state.bmsConfig.kind) {
@@ -192,9 +202,20 @@ fun CustomRootScreen(
         runtime.setPhoneDashboardActive(true)
     }
 
-    BackHandler(enabled = showThemeGallery || state.isPhoneDashboardActive) {
-        if (state.isPhoneDashboardActive) runtime.setPhoneDashboardActive(false)
-        else if (showThemeGallery) showThemeGallery = false
+    BackHandler(
+        enabled = selectedTrip != null ||
+            showTripHistory ||
+            showYYBMSHealth ||
+            showThemeGallery ||
+            state.isPhoneDashboardActive
+    ) {
+        when {
+            state.isPhoneDashboardActive -> runtime.setPhoneDashboardActive(false)
+            selectedTrip != null -> selectedTrip = null
+            showTripHistory -> showTripHistory = false
+            showYYBMSHealth -> showYYBMSHealth = false
+            showThemeGallery -> showThemeGallery = false
+        }
     }
 
     CustomAppTheme(preference = customState.colorSchemePreference) {
@@ -296,6 +317,7 @@ fun CustomRootScreen(
                             }
                         },
                         onRequestLocation = onRequestLocationPermissions,
+                        onOpenTripHistory = { showTripHistory = true },
                         onConfirmResetTrip = { confirmResetTrip = true }
                     )
 
@@ -321,6 +343,7 @@ fun CustomRootScreen(
                             }
                         },
                         onOpenBatterySettings = { showBatterySettings = true },
+                        onOpenYYBMSHealth = { showYYBMSHealth = true },
                         onToggleBms = {
                             if (!state.isBmsActive && !AndroidBleTransport.hasPermissions(context)) {
                                 onRequestBlePermissions()
@@ -393,6 +416,7 @@ fun CustomRootScreen(
                 confirmButton = {
                     Button(
                         onClick = {
+                            customStore.archiveCurrentRideNow("reset_trip")
                             runtime.resetTrip()
                             confirmResetTrip = false
                         },
@@ -407,6 +431,39 @@ fun CustomRootScreen(
                     }
                 }
             )
+        }
+
+        // 彦阳 YYBMS 专属深度健康页 (#5)
+        if (showYYBMSHealth) {
+            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                YYBMSHealthDetailScreen(
+                    state = state,
+                    customState = customState,
+                    onBack = { showYYBMSHealth = false },
+                    onOpenBatterySettings = { showBatterySettings = true }
+                )
+            }
+        }
+
+        // 骑行记录（黑匣子）列表与复盘详情页 (#6)
+        if (showTripHistory) {
+            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                val activeTrip = selectedTrip
+                if (activeTrip != null) {
+                    TripDetailScreen(
+                        trip = activeTrip,
+                        customStore = customStore,
+                        onBack = { selectedTrip = null }
+                    )
+                } else {
+                    TripHistoryScreen(
+                        customState = customState,
+                        customStore = customStore,
+                        onBack = { showTripHistory = false },
+                        onSelectTrip = { selectedTrip = it }
+                    )
+                }
+            }
         }
 
         // 横屏手机全屏仪表（复用上游 v1.6.8 PhoneFullScreenDashboard）
@@ -683,6 +740,7 @@ private fun CockpitTabContent(
     onOpenBleSettings: () -> Unit,
     onOpenP2pScanner: () -> Unit,
     onRequestLocation: () -> Unit,
+    onOpenTripHistory: () -> Unit,
     onConfirmResetTrip: () -> Unit
 ) {
     val previewBmp by runtime.previewBitmap.collectAsState()
@@ -965,7 +1023,52 @@ private fun CockpitTabContent(
             )
         }
 
-        // 5. 快捷控制分组卡
+        // 5. 骑行记录（黑匣子）入口卡 (#6)
+        val totalTrips = customState.recordedTrips.size
+        val totalKm = remember(customState.recordedTrips) {
+            customState.recordedTrips.sumOf { it.summary.distanceKm }
+        }
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenTripHistory() },
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Default.History,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
+                )
+                Spacer(Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("骑行记录（黑匣子）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Text(
+                        text = if (totalTrips > 0) {
+                            String.format(Locale.US, "已归档 %d 趟 · 累计 %.1f km · 支持热力轨迹与 GPX/CSV", totalTrips, totalKm)
+                        } else {
+                            "自动记录热力轨迹与能耗统计，支持一键导出 GPX / CSV"
+                        },
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Icon(
+                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        // 6. 快捷控制分组卡
         CustomSectionCard {
             Text("快捷控制", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
             Spacer(Modifier.height(8.dp))
@@ -1199,6 +1302,7 @@ private fun ConnectTabContent(
     onOpenBleSettings: () -> Unit,
     onToggleBle: () -> Unit,
     onOpenBatterySettings: () -> Unit,
+    onOpenYYBMSHealth: () -> Unit,
     onToggleBms: () -> Unit
 ) {
     Column(
@@ -1262,41 +1366,53 @@ private fun ConnectTabContent(
 
         // 彦阳智能 BMS / 电池管理
         CustomSectionCard {
-            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
-                Icon(
-                    Icons.Default.BatteryChargingFull,
-                    contentDescription = null,
-                    tint = if (state.bmsState.isConnected) Color(0xFF00B894) else MaterialTheme.colorScheme.primary
-                )
-                Spacer(Modifier.width(8.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("彦阳 BMS 智能电池", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                    Text(
-                        text = state.bmsState.statusText,
-                        fontSize = 12.sp,
-                        color = if (state.bmsState.isConnected) Color(0xFF00B894) else MaterialTheme.colorScheme.onSurfaceVariant
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { onOpenYYBMSHealth() }
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Icon(
+                        Icons.Default.BatteryChargingFull,
+                        contentDescription = null,
+                        tint = if (state.bmsState.isConnected) Color(0xFF00B894) else MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("彦阳 BMS 智能电池", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                        Text(
+                            text = state.bmsState.statusText,
+                            fontSize = 12.sp,
+                            color = if (state.bmsState.isConnected) Color(0xFF00B894) else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    StatusPill(
+                        text = if (state.bmsState.isConnected) "已连接" else if (state.isBmsActive) "连接中" else "未连接",
+                        tint = if (state.bmsState.isConnected) Color(0xFF00B894) else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "查看健康详情",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                StatusPill(
-                    text = if (state.bmsState.isConnected) "已连接" else if (state.isBmsActive) "连接中" else "未连接",
-                    tint = if (state.bmsState.isConnected) Color(0xFF00B894) else MaterialTheme.colorScheme.onSurfaceVariant
+                Spacer(Modifier.height(10.dp))
+                val bmsTel = state.bmsTelemetry
+                val bmsSummary = if (state.bmsState.isConnected && bmsTel.packVoltageVolts != null) {
+                    val socStr = bmsTel.socPercent?.let { "$it%" } ?: "--%"
+                    val voltStr = String.format(Locale.US, "%.1fV", bmsTel.packVoltageVolts)
+                    val deltaStr = bmsTel.deltaCellMillivolts?.let { "压差 ${it}mV" } ?: "点击查看逐串压差"
+                    "电量 $socStr · 电压 $voltStr · $deltaStr（点击进入深度健康页）"
+                } else {
+                    "协议已锁定：彦阳 BMS · 点击查看逐串电芯电压、实时压差、温感与本趟极值"
+                }
+                Text(
+                    text = bmsSummary,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            Spacer(Modifier.height(10.dp))
-            val bmsTel = state.bmsTelemetry
-            val bmsSummary = if (state.bmsState.isConnected && bmsTel.packVoltageVolts != null) {
-                val socStr = bmsTel.socPercent?.let { "$it%" } ?: "--%"
-                val voltStr = String.format(Locale.US, "%.1fV", bmsTel.packVoltageVolts)
-                val currStr = bmsTel.currentAmps?.let { String.format(Locale.US, "%.1fA", it) } ?: "--A"
-                "电量 $socStr · 电压 $voltStr · 电流 $currStr"
-            } else {
-                "协议已锁定：彦阳 BMS · 支持蓝牙直连读取实时电量、电压、电流、电芯温差与功率回退"
-            }
-            Text(
-                text = bmsSummary,
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
             Spacer(Modifier.height(10.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 Button(
@@ -1378,12 +1494,36 @@ private fun SettingsTabContent(
             Spacer(Modifier.height(6.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
             CustomToggleRow(
-                title = "实时功率波形浮窗（全部主题通用）",
+                title = "实时功率波形与能耗浮窗",
                 checked = customState.powerWaveformOverlayEnabled,
                 onCheckedChange = { customStore.setPowerWaveformOverlayEnabled(it) }
             )
             Text(
-                text = "在任意主题右下角叠加最近 15 秒实时输出/回充功率波形卡片，自动避让状态栏与悬浮避让区。",
+                text = "在所有主题右下安全区叠加近 15 秒功率波形、滑动 Wh/km 与动态续航，0 改动主题源码。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            CustomToggleRow(
+                title = "电池 & 胎压主动安全告警条",
+                checked = customState.safetyGuardianEnabled,
+                onCheckedChange = { customStore.setSafetyGuardianEnabled(it) }
+            )
+            Text(
+                text = "平时 0 占位；仅在压差/高温/保护位/胎压异常时顶部弹出 5 秒防抖告警胶囊。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            CustomToggleRow(
+                title = "熄火 / 断连自动停流并归档",
+                checked = customState.autoStopOnPowerOffEnabled,
+                onCheckedChange = { customStore.setAutoStopOnPowerOffEnabled(it) }
+            )
+            Text(
+                text = "九号原车 BLE 断连或熄火持续 5 秒后自动停止投屏并归档行程（不做上车自动拉起）。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

@@ -136,4 +136,19 @@ struct CustomDashboardPreviewCanvas: View {
         .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 }
+
+struct CustomShareableURL: Identifiable, Equatable {
+    let id = UUID()
+    let url: URL
+}
+
+struct CustomActivityShareSheet: UIViewControllerRepresentable {
+    let items: [Any]
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: items, applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
+}
 #endif

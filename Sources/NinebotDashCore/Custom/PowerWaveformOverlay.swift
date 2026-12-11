@@ -98,6 +98,7 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
     public func recordAndDrawIfEnabled(
         canvas: DashCanvas,
         snapshot: TelemetrySnapshot,
+        energyMetrics: CustomEnergyMetrics? = nil,
         isLightTheme: Bool
     ) {
         guard GlobalPowerWaveformOverlay.isEnabled else { return }
@@ -111,6 +112,7 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
             currentPowerWatts: snapshot.vehiclePowerWatts,
             peakPowerWatts: snapshot.peakPowerWatts,
             peakRegenWatts: snapshot.peakRegenWatts,
+            energyMetrics: energyMetrics,
             isLightTheme: isLightTheme
         )
     }
@@ -121,6 +123,7 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
         currentPowerWatts: Double?,
         peakPowerWatts: Double,
         peakRegenWatts: Double,
+        energyMetrics: CustomEnergyMetrics? = nil,
         isLightTheme: Bool
     ) {
         let rect = cardRect(for: canvas.screen)
@@ -165,27 +168,51 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
         canvas.save()
         canvas.drawSolidCard(rect: rect, fill: surfaceFill, stroke: surfaceStroke, radius: 12.0)
 
-        // Header: title (left) + live power value (right)
-        canvas.drawText(
-            text: "实时功率波形",
-            x: rect.minX + 10.0,
-            y: rect.minY + 13.5,
-            size: 10.5,
-            weight: .semibold,
-            color: textMuted,
-            align: .left,
-            monoDigits: false
-        )
-        canvas.drawText(
-            text: valueText,
-            x: rect.maxX - 10.0,
-            y: rect.minY + 13.5,
-            size: 12.5,
-            weight: .bold,
-            color: valueColor,
-            align: .right,
-            monoDigits: true
-        )
+        // Header: when energyMetrics is supplied, show live power on the left and
+        // compact "31 Wh/km · 剩 46 km" on the right without adding any extra screen footprint.
+        if let metrics = energyMetrics {
+            canvas.drawText(
+                text: valueText,
+                x: rect.minX + 10.0,
+                y: rect.minY + 13.5,
+                size: 11.5,
+                weight: .bold,
+                color: valueColor,
+                align: .left,
+                monoDigits: true
+            )
+            canvas.drawText(
+                text: metrics.compactOverlayLabel,
+                x: rect.maxX - 10.0,
+                y: rect.minY + 13.5,
+                size: 9.5,
+                weight: .semibold,
+                color: textMuted,
+                align: .right,
+                monoDigits: true
+            )
+        } else {
+            canvas.drawText(
+                text: "实时功率波形",
+                x: rect.minX + 10.0,
+                y: rect.minY + 13.5,
+                size: 10.5,
+                weight: .semibold,
+                color: textMuted,
+                align: .left,
+                monoDigits: false
+            )
+            canvas.drawText(
+                text: valueText,
+                x: rect.maxX - 10.0,
+                y: rect.minY + 13.5,
+                size: 12.5,
+                weight: .bold,
+                color: valueColor,
+                align: .right,
+                monoDigits: true
+            )
+        }
 
         let plotRect = DashRect(
             x: rect.minX + 10.0,

@@ -577,6 +577,7 @@ private final class RenderPipeline {
         // (Demo mode and live guidance are strictly mutually exclusive).
         if !curDemo {
             let liveCoord = sensorProvider.latestCoordinate
+            CustomRideSessionHub.shared.updateLiveCoordinate(latitude: liveCoord?.latitude, longitude: liveCoord?.longitude, altitudeMeters: snap.altitudeMeters)
             let wgsPt = liveCoord.map { NavigationGeoPoint(latitude: $0.latitude, longitude: $0.longitude) }
             let tileQueryGcj = wgsPt.map { GeoCoordMath.wgs84ToGcj02($0) } ?? navEngine.currentRoute?.origin
             var tileAlign: NavigationTileAlignment?
@@ -969,6 +970,8 @@ private final class RenderPipeline {
         snap.batteryNominalVoltage = resolvedBat.nominalVoltage
         snap.batteryIsEstimated = resolvedBat.isEstimated
         if !curDemo {
+            let liveCoordForTrip = sensorProvider.latestCoordinate
+            CustomRideSessionHub.shared.updateLiveCoordinate(latitude: liveCoordForTrip?.latitude, longitude: liveCoordForTrip?.longitude, altitudeMeters: snap.altitudeMeters)
             let navStatusNow = navEngine.currentStatus
             let navSessionActive = navStatusNow == .planning
                 || navStatusNow == .navigating

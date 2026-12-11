@@ -27,7 +27,7 @@ import com.zyfzsi.ninebotdash.renderer.generated.drawDefaultNitroEffect
 import com.zyfzsi.ninebotdash.renderer.generated.drawKeepoutDebugOverlay
 import com.zyfzsi.ninebotdash.custom.GlobalDashboardLightMode
 import com.zyfzsi.ninebotdash.custom.LightAppearanceDashCanvasProxy
-import com.zyfzsi.ninebotdash.custom.PowerWaveformOverlayState
+import com.zyfzsi.ninebotdash.custom.CustomOverlayHub
 import com.zyfzsi.ninebotdash.renderer.generated.drawWeatherAlertBanner
 import com.zyfzsi.ninebotdash.renderer.generated.isNitroOverlayFXVisible
 import com.zyfzsi.ninebotdash.renderer.generated.makeNitroEffectContext
@@ -75,7 +75,7 @@ class AndroidDashboardRenderer(
     private val powerFX = PowerFXState()
     private val reactiveFX = ReactiveThemeState()
     private val nitroFX = NitroOverlayFXState()
-    private val powerWaveformFX = PowerWaveformOverlayState()
+    private val customOverlayHub = CustomOverlayHub()
     var nitroEffectOverride: NitroEffectOverride? = null
     @Volatile
     private var dynamicMapBackdrop: Bitmap? = null
@@ -383,7 +383,7 @@ class AndroidDashboardRenderer(
                 dashCanvas.restore()
                 dashCanvas.screen = screenProfile
             }
-            powerWaveformFX.recordAndDrawIfEnabled(dashCanvas, snapshot, effectiveLight)
+            customOverlayHub.drawPostFrame(dashCanvas, snapshot, effectiveLight)
         }
 
         // Full-bleed Nitro Boost dispatch: theme-declared `nitroEntry` (or explicit override) -> built-in default.
@@ -532,7 +532,7 @@ class AndroidDashboardRenderer(
                 dashCanvas.restore()
                 dashCanvas.screen = screenProfile
             }
-            powerWaveformFX.recordAndDrawIfEnabled(dashCanvas, snapshot, effectiveLight)
+            customOverlayHub.drawPostFrame(dashCanvas, snapshot, effectiveLight)
         }
 
         if (override != null) {

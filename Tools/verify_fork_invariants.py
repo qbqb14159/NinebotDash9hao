@@ -1,0 +1,257 @@
+#!/usr/bin/env python3
+# Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
+# SPDX-License-Identifier: GPL-3.0-only
+
+"""Machine-verifiable Fork invariants checker for NinebotDash9hao.
+
+Blocks release (non-zero exit code) if any critical customization or zero-conflict
+redline documented in FORK_CUSTOMIZATIONS.md is violated:
+  1. App display name on iOS & Android is `九号仪表投屏`
+  2. BLE offline key handshake hooks (3 symbols across iOS & Android) are intact
+  3. DashboardRenderer LightAppearanceDashCanvasProxy & CustomOverlayHub hooks are intact
+  4. Upstream Themes/ untouched (when upstream ref is available) + sync_themes.py --check
+     + sync_whats_new.py --check pass
+  5. Preinstalled private FluxVM .ndtheme packages exist on both platforms & pass theme_pkg.py validate
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import plistlib
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_APP_NAME = "九号仪表投屏"
+PREINSTALLED_THEMES = (
+    "classic_twin_dial-v1.0.0.ndtheme",
+    "scuderia_yellow-v1.0.0.ndtheme",
+)
+
+
+class InvariantChecker:
+    def __init__(self, skip_sync_checks: bool = False) -> None:
+        self.skip_sync_checks = skip_sync_checks
+        self.failures: list[str] = []
+        self.passes: list[str] = []
+
+    def ok(self, msg: str) -> None:
+        self.passes.append(msg)
+        print(f"  [PASS] {msg}")
+
+    def fail(self, msg: str) -> None:
+        self.failures.append(msg)
+        print(f"  [FAIL] {msg}", file=sys.stderr)
+
+    def require_contains(self, rel_path: str, needles: list[str], label: str) -> None:
+        p = ROOT / rel_path
+        if not p.is_file():
+            self.fail(f"{label}: 文件不存在 -> {rel_path}")
+            return
+        text = p.read_text(encoding="utf-8", errors="replace")
+        missing = [n for n in needles if n not in text]
+        if missing:
+            self.fail(f"{label}: {rel_path} 缺少关键符号 {missing}")
+        else:
+            self.ok(f"{label} ({rel_path})")
+
+    def check_app_names(self) -> None:
+        # iOS Info.plist
+        plist_path = ROOT / "iOSApp/Info.plist"
+        if not plist_path.is_file():
+            self.fail("iOS Info.plist 不存在")
+        else:
+            try:
+                data = plistlib.loads(plist_path.read_bytes())
+                name = data.get("CFBundleDisplayName")
+                if name == EXPECTED_APP_NAME:
+                    self.ok(f"iOS CFBundleDisplayName == '{EXPECTED_APP_NAME}'")
+                else:
+                    self.fail(f"iOS CFBundleDisplayName 期望 '{EXPECTED_APP_NAME}'，实际为 '{name}'")
+            except Exception as exc:
+                self.fail(f"解析 iOS Info.plist 失败: {exc}")
+
+        # Android strings.xml
+        strings_path = ROOT / "AndroidApp/app/src/main/res/values/strings.xml"
+        if not strings_path.is_file():
+            self.fail("Android strings.xml 不存在")
+        else:
+            try:
+                tree = ET.parse(strings_path)
+                found = None
+                for elem in tree.getroot().findall("string"):
+                    if elem.attrib.get("name") == "app_name":
+                        found = elem.text
+                        break
+                if found == EXPECTED_APP_NAME:
+                    self.ok(f"Android app_name == '{EXPECTED_APP_NAME}'")
+                else:
+                    self.fail(f"Android app_name 期望 '{EXPECTED_APP_NAME}'，实际为 '{found}'")
+            except Exception as exc:
+                self.fail(f"解析 Android strings.xml 失败: {exc}")
+
+    def check_ble_offline_key_hooks(self) -> None:
+        # 1. connectedPeripheralName in BLETransport + NinebotBLETelemetryClient
+        self.require_contains(
+            "Sources/NinebotDashCore/BLE/NinebotBLETransport.swift",
+            ["connectedPeripheralName"],
+            "iOS BLETransport connectedPeripheralName",
+        )
+        self.require_contains(
+            "Sources/NinebotDashCore/BLE/NinebotBLETelemetryClient.swift",
+            ["transport.connectedPeripheralName"],
+            "iOS NinebotBLETelemetryClient 优先真实蓝牙名",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/ble/AndroidBleTransport.kt",
+            ["connectedPeripheralName"],
+            "Android BLETransport connectedPeripheralName",
+        )
+        self.require_contains(
+            "AndroidApp/core/src/main/kotlin/com/zyfzsi/ninebotdash/core/ble/NinebotBLETelemetryClient.kt",
+            ["transport.connectedPeripheralName"],
+            "Android NinebotBLETelemetryClient 优先真实蓝牙名",
+        )
+
+        # 2 & 3. wasStructuredPayload & preferShortFrame (V2 direct auth for raw 32/64 hex)
+        self.require_contains(
+            "Sources/NinebotDashCore/BLE/NinebotBLEConfig.swift",
+            ["wasStructuredPayload", "preferShortFrame"],
+            "iOS NinebotBLEConfig 离线密钥短帧策略",
+        )
+        self.require_contains(
+            "AndroidApp/core/src/main/kotlin/com/zyfzsi/ninebotdash/core/ble/NinebotBLEConfig.kt",
+            ["wasStructuredPayload", "preferShortFrame"],
+            "Android NinebotBLEConfig 离线密钥短帧策略",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/ui/BleSettingsSheet.kt",
+            ["preferShortFrame = parsed.wasStructuredPayload"],
+            "Android BleSettingsSheet 离线密钥保存挂钩",
+        )
+
+    def check_renderer_hooks(self) -> None:
+        self.require_contains(
+            "Sources/NinebotDashCore/DashboardRenderer.swift",
+            ["LightAppearanceDashCanvasProxy", "customOverlayHub", "drawPostFrame"],
+            "iOS DashboardRenderer 白底代理与 CustomOverlayHub 挂钩",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/renderer/AndroidDashboardRenderer.kt",
+            ["LightAppearanceDashCanvasProxy", "customOverlayHub", "drawPostFrame"],
+            "Android AndroidDashboardRenderer 白底代理与 CustomOverlayHub 挂钩",
+        )
+
+    def check_upstream_themes_untouched_and_synced(self) -> None:
+        # Check upstream/main diff on Sources/NinebotDashCore/Themes if upstream/main exists
+        verify_ref = subprocess.run(
+            ["git", "-C", str(ROOT), "rev-parse", "--verify", "refs/remotes/upstream/main"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if verify_ref.returncode == 0:
+            merge_base = subprocess.run(
+                ["git", "-C", str(ROOT), "merge-base", "HEAD", "refs/remotes/upstream/main"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if merge_base.returncode == 0 and merge_base.stdout.strip():
+                base_sha = merge_base.stdout.strip()
+                diff = subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(ROOT),
+                        "diff",
+                        "--name-only",
+                        base_sha,
+                        "HEAD",
+                        "--",
+                        "Sources/NinebotDashCore/Themes/",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                changed = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
+                if changed:
+                    self.fail(f"上游 Themes/ 被修改（违反零冲突红线）: {changed[:10]}")
+                else:
+                    self.ok("上游 Sources/NinebotDashCore/Themes/ 相对共同祖先 0 改动")
+        else:
+            self.ok("未检测到 refs/remotes/upstream/main，跳过上游 Themes/ diff 对比")
+
+        if self.skip_sync_checks:
+            self.ok("已按参数跳过 sync_themes.py / sync_whats_new.py 检查")
+            return
+
+        for script in ("Tools/sync_themes.py", "Tools/sync_whats_new.py"):
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / script), "--check"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                self.ok(f"{script} --check 通过")
+            else:
+                detail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
+                self.fail(f"{script} --check 失败: {' | '.join(detail)}")
+
+    def check_preinstalled_ndthemes(self) -> None:
+        ios_dir = ROOT / "Sources/NinebotDashCore/Resources/CustomThemes"
+        android_dir = ROOT / "AndroidApp/app/src/main/assets/custom_themes"
+        for fname in PREINSTALLED_THEMES:
+            ios_file = ios_dir / fname
+            android_file = android_dir / fname
+            if not ios_file.is_file():
+                self.fail(f"iOS 预装主题缺失: {ios_file.relative_to(ROOT)}")
+                continue
+            if not android_file.is_file():
+                self.fail(f"Android 预装主题缺失: {android_file.relative_to(ROOT)}")
+                continue
+            if ios_file.read_bytes() != android_file.read_bytes():
+                self.fail(f"双端预装主题包字节不一致: {fname}")
+                continue
+            proc = subprocess.run(
+                [sys.executable, str(ROOT / "Tools/theme_pkg.py"), "validate", str(ios_file)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc.returncode == 0:
+                self.ok(f"预装 .ndtheme 校验通过且双端一致: {fname}")
+            else:
+                self.fail(f"预装 .ndtheme 校验失败 ({fname}): {(proc.stderr or proc.stdout).strip()}")
+
+    def run_all(self) -> int:
+        print(f"=== NinebotDash9hao Fork 不变量验收 ({ROOT}) ===")
+        self.check_app_names()
+        self.check_ble_offline_key_hooks()
+        self.check_renderer_hooks()
+        self.check_upstream_themes_untouched_and_synced()
+        self.check_preinstalled_ndthemes()
+        print(f"=== 结果: {len(self.passes)} 项通过, {len(self.failures)} 项失败 ===")
+        return 0 if not self.failures else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Verify NinebotDash9hao fork invariants")
+    parser.add_argument(
+        "--skip-sync-checks",
+        action="store_true",
+        help="Skip sync_themes.py --check and sync_whats_new.py --check",
+    )
+    args = parser.parse_args()
+    return InvariantChecker(skip_sync_checks=args.skip_sync_checks).run_all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

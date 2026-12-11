@@ -675,6 +675,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         darkMapTiles.onLog = { msg -> appendLog(msg, "NAV") }
         val customStore = CustomFeatureStore.get(appContext)
         customStore.bind(darkMapTiles)
+        customStore.ensurePreinstalledThemes(hotThemeStore)
         customStore.onDashboardLightModeChanged = {
             syncTFTNaviThemeToBleClient(forceSend = false)
         }
@@ -3747,6 +3748,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         // (Demo mode and live guidance are strictly mutually exclusive).
         if (!state.isDemoMode) {
             val liveCoord = sensorProvider.latestCoordinate
+            com.zyfzsi.ninebotdash.custom.CustomRideSessionHub.shared.updateLiveCoordinate(
+                liveCoord?.latitude, liveCoord?.longitude, snap.altitudeMeters
+            )
             val wgsPt = liveCoord?.let { NavigationGeoPoint(it.latitude, it.longitude) }
             val tileQueryGcj = wgsPt?.let { GeoCoordMath.wgs84ToGcj02(it) } ?: navEngine.currentRoute?.origin
             val curKey = storedAmapKey

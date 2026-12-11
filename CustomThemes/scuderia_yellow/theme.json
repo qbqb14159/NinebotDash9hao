@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "scuderia_yellow",
+  "version": "1.0.0",
+  "minAppVersion": "1.6.8",
+  "name": "跃马黄表",
+  "shortTag": "跃马黄表",
+  "subtitle": "经典 Giallo Modena 鲜黄表盘 · 昼夜极高对比",
+  "description": "源自 NinebotFighterHUD 的跃马性能车经典黄底表盘：法拉利鲜黄圆盘配炭黑高对比刻度、红线区与外缘法拉利红指针，下方搭载 24 段倾斜能量条与高德导航自适应槽位。",
+  "author": "NinebotDash9hao",
+  "authorUrl": "https://github.com/qbqb14159/NinebotDash9hao",
+  "license": "GPL-3.0-only",
+  "appearance": "dark",
+  "brands": ["all"],
+  "screens": ["all"],
+  "tags": ["racing", "mechanical"],
+  "entryFile": "ScuderiaYellowTheme.swift",
+  "entry": "drawScuderiaYellowTheme",
+  "nitroEntry": null,
+  "assets": [],
+  "capabilities": {
+    "reactive": true,
+    "navigation": true,
+    "mapBackdrop": true,
+    "continuousDynamic": false,
+    "fullScreenMap": false,
+    "requiresNinebotBLE": false,
+    "usesGear": false,
+    "nitroOpaqueTakeover": false,
+    "customWallpaper": false
+  },
+  "mirrors": []
+}

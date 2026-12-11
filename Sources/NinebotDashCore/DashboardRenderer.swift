@@ -79,7 +79,7 @@ public final class DashboardRenderer {
     private let powerFX = PowerFXState()
     private let reactiveFX = ReactiveThemeState()
     private let nitroFX = NitroOverlayFXState()
-    private let powerWaveformFX = PowerWaveformOverlayState()
+    private let customOverlayHub = CustomOverlayHub()
     public var nitroEffectOverride: NitroEffectOverride? = nil
     public var hotThemeStore: HotThemeStore? = nil
 
@@ -369,7 +369,7 @@ public final class DashboardRenderer {
                 canvas.restore()
                 canvas.screen = screenProfile
             }
-            powerWaveformFX.recordAndDrawIfEnabled(
+            customOverlayHub.drawPostFrame(
                 canvas: canvas,
                 snapshot: snapshot,
                 isLightTheme: effectiveLight
@@ -562,7 +562,7 @@ public final class DashboardRenderer {
                 canvas.restore()
                 canvas.screen = screenProfile
             }
-            powerWaveformFX.recordAndDrawIfEnabled(
+            customOverlayHub.drawPostFrame(
                 canvas: canvas,
                 snapshot: snapshot,
                 isLightTheme: effectiveLight

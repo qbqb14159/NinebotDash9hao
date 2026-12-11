@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "id": "classic_twin_dial",
+  "version": "1.0.0",
+  "minAppVersion": "1.6.8",
+  "name": "复古双盘",
+  "shortTag": "双盘机械",
+  "subtitle": "经典暖金对称双圆表盘 · 1.4s 满格扫表自检",
+  "description": "源自 NinebotFighterHUD 的经典复古机械双圆表盘：暖金与象牙白高对比指针、开机 1.4 秒满格扫表自检、巡航对称双表与导航自适应布局。",
+  "author": "NinebotDash9hao",
+  "authorUrl": "https://github.com/qbqb14159/NinebotDash9hao",
+  "license": "GPL-3.0-only",
+  "appearance": "dark",
+  "brands": ["all"],
+  "screens": ["all"],
+  "tags": ["mechanical", "navigation"],
+  "entryFile": "ClassicTwinDialTheme.swift",
+  "entry": "drawClassicTwinDialTheme",
+  "nitroEntry": null,
+  "assets": [],
+  "capabilities": {
+    "reactive": true,
+    "navigation": true,
+    "mapBackdrop": true,
+    "continuousDynamic": false,
+    "fullScreenMap": false,
+    "requiresNinebotBLE": false,
+    "usesGear": false,
+    "nitroOpaqueTakeover": false,
+    "customWallpaper": false
+  },
+  "mirrors": []
+}

@@ -1,0 +1,644 @@
+// Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
+// SPDX-License-Identifier: GPL-3.0-only
+
+package com.zyfzsi.ninebotdash.ui.custom
+
+import android.content.Context
+import android.content.Intent
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.LocationOff
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.TableChart
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
+import com.zyfzsi.ninebotdash.custom.RecordedTrip
+import com.zyfzsi.ninebotdash.custom.TripGeoMath
+import com.zyfzsi.ninebotdash.custom.TripTrackPoint
+import java.io.File
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+enum class TripHeatmapMode(val title: String) {
+    SPEED("车速着色"),
+    POWER("功率着色")
+}
+
+/**
+ * 功能 #6：骑行黑匣子行程复盘详情页
+ * - 等比墨卡托投影热力着色轨迹图（离线可用、支持车速 / 功率切换 + 起终点标 + 比例尺）
+ * - 一键导出 GPX 1.1 / CSV（FileProvider + ACTION_SEND）
+ * - 行程概览与能耗 / 电池极值统计卡
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TripDetailScreen(
+    trip: RecordedTrip,
+    customStore: CustomFeatureStore,
+    onBack: () -> Unit
+) {
+    val context = LocalContext.current
+    val summary = trip.summary
+    val validPoints = remember(trip.trackPoints) {
+        trip.trackPoints.filter { TripGeoMath.isValidCoordinate(it.latitude, it.longitude) }
+    }
+
+    var heatmapMode by remember { mutableStateOf(TripHeatmapMode.SPEED) }
+    var exportError by remember { mutableStateOf<String?>(null) }
+    var confirmDelete by remember { mutableStateOf(false) }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("行程复盘", fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    IconButton(onClick = { confirmDelete = true }) {
+                        Icon(
+                            Icons.Default.Delete,
+                            contentDescription = "删除行程",
+                            tint = MaterialTheme.colorScheme.error
+                        )
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.background
+                )
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // 1. 热力轨迹复盘卡
+            DetailSectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("热力轨迹复盘", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        text = "${validPoints.size} 点",
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TripHeatmapMode.entries.forEach { mode ->
+                        FilterChip(
+                            selected = heatmapMode == mode,
+                            onClick = { heatmapMode = mode },
+                            label = { Text(mode.title, fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+
+                if (validPoints.size >= 2) {
+                    TripHeatmapCanvas(
+                        points = validPoints,
+                        mode = heatmapMode,
+                        maxSpeedKmh = max(20.0, summary.maxSpeedKmh),
+                        peakPowerWatts = max(1200.0, summary.peakPowerWatts),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(250.dp)
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    HeatmapLegendBar(
+                        mode = heatmapMode,
+                        maxSpeedKmh = max(20.0, summary.maxSpeedKmh),
+                        peakPowerWatts = max(1200.0, summary.peakPowerWatts)
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 20.dp, vertical = 32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.LocationOff,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Text(
+                                text = "本趟未采集到足够的 GPS 轨迹点，以下展示遥测统计摘要。",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. 一键导出 GPX / CSV
+            DetailSectionCard {
+                Text("导出数据（支持视频 HUD 叠加）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "导出标准 GPX 1.1 或 CSV 文件，可直接导入 Insta360 / GoPro / 剪映等工具制作仪表字幕与数据分析。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Button(
+                        onClick = {
+                            runCatching {
+                                val file = customStore.exportTripFile(trip, isGpx = true)
+                                shareExportedFile(context, file, "application/gpx+xml")
+                            }.onFailure { exportError = it.localizedMessage ?: "导出 GPX 失败" }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导出 GPX", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val file = customStore.exportTripFile(trip, isGpx = false)
+                                shareExportedFile(context, file, "text/csv")
+                            }.onFailure { exportError = it.localizedMessage ?: "导出 CSV 失败" }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("导出 CSV", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    }
+                }
+            }
+
+            // 3. 行程概览
+            DetailSectionCard {
+                Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text("行程概览", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        text = TripFormatUtils.formatDateHeader(summary.startedAt),
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DetailStatCell("校准总里程", String.format(Locale.US, "%.2f km", summary.distanceKm), Modifier.weight(1f))
+                    DetailStatCell("骑行时长", TripFormatUtils.formatDuration(summary.durationSec), Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DetailStatCell("平均车速", String.format(Locale.US, "%.1f km/h", summary.avgSpeedKmh), Modifier.weight(1f))
+                    DetailStatCell("最高极速", String.format(Locale.US, "%.1f km/h", summary.maxSpeedKmh), Modifier.weight(1f))
+                }
+            }
+
+            // 4. 能耗与电池极值统计
+            DetailSectionCard {
+                Text("能耗与电池极值", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DetailStatCell(
+                        "平均能耗",
+                        summary.avgWhPerKm?.let { String.format(Locale.US, "%.1f Wh/km", it) } ?: "--",
+                        Modifier.weight(1f)
+                    )
+                    DetailStatCell(
+                        "消耗 / 回收",
+                        String.format(Locale.US, "%.0f / %.0f Wh", summary.consumedWh, summary.regenWh),
+                        Modifier.weight(1f)
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DetailStatCell("峰值输出功率", "${summary.peakPowerWatts.roundToInt()} W", Modifier.weight(1f))
+                    DetailStatCell("峰值回充功率", "${summary.peakRegenWatts.roundToInt()} W", Modifier.weight(1f))
+                }
+                Spacer(Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    DetailStatCell("最高压差", summary.maxCellDeltaMv?.let { "$it mV" } ?: "--", Modifier.weight(1f))
+                    DetailStatCell(
+                        "最高电芯 / MOS 温",
+                        "${summary.maxCellTempC?.let { String.format(Locale.US, "%.0f°", it) } ?: "--"} / ${summary.maxMosTempC?.let { String.format(Locale.US, "%.0f°", it) } ?: "--"}",
+                        Modifier.weight(1f)
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(10.dp))
+        }
+    }
+
+    if (exportError != null) {
+        AlertDialog(
+            onDismissRequest = { exportError = null },
+            title = { Text("导出失败", fontWeight = FontWeight.Bold) },
+            text = { Text(exportError ?: "") },
+            confirmButton = {
+                TextButton(onClick = { exportError = null }) { Text("确定") }
+            }
+        )
+    }
+
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("删除这条骑行记录？", fontWeight = FontWeight.Bold) },
+            text = { Text("删除后将无法恢复。") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        customStore.deleteRecordedTrip(trip.id)
+                        confirmDelete = false
+                        onBack()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("删除")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDelete = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun TripHeatmapCanvas(
+    points: List<TripTrackPoint>,
+    mode: TripHeatmapMode,
+    maxSpeedKmh: Double,
+    peakPowerWatts: Double,
+    modifier: Modifier = Modifier
+) {
+    // 计算等比平面投影范围（以平均纬度做 cos(lat) 经度缩放，避免高纬拉伸）
+    val projection = remember(points) {
+        val avgLatRad = (points.sumOf { it.latitude } / points.size) * PI / 180.0
+        val cosLat = cos(avgLatRad).coerceAtLeast(0.1)
+        val xs = points.map { it.longitude * cosLat }
+        val ys = points.map { it.latitude }
+        val minX = xs.minOrNull() ?: 0.0
+        val maxX = xs.maxOrNull() ?: 0.0
+        val minY = ys.minOrNull() ?: 0.0
+        val maxY = ys.maxOrNull() ?: 0.0
+        val spanMeters = TripGeoMath.haversineMeters(minY, points.minOf { it.longitude }, maxY, points.maxOf { it.longitude })
+        Triple(
+            Pair(minX to maxX, minY to maxY),
+            cosLat,
+            max(10.0, spanMeters)
+        )
+    }
+
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(12.dp))
+            .background(Color(0xFF0D111A))
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val pad = 26.dp.toPx()
+            val drawW = (size.width - pad * 2f).coerceAtLeast(1f)
+            val drawH = (size.height - pad * 2f).coerceAtLeast(1f)
+
+            // 暗色坐标网格
+            val gridColor = Color.White.copy(alpha = 0.06f)
+            for (i in 1..4) {
+                val gx = size.width * (i / 5f)
+                val gy = size.height * (i / 5f)
+                drawLine(gridColor, Offset(gx, 0f), Offset(gx, size.height), strokeWidth = 1f)
+                drawLine(gridColor, Offset(0f, gy), Offset(size.width, gy), strokeWidth = 1f)
+            }
+
+            val (xRange, yRange) = projection.first
+            val cosLat = projection.second
+            val spanX = max(1e-6, xRange.second - xRange.first)
+            val spanY = max(1e-6, yRange.second - yRange.first)
+            val scale = minOf(drawW / spanX.toFloat(), drawH / spanY.toFloat())
+            val offsetX = pad + (drawW - spanX.toFloat() * scale) / 2f
+            val offsetY = pad + (drawH - spanY.toFloat() * scale) / 2f
+
+            fun toOffset(pt: TripTrackPoint): Offset {
+                val x = offsetX + ((pt.longitude * cosLat - xRange.first).toFloat() * scale)
+                val y = size.height - (offsetY + ((pt.latitude - yRange.first).toFloat() * scale))
+                return Offset(x, y)
+            }
+
+            // 逐段热力着色折线
+            val strokePx = 4.dp.toPx()
+            for (i in 0 until points.lastIndex) {
+                val p0 = points[i]
+                val p1 = points[i + 1]
+                val c = segmentHeatColor(
+                    p0 = p0,
+                    p1 = p1,
+                    mode = mode,
+                    maxSpeedKmh = maxSpeedKmh,
+                    peakPowerWatts = peakPowerWatts
+                )
+                drawLine(
+                    color = c,
+                    start = toOffset(p0),
+                    end = toOffset(p1),
+                    strokeWidth = strokePx,
+                    cap = StrokeCap.Round
+                )
+            }
+
+            // 起点（绿）与终点（红）圆标
+            val startOff = toOffset(points.first())
+            val endOff = toOffset(points.last())
+            drawCircle(Color.White, radius = 7.dp.toPx(), center = startOff)
+            drawCircle(Color(0xFF34C759), radius = 5.dp.toPx(), center = startOff)
+            drawCircle(Color.White, radius = 7.dp.toPx(), center = endOff)
+            drawCircle(Color(0xFFFF3B30), radius = 5.dp.toPx(), center = endOff)
+        }
+
+        // 左上角起终点图例
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(8.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(Color.Black.copy(alpha = 0.55f))
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(Color(0xFF34C759)))
+                Text("起点", fontSize = 10.sp, color = Color.White)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(Color(0xFFFF3B30)))
+                Text("终点", fontSize = 10.sp, color = Color.White)
+            }
+        }
+
+        // 右下角跨度比例尺提示
+        val spanText = if (projection.third >= 1000.0) {
+            String.format(Locale.US, "跨度 %.2f km", projection.third / 1000.0)
+        } else {
+            String.format(Locale.US, "跨度 %.0f m", projection.third)
+        }
+        Text(
+            text = spanText,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            color = Color.White.copy(alpha = 0.78f),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(8.dp)
+                .clip(RoundedCornerShape(6.dp))
+                .background(Color.Black.copy(alpha = 0.55f))
+                .padding(horizontal = 7.dp, vertical = 3.dp)
+        )
+    }
+}
+
+private fun segmentHeatColor(
+    p0: TripTrackPoint,
+    p1: TripTrackPoint,
+    mode: TripHeatmapMode,
+    maxSpeedKmh: Double,
+    peakPowerWatts: Double
+): Color {
+    return when (mode) {
+        TripHeatmapMode.SPEED -> {
+            val avgSpeed = (p0.speedKmh + p1.speedKmh) * 0.5
+            val t = (avgSpeed / max(10.0, maxSpeedKmh)).coerceIn(0.0, 1.0).toFloat()
+            interpolateGradient(
+                t = t,
+                stops = listOf(
+                    Color(0xFF0A84FF),
+                    Color(0xFF32D2FF),
+                    Color(0xFF34C759),
+                    Color(0xFFFFD60A),
+                    Color(0xFFFF9500),
+                    Color(0xFFFF3B30)
+                )
+            )
+        }
+        TripHeatmapMode.POWER -> {
+            val pwr = when {
+                p0.powerWatts != null && p1.powerWatts != null -> (p0.powerWatts + p1.powerWatts) * 0.5
+                p0.powerWatts != null -> p0.powerWatts
+                p1.powerWatts != null -> p1.powerWatts
+                else -> 0.0
+            }
+            if (pwr < -15.0) {
+                Color(0xFF34C759)
+            } else {
+                val t = (pwr / max(500.0, peakPowerWatts)).coerceIn(0.0, 1.0).toFloat()
+                interpolateGradient(
+                    t = t,
+                    stops = listOf(
+                        Color(0xFF32D2FF),
+                        Color(0xFF0A84FF),
+                        Color(0xFFFF9500),
+                        Color(0xFFFF3B30)
+                    )
+                )
+            }
+        }
+    }
+}
+
+private fun interpolateGradient(t: Float, stops: List<Color>): Color {
+    if (stops.size <= 1) return stops.firstOrNull() ?: Color.Cyan
+    val clamped = t.coerceIn(0f, 1f)
+    val scaled = clamped * (stops.size - 1)
+    val idx = scaled.toInt().coerceIn(0, stops.lastIndex - 1)
+    val frac = scaled - idx
+    return lerp(stops[idx], stops[idx + 1], frac)
+}
+
+@Composable
+private fun HeatmapLegendBar(
+    mode: TripHeatmapMode,
+    maxSpeedKmh: Double,
+    peakPowerWatts: Double
+) {
+    val colors = if (mode == TripHeatmapMode.SPEED) {
+        listOf(
+            Color(0xFF0A84FF),
+            Color(0xFF32D2FF),
+            Color(0xFF34C759),
+            Color(0xFFFFD60A),
+            Color(0xFFFF9500),
+            Color(0xFFFF3B30)
+        )
+    } else {
+        listOf(
+            Color(0xFF34C759),
+            Color(0xFF32D2FF),
+            Color(0xFF0A84FF),
+            Color(0xFFFF9500),
+            Color(0xFFFF3B30)
+        )
+    }
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(
+            text = if (mode == TripHeatmapMode.SPEED) "0 km/h" else "回充",
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(7.dp)
+                .clip(RoundedCornerShape(999.dp))
+                .background(Brush.horizontalGradient(colors))
+        )
+        Text(
+            text = if (mode == TripHeatmapMode.SPEED) {
+                String.format(Locale.US, "%.0f km/h", maxSpeedKmh)
+            } else {
+                String.format(Locale.US, "%.0f W", peakPowerWatts)
+            },
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun DetailSectionCard(content: @Composable () -> Unit) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            content()
+        }
+    }
+}
+
+@Composable
+private fun DetailStatCell(title: String, value: String, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = title,
+                fontSize = 11.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = value,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+private fun shareExportedFile(context: Context, file: File, mimeType: String) {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, file.name)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(intent, "导出骑行轨迹 (${file.name})"))
+}

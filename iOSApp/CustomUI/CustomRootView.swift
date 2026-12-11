@@ -48,7 +48,7 @@ struct CustomRootView: View {
                 }
                 .tag(1)
 
-            CustomConnectTabView(controller: controller)
+            CustomConnectTabView(controller: controller, customStore: customStore)
                 .tabItem {
                     Label("连接", systemImage: "antenna.radiowaves.left.and.right")
                 }
@@ -66,6 +66,7 @@ struct CustomRootView: View {
         }
         .preferredColorScheme(colorSchemePref.swiftUIScheme)
         .onAppear {
+            customStore.bind(controller: controller)
             if controller.bmsConfig.kind != .yanyang {
                 var next = controller.bmsConfig
                 next.kind = .yanyang
@@ -141,7 +142,10 @@ struct CustomCockpitHomeView: View {
                     // 4. 4 宫格状态与遥测总览
                     telemetryGridCard
 
-                    // 5. 快捷驾驶控制分组卡
+                    // 5. 骑行黑匣子记录入口卡
+                    tripBlackboxEntryCard
+
+                    // 6. 快捷驾驶控制分组卡
                     quickActionCard
                 }
                 .padding(.horizontal, 16)
@@ -185,10 +189,13 @@ struct CustomCockpitHomeView: View {
                 BLESettingsView(controller: controller, initialPage: .settings)
             }
             .confirmationDialog("清零本次行程？", isPresented: $confirmResetTrip, titleVisibility: .visible) {
-                Button("清零", role: .destructive) { controller.resetTrip() }
+                Button("清零", role: .destructive) {
+                    customStore.archiveCurrentRideNow(reason: "reset_trip")
+                    controller.resetTrip()
+                }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("将重置本次骑行的里程、极速与功率峰值。")
+                Text("将重置本次骑行的里程、极速与功率峰值（满 100 米的骑行将自动保存至骑行记录）。")
             }
         }
     }
@@ -398,6 +405,45 @@ struct CustomCockpitHomeView: View {
         .customNativeCard(cornerRadius: 14)
     }
 
+    private var tripBlackboxEntryCard: some View {
+        let count = customStore.recordedTrips.count
+        let totalKm = customStore.recordedTrips.reduce(0.0) { $0 + $1.summary.distanceKm }
+        let subtitle: String = count > 0
+            ? String(format: "已保存 %d 趟 · 累计 %.1f km · 热力轨迹与 GPX/CSV 导出", count, totalKm)
+            : "自动记录轨迹、能耗与压差极值，支持热力复盘与 GPX/CSV 导出"
+
+        return NavigationLink {
+            TripHistoryView(customStore: customStore)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                    .font(.title3.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(Color.blue.gradient, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("骑行记录（黑匣子）")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer()
+
+                Image(systemName: "chevron.right")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.tertiary)
+            }
+            .padding(14)
+            .customNativeCard(cornerRadius: 16)
+        }
+        .buttonStyle(.plain)
+    }
+
     private var quickActionCard: some View {
         VStack(spacing: 12) {
             CustomCardHeader(title: "快捷控制", systemImage: "slider.horizontal.3", tint: .blue)
@@ -478,6 +524,7 @@ struct CustomNavigationTabView: View {
 
 struct CustomConnectTabView: View {
     @ObservedObject var controller: DashboardController
+    @ObservedObject var customStore: CustomFeatureStore
     @State private var showBLESettings = false
     @State private var showBLEPairing = false
     @State private var showBatterySettings = false
@@ -526,12 +573,36 @@ struct CustomConnectTabView: View {
                 }
 
                 Section {
-                    HStack {
-                        Label("BMS 连接状态", systemImage: "battery.100percent.bolt")
-                        Spacer()
-                        Text(controller.bmsState.statusText)
-                            .font(.subheadline.weight(.medium))
-                            .foregroundStyle(controller.bmsState.isConnected ? .green : .secondary)
+                    NavigationLink {
+                        YYBMSHealthDetailView(controller: controller, customStore: customStore)
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "battery.100percent.bolt")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(controller.bmsState.isConnected ? .green : .secondary)
+                                .frame(width: 32)
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 6) {
+                                    Text("彦阳 YYBMS 电池健康")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(.primary)
+                                    Text(controller.bmsState.isConnected ? "在线" : "未连接")
+                                        .font(.caption2.weight(.semibold))
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(
+                                            (controller.bmsState.isConnected ? Color.green : Color.secondary).opacity(0.14),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(controller.bmsState.isConnected ? .green : .secondary)
+                                }
+                                Text(yanyangHealthSummaryLine)
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
 
                     HStack {
@@ -557,7 +628,7 @@ struct CustomConnectTabView: View {
                 } header: {
                     Text("电池与彦阳 BMS 蓝牙")
                 } footer: {
-                    Text("已默认锁定彦阳 (YYBMS) 蓝牙保护板协议（严格只读），可与九号原车蓝牙并行在线。")
+                    Text("已默认锁定彦阳 (YYBMS) 蓝牙保护板协议（严格只读），点击上方卡片可查看逐串电芯电压柱状图、压差与保护状态。")
                 }
             }
             .navigationTitle("设备连接")
@@ -571,6 +642,21 @@ struct CustomConnectTabView: View {
                 BatterySettingsView(controller: controller, lockedBMSKind: .yanyang)
             }
         }
+    }
+
+    private var yanyangHealthSummaryLine: String {
+        let bms = controller.bmsTelemetry
+        if !controller.bmsState.isConnected {
+            return "查看逐串电芯电压、压差、本趟极值与保护状态"
+        }
+        var parts: [String] = []
+        if let soc = bms.socPercent { parts.append("SOC \(soc)%") }
+        if let v = bms.packVoltageVolts { parts.append(String(format: "%.1fV", v)) }
+        if let d = bms.deltaCellMillivolts { parts.append("压差 \(d)mV") }
+        if parts.isEmpty {
+            return "已连接，点击查看逐串电芯与保护板明细"
+        }
+        return parts.joined(separator: " · ")
     }
 }
 
@@ -612,8 +698,26 @@ struct CustomSettingsTabView: View {
 
                     Toggle(isOn: $customStore.powerWaveformOverlayEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
-                            Text("实时功率波形浮窗")
-                            Text("在所有主题右下安全区叠加近 15 秒实时功率/回收波形，0 改动主题源码")
+                            Text("实时功率波形与能耗浮窗")
+                            Text("在所有主题右下安全区叠加近 15 秒功率波形、滑动 Wh/km 与动态续航，0 改动主题源码")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $customStore.safetyGuardianEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("电池 & 胎压主动安全告警条")
+                            Text("平时 0 占位；仅在压差/高温/保护位/胎压异常时顶部弹出 5 秒防抖告警胶囊")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $customStore.autoStopOnPowerOffEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("熄火 / 断连自动停流并归档")
+                            Text("九号原车 BLE 断连或熄火持续 5 秒后自动停止投屏并归档行程（不做上车自动拉起）")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -830,21 +934,6 @@ struct CustomSettingsTabView: View {
             }
         }
     }
-}
-
-private struct CustomShareableURL: Identifiable, Equatable {
-    let id = UUID()
-    let url: URL
-}
-
-private struct CustomActivityShareSheet: UIViewControllerRepresentable {
-    let items: [Any]
-
-    func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
-    }
-
-    func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
 }
 
 // MARK: - 4. 全屏横屏 HUD 预览

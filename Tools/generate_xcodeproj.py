@@ -35,7 +35,7 @@ def collect_resource_files(rel_root: str) -> list[str]:
     out = []
     for dirpath, _, filenames in os.walk(base):
         for f in filenames:
-            if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".ttf", ".otf")):
+            if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".ttf", ".otf", ".ndtheme")):
                 full = os.path.join(dirpath, f)
                 rel = os.path.relpath(full, ROOT).replace(os.sep, "/")
                 out.append(rel)
@@ -118,7 +118,7 @@ for path in core_resources:
     lower_name = name.lower()
     if lower_name.endswith(".png"):
         ftype = "image.png"
-    elif lower_name.endswith((".ttf", ".otf")):
+    elif lower_name.endswith((".ttf", ".otf", ".ndtheme")):
         ftype = "file"
     else:
         ftype = "image.jpeg"
