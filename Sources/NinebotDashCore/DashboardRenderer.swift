@@ -287,6 +287,7 @@ public final class DashboardRenderer {
         )
 
         stepNitroOverlayFX(fx: nitroFX, s: effectiveSnapshot, themeKey: installId)
+        effectiveSnapshot = effectiveSnapshot.withDashboardSpeedLimit()
         let nitroFullyOpaque: Bool
         if let override = nitroEffectOverride {
             nitroFullyOpaque = override.opaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
@@ -383,7 +384,7 @@ public final class DashboardRenderer {
                     nitroFX: nitroFX,
                     powerFX: powerFX,
                     reactiveFX: reactiveFX,
-                    s: snapshot,
+                    s: effectiveSnapshot,
                     isLightTheme: desc.isLightAppearance
                 )
                 override.draw(canvas, nitroCtx)
@@ -394,7 +395,7 @@ public final class DashboardRenderer {
                 nitroFX: nitroFX,
                 powerFX: powerFX,
                 reactiveFX: reactiveFX,
-                s: snapshot,
+                s: effectiveSnapshot,
                 isLightTheme: desc.isLightAppearance
             )
             if desc.capabilities.hasCustomNitroEffect, let instance {
@@ -490,6 +491,7 @@ public final class DashboardRenderer {
         )
 
         stepNitroOverlayFX(fx: nitroFX, s: effectiveSnapshot, themeKey: theme.rawValue)
+        effectiveSnapshot = effectiveSnapshot.withDashboardSpeedLimit()
         let nitroFullyOpaque: Bool
         if let override = nitroEffectOverride {
             nitroFullyOpaque = override.opaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
@@ -580,7 +582,7 @@ public final class DashboardRenderer {
                     nitroFX: nitroFX,
                     powerFX: powerFX,
                     reactiveFX: reactiveFX,
-                    s: snapshot,
+                    s: effectiveSnapshot,
                     isLightTheme: effectiveLight
                 )
                 override.draw(nitroCanvas, nitroCtx)
@@ -592,7 +594,7 @@ public final class DashboardRenderer {
                 nitroFX: nitroFX,
                 powerFX: powerFX,
                 reactiveFX: reactiveFX,
-                snapshot: snapshot
+                snapshot: effectiveSnapshot
             )
         }
 
@@ -1448,5 +1450,15 @@ private final class CoreGraphicsDashCanvas: DashCanvas {
             }
         }
         return out
+    }
+}
+
+extension TelemetrySnapshot {
+    // Apply the cap to the render input only, including custom themes and the fallback HUD.
+    func withDashboardSpeedLimit() -> Self {
+        guard maxScaleKmh == 25, speedKmh > maxScaleKmh else { return self }
+        var snapshot = self
+        snapshot.speedKmh = maxScaleKmh
+        return snapshot
     }
 }

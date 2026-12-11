@@ -1,5 +1,12 @@
 # 版本更新日志（Changelog）
 
+## v1.7.1 (Build 34 · NinebotDash9hao 定制移植版) - 2026-12-11
+- **同步上游 v1.7.1（严格对齐上游 Build 34）**：
+  - 合入上游 `zyfzsi/NinebotDash` v1.7.1 全部新增功能与修复：外置控制器新增「雁鑫（VIT MCU）」只读蓝牙接入、25 km/h 速度表满刻度模式、极核（ZEEHO）已记忆仪表自动重连、九号 4.3 寸屏字体颜色调节、自定义壁纸 0% 压暗自由度、剩余续航模式切换（标准预估 `0x25` / 动态精准 `0xAF`）、九号蓝牙 VCU `0x03` 误判开机与投屏中通电拉起 TFT 修复、Android 11+ TTS 引擎可见性声明、`SIX STARS` / `OUT & PROUD` 续航与 BLE 轮询修复等。
+- **定制项与不变量核验**：
+  - 上游 31 套内置主题 0 冲突、0 改动；完整保留全部定制能力（应用展示名 `九号仪表投屏`、霍尔/GPS 速度校准、高德 HD / Apple Maps 底图、九号蓝牙离线密钥 3 处握手修复、全局日间白底模式与 TFT 日夜联动、4-Tab 原生 UI 与彦阳 `YYBMS` 锁定、实时功率波形通用浮窗与两套私有预装 FluxVM 主题）。
+  - `Tools/verify_fork_invariants.py` 16 项不变量、iOS SwiftPM 与 Android Gradle 双端单测全部通过。
+
 ## v1.7.0 (Build 36 · NinebotDash9hao 定制移植版) - 2026-12-11
 - **Android 正式签名切换**：
   - 功能与代码逻辑与 Build 35 完全一致，仅切换为固定 Android Release 正式签名证书（启用 V1+V2+V3 签名）。
