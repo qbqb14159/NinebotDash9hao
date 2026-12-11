@@ -145,16 +145,54 @@ if ! git fetch upstream --no-tags "+refs/heads/main:refs/remotes/upstream/main" 
   fi
 fi
 
-# 3. 执行合并（如冲突则自动 abort 并输出冲突清单，退出码 2）
+# 3. 执行合并（仅当存在非白名单文件冲突时 abort 并退出码 2；pbxproj 与 RELEASE_NOTES.md 自动处理）
 log "[STEP] git merge --no-edit ${UPSTREAM_REF}"
 if ! git merge --no-edit "$UPSTREAM_REF" >>"$LOG_FILE" 2>&1; then
   CONFLICTS="$(git diff --name-only --diff-filter=U || true)"
-  git merge --abort >/dev/null 2>&1 || true
-  echo "[CONFLICT] 合并上游 ${UPSTREAM_TAG} 存在冲突，已自动 abort：" >&2
-  if [[ -n "$CONFLICTS" ]]; then
-    echo "$CONFLICTS" >&2
+  BLOCKING_CONFLICTS=""
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    case "$f" in
+      NinebotDash.xcodeproj/project.pbxproj|RELEASE_NOTES.md)
+        ;;
+      *)
+        BLOCKING_CONFLICTS+="${f}"$'\n'
+        ;;
+    esac
+  done <<< "$CONFLICTS"
+
+  if [[ -z "$CONFLICTS" || -n "$BLOCKING_CONFLICTS" ]]; then
+    git merge --abort >/dev/null 2>&1 || true
+    echo "[CONFLICT] 合并上游 ${UPSTREAM_TAG} 存在代码/配置冲突，已自动 abort：" >&2
+    if [[ -n "$BLOCKING_CONFLICTS" ]]; then
+      printf '%s' "$BLOCKING_CONFLICTS" >&2
+    elif [[ -n "$CONFLICTS" ]]; then
+      echo "$CONFLICTS" >&2
+    fi
+    exit 2
   fi
-  exit 2
+
+  log "[AUTO-RESOLVE] 仅检测到可自动处理的生成物/说明文件冲突，正在自动解决"
+  while IFS= read -r f; do
+    [[ -z "$f" ]] && continue
+    git checkout --theirs -- "$f" >>"$LOG_FILE" 2>&1
+    if [[ "$f" == "RELEASE_NOTES.md" ]]; then
+      python3 -c '
+from pathlib import Path
+p = Path("RELEASE_NOTES.md")
+text = p.read_text(encoding="utf-8")
+text = text.replace("NinebotDash-", "NinebotDash9hao-")
+p.write_text(text, encoding="utf-8")
+' >>"$LOG_FILE" 2>&1
+    fi
+    git add -- "$f" >>"$LOG_FILE" 2>&1
+  done <<< "$CONFLICTS"
+
+  if ! git commit --no-edit >>"$LOG_FILE" 2>&1; then
+    rollback_to_pre_merge "自动解决生成物冲突后提交失败"
+    exit 3
+  fi
+  log "[OK] 已自动解决生成物/说明文件冲突并完成合并"
 fi
 
 # 4. 同步主题、重新生成 Xcode 工程、执行机器硬核不变量验收
