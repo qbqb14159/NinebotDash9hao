@@ -5,9 +5,13 @@ package com.zyfzsi.ninebotdash.custom
 
 import android.content.Context
 import android.os.SystemClock
+import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
+import com.zyfzsi.ninebotdash.core.battery.BatterySettingsConfig
+import com.zyfzsi.ninebotdash.core.battery.BatteryVoltagePlatform
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
+import com.zyfzsi.ninebotdash.sensor.AndroidLocationMotionProvider
 import com.zyfzsi.ninebotdash.service.DashboardRuntime
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,9 +24,12 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
+import java.util.Locale
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 enum class CustomColorSchemePreference(val rawValue: String, val title: String) {
     SYSTEM("system", "跟随系统"),
@@ -53,7 +60,14 @@ data class CustomFeatureUiState(
     val autoStopOnPowerOffEnabled: Boolean = true,
     val lastAutoArchivedTrip: CustomTripArchiveSummary? = null,
     val recordedTrips: List<RecordedTrip> = emptyList(),
-    val pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = null
+    val pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = null,
+    val batteryConfigChemistry: BatteryChemistry? = null,
+    val batteryConfigCellCount: Int = 0,
+    val batteryConfigNominalVoltage: Double = 0.0,
+    val batteryConfigCapacityAh: Double = 0.0,
+    val batteryConfigIsUserConfirmed: Boolean = false,
+    val activeBatteryProfileTarget: CustomBatteryProfileTarget = CustomBatteryProfileTarget.GlobalDefault,
+    val activeBatteryProfileDeviceId: String? = null
 )
 
 /**
@@ -82,6 +96,8 @@ class CustomFeatureStore private constructor(context: Context) {
     private var boundRuntimeRef: WeakReference<DashboardRuntime>? = null
     private var runtimeObserverJob: Job? = null
     private var powerOffWatchdogJob: Job? = null
+    private val deviceBatteryProfiles = HashMap<String, CustomBatteryPackProfile>()
+    private var defaultBatteryProfile: CustomBatteryPackProfile? = null
 
     @Volatile
     private var liveParams: LiveCalibrationParams
@@ -127,6 +143,24 @@ class CustomFeatureStore private constructor(context: Context) {
         )
         liveMapProvider = savedProvider
 
+        val loadedProfiles = loadDeviceBatteryProfilesFromPrefs()
+        deviceBatteryProfiles.putAll(loadedProfiles)
+        val loadedDefault = loadDefaultBatteryProfileFromPrefs()
+        defaultBatteryProfile = loadedDefault
+
+        CustomRideSessionHub.shared.setPersistedBatteryProfiles(deviceBatteryProfiles)
+        CustomRideSessionHub.shared.setOnDeviceBatteryProfileUpdated { devId, profile ->
+            synchronized(lock) {
+                val normId = devId.trim().uppercase(Locale.US)
+                if (profile != null && profile.isUserConfirmed) {
+                    deviceBatteryProfiles[normId] = profile
+                } else {
+                    deviceBatteryProfiles.remove(normId)
+                }
+                persistDeviceBatteryProfilesToPrefs()
+            }
+        }
+
         _uiState = MutableStateFlow(
             CustomFeatureUiState(
                 hallSpeedMultiplier = savedMult,
@@ -143,7 +177,14 @@ class CustomFeatureStore private constructor(context: Context) {
                 safetyMosTempThresholdC = savedMosTemp,
                 safetyTireLowBar = savedTireLow,
                 safetyTireHighBar = savedTireHigh,
-                autoStopOnPowerOffEnabled = savedAutoStop
+                autoStopOnPowerOffEnabled = savedAutoStop,
+                batteryConfigChemistry = loadedDefault?.chemistry,
+                batteryConfigCellCount = loadedDefault?.sanitizedCellCount ?: 0,
+                batteryConfigNominalVoltage = loadedDefault?.sanitizedNominalVoltageV ?: 0.0,
+                batteryConfigCapacityAh = loadedDefault?.sanitizedCapacityAh ?: 0.0,
+                batteryConfigIsUserConfirmed = loadedDefault?.isUserConfirmed == true,
+                activeBatteryProfileTarget = CustomBatteryProfileTarget.GlobalDefault,
+                activeBatteryProfileDeviceId = null
             )
         )
         uiState = _uiState.asStateFlow()
@@ -288,9 +329,112 @@ class CustomFeatureStore private constructor(context: Context) {
 
     private fun syncRideSessionConfig() {
         val cur = _uiState.value
+        val activeDefault = synchronized(lock) { defaultBatteryProfile?.takeIf { it.isUserConfirmed } }
         CustomRideSessionHub.shared.config = CustomRideSessionHub.shared.config.copy(
-            autoStopOnPowerOffEnabled = cur.autoStopOnPowerOffEnabled
+            autoStopOnPowerOffEnabled = cur.autoStopOnPowerOffEnabled,
+            defaultBatteryProfile = activeDefault
         )
+    }
+
+    fun setBatteryConfigChemistry(chemistry: BatteryChemistry?) {
+        _uiState.update {
+            it.copy(
+                batteryConfigChemistry = chemistry,
+                batteryConfigIsUserConfirmed = false
+            )
+        }
+    }
+
+    fun setBatteryConfigCellCount(cellCount: Int) {
+        val clamped = if (cellCount <= 0) 0 else cellCount.coerceIn(6, 36)
+        _uiState.update {
+            it.copy(
+                batteryConfigCellCount = clamped,
+                batteryConfigIsUserConfirmed = false
+            )
+        }
+    }
+
+    fun setBatteryConfigNominalVoltage(voltage: Double) {
+        val clamped = if (voltage <= 0.0 || !voltage.isFinite()) 0.0 else voltage.coerceIn(24.0, 120.0)
+        _uiState.update {
+            it.copy(
+                batteryConfigNominalVoltage = clamped,
+                batteryConfigIsUserConfirmed = false
+            )
+        }
+    }
+
+    fun setBatteryConfigCapacityAh(capacityAh: Double) {
+        val clamped = if (capacityAh <= 0.0 || !capacityAh.isFinite()) 0.0 else capacityAh.coerceIn(5.0, 300.0)
+        _uiState.update {
+            it.copy(
+                batteryConfigCapacityAh = clamped,
+                batteryConfigIsUserConfirmed = false
+            )
+        }
+    }
+
+    fun saveUserConfirmedBatteryProfile(): CustomBatteryPackProfile {
+        val cur = _uiState.value
+        val target = cur.activeBatteryProfileTarget
+        val profile = CustomBatteryPackProfile(
+            nominalVoltageV = cur.batteryConfigNominalVoltage.takeIf { it in 24.0..120.0 },
+            chemistry = cur.batteryConfigChemistry,
+            cellCount = cur.batteryConfigCellCount.takeIf { it in 6..36 },
+            capacityAh = cur.batteryConfigCapacityAh.takeIf { it in 5.0..300.0 },
+            isUserConfirmed = true
+        )
+        val targetDeviceId = target.deviceIdOrNull
+        if (targetDeviceId != null) {
+            CustomRideSessionHub.shared.setUserConfirmedBatteryProfile(profile, forDeviceId = targetDeviceId)
+        } else {
+            synchronized(lock) {
+                defaultBatteryProfile = profile
+                persistDefaultBatteryProfileToPrefs(profile)
+            }
+            syncRideSessionConfig()
+        }
+        _uiState.update {
+            it.copy(
+                batteryConfigChemistry = profile.chemistry,
+                batteryConfigCellCount = profile.sanitizedCellCount ?: 0,
+                batteryConfigNominalVoltage = profile.sanitizedNominalVoltageV ?: 0.0,
+                batteryConfigCapacityAh = profile.sanitizedCapacityAh ?: 0.0,
+                batteryConfigIsUserConfirmed = true
+            )
+        }
+        return profile
+    }
+
+    fun syncBatteryProfileTarget(
+        onlineBmsDeviceId: String?,
+        onlineVehicleBleDeviceId: String?,
+        preferredBmsDeviceId: String?
+    ) {
+        val target = CustomRideSessionHub.resolveBatteryProfileTarget(
+            onlineBMSDeviceId = onlineBmsDeviceId,
+            onlineVehicleBLEDeviceId = onlineVehicleBleDeviceId,
+            preferredBMSDeviceId = preferredBmsDeviceId
+        )
+        val cur = _uiState.value
+        if (cur.activeBatteryProfileTarget == target) return
+
+        val profile = synchronized(lock) {
+            val devId = target.deviceIdOrNull
+            if (devId != null) deviceBatteryProfiles[devId] else defaultBatteryProfile
+        }
+        _uiState.update {
+            it.copy(
+                activeBatteryProfileTarget = target,
+                activeBatteryProfileDeviceId = target.deviceIdOrNull,
+                batteryConfigChemistry = profile?.chemistry,
+                batteryConfigCellCount = profile?.sanitizedCellCount ?: 0,
+                batteryConfigNominalVoltage = profile?.sanitizedNominalVoltageV ?: 0.0,
+                batteryConfigCapacityAh = profile?.sanitizedCapacityAh ?: 0.0,
+                batteryConfigIsUserConfirmed = profile?.isUserConfirmed == true
+            )
+        }
     }
 
     /**
@@ -312,7 +456,15 @@ class CustomFeatureStore private constructor(context: Context) {
                 runtime.uiState.collect { ui ->
                     CustomRideSessionHub.shared.updateBMSTelemetry(
                         telemetry = ui.bmsTelemetry,
-                        connected = ui.bmsState.isConnected
+                        connected = ui.bmsState.isConnected,
+                        atTimestampSec = System.currentTimeMillis() / 1000.0,
+                        monotonicUptimeSec = ui.bmsTelemetry.lastUpdatedUptimeSec ?: nowUptimeSec(),
+                        deviceId = if (ui.bmsState.isConnected) runtime.connectedBmsDeviceId else null
+                    )
+                    syncBatteryProfileTarget(
+                        onlineBmsDeviceId = runtime.connectedBmsDeviceId,
+                        onlineVehicleBleDeviceId = runtime.connectedVehicleBleDeviceId,
+                        preferredBmsDeviceId = ui.bmsConfig.preferredDeviceID
                     )
                     if (wasStreaming && !ui.isStreamingToNinebot && !ui.isDemoMode) {
                         archiveCurrentRideNow(reason = "stop_streaming")
@@ -469,22 +621,18 @@ class CustomFeatureStore private constructor(context: Context) {
         uptimeSec: Double,
         rawHallSpeedKmh: Double?,
         hallAgeSeconds: Double?,
-        baseGpsSnapshot: TelemetrySnapshot
+        baseGpsSnapshot: TelemetrySnapshot,
+        gpsSample: AndroidLocationMotionProvider.LatestGpsSampleMetadata? = null
     ) {
         val p = liveParams
-        if (!p.autoEnabled || rawHallSpeedKmh == null || hallAgeSeconds == null) return
-        val sample = HallGPSSpeedCalibrator.PairedSample(
-            uptime = uptimeSec,
+        if (!p.autoEnabled) return
+        val sample = buildLiveCalibrationSample(
+            uptimeSec = uptimeSec,
             rawHallSpeedKmh = rawHallSpeedKmh,
             hallAgeSeconds = hallAgeSeconds,
-            gpsSpeedKmh = baseGpsSnapshot.speedKmh,
-            gpsLocked = baseGpsSnapshot.hasGPSFix,
-            gpsHorizontalAccuracy = baseGpsSnapshot.gpsAccuracyMeters.takeIf { it > 0.0 },
-            gpsSpeedAccuracy = null,
-            gpsAgeSeconds = 0.25,
-            longitudinalG = baseGpsSnapshot.longitudinalG,
-            bumpIntensity = 0.0
-        )
+            baseGpsSnapshot = baseGpsSnapshot,
+            gpsSample = gpsSample
+        ) ?: return
         val suggestion = synchronized(lock) {
             calibrator.ingest(sample, p.multiplier)
         }
@@ -537,7 +685,72 @@ class CustomFeatureStore private constructor(context: Context) {
         )
     }
 
-    private fun nowUptimeSec(): Double = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
+    private fun nowUptimeSec(): Double = AndroidTelemetryClock.nowUptimeSec()
+
+    private fun encodeProfileJson(profile: CustomBatteryPackProfile): JSONObject = JSONObject().apply {
+        profile.sanitizedNominalVoltageV?.let { put("nominalVoltageV", it) }
+        profile.chemistry?.let { put("chemistry", it.rawValue) }
+        profile.sanitizedCellCount?.let { put("cellCount", it) }
+        profile.sanitizedCapacityAh?.let { put("capacityAh", it) }
+        put("isUserConfirmed", profile.isUserConfirmed)
+    }
+
+    private fun decodeProfileJson(obj: JSONObject?): CustomBatteryPackProfile? {
+        if (obj == null) return null
+        val isConfirmed = obj.optBoolean("isUserConfirmed", false)
+        if (!isConfirmed) return null
+        val chemRaw = obj.optString("chemistry", "").takeIf { it.isNotBlank() }
+        val chem = chemRaw?.let { raw -> BatteryChemistry.entries.firstOrNull { it.rawValue == raw } }
+        val nomV = if (obj.has("nominalVoltageV")) obj.optDouble("nominalVoltageV").takeIf { it.isFinite() } else null
+        val cells = if (obj.has("cellCount")) obj.optInt("cellCount").takeIf { it in 6..36 } else null
+        val ah = if (obj.has("capacityAh")) obj.optDouble("capacityAh").takeIf { it.isFinite() } else null
+        return CustomBatteryPackProfile(
+            nominalVoltageV = nomV,
+            chemistry = chem,
+            cellCount = cells,
+            capacityAh = ah,
+            isUserConfirmed = true
+        )
+    }
+
+    private fun loadDeviceBatteryProfilesFromPrefs(): Map<String, CustomBatteryPackProfile> {
+        val raw = prefs.getString(KEY_DEVICE_BATTERY_PROFILES, null) ?: return emptyMap()
+        val result = HashMap<String, CustomBatteryPackProfile>()
+        runCatching {
+            val root = JSONObject(raw)
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                if (!CustomRideSessionHub.isValidStableDeviceUUID(k)) continue
+                val profile = decodeProfileJson(root.optJSONObject(k)) ?: continue
+                result[k.trim().uppercase(Locale.US)] = profile
+            }
+        }
+        return result
+    }
+
+    private fun persistDeviceBatteryProfilesToPrefs() {
+        val root = JSONObject()
+        for ((k, profile) in deviceBatteryProfiles) {
+            if (CustomRideSessionHub.isValidStableDeviceUUID(k) && profile.isUserConfirmed) {
+                root.put(k, encodeProfileJson(profile))
+            }
+        }
+        prefs.edit().putString(KEY_DEVICE_BATTERY_PROFILES, root.toString()).apply()
+    }
+
+    private fun loadDefaultBatteryProfileFromPrefs(): CustomBatteryPackProfile? {
+        val raw = prefs.getString(KEY_DEFAULT_BATTERY_PROFILE, null) ?: return null
+        return runCatching { decodeProfileJson(JSONObject(raw)) }.getOrNull()
+    }
+
+    private fun persistDefaultBatteryProfileToPrefs(profile: CustomBatteryPackProfile?) {
+        if (profile == null || !profile.isUserConfirmed) {
+            prefs.edit().remove(KEY_DEFAULT_BATTERY_PROFILE).apply()
+        } else {
+            prefs.edit().putString(KEY_DEFAULT_BATTERY_PROFILE, encodeProfileJson(profile).toString()).apply()
+        }
+    }
 
     companion object {
         private const val PREFS_NAME = "ninebotdash_custom_prefs"
@@ -556,6 +769,8 @@ class CustomFeatureStore private constructor(context: Context) {
         private const val KEY_SAFETY_TIRE_LOW_BAR = "custom.safetyTireLowBar"
         private const val KEY_SAFETY_TIRE_HIGH_BAR = "custom.safetyTireHighBar"
         private const val KEY_AUTO_STOP_ON_POWER_OFF = "custom.autoStopOnPowerOffEnabled"
+        private const val KEY_DEVICE_BATTERY_PROFILES = "custom.deviceBatteryProfilesJson"
+        private const val KEY_DEFAULT_BATTERY_PROFILE = "custom.defaultBatteryProfileJson"
 
         @Volatile
         private var instance: CustomFeatureStore? = null
@@ -564,5 +779,76 @@ class CustomFeatureStore private constructor(context: Context) {
             instance ?: synchronized(this) {
                 instance ?: CustomFeatureStore(context).also { instance = it }
             }
+
+        /**
+         * Builds a strictly validated Hall-vs-GPS paired sample (1:1 aligned with iOS).
+         * Rejects calibration whenever real GPS metadata, fix validity, raw GPS speed,
+         * or timestamps are missing — never fabricates a fallback age or uses fused speed.
+         */
+        internal fun buildLiveCalibrationSample(
+            uptimeSec: Double,
+            rawHallSpeedKmh: Double?,
+            hallAgeSeconds: Double?,
+            baseGpsSnapshot: TelemetrySnapshot,
+            gpsSample: AndroidLocationMotionProvider.LatestGpsSampleMetadata?
+        ): HallGPSSpeedCalibrator.PairedSample? {
+            if (!uptimeSec.isFinite() ||
+                rawHallSpeedKmh == null || !rawHallSpeedKmh.isFinite() ||
+                hallAgeSeconds == null || !hallAgeSeconds.isFinite() ||
+                gpsSample == null || !gpsSample.hasValidFix
+            ) {
+                return null
+            }
+            val rawGpsSpeedKmh = gpsSample.speedKmh ?: return null
+            if (!rawGpsSpeedKmh.isFinite() ||
+                !gpsSample.sampleTimestampSec.isFinite() ||
+                !gpsSample.receivedUptimeSec.isFinite() ||
+                !gpsSample.initialFixAgeSec.isFinite()
+            ) {
+                return null
+            }
+            val trueGpsAge = gpsSample.ageSeconds(uptimeSec)
+            if (!trueGpsAge.isFinite()) return null
+            return HallGPSSpeedCalibrator.PairedSample(
+                uptime = uptimeSec,
+                rawHallSpeedKmh = rawHallSpeedKmh,
+                hallAgeSeconds = hallAgeSeconds,
+                gpsSpeedKmh = rawGpsSpeedKmh,
+                gpsLocked = gpsSample.hasValidFix && baseGpsSnapshot.hasGPSFix,
+                gpsHorizontalAccuracy = gpsSample.horizontalAccuracyMeters.takeIf { it > 0.0 && it.isFinite() },
+                gpsSpeedAccuracy = gpsSample.speedAccuracyMps?.takeIf { it.isFinite() },
+                gpsAgeSeconds = trueGpsAge,
+                gpsSampleTimestamp = gpsSample.sampleTimestampSec,
+                longitudinalG = baseGpsSnapshot.longitudinalG,
+                bumpIntensity = 0.0
+            )
+        }
+
+        /**
+         * Synchronizes a user-confirmed [CustomBatteryPackProfile] into upstream [BatterySettingsConfig]
+         * (1:1 aligned with iOS `CustomRootView`):
+         * - 48 / 60 / 72V sync to explicit `V48` / `V60` / `V72` platforms
+         * - 84 / 96 / 108V (and other custom high-voltage packs) reset upstream platform to `AUTO_48_OR_72`
+         * - chemistry and capacityAh sync when specified
+         */
+        fun syncUpstreamBatterySettings(
+            current: BatterySettingsConfig,
+            profile: CustomBatteryPackProfile
+        ): BatterySettingsConfig {
+            val updatedChemistry = profile.chemistry ?: current.batteryChemistry
+            val updatedCapacityAh = profile.sanitizedCapacityAh ?: current.batteryCapacityAh
+            val updatedPlatform = when (profile.effectiveNominalVoltageV?.roundToInt()) {
+                48 -> BatteryVoltagePlatform.V48
+                60 -> BatteryVoltagePlatform.V60
+                72 -> BatteryVoltagePlatform.V72
+                null -> current.voltagePlatform
+                else -> BatteryVoltagePlatform.AUTO_48_OR_72
+            }
+            return current.copy(
+                voltagePlatform = updatedPlatform,
+                batteryChemistry = updatedChemistry,
+                batteryCapacityAh = updatedCapacityAh
+            ).normalized()
+        }
     }
 }

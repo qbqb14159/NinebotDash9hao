@@ -669,6 +669,7 @@ struct CustomSettingsTabView: View {
     @State private var showBLESettings = false
     @State private var showDiagnosticLogs = false
     @State private var copiedLogHint = false
+    @State private var batterySavedHint = false
     @State private var exportedShareItem: CustomShareableURL?
 
     var body: some View {
@@ -771,6 +772,108 @@ struct CustomSettingsTabView: View {
                     Text("速度矫正（霍尔 vs GPS）")
                 } footer: {
                     Text("显示车速 = 原始霍尔车速 × 倍率。开启自动检测后，稳态巡航时若霍尔与 GPS 存在持续偏差将弹窗提示一键校准。")
+                }
+
+                Section {
+                    Picker("电池化学体系", selection: $customStore.batteryConfigChemistry) {
+                        ForEach(BatteryChemistry.allCases) { chem in
+                            Text(chem.displayName).tag(chem)
+                        }
+                    }
+
+                    Stepper(value: $customStore.batteryConfigCellCount, in: 0...36) {
+                        HStack {
+                            Text("电池串数")
+                            Spacer()
+                            Text(customStore.batteryConfigCellCount > 0 ? "\(customStore.batteryConfigCellCount)S" : "自动（读取 BMS）")
+                                .font(.body.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Picker("标称电压", selection: $customStore.batteryConfigNominalVoltage) {
+                        Text("按串数与化学体系推导").tag(0.0)
+                        Text("48 V").tag(48.0)
+                        Text("60 V").tag(60.0)
+                        Text("72 V").tag(72.0)
+                        Text("84 V").tag(84.0)
+                        Text("96 V").tag(96.0)
+                        Text("108 V").tag(108.0)
+                    }
+
+                    HStack {
+                        Text("电池容量")
+                        Spacer()
+                        Text(String(format: "%.0f Ah", customStore.batteryConfigCapacityAh))
+                            .font(.body.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.blue)
+                    }
+                    Slider(value: $customStore.batteryConfigCapacityAh, in: 10.0...200.0, step: 1.0)
+
+                    let target = resolvedBatteryProfileTarget
+                    if let targetUUID = target.deviceUUID {
+                        HStack {
+                            Text(target.displayLabel)
+                            Spacer()
+                            Text(String(targetUUID.prefix(8)) + "…" + String(targetUUID.suffix(4)))
+                                .font(.caption.monospaced())
+                                .foregroundStyle(target.isOnline ? .green : .secondary)
+                        }
+                    } else {
+                        HStack {
+                            Text(target.displayLabel)
+                            Spacer()
+                            Text("全局默认")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if !customStore.batteryConfigIsUserConfirmed {
+                        Text("未配置当前设备电池规格，动态续航将显示 --，请在设置中确认电池规格")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    if effectiveSelectedNominalVoltage >= 84.0 {
+                        Text("84/96/108V 规格由定制动态续航与 BMS 独立生效；上游电压估算平台仅支持 48/60/72V，保存时将自动切回自动判断以避免档位冲突。")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+
+                    Button {
+                        let target = resolvedBatteryProfileTarget
+                        let profile = customStore.saveUserConfirmedBatteryProfile(forTarget: target)
+                        var updatedBat = controller.batterySettings
+                        updatedBat.batteryChemistry = customStore.batteryConfigChemistry
+                        updatedBat.batteryCapacityAh = customStore.batteryConfigCapacityAh
+                        if let effV = profile.effectiveNominalVoltageV {
+                            switch Int(effV.rounded()) {
+                            case 48: updatedBat.voltagePlatform = .v48
+                            case 60: updatedBat.voltagePlatform = .v60
+                            case 72: updatedBat.voltagePlatform = .v72
+                            default:
+                                // Upstream BatteryVoltagePlatform only supports 48/60/72V; reset to auto
+                                // so stale 48/60/72V locks never conflict with 84/96/108V custom packs.
+                                updatedBat.voltagePlatform = .auto48Or72
+                            }
+                        }
+                        controller.updateBatterySettings(updatedBat)
+                        batterySavedHint = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                            batterySavedHint = false
+                        }
+                    } label: {
+                        HStack {
+                            Image(systemName: batterySavedHint ? "checkmark.circle.fill" : "battery.100.bolt")
+                                .foregroundStyle(batterySavedHint ? .green : .blue)
+                            Text(batterySavedHint ? "已确认并保存到当前设备" : "确认并保存电池规格")
+                        }
+                    }
+                } header: {
+                    Text("电池规格与动态续航")
+                } footer: {
+                    Text("按稳定设备 UUID 持久化用户确认的电池参数（化学体系、串数、标称电压、容量），严禁根据瞬时电芯电压自动跳档或写入未经确认的推断。")
                 }
 
                 Section {
@@ -926,6 +1029,20 @@ struct CustomSettingsTabView: View {
                 }
             }
             .navigationTitle("设置")
+            .onAppear {
+                customStore.syncBatteryProfileTarget(
+                    onlineBMSDeviceUUID: controller.connectedBMSDeviceUUID,
+                    onlineVehicleBLEDeviceUUID: controller.connectedVehicleBLEDeviceUUID,
+                    preferredBMSDeviceUUID: controller.bmsConfig.preferredDeviceID
+                )
+            }
+            .onChange(of: resolvedBatteryProfileTarget) { _ in
+                customStore.syncBatteryProfileTarget(
+                    onlineBMSDeviceUUID: controller.connectedBMSDeviceUUID,
+                    onlineVehicleBLEDeviceUUID: controller.connectedVehicleBLEDeviceUUID,
+                    preferredBMSDeviceUUID: controller.bmsConfig.preferredDeviceID
+                )
+            }
             .sheet(isPresented: $showBLESettings) {
                 BLESettingsView(controller: controller, initialPage: .settings)
             }
@@ -933,6 +1050,27 @@ struct CustomSettingsTabView: View {
                 CustomActivityShareSheet(items: [item.url])
             }
         }
+    }
+
+    private var resolvedBatteryProfileTarget: CustomBatteryProfileTarget {
+        CustomRideSessionHub.resolveBatteryProfileTarget(
+            onlineBMSDeviceUUID: controller.connectedBMSDeviceUUID,
+            onlineVehicleBLEDeviceUUID: controller.connectedVehicleBLEDeviceUUID,
+            preferredBMSDeviceUUID: controller.bmsConfig.preferredDeviceID
+        )
+    }
+
+    private var effectiveSelectedNominalVoltage: Double {
+        if customStore.batteryConfigNominalVoltage >= 24.0 {
+            return customStore.batteryConfigNominalVoltage
+        }
+        if customStore.batteryConfigCellCount >= 6 {
+            return CustomRideSessionHub.nominalVoltageForSpec(
+                cellCount: customStore.batteryConfigCellCount,
+                chemistry: customStore.batteryConfigChemistry
+            ) ?? 0.0
+        }
+        return 0.0
     }
 }
 

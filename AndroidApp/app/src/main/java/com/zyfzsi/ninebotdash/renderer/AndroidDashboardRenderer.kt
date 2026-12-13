@@ -28,6 +28,7 @@ import com.zyfzsi.ninebotdash.renderer.generated.drawKeepoutDebugOverlay
 import com.zyfzsi.ninebotdash.custom.GlobalDashboardLightMode
 import com.zyfzsi.ninebotdash.custom.LightAppearanceDashCanvasProxy
 import com.zyfzsi.ninebotdash.custom.CustomOverlayHub
+import com.zyfzsi.ninebotdash.custom.CustomRideSessionHub
 import com.zyfzsi.ninebotdash.renderer.generated.drawWeatherAlertBanner
 import com.zyfzsi.ninebotdash.renderer.generated.isNitroOverlayFXVisible
 import com.zyfzsi.ninebotdash.renderer.generated.makeNitroEffectContext
@@ -76,6 +77,8 @@ class AndroidDashboardRenderer(
     private val reactiveFX = ReactiveThemeState()
     private val nitroFX = NitroOverlayFXState()
     private val customOverlayHub = CustomOverlayHub()
+    var overlaySessionHub: CustomRideSessionHub? = CustomRideSessionHub.shared
+    var isPreviewRenderer: Boolean = false
     var nitroEffectOverride: NitroEffectOverride? = null
     @Volatile
     private var dynamicMapBackdrop: Bitmap? = null
@@ -384,7 +387,14 @@ class AndroidDashboardRenderer(
                 dashCanvas.restore()
                 dashCanvas.screen = screenProfile
             }
-            customOverlayHub.drawPostFrame(dashCanvas, snapshot, effectiveLight)
+            customOverlayHub.drawPostFrame(
+                dashCanvas,
+                snapshot,
+                effectiveLight,
+                sessionHub = overlaySessionHub,
+                isPreview = isPreviewRenderer,
+                monotonicUptimeSec = com.zyfzsi.ninebotdash.custom.AndroidTelemetryClock.nowUptimeSec()
+            )
         }
 
         // Full-bleed Nitro Boost dispatch: theme-declared `nitroEntry` (or explicit override) -> built-in default.
@@ -534,7 +544,14 @@ class AndroidDashboardRenderer(
                 dashCanvas.restore()
                 dashCanvas.screen = screenProfile
             }
-            customOverlayHub.drawPostFrame(dashCanvas, snapshot, effectiveLight)
+            customOverlayHub.drawPostFrame(
+                dashCanvas,
+                snapshot,
+                effectiveLight,
+                sessionHub = overlaySessionHub,
+                isPreview = isPreviewRenderer,
+                monotonicUptimeSec = com.zyfzsi.ninebotdash.custom.AndroidTelemetryClock.nowUptimeSec()
+            )
         }
 
         if (override != null) {

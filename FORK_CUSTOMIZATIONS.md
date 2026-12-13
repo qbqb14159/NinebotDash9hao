@@ -8,7 +8,7 @@
 - **上游仓库**：`https://github.com/zyfzsi/NinebotDash`（`upstream`，GPL-3.0）
 - **自用 Fork**：`https://github.com/qbqb14159/NinebotDash9hao`（`origin`，日常开发与发版分支为 `custom`）
 - **应用展示名**：双端统一显示为 **`九号仪表投屏`**（iOS `iOSApp/Info.plist` 的 `CFBundleDisplayName`；Android `AndroidApp/app/src/main/res/values/strings.xml` 的 `app_name`）
-- **版本号策略**：严格跟随上游版本号与 Build 号（当前基线 `v1.7.0` / Build `33`），不另起独立版本号
+- **版本号策略**：严格跟随上游版本号与 Build 号（当前同步基线 `v1.7.1` / Build `34`），不另起独立版本号
 - **开源合规红线**：完整保留上游 `LICENSE`（GPL-3.0）与 `NOTICE` 署名，不删除上游版权声明
 
 ---
@@ -71,6 +71,18 @@
 ### 3.7 零 Token 上游更新哨兵（本机自动化）
 - **位置**：`~/.gemini/config/watchers/ninebotdash/watch_ninebotdash.py` + `~/Library/LaunchAgents/com.qbqb14159.ninebotdash-watcher.plist`
 - **机制**：每 30 分钟用 GitHub ETag 条件请求检测 `zyfzsi/NinebotDash` 新 Release（无更新返回 304，0 Token、0 API 限额）；发现新版本自动执行只读 `git merge-tree` 冲突预检，推送 Telegram（`@qbxopencode_bot`）+ macOS 通知，用户确认后再启动同步。
+
+### 3.8 第一阶段：双端实车数据完整性改造（已冻结基线）
+- **目标**：彻底消除实车骑行数据中的渲染耦合、双计里程、过期 BMS/GPS 污染、跨会话极值/缓存串扰与多设备电池规格串写问题。
+- **核心改动**：
+  1. **独立遥测调度器**：新增 `LiveTelemetryScheduler.swift` / `LiveTelemetryScheduler.kt`，与渲染帧率及暂停状态完全解耦（活跃 10 Hz / 渲染暂停 1 Hz），HTTP 状态与按需 JPEG 预览零写入。
+  2. **三隔离与渲染只读**：`CustomOverlayHub` 改为纯只读，主题画廊预览、模拟骑行与真实会话彻底隔离。
+  3. **单源连续里程与单调时钟积分**：里程/极速/轨迹速度/自动启动门槛统一复用单源有效速度；原车 100m 量化里程仅作独立核验统计，严禁累加；积分全程使用单调时钟，支持后台/断连盲区无缝续接；未激活会话禁止积分与归档，启动时重锚。
+  4. **BMS 独立功率时效与跨会话边界**：`BMSModels` 新增 `powerUpdatedUptime`，`YanyangBMSDriver` 仅在 pack 电压/电流帧刷新功率时效；`TelemetrySourceArbiter` 在仲裁前过滤过期 BMS 功率并透传来源与时效；`CustomRideSessionHub` 剔除上游累计峰值继承并建立会话时间边界，隔离上一趟残留 BMS 功率缓存。
+  5. **GPS 失锁防重放与设备规格隔离**：传递真实 GPS 采样时间戳与精度，失锁即清空缓存坐标；电池规格按真实在线设备 ID（`SmartBMSBLEClient.connectedDeviceID` / 原车 BLE）严格隔离，统一经 `CustomBatteryProfileTarget` 解析，禁止 24S 电压跳档、禁止自动持久化猜测、禁止跨设备覆盖全局默认或回退全局备用容量。
+- **核心新增与回归测试文件**：
+  - iOS：`Sources/NinebotDashCore/Custom/LiveTelemetryScheduler.swift`、`Tests/NinebotDashCoreTests/CustomRideDataIntegrityRegressionTests.swift`（24 项）
+  - Android：`AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/custom/LiveTelemetryScheduler.kt`、`AndroidApp/app/src/test/java/com/zyfzsi/ninebotdash/custom/CustomRideDataIntegrityRegressionTests.kt`（30 项）
 
 ---
 

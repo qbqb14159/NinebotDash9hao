@@ -23,6 +23,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
         val gpsHorizontalAccuracy: Double?,
         val gpsSpeedAccuracy: Double? = null,
         val gpsAgeSeconds: Double = 0.2,
+        val gpsSampleTimestamp: Double? = null,
         val longitudinalG: Double = 0.0,
         val bumpIntensity: Double = 0.0
     )
@@ -66,6 +67,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
     private val window = ArrayList<WindowPoint>(16)
     private var lastPromptedAt: Double = Double.NEGATIVE_INFINITY
     private var ignoredMultiplier: Double? = null
+    private var lastConsumedGPSSampleTimestamp: Double? = null
 
     fun resetWindow() {
         window.clear()
@@ -75,6 +77,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
         window.clear()
         lastPromptedAt = Double.NEGATIVE_INFINITY
         ignoredMultiplier = null
+        lastConsumedGPSSampleTimestamp = null
     }
 
     fun markIgnored(multiplier: Double, atUptime: Double) {
@@ -95,6 +98,24 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
     }
 
     fun ingest(sample: PairedSample, currentMultiplier: Double): CalibrationSuggestion? {
+        val sampleTs = sample.gpsSampleTimestamp
+        if (sampleTs != null) {
+            if (!sampleTs.isFinite()) {
+                window.clear()
+                return null
+            }
+            val prevTs = lastConsumedGPSSampleTimestamp
+            if (prevTs != null) {
+                if (sampleTs < prevTs) {
+                    window.clear()
+                    return null
+                }
+                if (abs(sampleTs - prevTs) < 1e-4) {
+                    return null
+                }
+            }
+        }
+
         if (!isEligibleSample(sample)) {
             window.clear()
             return null
@@ -116,6 +137,9 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
             return null
         }
 
+        if (sampleTs != null) {
+            lastConsumedGPSSampleTimestamp = sampleTs
+        }
         window.add(WindowPoint(sample.uptime, sample.rawHallSpeedKmh, sample.gpsSpeedKmh, ratio))
 
         val cutoff = sample.uptime - 12.0
@@ -169,15 +193,18 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
 
     private fun isEligibleSample(sample: PairedSample): Boolean {
         if (!sample.gpsLocked) return false
+        if (!sample.rawHallSpeedKmh.isFinite() || !sample.gpsSpeedKmh.isFinite()) return false
+        if (!sample.hallAgeSeconds.isFinite() || !sample.gpsAgeSeconds.isFinite()) return false
+        if (!sample.longitudinalG.isFinite() || !sample.bumpIntensity.isFinite()) return false
         if (sample.rawHallSpeedKmh < config.minRawHallSpeedKmh || sample.gpsSpeedKmh < config.minGPSSpeedKmh) return false
         if (sample.hallAgeSeconds < 0.0 || sample.hallAgeSeconds > config.maxHallAgeSeconds) return false
         if (sample.gpsAgeSeconds < 0.0 || sample.gpsAgeSeconds > config.maxGPSAgeSeconds) return false
         if (abs(sample.longitudinalG) > config.maxAbsLongitudinalG) return false
         if (sample.bumpIntensity > config.maxBumpIntensity) return false
         val hAcc = sample.gpsHorizontalAccuracy ?: return false
-        if (hAcc <= 0.0 || hAcc > config.maxHorizontalAccuracyMeters) return false
+        if (!hAcc.isFinite() || hAcc <= 0.0 || hAcc > config.maxHorizontalAccuracyMeters) return false
         val sAcc = sample.gpsSpeedAccuracy
-        if (sAcc != null && sAcc >= 0.0 && sAcc > config.maxSpeedAccuracyMps) return false
+        if (sAcc != null && (!sAcc.isFinite() || (sAcc >= 0.0 && sAcc > config.maxSpeedAccuracyMps))) return false
         return true
     }
 

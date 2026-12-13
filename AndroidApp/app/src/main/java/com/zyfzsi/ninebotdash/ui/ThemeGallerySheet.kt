@@ -391,14 +391,20 @@ fun ThemeGalleryPage(
     val scope = rememberCoroutineScope()
 
     val liveRenderer = remember(context, runtime) {
-        AndroidDashboardRenderer(context.applicationContext, hotThemeStore = runtime.hotThemeStore)
+        AndroidDashboardRenderer(context.applicationContext, hotThemeStore = runtime.hotThemeStore).apply {
+            overlaySessionHub = null
+            isPreviewRenderer = true
+        }
     }
     val thumbRenderer = remember(context, runtime) {
         AndroidDashboardRenderer(
             context.applicationContext,
             spriteCacheByteLimit = 12 * 1024 * 1024,
             hotThemeStore = runtime.hotThemeStore
-        )
+        ).apply {
+            overlaySessionHub = null
+            isPreviewRenderer = true
+        }
     }
     val liveMutex = remember { Mutex() }
     val thumbMutex = remember { Mutex() }

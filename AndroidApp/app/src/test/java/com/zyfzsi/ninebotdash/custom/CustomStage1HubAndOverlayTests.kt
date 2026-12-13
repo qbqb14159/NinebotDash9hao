@@ -5,7 +5,9 @@ package com.zyfzsi.ninebotdash.custom
 
 import com.zyfzsi.ninebotdash.core.bms.BMSTelemetry
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
+import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
+import kotlin.math.floor
 import com.zyfzsi.ninebotdash.renderer.DashCanvas
 import com.zyfzsi.ninebotdash.renderer.DashColor
 import com.zyfzsi.ninebotdash.renderer.DashFontDesign
@@ -33,30 +35,32 @@ class CustomStage1HubAndOverlayTests {
 
         val s0 = TelemetrySnapshot(
             timestampMs = 1_000_000L,
+            telemetrySource = TelemetrySource.VEHICLE_BLE,
+            bleConnected = true,
             speedKmh = 36.0,
             tripDistanceKm = 0.0,
             vehiclePowerWatts = 10.0 // inside ±15W deadband
         )
-        hub.ingestRenderSnapshot(s0)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s0, monotonicUptimeSec = 1000.0))
 
         val s1 = s0.copy(timestampMs = 1_001_000L, vehiclePowerWatts = -12.0) // inside ±15W deadband
-        hub.ingestRenderSnapshot(s1)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s1, monotonicUptimeSec = 1001.0))
 
         val s2 = s1.copy(timestampMs = 1_002_000L, vehiclePowerWatts = Double.NaN) // invalid NaN
-        hub.ingestRenderSnapshot(s2)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s2, monotonicUptimeSec = 1002.0))
 
         val s3 = s2.copy(timestampMs = 1_003_000L, vehiclePowerWatts = Double.POSITIVE_INFINITY) // invalid Inf
-        val mDead = hub.ingestRenderSnapshot(s3)
+        val mDead = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s3, monotonicUptimeSec = 1003.0))
         assertEquals(0.0, mDead.consumedWh, 1e-6)
         assertEquals(0.0, mDead.regenWh, 1e-6)
 
         // +3600W for 1s => +1.0 Wh consumed
         val s4 = s3.copy(timestampMs = 1_004_000L, vehiclePowerWatts = 3600.0)
-        hub.ingestRenderSnapshot(s4)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s4, monotonicUptimeSec = 1004.0))
 
         // -1800W for 1s => +0.5 Wh regen
         val s5 = s4.copy(timestampMs = 1_005_000L, vehiclePowerWatts = -1800.0)
-        val mActive = hub.ingestRenderSnapshot(s5)
+        val mActive = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s5, monotonicUptimeSec = 1005.0))
         assertEquals(1.0, mActive.consumedWh, 1e-4)
         assertEquals(0.5, mActive.regenWh, 1e-4)
     }
@@ -66,28 +70,35 @@ class CustomStage1HubAndOverlayTests {
         val hub = CustomRideSessionHub(
             config = CustomRideSessionConfig(fallbackNominalPackWh = 2160.0)
         )
-        val bms = BMSTelemetry(
+        var bms = BMSTelemetry(
             socPercent = 70,
             packVoltageVolts = 74.0,
             remainingCapacityAh = 20.0, // 20Ah * 72V = 1440 Wh
             designCapacityAh = 30.0,
-            dischargePowerWatts = 1080.0
+            dischargePowerWatts = 1080.0,
+            lastUpdatedUptimeSec = 1000.0
         )
-        hub.updateBMSTelemetry(bms, connected = true, atTimestampSec = 1000.0)
+        hub.updateBMSTelemetry(bms, connected = true, atTimestampSec = 1000.0, monotonicUptimeSec = 1000.0)
 
-        // Ride at 36 km/h (0.01 km/s) @ 1080W => 30 Wh/km
+        // Ride at 36 km/h (0.01 km/s) @ 1080W => 30 Wh/km with realistic 100m-quantized vehicle odometer
+        // and fresh 1 Hz BMS updates.
         // First 20s = 0.20 km (< 0.30 km threshold) -> whPerKm must be null ("-- Wh/km")
         var lastMetrics = CustomEnergyMetrics()
         for (sec in 0..20) {
+            val t = 1000.0 + sec.toDouble()
+            bms = bms.copy(lastUpdatedUptimeSec = t, powerUpdatedUptimeSec = t)
+            hub.updateBMSTelemetry(bms, connected = true, atTimestampSec = t, monotonicUptimeSec = t)
             val snap = TelemetrySnapshot(
                 timestampMs = (1000L + sec) * 1000L,
+                telemetrySource = TelemetrySource.VEHICLE_BLE,
+                bleConnected = true,
                 speedKmh = 36.0,
-                tripDistanceKm = sec * 0.01,
+                tripDistanceKm = floor((sec * 0.01) / 0.1) * 0.1,
                 vehiclePowerWatts = 1080.0,
                 batteryNominalVoltage = 72,
                 vehicleBatteryPercent = 70
             )
-            lastMetrics = hub.ingestRenderSnapshot(snap)
+            lastMetrics = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = snap, monotonicUptimeSec = t))
         }
         assertNull(lastMetrics.whPerKm)
         assertNull(lastMetrics.dynamicRangeKm)
@@ -95,15 +106,20 @@ class CustomStage1HubAndOverlayTests {
 
         // Continue to 100s = 1.00 km -> whPerKm ~ 30 Wh/km, range ~ 1440 / 30 = 48 km
         for (sec in 21..100) {
+            val t = 1000.0 + sec.toDouble()
+            bms = bms.copy(lastUpdatedUptimeSec = t, powerUpdatedUptimeSec = t)
+            hub.updateBMSTelemetry(bms, connected = true, atTimestampSec = t, monotonicUptimeSec = t)
             val snap = TelemetrySnapshot(
                 timestampMs = (1000L + sec) * 1000L,
+                telemetrySource = TelemetrySource.VEHICLE_BLE,
+                bleConnected = true,
                 speedKmh = 36.0,
-                tripDistanceKm = sec * 0.01,
+                tripDistanceKm = floor((sec * 0.01) / 0.1) * 0.1,
                 vehiclePowerWatts = 1080.0,
                 batteryNominalVoltage = 72,
                 vehicleBatteryPercent = 70
             )
-            lastMetrics = hub.ingestRenderSnapshot(snap)
+            lastMetrics = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = snap, monotonicUptimeSec = t))
         }
         assertNotNull(lastMetrics.whPerKm)
         assertEquals(30.0, lastMetrics.whPerKm ?: 0.0, 0.8)
@@ -244,7 +260,7 @@ class CustomStage1HubAndOverlayTests {
             )
         )
 
-        // Vehicle comes online and rides 0.50 km
+        // Vehicle comes online and rides 0.50 km (36 km/h for 50s -> 0.50 km via speed integration)
         assertNull(
             hub.evaluatePowerOffAutoStop(
                 isStreaming = true,
@@ -254,16 +270,18 @@ class CustomStage1HubAndOverlayTests {
                 atTimestampSec = 110.0
             )
         )
-        val s0 = TelemetrySnapshot(
-            timestampMs = 110_000L,
-            speedKmh = 36.0,
-            tripDistanceKm = 0.0,
-            vehiclePowerWatts = 1000.0
-        )
-        hub.ingestRenderSnapshot(s0, isStreaming = true)
-
-        val s1 = s0.copy(timestampMs = 114_000L, tripDistanceKm = 0.50)
-        hub.ingestRenderSnapshot(s1, isStreaming = true)
+        for (sec in 0..50) {
+            val t = 110.0 + sec.toDouble()
+            val s = TelemetrySnapshot(
+                timestampMs = (t * 1000.0).toLong(),
+                telemetrySource = TelemetrySource.VEHICLE_BLE,
+                bleConnected = true,
+                speedKmh = 36.0,
+                tripDistanceKm = floor((sec * 0.01) / 0.1) * 0.1,
+                vehiclePowerWatts = 1000.0
+            )
+            hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s, monotonicUptimeSec = t, isStreaming = true))
+        }
 
         // Vehicle powers off briefly for 3s then turns back on -> cancelled
         assertNull(
@@ -351,7 +369,7 @@ class CustomStage1HubAndOverlayTests {
             )
         )
 
-        // Online + short move of 0.04 km (40m)
+        // Online + short move of 0.04 km (40m: 36 km/h for 4s)
         hub.evaluatePowerOffAutoStop(
             isStreaming = true,
             bleConnected = true,
@@ -359,10 +377,17 @@ class CustomStage1HubAndOverlayTests {
             isSimulated = false,
             atTimestampSec = 200.0
         )
-        val s0 = TelemetrySnapshot(timestampMs = 200_000L, tripDistanceKm = 0.0)
-        hub.ingestRenderSnapshot(s0, isStreaming = true)
-        val s1 = s0.copy(timestampMs = 202_000L, tripDistanceKm = 0.04)
-        hub.ingestRenderSnapshot(s1, isStreaming = true)
+        for (sec in 0..4) {
+            val t = 200.0 + sec.toDouble()
+            val s = TelemetrySnapshot(
+                timestampMs = (t * 1000.0).toLong(),
+                telemetrySource = TelemetrySource.VEHICLE_BLE,
+                bleConnected = true,
+                speedKmh = 36.0,
+                tripDistanceKm = 0.0
+            )
+            hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s, monotonicUptimeSec = t, isStreaming = true))
+        }
 
         // Demo mode never triggers
         assertNull(
@@ -425,6 +450,8 @@ class CustomStage1HubAndOverlayTests {
 
             val snap = TelemetrySnapshot(
                 timestampMs = 500_000L,
+                telemetrySource = TelemetrySource.VEHICLE_BLE,
+                bleConnected = true,
                 speedKmh = 40.0,
                 vehiclePowerWatts = 1200.0,
                 peakPowerWatts = 1800.0,
@@ -436,7 +463,9 @@ class CustomStage1HubAndOverlayTests {
                 canvas = mockCanvas,
                 snapshot = snap,
                 isLightTheme = false,
-                sessionHub = sessionHub
+                sessionHub = sessionHub,
+                isPreview = false,
+                monotonicUptimeSec = 500.0
             )
 
             assertTrue(mockCanvas.drawnTexts.any { it.contains("Wh/km") })

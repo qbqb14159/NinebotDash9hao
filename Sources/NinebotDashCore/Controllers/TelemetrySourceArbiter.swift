@@ -5,6 +5,14 @@
 
 import Foundation
 
+/// Authoritative source of the arbitrated `vehiclePowerWatts` field in `TelemetrySnapshot`.
+public enum TelemetryPowerSource: String, Codable, Equatable, Sendable {
+    case externalController = "external_controller"
+    case vehicleBLE = "vehicle_ble"
+    case smartBMS = "smart_bms"
+    case none = "none"
+}
+
 /// Inputs and output for stateless telemetry arbitration across Phone GPS+IMU,
 /// Ninebot vehicle BLE, and an independent External Motor Controller BLE link.
 public enum TelemetrySourceArbiter {
@@ -20,6 +28,8 @@ public enum TelemetrySourceArbiter {
         public var effectiveBleBatteryPercent: Int?
         public var effectiveBleVoltageVolts: Double?
         public var effectiveBlePowerWatts: Double?
+        public var powerSource: TelemetryPowerSource
+        public var powerAgeSec: TimeInterval?
     }
 
     /// Default short-window IMU lead horizon (seconds) compensating for FarDriver's ~200 ms BLE
@@ -43,6 +53,8 @@ public enum TelemetrySourceArbiter {
         bmsPowerFallbackWatts: Double? = nil,
         bmsPeakPowerWatts: Double = 0,
         bmsPeakRegenWatts: Double = 0,
+        bmsUpdatedUptime: TimeInterval? = nil,
+        bmsMaxAgeSec: TimeInterval = 5.0,
         ninebotSpeedMultiplier: Double = 1.0,
         ninebotSpeedLeadDeltaKmh: Double = 0.0,
         speedHistory: inout [Double],
@@ -78,23 +90,51 @@ public enum TelemetrySourceArbiter {
             snap.vehicleGear = VehicleGearReading()
         }
 
-        // Power priority: External Controller (accurate modified high-power & regen) > Ninebot BLE > Smart BMS fallback
-        if activeControllerConnected, let ctrlWatts = controllerTelemetry.powerWatts {
+        // Freshness-gated BMS power fallback: stale BMS readings must NEVER leak into `vehiclePowerWatts`.
+        let bmsPowerAgeSec: TimeInterval? = bmsUpdatedUptime.map { max(0.0, nowUptime - $0) }
+        let bmsPowerFresh: Bool = {
+            guard let bmsWatts = bmsPowerFallbackWatts, bmsWatts.isFinite else { return false }
+            if let updatedAt = bmsUpdatedUptime {
+                let age = nowUptime - updatedAt
+                return age.isFinite && age >= -1.0 && age <= max(0.5, bmsMaxAgeSec)
+            }
+            return true
+        }()
+        let freshBmsPowerFallbackWatts: Double? = bmsPowerFresh ? bmsPowerFallbackWatts : nil
+
+        let resolvedPowerSource: TelemetryPowerSource
+        let resolvedPowerAgeSec: TimeInterval?
+
+        // Power priority: External Controller (accurate modified high-power & regen) > Ninebot BLE > fresh Smart BMS fallback
+        if activeControllerConnected, let ctrlWatts = controllerTelemetry.powerWatts, ctrlWatts.isFinite {
             snap.vehiclePowerWatts = ctrlWatts
             snap.peakPowerWatts = max(controllerTelemetry.peakPowerWatts, ninebotTelemetry.peakPowerWatts)
             snap.peakRegenWatts = min(controllerTelemetry.peakRegenWatts, ninebotTelemetry.peakRegenWatts)
-        } else if ninebotConnected, let nbWatts = freshNinebot.powerWatts {
+            resolvedPowerSource = .externalController
+            resolvedPowerAgeSec = controllerTelemetry.lastSpeedUpdatedUptime.map { max(0.0, nowUptime - $0) }
+                ?? controllerTelemetry.lastUpdatedAt.map { max(0.0, Date().timeIntervalSince($0)) }
+        } else if ninebotConnected, let nbWatts = freshNinebot.powerWatts, nbWatts.isFinite {
             snap.vehiclePowerWatts = nbWatts
             snap.peakPowerWatts = ninebotTelemetry.peakPowerWatts
             snap.peakRegenWatts = ninebotTelemetry.peakRegenWatts
-        } else if let bmsWatts = bmsPowerFallbackWatts {
+            resolvedPowerSource = .vehicleBLE
+            resolvedPowerAgeSec = ninebotTelemetry.lastPowerUpdatedUptime.map { max(0.0, nowUptime - $0) }
+        } else if let bmsWatts = freshBmsPowerFallbackWatts {
             snap.vehiclePowerWatts = bmsWatts
             snap.peakPowerWatts = max(snap.peakPowerWatts, max(bmsPeakPowerWatts, max(0.0, bmsWatts)))
             snap.peakRegenWatts = min(snap.peakRegenWatts, min(bmsPeakRegenWatts, min(0.0, bmsWatts)))
+            resolvedPowerSource = .smartBMS
+            resolvedPowerAgeSec = bmsPowerAgeSec
         } else if ninebotConnected {
-            snap.vehiclePowerWatts = freshNinebot.powerWatts
+            snap.vehiclePowerWatts = nil
             snap.peakPowerWatts = ninebotTelemetry.peakPowerWatts
             snap.peakRegenWatts = ninebotTelemetry.peakRegenWatts
+            resolvedPowerSource = .none
+            resolvedPowerAgeSec = nil
+        } else {
+            snap.vehiclePowerWatts = nil
+            resolvedPowerSource = .none
+            resolvedPowerAgeSec = nil
         }
 
         // Freshness checks (6.0s monotonic window)
@@ -208,7 +248,9 @@ public enum TelemetrySourceArbiter {
             effectiveBleConnectedForBattery: activeControllerConnected || ninebotConnected,
             effectiveBleBatteryPercent: effectiveSoc,
             effectiveBleVoltageVolts: effectiveVoltage,
-            effectiveBlePowerWatts: effectivePower
+            effectiveBlePowerWatts: effectivePower,
+            powerSource: resolvedPowerSource,
+            powerAgeSec: resolvedPowerAgeSec
         )
     }
 

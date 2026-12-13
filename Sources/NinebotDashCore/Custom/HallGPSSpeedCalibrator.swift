@@ -20,6 +20,9 @@ public final class HallGPSSpeedCalibrator {
         public let gpsHorizontalAccuracy: Double?
         public let gpsSpeedAccuracy: Double?
         public let gpsAgeSeconds: TimeInterval
+        /// Optional underlying GPS fix timestamp (seconds since 1970 or monotonic sample ID) used to deduplicate
+        /// repeated reads of the same GPS fix across higher-frequency render/telemetry ticks.
+        public let gpsSampleTimestamp: TimeInterval?
         public let longitudinalG: Double
         public let bumpIntensity: Double
 
@@ -32,6 +35,7 @@ public final class HallGPSSpeedCalibrator {
             gpsHorizontalAccuracy: Double?,
             gpsSpeedAccuracy: Double? = nil,
             gpsAgeSeconds: TimeInterval = 0.2,
+            gpsSampleTimestamp: TimeInterval? = nil,
             longitudinalG: Double = 0,
             bumpIntensity: Double = 0
         ) {
@@ -43,6 +47,7 @@ public final class HallGPSSpeedCalibrator {
             self.gpsHorizontalAccuracy = gpsHorizontalAccuracy
             self.gpsSpeedAccuracy = gpsSpeedAccuracy
             self.gpsAgeSeconds = gpsAgeSeconds
+            self.gpsSampleTimestamp = gpsSampleTimestamp
             self.longitudinalG = longitudinalG
             self.bumpIntensity = bumpIntensity
         }
@@ -109,6 +114,7 @@ public final class HallGPSSpeedCalibrator {
     private var window: [WindowPoint] = []
     private var lastPromptedAt: TimeInterval = -.infinity
     private var ignoredMultiplier: Double?
+    private var lastConsumedGPSSampleTimestamp: TimeInterval?
 
     public init(config: Config = Config()) {
         self.config = config
@@ -162,6 +168,7 @@ public final class HallGPSSpeedCalibrator {
         window.removeAll(keepingCapacity: true)
         lastPromptedAt = -.infinity
         ignoredMultiplier = nil
+        lastConsumedGPSSampleTimestamp = nil
     }
 
     /// 用户选择「忽略本次」后，本轮骑行内不再对相近推荐值重复弹窗
@@ -190,9 +197,23 @@ public final class HallGPSSpeedCalibrator {
         _ sample: PairedSample,
         currentMultiplier: Double
     ) -> CalibrationSuggestion? {
+        // Deduplicate: never consume the exact same underlying GPS fix more than once.
+        if let sampleTs = sample.gpsSampleTimestamp {
+            if let lastTs = lastConsumedGPSSampleTimestamp, abs(sampleTs - lastTs) < 1e-4 {
+                return nil
+            }
+            if let lastTs = lastConsumedGPSSampleTimestamp, sampleTs < lastTs {
+                return nil
+            }
+        }
+
         guard isEligibleSample(sample) else {
             window.removeAll(keepingCapacity: true)
             return nil
+        }
+
+        if let sampleTs = sample.gpsSampleTimestamp {
+            lastConsumedGPSSampleTimestamp = sampleTs
         }
 
         // 若采样间隔中断 > 2.5 秒（如过隧道或断链），重置稳态窗口
@@ -290,6 +311,10 @@ public final class HallGPSSpeedCalibrator {
 
     private func isEligibleSample(_ sample: PairedSample) -> Bool {
         guard sample.gpsLocked,
+              sample.rawHallSpeedKmh.isFinite,
+              sample.gpsSpeedKmh.isFinite,
+              sample.hallAgeSeconds.isFinite,
+              sample.gpsAgeSeconds.isFinite,
               sample.rawHallSpeedKmh >= config.minRawHallSpeedKmh,
               sample.gpsSpeedKmh >= config.minGPSSpeedKmh,
               sample.hallAgeSeconds >= 0 && sample.hallAgeSeconds <= config.maxHallAgeSeconds,
@@ -299,11 +324,15 @@ public final class HallGPSSpeedCalibrator {
             return false
         }
         guard let hAcc = sample.gpsHorizontalAccuracy,
+              hAcc.isFinite,
               hAcc > 0 && hAcc <= config.maxHorizontalAccuracyMeters else {
             return false
         }
-        if let sAcc = sample.gpsSpeedAccuracy, sAcc >= 0, sAcc > config.maxSpeedAccuracyMps {
-            return false
+        if let sAcc = sample.gpsSpeedAccuracy {
+            guard sAcc.isFinite else { return false }
+            if sAcc >= 0, sAcc > config.maxSpeedAccuracyMps {
+                return false
+            }
         }
         return true
     }

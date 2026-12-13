@@ -31,7 +31,7 @@ from typing import Any
 
 UPSTREAM_REPO = "zyfzsi/NinebotDash"
 FORK_REPO = "qbqb14159/NinebotDash9hao"
-FORK_REPO_DIR = Path("/Users/apple/.gemini/antigravity/scratch/九号仪表投屏计划/NinebotDash9hao")
+FORK_REPO_DIR = Path("/Users/apple/Documents/Antigravity/九号仪表投屏计划/NinebotDash9hao")
 AUTO_RELEASE_SCRIPT = FORK_REPO_DIR / "Tools/auto_release.sh"
 WATCHER_DIR = Path.home() / "Library/Application Support/NinebotDashWatcher"
 STATE_FILE = WATCHER_DIR / "state.json"

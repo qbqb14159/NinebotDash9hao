@@ -13,25 +13,27 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
 
         var s0 = TelemetrySnapshot()
         s0.timestamp = Date(timeIntervalSince1970: 1000.0)
+        s0.telemetrySource = .vehicleBLE
+        s0.bleConnected = true
         s0.speedKmh = 36.0
         s0.tripDistanceKm = 0.0
         s0.vehiclePowerWatts = 10.0 // inside ±15W deadband
-        _ = hub.ingestRenderSnapshot(s0)
+        _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s0, monotonicUptimeSec: 1000.0))
 
         var s1 = s0
         s1.timestamp = Date(timeIntervalSince1970: 1001.0)
         s1.vehiclePowerWatts = -12.0 // inside ±15W deadband
-        _ = hub.ingestRenderSnapshot(s1)
+        _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s1, monotonicUptimeSec: 1001.0))
 
         var s2 = s1
         s2.timestamp = Date(timeIntervalSince1970: 1002.0)
         s2.vehiclePowerWatts = Double.nan // invalid NaN
-        _ = hub.ingestRenderSnapshot(s2)
+        _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s2, monotonicUptimeSec: 1002.0))
 
         var s3 = s2
         s3.timestamp = Date(timeIntervalSince1970: 1003.0)
         s3.vehiclePowerWatts = Double.infinity // invalid Inf
-        let mDead = hub.ingestRenderSnapshot(s3)
+        let mDead = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s3, monotonicUptimeSec: 1003.0))
         XCTAssertEqual(mDead.consumedWh, 0.0, accuracy: 1e-6)
         XCTAssertEqual(mDead.regenWh, 0.0, accuracy: 1e-6)
 
@@ -39,13 +41,13 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
         var s4 = s3
         s4.timestamp = Date(timeIntervalSince1970: 1004.0)
         s4.vehiclePowerWatts = 3600.0
-        _ = hub.ingestRenderSnapshot(s4)
+        _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s4, monotonicUptimeSec: 1004.0))
 
         // -1800W for 1s => +0.5 Wh regen
         var s5 = s4
         s5.timestamp = Date(timeIntervalSince1970: 1005.0)
         s5.vehiclePowerWatts = -1800.0
-        let mActive = hub.ingestRenderSnapshot(s5)
+        let mActive = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s5, monotonicUptimeSec: 1005.0))
         XCTAssertEqual(mActive.consumedWh, 1.0, accuracy: 1e-4)
         XCTAssertEqual(mActive.regenWh, 0.5, accuracy: 1e-4)
     }
@@ -62,18 +64,24 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
         bms.dischargePowerWatts = 1080.0
         hub.updateBMSTelemetry(bms, connected: true, at: 1000.0)
 
-        // Ride at 36 km/h (0.01 km/s) @ 1080W => 30 Wh/km
+        // Ride at 36 km/h (0.01 km/s) @ 1080W => 30 Wh/km with realistic 100m-quantized vehicle odometer
+        // and fresh 1 Hz BMS updates.
         // First 20s = 0.20 km (< 0.30 km threshold) -> whPerKm must be nil ("-- Wh/km")
         var lastMetrics = CustomEnergyMetrics()
         for sec in 0...20 {
+            let t = 1000.0 + Double(sec)
+            bms.lastUpdatedUptime = t
+            hub.updateBMSTelemetry(bms, connected: true, at: t, monotonicUptime: t)
             var snap = TelemetrySnapshot()
-            snap.timestamp = Date(timeIntervalSince1970: 1000.0 + Double(sec))
+            snap.timestamp = Date(timeIntervalSince1970: t)
+            snap.telemetrySource = .vehicleBLE
+            snap.bleConnected = true
             snap.speedKmh = 36.0
-            snap.tripDistanceKm = Double(sec) * 0.01
+            snap.tripDistanceKm = floor((Double(sec) * 0.01) / 0.1) * 0.1
             snap.vehiclePowerWatts = 1080.0
             snap.batteryNominalVoltage = 72
             snap.vehicleBatteryPercent = 70
-            lastMetrics = hub.ingestRenderSnapshot(snap)
+            lastMetrics = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: snap, monotonicUptimeSec: t))
         }
         XCTAssertNil(lastMetrics.whPerKm)
         XCTAssertNil(lastMetrics.dynamicRangeKm)
@@ -81,14 +89,19 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
 
         // Continue to 100s = 1.00 km -> whPerKm ~ 30 Wh/km, range ~ 1440 / 30 = 48 km
         for sec in 21...100 {
+            let t = 1000.0 + Double(sec)
+            bms.lastUpdatedUptime = t
+            hub.updateBMSTelemetry(bms, connected: true, at: t, monotonicUptime: t)
             var snap = TelemetrySnapshot()
-            snap.timestamp = Date(timeIntervalSince1970: 1000.0 + Double(sec))
+            snap.timestamp = Date(timeIntervalSince1970: t)
+            snap.telemetrySource = .vehicleBLE
+            snap.bleConnected = true
             snap.speedKmh = 36.0
-            snap.tripDistanceKm = Double(sec) * 0.01
+            snap.tripDistanceKm = floor((Double(sec) * 0.01) / 0.1) * 0.1
             snap.vehiclePowerWatts = 1080.0
             snap.batteryNominalVoltage = 72
             snap.vehicleBatteryPercent = 70
-            lastMetrics = hub.ingestRenderSnapshot(snap)
+            lastMetrics = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: snap, monotonicUptimeSec: t))
         }
         XCTAssertNotNil(lastMetrics.whPerKm)
         XCTAssertEqual(lastMetrics.whPerKm ?? 0, 30.0, accuracy: 0.8)
@@ -219,7 +232,7 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
             at: 100.0
         ))
 
-        // Vehicle comes online and rides 0.50 km
+        // Vehicle comes online and rides 0.50 km (36 km/h for 50s -> 0.50 km via speed integration)
         XCTAssertNil(hub.evaluatePowerOffAutoStop(
             isStreaming: true,
             bleConnected: true,
@@ -227,17 +240,17 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
             isSimulated: false,
             at: 110.0
         ))
-        var s0 = TelemetrySnapshot()
-        s0.timestamp = Date(timeIntervalSince1970: 110.0)
-        s0.speedKmh = 36.0
-        s0.tripDistanceKm = 0.0
-        s0.vehiclePowerWatts = 1000.0
-        _ = hub.ingestRenderSnapshot(s0, isStreaming: true)
-
-        var s1 = s0
-        s1.timestamp = Date(timeIntervalSince1970: 114.0)
-        s1.tripDistanceKm = 0.50
-        _ = hub.ingestRenderSnapshot(s1, isStreaming: true)
+        for sec in 0...50 {
+            let t = 110.0 + Double(sec)
+            var s = TelemetrySnapshot()
+            s.timestamp = Date(timeIntervalSince1970: t)
+            s.telemetrySource = .vehicleBLE
+            s.bleConnected = true
+            s.speedKmh = 36.0
+            s.tripDistanceKm = floor((Double(sec) * 0.01) / 0.1) * 0.1
+            s.vehiclePowerWatts = 1000.0
+            _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s, monotonicUptimeSec: t, isStreaming: true))
+        }
 
         // Vehicle powers off briefly for 3s then turns back on -> cancelled
         XCTAssertNil(hub.evaluatePowerOffAutoStop(
@@ -311,7 +324,7 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
             )
         )
 
-        // Online + short move of 0.04 km (40m)
+        // Online + short move of 0.04 km (40m: 36 km/h for 4s)
         _ = hub.evaluatePowerOffAutoStop(
             isStreaming: true,
             bleConnected: true,
@@ -319,14 +332,16 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
             isSimulated: false,
             at: 200.0
         )
-        var s0 = TelemetrySnapshot()
-        s0.timestamp = Date(timeIntervalSince1970: 200.0)
-        s0.tripDistanceKm = 0.0
-        _ = hub.ingestRenderSnapshot(s0, isStreaming: true)
-        var s1 = s0
-        s1.timestamp = Date(timeIntervalSince1970: 202.0)
-        s1.tripDistanceKm = 0.04
-        _ = hub.ingestRenderSnapshot(s1, isStreaming: true)
+        for sec in 0...4 {
+            let t = 200.0 + Double(sec)
+            var s = TelemetrySnapshot()
+            s.timestamp = Date(timeIntervalSince1970: t)
+            s.telemetrySource = .vehicleBLE
+            s.bleConnected = true
+            s.speedKmh = 36.0
+            s.tripDistanceKm = 0.0
+            _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s, monotonicUptimeSec: t, isStreaming: true))
+        }
 
         // Demo mode never triggers
         XCTAssertNil(hub.evaluatePowerOffAutoStop(
@@ -399,7 +414,9 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
             canvas: mockCanvas,
             snapshot: snap,
             isLightTheme: false,
-            sessionHub: sessionHub
+            sessionHub: sessionHub,
+            isPreview: false,
+            monotonicUptime: 500.0
         )
 
         XCTAssertTrue(mockCanvas.drawnTexts.contains(where: { $0.contains("Wh/km") }))

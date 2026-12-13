@@ -492,6 +492,7 @@ public final class YanyangBMSDriver: BMSDriver {
         telemetry.cellCount = cellCount
         telemetry.packVoltageVolts = voltageVolts
         telemetry.currentAmps = currentAmps
+        telemetry.powerUpdatedUptime = uptime
         stampProtocolMeta(into: &telemetry, now: now, uptime: uptime)
         telemetry.refreshDerivedMetrics()
 

@@ -61,6 +61,7 @@ class SmartBMSBLEClient(
     private val pendingTailFutures = ArrayList<ScheduledFuture<*>>()
 
     private var _state: BMSConnectionState = BMSConnectionState.Disconnected
+    private var _connectedDeviceID: String? = null
     private var _rawTelemetry = BMSTelemetry()
     private var _telemetry = BMSTelemetry()
     private var _peakPowerWatts: Double = 0.0
@@ -74,6 +75,7 @@ class SmartBMSBLEClient(
     var onLog: ((String) -> Unit)? = null
 
     val state: BMSConnectionState get() = synchronized(stateLock) { _state }
+    val connectedDeviceID: String? get() = synchronized(stateLock) { _connectedDeviceID }
     val telemetry: BMSTelemetry get() = synchronized(stateLock) { _telemetry }
     val frameStats: Pair<Long, Long> get() = synchronized(stateLock) { _validFrames to _droppedBytes }
 
@@ -137,6 +139,7 @@ class SmartBMSBLEClient(
             hasFlippedWriteModeInSession = false
 
             val cleared = synchronized(stateLock) {
+                _connectedDeviceID = null
                 _peakPowerWatts = 0.0
                 _peakRegenWatts = 0.0
                 _rawTelemetry = _rawTelemetry.clearLiveReadings().copy(
@@ -174,6 +177,7 @@ class SmartBMSBLEClient(
             lastValidFrameUptimeSec = null
             lastPollUptimeSec = null
             val cleared = synchronized(stateLock) {
+                _connectedDeviceID = null
                 _peakPowerWatts = 0.0
                 _peakRegenWatts = 0.0
                 _rawTelemetry = _rawTelemetry.clearLiveReadings()
@@ -302,6 +306,10 @@ class SmartBMSBLEClient(
         preferWriteWithResponse = false
         hasFlippedWriteModeInSession = false
 
+        val cleanedID = deviceID.trim()
+        synchronized(stateLock) {
+            _connectedDeviceID = cleanedID.ifEmpty { null }
+        }
         val displayLabel = deviceName.ifEmpty {
             activeConfig.deviceNameHint.ifEmpty { activeConfig.kind.displayName }
         }
@@ -330,6 +338,7 @@ class SmartBMSBLEClient(
         lastPollUptimeSec = null
 
         val cleared = synchronized(stateLock) {
+            _connectedDeviceID = null
             _peakPowerWatts = 0.0
             _peakRegenWatts = 0.0
             _rawTelemetry = _rawTelemetry.clearLiveReadings()
@@ -477,6 +486,7 @@ class SmartBMSBLEClient(
         isReconnectingDisconnect = true
         transport.disconnect()
         val cleared = synchronized(stateLock) {
+            _connectedDeviceID = null
             _peakPowerWatts = 0.0
             _peakRegenWatts = 0.0
             _rawTelemetry = _rawTelemetry.clearLiveReadings()

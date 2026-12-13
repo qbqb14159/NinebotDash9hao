@@ -176,8 +176,12 @@ data class BMSTelemetry(
     val firmwareVersion: String? = null,
 
     val lastUpdatedMs: Long? = null,
-    val lastUpdatedUptimeSec: Double? = null
+    val lastUpdatedUptimeSec: Double? = null,
+    val powerUpdatedUptimeSec: Double? = null
 ) {
+    val effectivePowerUpdatedUptimeSec: Double?
+        get() = powerUpdatedUptimeSec ?: if (dischargePowerWatts != null) lastUpdatedUptimeSec else null
+
     val hasValidBatteryData: Boolean
         get() = socPercent != null || (packVoltageVolts != null && packVoltageVolts in 10.0..130.0)
 
@@ -248,7 +252,8 @@ data class BMSTelemetry(
         faultCode = 0L,
         faultSummary = null,
         lastUpdatedMs = null,
-        lastUpdatedUptimeSec = null
+        lastUpdatedUptimeSec = null,
+        powerUpdatedUptimeSec = null
     )
 }
 

@@ -3,14 +3,18 @@
 
 package com.zyfzsi.ninebotdash.custom
 
+import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.bms.BMSTelemetry
+import com.zyfzsi.ninebotdash.core.controller.TelemetryPowerSource
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
+import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import java.util.Locale
 import java.util.UUID
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 /**
  * Immutable rolling energy consumption & dynamic range metrics produced by [CustomRideSessionHub].
@@ -28,11 +32,13 @@ data class CustomEnergyMetrics(
     /** Accumulated calibrated trip distance in this session (km). */
     val sessionDistanceKm: Double = 0.0,
     /** Distance span currently inside the rolling Wh/km window (km). */
-    val windowDistanceKm: Double = 0.0
+    val windowDistanceKm: Double = 0.0,
+    /** Observed vehicle 100m-quantized odometer delta for calibration cross-check only (never added to [sessionDistanceKm]). */
+    val vehicleOdometerCheckDeltaKm: Double = 0.0
 ) {
     /**
      * Compact single-line label for the top-right header of [PowerWaveformOverlayState],
-     * e.g. `"31 Wh/km · 剩 46 km"` or `"-- Wh/km"`.
+     * e.g. `"31 Wh/km · 剩 46 km"`, `"31 Wh/km · 剩 -- km"`, or `"-- Wh/km"`.
      */
     val compactOverlayLabel: String
         get() {
@@ -45,10 +51,124 @@ data class CustomEnergyMetrics(
             return if (range != null && range.isFinite() && range >= 0.0) {
                 "$whInt Wh/km · 剩 ${range.roundToInt()} km"
             } else {
-                "$whInt Wh/km"
+                "$whInt Wh/km · 剩 -- km"
             }
         }
 }
+
+/** Read-only snapshot consumed by [CustomOverlayHub.drawPostFrame] so rendering never mutates ride state. */
+data class CustomRideOverlaySnapshot(
+    val energyMetrics: CustomEnergyMetrics = CustomEnergyMetrics(),
+    val bmsTelemetry: BMSTelemetry? = null,
+    val bmsConnected: Boolean = false,
+    val bmsIsFresh: Boolean = false
+)
+
+/**
+ * User-confirmed per-device battery pack specification persisted strictly by stable device ID
+ * (BLE MAC or UUID; NEVER by mutable device name and NEVER auto-persisted from unconfirmed heuristics).
+ */
+data class CustomBatteryPackProfile(
+    val nominalVoltageV: Double? = null,
+    val chemistry: BatteryChemistry? = null,
+    val cellCount: Int? = null,
+    val capacityAh: Double? = null,
+    val isUserConfirmed: Boolean = true
+) {
+    val sanitizedNominalVoltageV: Double? = nominalVoltageV?.takeIf { it.isFinite() && it in 24.0..120.0 }
+    val sanitizedCellCount: Int? = cellCount?.takeIf { it in 6..36 }
+    val sanitizedCapacityAh: Double? = capacityAh?.takeIf { it.isFinite() && it in 5.0..300.0 }
+
+    /**
+     * Deterministic nominal pack voltage from explicit voltage OR (`chemistry` + `cellCount`),
+     * strictly independent of instantaneous cell/pack voltage.
+     */
+    val effectiveNominalVoltageV: Double?
+        get() {
+            sanitizedNominalVoltageV?.let { return it }
+            val chem = chemistry
+            val cells = sanitizedCellCount
+            if (chem != null && cells != null) {
+                return CustomRideSessionHub.nominalVoltageForSpec(cellCount = cells, chemistry = chem)
+            }
+            return null
+        }
+
+    /** Deterministic pack energy in Wh when capacity and nominal voltage are available. */
+    val effectivePackWh: Double?
+        get() {
+            val ah = sanitizedCapacityAh ?: return null
+            val v = effectiveNominalVoltageV ?: return null
+            if (ah <= 1.0 || v < 24.0) return null
+            return ah * v
+        }
+}
+
+/** Freshness-stamped WGS-84 GPS coordinate sample for track recording. */
+data class LiveTrackCoordinateSample(
+    val latitude: Double,
+    val longitude: Double,
+    val altitudeMeters: Double = 0.0,
+    val fixUptimeSec: Double,
+    val sampleTimestampSec: Double? = null,
+    val isValidFix: Boolean = true
+)
+
+/**
+ * Single source of truth for resolving which battery profile target (device ID or global default)
+ * is currently active across UI display, form loading, and persistence.
+ */
+sealed class CustomBatteryProfileTarget {
+    data class OnlineBMS(val deviceId: String) : CustomBatteryProfileTarget()
+    data class OnlineVehicleBLE(val deviceId: String) : CustomBatteryProfileTarget()
+    data class OfflinePreferredBMS(val deviceId: String) : CustomBatteryProfileTarget()
+    data object GlobalDefault : CustomBatteryProfileTarget()
+
+    val deviceIdOrNull: String?
+        get() = when (this) {
+            is OnlineBMS -> deviceId
+            is OnlineVehicleBLE -> deviceId
+            is OfflinePreferredBMS -> deviceId
+            GlobalDefault -> null
+        }
+
+    val isOnline: Boolean
+        get() = this is OnlineBMS || this is OnlineVehicleBLE
+
+    val displayLabel: String
+        get() = when (this) {
+            is OnlineBMS -> "当前在线 BMS 设备 ID"
+            is OnlineVehicleBLE -> "当前在线原车 BLE 设备 ID"
+            is OfflinePreferredBMS -> "预设目标设备 ID（离线）"
+            GlobalDefault -> "全局默认配置（无绑定设备）"
+        }
+}
+
+/** Source used to resolve nominal pack voltage for dynamic range calculation. */
+enum class NominalVoltageSource(val rawValue: String) {
+    USER_CONFIGURED("user_configured"),
+    BMS_CELL_SPEC("bms_cell_spec"),
+    SNAPSHOT_NOMINAL("snapshot_nominal"),
+    PERSISTED_DEVICE_SPEC("persisted_device_spec"),
+    TRANSIENT_VOLTAGE_ESTIMATE("transient_voltage_estimate"),
+    DEFAULT_FALLBACK("default_fallback")
+}
+
+/** Structured live telemetry sample fed into [CustomRideSessionHub] from the telemetry pipeline (never from renderers). */
+data class LiveRideTelemetryInput(
+    val snapshot: TelemetrySnapshot,
+    val monotonicUptimeSec: Double,
+    val wallTimestampSec: Double = snapshot.timestampMs / 1000.0,
+    val isStreaming: Boolean = false,
+    val isLiveSession: Boolean = true,
+    val gpsSpeedValid: Boolean = true,
+    val gpsAgeSeconds: Double? = null,
+    val deviceId: String? = null,
+    val configuredNominalVoltage: Double? = null,
+    val powerSource: TelemetryPowerSource? = null,
+    val powerAgeSeconds: Double? = null,
+    val coordinateSample: LiveTrackCoordinateSample? = null
+)
 
 /** Reason why the 5-second debounced power-off auto-stop triggered. */
 enum class PowerOffAutoStopReason(val rawValue: String, val displayText: String) {
@@ -149,7 +269,17 @@ data class CustomRideSessionConfig(
     /** Debounce confirmation window before triggering stop-streaming & trip archive (seconds). */
     val powerOffDebounceSec: Double = CustomRideSessionHub.POWER_OFF_DEBOUNCE_SEC,
     /** Minimum trip distance (km) to keep when archiving (shorter moves are discarded). */
-    val minimumArchiveDistanceKm: Double = CustomRideSessionHub.MIN_ARCHIVE_DISTANCE_KM
+    val minimumArchiveDistanceKm: Double = CustomRideSessionHub.MIN_ARCHIVE_DISTANCE_KM,
+    /** Maximum age (seconds) before YYBMS telemetry is treated as stale and excluded from power integration. */
+    val bmsMaxAgeSec: Double = 5.0,
+    /** Maximum age (seconds) for fallback GPS speed to contribute to distance integration. */
+    val maxGPSAgeForDistanceSec: Double = 3.0,
+    /** Maximum age (seconds) for vehicle/controller power reading before treated as stale. */
+    val vehiclePowerMaxAgeSec: Double = 6.0,
+    /** Optional explicit user-configured nominal pack voltage (V). */
+    val configuredNominalVoltage: Double? = null,
+    /** Optional explicit user-confirmed default battery pack profile. */
+    val defaultBatteryProfile: CustomBatteryPackProfile? = null
 )
 
 /** Cached BMS telemetry + connection pair returned by [CustomRideSessionHub.currentBMSState]. */
@@ -159,17 +289,12 @@ data class CachedBMSState(
 )
 
 /**
- * Unified, zero-conflict ride telemetry & session hub.
- * Exact 1:1 port of iOS `CustomRideSessionHub`.
- *
- * Responsibilities (Stage 1):
- * - Integrates YYBMS / vehicle power with deadband (`±15W`) & `NaN/Inf` filtering into `consumedWh` / `regenWh`.
- * - Maintains a 3–5 km rolling distance window to compute stable `Wh/km` (`--` below 0.3 km) and dynamic range (km).
- * - Caches latest YYBMS telemetry & session extremes for [SafetyGuardianState] (#2) and future Stage 2 views.
- * - Runs a 5-second debounced power-off / BLE-disconnect monitor (#10) that stops streaming and archives the trip.
+ * Unified, renderer-decoupled ride telemetry & session hub.
+ * Exact 1:1 port of iOS `CustomRideSessionHub` (Rev 1 – Rev 4.1).
  */
 class CustomRideSessionHub(
-    config: CustomRideSessionConfig = CustomRideSessionConfig()
+    config: CustomRideSessionConfig = CustomRideSessionConfig(),
+    private val clockSec: () -> Double = { AndroidTelemetryClock.nowUptimeSec() }
 ) {
     private data class EnergyWindowSample(
         val cumKm: Double,
@@ -182,14 +307,29 @@ class CustomRideSessionHub(
     // Configuration
     private var _config: CustomRideSessionConfig = config
 
-    // Latest BMS snapshot observed from DashboardRuntime / CustomUI
+    // Latest BMS snapshot observed from telemetry layer
     private var _bmsTelemetry: BMSTelemetry? = null
     private var _bmsConnected: Boolean = false
     private var _bmsUpdatedAt: Double? = null
+    private var _bmsUpdatedMonotonicUptime: Double? = null
+    private var _bmsPowerUpdatedMonotonicUptime: Double? = null
+    private var lastResetBMSPowerMonotonicUptime: Double? = null
+    private var _bmsDeviceId: String? = null
 
-    // Energy & rolling window state
-    private var lastFrameTimestamp: Double? = null
-    private var lastTripDistanceKm: Double? = null
+    // Per-device user-confirmed battery specs persisted strictly by stable device ID
+    private val _persistedBatteryProfilesById = HashMap<String, CustomBatteryPackProfile>()
+    private val _persistedNominalVoltageByDevice = HashMap<String, Double>()
+    private var _lastResolvedNominalVoltageSource: NominalVoltageSource = NominalVoltageSource.DEFAULT_FALLBACK
+    private var _lastResolvedDeviceId: String? = null
+    private var _onDeviceNominalVoltageLearned: ((String, Double) -> Unit)? = null
+    private var _onDeviceBatteryProfileUpdated: ((String, CustomBatteryPackProfile?) -> Unit)? = null
+    private var sessionLockedTransientNominalV: Double? = null
+
+    // Energy & rolling window state (integrated strictly via monotonic uptime)
+    private var lastMonotonicUptimeSec: Double? = null
+    private var lastVehicleOdoKm: Double? = null
+    private var lastBleConnected: Boolean = false
+    private var observedVehicleOdoDeltaKm: Double = 0.0
     private var sessionDistanceKm: Double = 0.0
     private var consumedWh: Double = 0.0
     private var regenWh: Double = 0.0
@@ -198,15 +338,10 @@ class CustomRideSessionHub(
     }
     private var latestMetrics: CustomEnergyMetrics = CustomEnergyMetrics()
 
-    private data class LiveCoordinate(
-        val latitude: Double,
-        val longitude: Double,
-        val altitudeMeters: Double
-    )
-
     // Session summary & extremes tracking
     private var sessionActive: Boolean = false
     private var sessionStartedAt: Double? = null
+    private var sessionStartedMonotonicUptime: Double? = null
     private var sessionMaxSpeedKmh: Double = 0.0
     private var sessionPeakPowerW: Double = 0.0
     private var sessionPeakRegenW: Double = 0.0
@@ -218,7 +353,9 @@ class CustomRideSessionHub(
     private val archivedTripsHistory = mutableListOf<CustomTripArchiveSummary>()
 
     // Stage 2 Blackbox live coordinate & downsampled trajectory
-    private var latestCoordinate: LiveCoordinate? = null
+    private var latestCoordinate: LiveTrackCoordinateSample? = null
+    private var lastRecordedCoordFixUptime: Double? = null
+    private var lastRecordedCoordSampleTimestamp: Double? = null
     private val sessionTrackPoints = mutableListOf<TripTrackPoint>()
 
     // #10 Power-off / BLE-disconnect 5s debounce state
@@ -227,7 +364,7 @@ class CustomRideSessionHub(
     private var pendingPowerOffReason: PowerOffAutoStopReason? = null
     private var hasTriggeredForCurrentOff: Boolean = false
 
-    // Optional archive listener (Stage 2 TripRecorderStore / CustomFeatureStore)
+    // Optional archive listeners (Stage 2 TripRecorderStore / CustomFeatureStore)
     private var _onTripArchived: ((CustomTripArchiveSummary) -> Unit)? = null
     private var _onRecordedTripArchived: ((RecordedTrip) -> Unit)? = null
 
@@ -245,6 +382,105 @@ class CustomRideSessionHub(
         synchronized(lock) { _onRecordedTripArchived = handler }
     }
 
+    fun setOnDeviceNominalVoltageLearned(handler: ((String, Double) -> Unit)?) {
+        synchronized(lock) { _onDeviceNominalVoltageLearned = handler }
+    }
+
+    fun setOnDeviceBatteryProfileUpdated(handler: ((String, CustomBatteryPackProfile?) -> Unit)?) {
+        synchronized(lock) { _onDeviceBatteryProfileUpdated = handler }
+    }
+
+    fun setPersistedBatteryProfiles(map: Map<String, CustomBatteryPackProfile>) {
+        synchronized(lock) {
+            for ((k, profile) in map) {
+                if (!isValidStableDeviceId(k) || !profile.isUserConfirmed) continue
+                val normKey = k.trim().uppercase(Locale.US)
+                _persistedBatteryProfilesById[normKey] = profile
+                profile.effectiveNominalVoltageV?.let { v ->
+                    _persistedNominalVoltageByDevice[normKey] = v
+                }
+            }
+        }
+    }
+
+    fun setUserConfirmedBatteryProfile(
+        profile: CustomBatteryPackProfile?,
+        forDeviceId: String
+    ): Boolean {
+        if (!isValidStableDeviceId(forDeviceId)) return false
+        val normKey = forDeviceId.trim().uppercase(Locale.US)
+        if (profile != null && !profile.isUserConfirmed) return false
+        var callback: ((String, CustomBatteryPackProfile?) -> Unit)? = null
+        synchronized(lock) {
+            if (profile != null) {
+                _persistedBatteryProfilesById[normKey] = profile
+                val v = profile.effectiveNominalVoltageV
+                if (v != null) {
+                    _persistedNominalVoltageByDevice[normKey] = v
+                } else {
+                    _persistedNominalVoltageByDevice.remove(normKey)
+                }
+            } else {
+                _persistedBatteryProfilesById.remove(normKey)
+                _persistedNominalVoltageByDevice.remove(normKey)
+            }
+            callback = _onDeviceBatteryProfileUpdated
+        }
+        callback?.invoke(normKey, profile)
+        return true
+    }
+
+    fun batteryProfile(forDeviceId: String): CustomBatteryPackProfile? {
+        if (!isValidStableDeviceId(forDeviceId)) return null
+        val normKey = forDeviceId.trim().uppercase(Locale.US)
+        return synchronized(lock) { _persistedBatteryProfilesById[normKey] }
+    }
+
+    fun setPersistedNominalVoltages(map: Map<String, Double>) {
+        synchronized(lock) {
+            for ((k, v) in map) {
+                if (isValidStableDeviceId(k) && v.isFinite() && v in 24.0..120.0) {
+                    _persistedNominalVoltageByDevice[k.trim().uppercase(Locale.US)] = v
+                }
+            }
+        }
+    }
+
+    fun setNominalVoltage(voltage: Double?, forDeviceId: String) {
+        if (!isValidStableDeviceId(forDeviceId)) return
+        val normKey = forDeviceId.trim().uppercase(Locale.US)
+        var callback: ((String, Double) -> Unit)? = null
+        synchronized(lock) {
+            if (voltage != null && voltage.isFinite() && voltage in 24.0..120.0) {
+                _persistedNominalVoltageByDevice[normKey] = voltage
+                val existing = _persistedBatteryProfilesById[normKey] ?: CustomBatteryPackProfile(isUserConfirmed = true)
+                _persistedBatteryProfilesById[normKey] = existing.copy(
+                    nominalVoltageV = voltage,
+                    isUserConfirmed = true
+                )
+                callback = _onDeviceNominalVoltageLearned
+            } else {
+                _persistedNominalVoltageByDevice.remove(normKey)
+                _persistedBatteryProfilesById.remove(normKey)
+            }
+        }
+        if (voltage != null && voltage.isFinite() && voltage in 24.0..120.0) {
+            callback?.invoke(normKey, voltage)
+        }
+    }
+
+    fun persistedNominalVoltage(forDeviceId: String): Double? {
+        if (!isValidStableDeviceId(forDeviceId)) return null
+        val normKey = forDeviceId.trim().uppercase(Locale.US)
+        return synchronized(lock) {
+            _persistedBatteryProfilesById[normKey]?.effectiveNominalVoltageV
+                ?: _persistedNominalVoltageByDevice[normKey]
+        }
+    }
+
+    val lastResolvedNominalVoltageSource: NominalVoltageSource
+        get() = synchronized(lock) { _lastResolvedNominalVoltageSource }
+
     val latestEnergyMetrics: CustomEnergyMetrics
         get() = synchronized(lock) { latestMetrics }
 
@@ -260,6 +496,15 @@ class CustomRideSessionHub(
     val currentSessionDistanceKm: Double
         get() = synchronized(lock) { sessionDistanceKm }
 
+    val isSessionActive: Boolean
+        get() = synchronized(lock) { sessionActive }
+
+    val currentSessionMaxSpeedKmh: Double
+        get() = synchronized(lock) { sessionMaxSpeedKmh }
+
+    val vehicleOdometerCheckDeltaKm: Double
+        get() = synchronized(lock) { observedVehicleOdoDeltaKm }
+
     /** Returns session-scoped BMS & power extremes for the YYBMS Health Detail page (#5). */
     fun currentSessionBMSExtremes(): CustomSessionBMSExtremes = synchronized(lock) {
         CustomSessionBMSExtremes(
@@ -273,18 +518,31 @@ class CustomRideSessionHub(
         )
     }
 
-    /** Updates the latest WGS-84 GPS coordinate observed by the app layer (for #6 Blackbox track sampling). */
+    /**
+     * Updates the latest WGS-84 GPS coordinate observed by the app layer (for #6 Blackbox track sampling).
+     * Passing `null` or `isValidFix = false` clears the cached coordinate so stale positions are never replayed.
+     */
     fun updateLiveCoordinate(
         latitude: Double?,
         longitude: Double?,
-        altitudeMeters: Double = 0.0
+        altitudeMeters: Double = 0.0,
+        fixUptimeSec: Double? = null,
+        sampleTimestampSec: Double? = null,
+        isValidFix: Boolean = true
     ) {
         synchronized(lock) {
-            if (latitude != null && longitude != null && TripGeoMath.isValidCoordinate(latitude, longitude)) {
-                latestCoordinate = LiveCoordinate(
+            if (isValidFix &&
+                latitude != null &&
+                longitude != null &&
+                TripGeoMath.isValidCoordinate(latitude, longitude)
+            ) {
+                latestCoordinate = LiveTrackCoordinateSample(
                     latitude = latitude,
                     longitude = longitude,
-                    altitudeMeters = if (altitudeMeters.isFinite()) altitudeMeters else 0.0
+                    altitudeMeters = if (altitudeMeters.isFinite()) altitudeMeters else 0.0,
+                    fixUptimeSec = fixUptimeSec ?: clockSec(),
+                    sampleTimestampSec = sampleTimestampSec,
+                    isValidFix = true
                 )
             } else {
                 latestCoordinate = null
@@ -299,60 +557,140 @@ class CustomRideSessionHub(
         }
     }
 
-    /** Updates the latest YYBMS telemetry observed from the app layer (read-only, zero upstream intrusion). */
+    /** Updates the latest YYBMS telemetry observed from the telemetry layer (read-only, zero upstream intrusion). */
     fun updateBMSTelemetry(
         telemetry: BMSTelemetry,
         connected: Boolean,
-        atTimestampSec: Double = System.currentTimeMillis() / 1000.0
+        atTimestampSec: Double = System.currentTimeMillis() / 1000.0,
+        monotonicUptimeSec: Double? = null,
+        deviceId: String? = null
     ) {
         synchronized(lock) {
             _bmsConnected = connected
             if (connected) {
+                if (isValidStableDeviceId(deviceId)) {
+                    val normId = deviceId!!.trim().uppercase(Locale.US)
+                    if (_bmsDeviceId != normId) {
+                        sessionLockedTransientNominalV = null
+                    }
+                    _bmsDeviceId = normId
+                }
                 _bmsTelemetry = telemetry
                 _bmsUpdatedAt = atTimestampSec
-                updateSessionBMSExtremesLocked(telemetry)
+                val generalUptime = monotonicUptimeSec ?: telemetry.lastUpdatedUptimeSec ?: atTimestampSec
+                _bmsUpdatedMonotonicUptime = generalUptime
+                _bmsPowerUpdatedMonotonicUptime = when {
+                    telemetry.powerUpdatedUptimeSec != null -> telemetry.powerUpdatedUptimeSec
+                    telemetry.dischargePowerWatts != null -> generalUptime
+                    else -> null
+                }
+                if (sessionActive) {
+                    val powerFresh = isBMSPowerEligibleForCurrentSessionLocked(generalUptime)
+                    updateSessionBMSExtremesLocked(telemetry, includePowerExtremes = powerFresh)
+                }
             } else {
                 _bmsTelemetry = null
                 _bmsUpdatedAt = null
+                _bmsUpdatedMonotonicUptime = null
+                _bmsPowerUpdatedMonotonicUptime = null
+                lastResetBMSPowerMonotonicUptime = null
+                _bmsDeviceId = null
+                sessionLockedTransientNominalV = null
             }
         }
     }
 
     /** Returns the latest cached BMS telemetry and connection status. */
-    fun currentBMSState(): CachedBMSState = synchronized(lock) {
-        CachedBMSState(telemetry = _bmsTelemetry, connected = _bmsConnected)
+    fun currentBMSState(atMonotonicUptimeSec: Double? = null): CachedBMSState = synchronized(lock) {
+        if (!_bmsConnected || _bmsTelemetry == null) {
+            return@synchronized CachedBMSState(telemetry = null, connected = false)
+        }
+        if (atMonotonicUptimeSec != null && !isBMSFreshLocked(atMonotonicUptimeSec)) {
+            return@synchronized CachedBMSState(telemetry = null, connected = false)
+        }
+        CachedBMSState(telemetry = _bmsTelemetry, connected = true)
+    }
+
+    /** Pure read-only snapshot for [CustomOverlayHub.drawPostFrame]. NEVER mutates session state. */
+    fun currentOverlaySnapshot(
+        atMonotonicUptimeSec: Double = clockSec()
+    ): CustomRideOverlaySnapshot = synchronized(lock) {
+        val fresh = isBMSFreshLocked(atMonotonicUptimeSec)
+        CustomRideOverlaySnapshot(
+            energyMetrics = latestMetrics,
+            bmsTelemetry = if (fresh) _bmsTelemetry else null,
+            bmsConnected = _bmsConnected,
+            bmsIsFresh = fresh
+        )
     }
 
     /**
-     * Ingests a per-frame [TelemetrySnapshot] (invoked by [CustomOverlayHub.drawPostFrame] or tests)
-     * and returns the updated [CustomEnergyMetrics].
+     * Primary telemetry ingestion entry point (called from telemetry pipeline, NEVER from renderers).
      */
-    fun ingestRenderSnapshot(
-        snapshot: TelemetrySnapshot,
-        isStreaming: Boolean = false
-    ): CustomEnergyMetrics {
-        val ts = snapshot.timestampMs / 1000.0
+    fun ingestTelemetry(input: LiveRideTelemetryInput): CustomEnergyMetrics {
+        val snapshot = input.snapshot
+        val mono = input.monotonicUptimeSec
+        val wallTs = input.wallTimestampSec
+
         return synchronized(lock) {
-            // Auto-start session once streaming or moving > 3 km/h
-            if (!sessionActive && (isStreaming || snapshot.dashboardConnected || snapshot.speedKmh > RIDE_START_SPEED_THRESHOLD_KMH)) {
+            // Strict isolation: simulated / demo / non-live frames NEVER touch real session state.
+            if (!input.isLiveSession ||
+                snapshot.isSimulated ||
+                snapshot.telemetrySource == TelemetrySource.DEMO ||
+                !mono.isFinite()
+            ) {
+                return@synchronized latestMetrics
+            }
+
+            val validSpeedKmh = resolveDistanceSpeedKmhLocked(input)
+
+            // Auto-start real session once streaming, connected to dashboard/BLE, or validly moving > 3 km/h.
+            var sessionJustStarted = false
+            if (!sessionActive) {
+                val shouldStart = input.isStreaming ||
+                    snapshot.dashboardConnected ||
+                    snapshot.bleConnected ||
+                    ((validSpeedKmh ?: 0.0) > RIDE_START_SPEED_THRESHOLD_KMH)
+                if (!shouldStart) {
+                    lastBleConnected = snapshot.bleConnected
+                    lastMonotonicUptimeSec = null
+                    if (!snapshot.hasGPSFix) {
+                        latestCoordinate = null
+                    }
+                    latestMetrics = computeEnergyMetricsLocked(
+                        snapshot = snapshot,
+                        monotonicUptimeSec = mono,
+                        deviceId = input.deviceId,
+                        configuredNominalVoltage = input.configuredNominalVoltage
+                    )
+                    return@synchronized latestMetrics
+                }
                 sessionActive = true
-                sessionStartedAt = ts
+                sessionJustStarted = true
+                sessionStartedAt = wallTs
+                sessionStartedMonotonicUptime = mono
+                lastMonotonicUptimeSec = mono
+                lastVehicleOdoKm = null
                 val bms = _bmsTelemetry
-                if (bms != null && _bmsConnected) {
-                    updateSessionBMSExtremesLocked(bms)
+                if (isBMSFreshLocked(mono) && bms != null) {
+                    updateSessionBMSExtremesLocked(
+                        bms,
+                        includePowerExtremes = isBMSPowerEligibleForCurrentSessionLocked(mono)
+                    )
                 }
             }
 
-            val effectivePower = resolvePowerWattsLocked(snapshot)
+            val bleJustReconnected = snapshot.bleConnected && !lastBleConnected
+            lastBleConnected = snapshot.bleConnected
 
-            val prevTs = lastFrameTimestamp
-            if (prevTs != null) {
-                val dt = ts - prevTs
+            updateVehicleOdometerCheckLocked(snapshot, resetBaseline = bleJustReconnected || sessionJustStarted)
+
+            val effectivePower = resolvePowerWattsLocked(input)
+
+            val prevMono = lastMonotonicUptimeSec
+            if (!sessionJustStarted && prevMono != null) {
+                val dt = mono - prevMono
                 if (dt < 0.0) {
-                    // Backward clock jump (e.g. simulator restart) -> reset cleanly
-                    resetSessionLocked()
-                    lastFrameTimestamp = ts
-                    lastTripDistanceKm = snapshot.tripDistanceKm
                     return@synchronized latestMetrics
                 }
                 if (dt > 0.0 && dt <= MAX_INTEGRATION_DT_SEC) {
@@ -367,85 +705,122 @@ class CustomRideSessionHub(
                         }
                     }
 
-                    // 2. Distance accumulation: prefer calibrated tripDistanceKm delta, fallback to speed * dt
-                    var deltaKm = 0.0
-                    val prevDist = lastTripDistanceKm
-                    if (prevDist != null &&
-                        snapshot.tripDistanceKm.isFinite() &&
-                        snapshot.tripDistanceKm >= prevDist
-                    ) {
-                        val d = snapshot.tripDistanceKm - prevDist
-                        if (d > 0.0 && d < 2.0) {
-                            deltaKm = d
-                        }
-                    }
-                    if (deltaKm == 0.0 && snapshot.speedKmh.isFinite() && snapshot.speedKmh > 0.5) {
-                        deltaKm = (snapshot.speedKmh * dt) / 3600.0
-                    }
-
-                    if (deltaKm > 0.0) {
-                        sessionDistanceKm += deltaKm
-                        val lastPt = energyWindow.lastOrNull()
-                        if (lastPt != null && sessionDistanceKm - lastPt.cumKm >= WINDOW_SAMPLE_STEP_KM) {
-                            energyWindow.addLast(
-                                EnergyWindowSample(
-                                    cumKm = sessionDistanceKm,
-                                    cumConsumedWh = consumedWh,
-                                    cumRegenWh = regenWh
+                    // 2. Single-source continuous distance integration (NEVER adds 100m-quantized tripDistanceKm).
+                    if (validSpeedKmh != null && validSpeedKmh > 0.5) {
+                        val deltaKm = (validSpeedKmh * dt) / 3600.0
+                        if (deltaKm > 0.0 && deltaKm < 2.0) {
+                            sessionDistanceKm += deltaKm
+                            val lastPt = energyWindow.lastOrNull()
+                            if (lastPt != null && sessionDistanceKm - lastPt.cumKm >= WINDOW_SAMPLE_STEP_KM) {
+                                energyWindow.addLast(
+                                    EnergyWindowSample(
+                                        cumKm = sessionDistanceKm,
+                                        cumConsumedWh = consumedWh,
+                                        cumRegenWh = regenWh
+                                    )
                                 )
-                            )
-                            trimEnergyWindowLocked()
+                                trimEnergyWindowLocked()
+                            }
                         }
                     }
                 }
             }
 
-            lastFrameTimestamp = ts
-            if (snapshot.tripDistanceKm.isFinite()) {
-                lastTripDistanceKm = snapshot.tripDistanceKm
+            lastMonotonicUptimeSec = mono
+            if (validSpeedKmh != null) {
+                sessionMaxSpeedKmh = max(sessionMaxSpeedKmh, validSpeedKmh)
             }
-            if (snapshot.speedKmh.isFinite()) {
-                sessionMaxSpeedKmh = max(sessionMaxSpeedKmh, snapshot.speedKmh)
-            }
-            if (snapshot.peakPowerWatts.isFinite()) {
-                sessionPeakPowerW = max(sessionPeakPowerW, snapshot.peakPowerWatts)
-            }
-            if (snapshot.peakRegenWatts.isFinite()) {
-                sessionPeakRegenW = max(sessionPeakRegenW, snapshot.peakRegenWatts)
-            }
-
-            val coord = latestCoordinate
-            if (sessionActive && !snapshot.isSimulated && coord != null) {
-                val alt = if (snapshot.altitudeMeters.isFinite() && abs(snapshot.altitudeMeters) > 0.01) {
-                    snapshot.altitudeMeters
-                } else {
-                    coord.altitudeMeters
+            if (effectivePower != null && effectivePower.isFinite()) {
+                if (effectivePower > POWER_DEADBAND_WATTS) {
+                    sessionPeakPowerW = max(sessionPeakPowerW, effectivePower)
+                } else if (effectivePower < -POWER_DEADBAND_WATTS) {
+                    sessionPeakRegenW = max(sessionPeakRegenW, abs(effectivePower))
                 }
-                val cellDelta = if (_bmsConnected) _bmsTelemetry?.deltaCellMillivolts else null
-                appendTrackPointIfNeededLocked(
-                    timestamp = ts,
-                    latitude = coord.latitude,
-                    longitude = coord.longitude,
-                    altitudeMeters = alt,
-                    speedKmh = if (snapshot.speedKmh.isFinite()) max(0.0, snapshot.speedKmh) else 0.0,
-                    powerWatts = effectivePower,
-                    cellDeltaMv = cellDelta
-                )
             }
 
-            latestMetrics = computeEnergyMetricsLocked(snapshot)
+            if (sessionActive) {
+                val effectiveCoord = input.coordinateSample ?: latestCoordinate
+                if (effectiveCoord != null &&
+                    effectiveCoord.isValidFix &&
+                    snapshot.hasGPSFix &&
+                    TripGeoMath.isValidCoordinate(effectiveCoord.latitude, effectiveCoord.longitude)
+                ) {
+                    val coordAge = mono - effectiveCoord.fixUptimeSec
+                    val maxCoordAge = max(0.5, _config.maxGPSAgeForDistanceSec)
+                    val isFreshCoord = coordAge.isFinite() && coordAge >= -1.0 && coordAge <= maxCoordAge
+                    val isDuplicateSample = run {
+                        val sampleTs = effectiveCoord.sampleTimestampSec
+                        val prevTs = lastRecordedCoordSampleTimestamp
+                        if (sampleTs != null && prevTs != null) {
+                            return@run abs(sampleTs - prevTs) < 1e-4
+                        }
+                        val prevFix = lastRecordedCoordFixUptime
+                        if (prevFix != null) {
+                            return@run abs(effectiveCoord.fixUptimeSec - prevFix) < 1e-4
+                        }
+                        false
+                    }
+                    if (isFreshCoord && !isDuplicateSample) {
+                        val alt = if (snapshot.altitudeMeters.isFinite() && abs(snapshot.altitudeMeters) > 0.01) {
+                            snapshot.altitudeMeters
+                        } else {
+                            effectiveCoord.altitudeMeters
+                        }
+                        val cellDelta = if (isBMSFreshLocked(mono)) _bmsTelemetry?.deltaCellMillivolts else null
+                        val didAppend = appendTrackPointIfNeededLocked(
+                            timestamp = wallTs,
+                            latitude = effectiveCoord.latitude,
+                            longitude = effectiveCoord.longitude,
+                            altitudeMeters = alt,
+                            speedKmh = validSpeedKmh ?: 0.0,
+                            powerWatts = effectivePower,
+                            cellDeltaMv = cellDelta
+                        )
+                        if (didAppend) {
+                            lastRecordedCoordFixUptime = effectiveCoord.fixUptimeSec
+                            lastRecordedCoordSampleTimestamp = effectiveCoord.sampleTimestampSec
+                        }
+                    }
+                } else if (!snapshot.hasGPSFix) {
+                    latestCoordinate = null
+                }
+            }
+
+            latestMetrics = computeEnergyMetricsLocked(
+                snapshot = snapshot,
+                monotonicUptimeSec = mono,
+                deviceId = input.deviceId,
+                configuredNominalVoltage = input.configuredNominalVoltage
+            )
             latestMetrics
         }
     }
 
     /**
+     * Legacy compatibility shim; prefer [ingestTelemetry] from the telemetry pipeline.
+     */
+    @Deprecated("Use ingestTelemetry() from telemetry pipeline instead of renderer")
+    fun ingestRenderSnapshot(
+        snapshot: TelemetrySnapshot,
+        isStreaming: Boolean = false
+    ): CustomEnergyMetrics {
+        val ts = snapshot.timestampMs / 1000.0
+        val input = LiveRideTelemetryInput(
+            snapshot = snapshot,
+            monotonicUptimeSec = ts,
+            wallTimestampSec = ts,
+            isStreaming = isStreaming,
+            isLiveSession = !snapshot.isSimulated && snapshot.telemetrySource != TelemetrySource.DEMO,
+            gpsSpeedValid = snapshot.hasGPSFix || snapshot.telemetrySource.isDirectBLE,
+            gpsAgeSeconds = null,
+            deviceId = null,
+            configuredNominalVoltage = null
+        )
+        return ingestTelemetry(input)
+    }
+
+    /**
      * Evaluates the #10 power-off / BLE-disconnect 5-second debounced auto-stop state machine.
-     *
-     * Guarantees:
-     * - NEVER auto-starts streaming.
-     * - Ignored during demo/simulated rides.
-     * - Reconnecting or restoring main power within 5 seconds cancels the pending stop.
-     * - Triggers at most once per power-off cycle until the vehicle is seen online again.
      */
     fun evaluatePowerOffAutoStop(
         isStreaming: Boolean,
@@ -597,8 +972,10 @@ class CustomRideSessionHub(
     // MARK: - Private Helpers (lock held)
 
     private fun resetSessionLocked() {
-        lastFrameTimestamp = null
-        lastTripDistanceKm = null
+        lastMonotonicUptimeSec = null
+        lastVehicleOdoKm = null
+        lastBleConnected = false
+        observedVehicleOdoDeltaKm = 0.0
         sessionDistanceKm = 0.0
         consumedWh = 0.0
         regenWh = 0.0
@@ -607,6 +984,7 @@ class CustomRideSessionHub(
         latestMetrics = CustomEnergyMetrics()
         sessionActive = false
         sessionStartedAt = null
+        sessionStartedMonotonicUptime = null
         sessionMaxSpeedKmh = 0.0
         sessionPeakPowerW = 0.0
         sessionPeakRegenW = 0.0
@@ -616,6 +994,87 @@ class CustomRideSessionHub(
         sessionMaxCellTempC = null
         sessionMaxMosTempC = null
         sessionTrackPoints.clear()
+        lastRecordedCoordFixUptime = null
+        lastRecordedCoordSampleTimestamp = null
+        sessionLockedTransientNominalV = null
+        // Seal any pre-reset BMS power cache so it cannot participate in the next session's
+        // energy integration or peak tracking, while keeping `_bmsTelemetry` intact for live UI display.
+        lastResetBMSPowerMonotonicUptime = _bmsPowerUpdatedMonotonicUptime
+    }
+
+    private fun isBMSFreshLocked(atMonotonicUptimeSec: Double): Boolean {
+        val updatedAt = _bmsUpdatedMonotonicUptime
+        if (!_bmsConnected || _bmsTelemetry == null || updatedAt == null ||
+            !atMonotonicUptimeSec.isFinite() || !updatedAt.isFinite()
+        ) {
+            return false
+        }
+        val age = atMonotonicUptimeSec - updatedAt
+        return age >= -1.0 && age <= max(0.5, _config.bmsMaxAgeSec)
+    }
+
+    private fun isBMSPowerFreshLocked(atMonotonicUptimeSec: Double): Boolean {
+        val tel = _bmsTelemetry
+        val p = tel?.dischargePowerWatts
+        val powerUpdatedAt = _bmsPowerUpdatedMonotonicUptime
+        if (!_bmsConnected || p == null || !p.isFinite() || powerUpdatedAt == null ||
+            !atMonotonicUptimeSec.isFinite() || !powerUpdatedAt.isFinite()
+        ) {
+            return false
+        }
+        val age = atMonotonicUptimeSec - powerUpdatedAt
+        return age >= -1.0 && age <= max(0.5, _config.bmsMaxAgeSec)
+    }
+
+    private fun isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptimeSec: Double): Boolean {
+        if (!isBMSPowerFreshLocked(atMonotonicUptimeSec)) return false
+        val powerUpdatedAt = _bmsPowerUpdatedMonotonicUptime ?: return false
+        val resetFloor = lastResetBMSPowerMonotonicUptime
+        if (resetFloor != null && powerUpdatedAt <= resetFloor) {
+            return false
+        }
+        val sessionStart = sessionStartedMonotonicUptime
+        if (sessionStart != null && powerUpdatedAt < sessionStart) {
+            return false
+        }
+        return true
+    }
+
+    private fun resolveDistanceSpeedKmhLocked(input: LiveRideTelemetryInput): Double? {
+        val s = input.snapshot
+        if (!s.speedKmh.isFinite() || s.speedKmh < 0.0) return null
+        if (s.telemetrySource.isDirectBLE) {
+            return s.speedKmh
+        }
+        if (s.telemetrySource == TelemetrySource.GPS_IMU) {
+            if (!input.gpsSpeedValid || !s.hasGPSFix) return null
+            val age = input.gpsAgeSeconds
+            if (age != null) {
+                if (!age.isFinite() || age < 0.0 || age > max(0.5, _config.maxGPSAgeForDistanceSec)) {
+                    return null
+                }
+            }
+            return s.speedKmh
+        }
+        return null
+    }
+
+    private fun updateVehicleOdometerCheckLocked(snapshot: TelemetrySnapshot, resetBaseline: Boolean) {
+        if (!snapshot.bleConnected || !snapshot.tripDistanceKm.isFinite() || snapshot.tripDistanceKm < 0.0) {
+            return
+        }
+        if (resetBaseline || lastVehicleOdoKm == null) {
+            lastVehicleOdoKm = snapshot.tripDistanceKm
+            return
+        }
+        val prev = lastVehicleOdoKm
+        if (prev != null) {
+            val d = snapshot.tripDistanceKm - prev
+            if (d > 0.0 && d < 2.0) {
+                observedVehicleOdoDeltaKm += d
+            }
+            lastVehicleOdoKm = snapshot.tripDistanceKm
+        }
     }
 
     private fun appendTrackPointIfNeededLocked(
@@ -626,23 +1085,22 @@ class CustomRideSessionHub(
         speedKmh: Double,
         powerWatts: Double?,
         cellDeltaMv: Int?
-    ) {
-        if (sessionTrackPoints.size >= MAX_TRACK_POINTS_PER_SESSION) return
-        if (!TripGeoMath.isValidCoordinate(latitude, longitude)) return
+    ): Boolean {
+        if (sessionTrackPoints.size >= MAX_TRACK_POINTS_PER_SESSION) return false
+        if (!TripGeoMath.isValidCoordinate(latitude, longitude)) return false
 
         val last = sessionTrackPoints.lastOrNull()
         if (last != null) {
             val dt = timestamp - last.timestamp
-            if (dt < 0.0) return
+            if (dt < 0.0) return false
             val distMeters = TripGeoMath.haversineMeters(
                 lat1 = last.latitude,
                 lon1 = last.longitude,
                 lat2 = latitude,
                 lon2 = longitude
             )
-            // Keep sample if >= 1 Hz OR moved >= 5 m
             if (dt < TRACK_SAMPLE_INTERVAL_SEC && distMeters < TRACK_SAMPLE_MIN_DISPLACEMENT_METERS) {
-                return
+                return false
             }
         }
 
@@ -658,18 +1116,40 @@ class CustomRideSessionHub(
                 cellDeltaMv = cellDeltaMv
             )
         )
+        return true
     }
 
-    private fun resolvePowerWattsLocked(snapshot: TelemetrySnapshot): Double? {
-        if (_bmsConnected) {
+    private fun resolvePowerWattsLocked(input: LiveRideTelemetryInput): Double? {
+        val snapshot = input.snapshot
+        val mono = input.monotonicUptimeSec
+
+        if (isBMSPowerEligibleForCurrentSessionLocked(mono)) {
             val bmsPower = _bmsTelemetry?.dischargePowerWatts
             if (bmsPower != null && bmsPower.isFinite()) {
                 return bmsPower
             }
         }
-        val vehiclePower = snapshot.vehiclePowerWatts
-        if (vehiclePower != null && vehiclePower.isFinite()) {
-            return vehiclePower
+
+        val source = input.powerSource
+        if (source != null) {
+            return when (source) {
+                TelemetryPowerSource.EXTERNAL_CONTROLLER, TelemetryPowerSource.VEHICLE_BLE -> {
+                    val age = input.powerAgeSeconds
+                    if (age != null && (!age.isFinite() || age < -1.0 || age > max(0.5, _config.vehiclePowerMaxAgeSec))) {
+                        null
+                    } else {
+                        snapshot.vehiclePowerWatts?.takeIf { it.isFinite() }
+                    }
+                }
+                TelemetryPowerSource.SMART_BMS, TelemetryPowerSource.NONE -> null
+            }
+        }
+
+        if (snapshot.bleConnected || snapshot.telemetrySource.isDirectBLE) {
+            val vehiclePower = snapshot.vehiclePowerWatts
+            if (vehiclePower != null && vehiclePower.isFinite()) {
+                return vehiclePower
+            }
         }
         return null
     }
@@ -685,7 +1165,12 @@ class CustomRideSessionHub(
         }
     }
 
-    private fun computeEnergyMetricsLocked(snapshot: TelemetrySnapshot): CustomEnergyMetrics {
+    private fun computeEnergyMetricsLocked(
+        snapshot: TelemetrySnapshot,
+        monotonicUptimeSec: Double,
+        deviceId: String?,
+        configuredNominalVoltage: Double?
+    ): CustomEnergyMetrics {
         val oldest = energyWindow.firstOrNull() ?: EnergyWindowSample(0.0, 0.0, 0.0)
         val windowKm = max(0.0, sessionDistanceKm - oldest.cumKm)
 
@@ -707,7 +1192,12 @@ class CustomRideSessionHub(
         var dynamicRangeKm: Double? = null
         val wh = whPerKm
         if (wh != null && wh > 0.0) {
-            val remWh = estimateRemainingWhLocked(snapshot)
+            val remWh = estimateRemainingWhLocked(
+                snapshot = snapshot,
+                monotonicUptimeSec = monotonicUptimeSec,
+                deviceId = deviceId,
+                configuredNominalVoltage = configuredNominalVoltage
+            )
             if (remWh != null && remWh > 0.0) {
                 dynamicRangeKm = min(MAX_REASONABLE_RANGE_KM, max(0.0, remWh / wh))
             }
@@ -719,53 +1209,149 @@ class CustomRideSessionHub(
             consumedWh = consumedWh,
             regenWh = regenWh,
             sessionDistanceKm = sessionDistanceKm,
-            windowDistanceKm = windowKm
+            windowDistanceKm = windowKm,
+            vehicleOdometerCheckDeltaKm = observedVehicleOdoDeltaKm
         )
     }
 
-    private fun estimateRemainingWhLocked(snapshot: TelemetrySnapshot): Double? {
-        val nominalV = resolveNominalVoltageLocked(snapshot)
+    private fun estimateRemainingWhLocked(
+        snapshot: TelemetrySnapshot,
+        monotonicUptimeSec: Double,
+        deviceId: String?,
+        configuredNominalVoltage: Double?
+    ): Double? {
+        val nominalV = resolveNominalVoltageLocked(
+            snapshot = snapshot,
+            monotonicUptimeSec = monotonicUptimeSec,
+            deviceId = deviceId,
+            configuredNominalVoltage = configuredNominalVoltage
+        )
 
-        // 1. Prefer direct BMS remainingCapacityAh * nominalV
-        if (_bmsConnected) {
+        val bmsFresh = isBMSFreshLocked(monotonicUptimeSec)
+        val confirmedProfile = resolveConfirmedBatteryProfileLocked(deviceId)
+
+        // 1. Prefer direct fresh BMS remainingCapacityAh * nominalV
+        if (bmsFresh) {
             val remAh = _bmsTelemetry?.remainingCapacityAh
             if (remAh != null && remAh.isFinite() && remAh > 0.0) {
                 return remAh * nominalV
             }
         }
 
-        // 2. Fallback to SOC% * packWh (prefer BMS designCapacityAh, else configured fallback)
-        val soc = (if (_bmsConnected) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
+        // 2. Fallback to SOC% * packWh (prefer fresh BMS designCapacityAh, then user-confirmed capacityAh).
+        //    When a known stable device ID is active without BMS or per-device confirmed capacity,
+        //    NEVER fall back to `_config.fallbackNominalPackWh` (return null so dynamic range displays `--`).
+        val soc = (if (bmsFresh) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
         if (soc == null || soc < 0 || soc > 100) return null
 
-        val designAh = if (_bmsConnected) _bmsTelemetry?.designCapacityAh else null
-        val packWh = if (designAh != null && designAh.isFinite() && designAh > 1.0) {
-            designAh * nominalV
-        } else {
-            max(100.0, _config.fallbackNominalPackWh)
+        val candidateId = deviceId ?: _bmsDeviceId
+        val hasKnownDeviceId = isValidStableDeviceId(candidateId)
+
+        val designAh = if (bmsFresh) _bmsTelemetry?.designCapacityAh else null
+        val userAh = confirmedProfile?.sanitizedCapacityAh
+        val packWh = when {
+            designAh != null && designAh.isFinite() && designAh > 1.0 -> designAh * nominalV
+            userAh != null && userAh.isFinite() && userAh > 1.0 -> userAh * nominalV
+            !hasKnownDeviceId -> max(100.0, _config.fallbackNominalPackWh)
+            else -> return null
         }
         return (soc.toDouble() / 100.0) * packWh
     }
 
-    private fun resolveNominalVoltageLocked(snapshot: TelemetrySnapshot): Double {
-        val nom = snapshot.batteryNominalVoltage
-        if (nom != null && nom in 24..120) {
-            return nom.toDouble()
+    private fun resolveConfirmedBatteryProfileLocked(deviceId: String?): CustomBatteryPackProfile? {
+        val candidateId = deviceId ?: _bmsDeviceId
+        if (isValidStableDeviceId(candidateId)) {
+            val normKey = candidateId!!.trim().uppercase(Locale.US)
+            val deviceProfile = _persistedBatteryProfilesById[normKey]
+            return if (deviceProfile != null && deviceProfile.isUserConfirmed) deviceProfile else null
         }
-        val liveV = (if (_bmsConnected) _bmsTelemetry?.packVoltageVolts else null) ?: snapshot.vehicleBatteryVoltage
-        if (liveV != null && liveV.isFinite() && liveV >= 20.0) {
-            return when {
-                liveV < 54.0 -> 48.0
-                liveV < 66.0 -> 60.0
-                liveV < 82.0 -> 72.0
-                liveV < 92.0 -> 84.0
-                else -> 96.0
+        val defaultProfile = _config.defaultBatteryProfile
+        return if (defaultProfile != null && defaultProfile.isUserConfirmed) defaultProfile else null
+    }
+
+    private fun resolveNominalVoltageLocked(
+        snapshot: TelemetrySnapshot,
+        monotonicUptimeSec: Double,
+        deviceId: String?,
+        configuredNominalVoltage: Double?
+    ): Double {
+        val candidateId = deviceId ?: _bmsDeviceId
+        val normDeviceId: String? = if (isValidStableDeviceId(candidateId)) {
+            candidateId!!.trim().uppercase(Locale.US)
+        } else {
+            null
+        }
+        if (normDeviceId != _lastResolvedDeviceId) {
+            _lastResolvedDeviceId = normDeviceId
+            sessionLockedTransientNominalV = null
+        }
+
+        val confirmedProfile = resolveConfirmedBatteryProfileLocked(normDeviceId)
+
+        // 1. Explicit user configuration
+        val explicitUserV = configuredNominalVoltage ?: if (normDeviceId == null) _config.configuredNominalVoltage else null
+        if (explicitUserV != null && explicitUserV.isFinite() && explicitUserV in 24.0..120.0) {
+            _lastResolvedNominalVoltageSource = NominalVoltageSource.USER_CONFIGURED
+            return explicitUserV
+        }
+        confirmedProfile?.effectiveNominalVoltageV?.let { profileV ->
+            _lastResolvedNominalVoltageSource = NominalVoltageSource.USER_CONFIGURED
+            return profileV
+        }
+
+        // 2. User-confirmed per-device nominal voltage
+        if (normDeviceId != null) {
+            val persistedV = _persistedNominalVoltageByDevice[normDeviceId]
+            if (persistedV != null && persistedV.isFinite() && persistedV in 24.0..120.0) {
+                _lastResolvedNominalVoltageSource = NominalVoltageSource.PERSISTED_DEVICE_SPEC
+                return persistedV
             }
         }
+
+        // 3. Deterministic fresh BMS cell-count spec
+        if (isBMSFreshLocked(monotonicUptimeSec)) {
+            val bms = _bmsTelemetry
+            if (bms != null) {
+                val bmsSpecV = nominalVoltageFromBMSCellSpec(bms, chemistry = confirmedProfile?.chemistry)
+                if (bmsSpecV != null) {
+                    _lastResolvedNominalVoltageSource = NominalVoltageSource.BMS_CELL_SPEC
+                    return bmsSpecV
+                }
+            }
+        }
+
+        // 4. Upstream snapshot nominal voltage
+        val nom = snapshot.batteryNominalVoltage
+        if (nom != null && nom in 24..120) {
+            _lastResolvedNominalVoltageSource = NominalVoltageSource.SNAPSHOT_NOMINAL
+            return nom.toDouble()
+        }
+
+        // 5. Transient terminal voltage estimate (NEVER persisted; locked within session)
+        sessionLockedTransientNominalV?.let { lockedTransient ->
+            _lastResolvedNominalVoltageSource = NominalVoltageSource.TRANSIENT_VOLTAGE_ESTIMATE
+            return lockedTransient
+        }
+        val liveV = (if (isBMSFreshLocked(monotonicUptimeSec)) _bmsTelemetry?.packVoltageVolts else null)
+            ?: snapshot.vehicleBatteryVoltage
+        if (liveV != null && liveV.isFinite() && liveV >= 20.0) {
+            _lastResolvedNominalVoltageSource = NominalVoltageSource.TRANSIENT_VOLTAGE_ESTIMATE
+            val tier = when {
+                liveV < 56.0 -> 48.0
+                liveV < 68.5 -> 60.0
+                liveV < 85.5 -> 72.0
+                liveV < 98.0 -> 84.0
+                else -> 96.0
+            }
+            sessionLockedTransientNominalV = tier
+            return tier
+        }
+
+        _lastResolvedNominalVoltageSource = NominalVoltageSource.DEFAULT_FALLBACK
         return 72.0
     }
 
-    private fun updateSessionBMSExtremesLocked(bms: BMSTelemetry) {
+    private fun updateSessionBMSExtremesLocked(bms: BMSTelemetry, includePowerExtremes: Boolean = true) {
         val delta = bms.deltaCellMillivolts
         if (delta != null && delta >= 0) {
             sessionMaxCellDeltaMv = sessionMaxCellDeltaMv?.let { max(it, delta) } ?: delta
@@ -778,41 +1364,46 @@ class CustomRideSessionHub(
         if (mosT != null && mosT.isFinite() && mosT > -40.0 && mosT < 180.0) {
             sessionMaxMosTempC = sessionMaxMosTempC?.let { max(it, mosT) } ?: mosT
         }
-        val p = bms.dischargePowerWatts
-        if (p != null && p.isFinite()) {
-            if (p > POWER_DEADBAND_WATTS) {
-                sessionPeakPowerW = max(sessionPeakPowerW, p)
-            } else if (p < -POWER_DEADBAND_WATTS) {
-                sessionPeakRegenW = max(sessionPeakRegenW, abs(p))
+        if (includePowerExtremes) {
+            val p = bms.dischargePowerWatts
+            if (p != null && p.isFinite()) {
+                if (p > POWER_DEADBAND_WATTS) {
+                    sessionPeakPowerW = max(sessionPeakPowerW, p)
+                } else if (p < -POWER_DEADBAND_WATTS) {
+                    sessionPeakRegenW = max(sessionPeakRegenW, abs(p))
+                }
             }
-        }
-        if (bms.peakPowerWatts.isFinite()) {
-            sessionPeakPowerW = max(sessionPeakPowerW, bms.peakPowerWatts)
-        }
-        if (bms.peakRegenWatts.isFinite()) {
-            sessionPeakRegenW = max(sessionPeakRegenW, bms.peakRegenWatts)
-        }
-        val cur = bms.currentAmps
-        if (cur != null && cur.isFinite()) {
-            // Convention: negative = discharging, positive = charging/regen
-            if (cur < 0.0) {
-                sessionPeakDischargeCurrentA = max(sessionPeakDischargeCurrentA, abs(cur))
-            } else if (cur > 0.0) {
-                sessionPeakChargeCurrentA = max(sessionPeakChargeCurrentA, cur)
+            val cur = bms.currentAmps
+            if (cur != null && cur.isFinite()) {
+                if (cur < 0.0) {
+                    sessionPeakDischargeCurrentA = max(sessionPeakDischargeCurrentA, abs(cur))
+                } else if (cur > 0.0) {
+                    sessionPeakChargeCurrentA = max(sessionPeakChargeCurrentA, cur)
+                }
             }
         }
     }
 
     private fun archiveCurrentSessionLocked(endTs: Double, reason: String): CustomTripArchiveSummary? {
-        if (sessionDistanceKm < _config.minimumArchiveDistanceKm) {
+        if (!sessionActive || sessionDistanceKm < _config.minimumArchiveDistanceKm) {
             return null
         }
         val startTs = sessionStartedAt ?: endTs
-        val duration = max(1.0, endTs - startTs)
-        val avgSpeed = sessionDistanceKm / (duration / 3600.0)
+        val startMono = sessionStartedMonotonicUptime
+        val endMono = lastMonotonicUptimeSec
+        val duration = if (startMono != null && endMono != null && endMono >= startMono) {
+            max(1.0, endMono - startMono)
+        } else {
+            max(1.0, endTs - startTs)
+        }
+        val avgSpeed = (sessionDistanceKm / duration) * 3600.0
         val netWh = max(0.0, consumedWh - regenWh)
-        val avgWhPerKm: Double? = if (sessionDistanceKm >= 0.05 && netWh > 0.0) {
-            min(MAX_REASONABLE_WH_PER_KM, max(MIN_REASONABLE_WH_PER_KM, netWh / sessionDistanceKm))
+        val avgWhPerKm: Double? = if (sessionDistanceKm >= 0.1) {
+            when {
+                netWh > 0.01 -> netWh / sessionDistanceKm
+                consumedWh > 0.01 -> consumedWh / sessionDistanceKm
+                else -> null
+            }
         } else {
             null
         }
@@ -853,5 +1444,87 @@ class CustomRideSessionHub(
         const val TRACK_SAMPLE_INTERVAL_SEC: Double = 1.0
         const val TRACK_SAMPLE_MIN_DISPLACEMENT_METERS: Double = 5.0
         const val MAX_TRACK_POINTS_PER_SESSION: Int = 20_000
+
+        private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+        private val UUID_REGEX = Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
+
+        /**
+         * Validates that a device identifier is a stable hardware ID (BLE MAC address like `AA:BB:CC:DD:EE:FF`
+         * or standard UUID) and NOT a mutable advertised device name or empty string.
+         */
+        fun isValidStableDeviceId(deviceId: String?): Boolean {
+            val raw = deviceId?.trim() ?: return false
+            if (raw.isEmpty()) return false
+            return MAC_REGEX.matches(raw) || UUID_REGEX.matches(raw)
+        }
+
+        /** Alias for [isValidStableDeviceId] for 1:1 parity with Swift naming. */
+        fun isValidStableDeviceUUID(deviceId: String?): Boolean = isValidStableDeviceId(deviceId)
+
+        /**
+         * Single source of truth for resolving the active battery profile target.
+         * Priority: online BMS ID > online vehicle BLE ID > offline preferred BMS ID > global default.
+         */
+        fun resolveBatteryProfileTarget(
+            onlineBMSDeviceId: String?,
+            onlineVehicleBLEDeviceId: String?,
+            preferredBMSDeviceId: String?
+        ): CustomBatteryProfileTarget {
+            if (isValidStableDeviceId(onlineBMSDeviceId)) {
+                return CustomBatteryProfileTarget.OnlineBMS(onlineBMSDeviceId!!.trim().uppercase(Locale.US))
+            }
+            if (isValidStableDeviceId(onlineVehicleBLEDeviceId)) {
+                return CustomBatteryProfileTarget.OnlineVehicleBLE(onlineVehicleBLEDeviceId!!.trim().uppercase(Locale.US))
+            }
+            if (isValidStableDeviceId(preferredBMSDeviceId)) {
+                return CustomBatteryProfileTarget.OfflinePreferredBMS(preferredBMSDeviceId!!.trim().uppercase(Locale.US))
+            }
+            return CustomBatteryProfileTarget.GlobalDefault
+        }
+
+        /**
+         * Deterministically maps an explicit `(cellCount, chemistry)` pair to a standard nominal pack voltage.
+         * NEVER reads instantaneous cell voltage and NEVER switches chemistry dynamically.
+         */
+        fun nominalVoltageForSpec(cellCount: Int, chemistry: BatteryChemistry): Double? {
+            if (cellCount !in 6..36) return null
+            val perCellNominal = when (chemistry) {
+                BatteryChemistry.LFP -> 3.2
+                BatteryChemistry.TERNARY_LITHIUM -> 3.65
+                BatteryChemistry.LEAD_ACID -> 2.0
+            }
+            val rawNominal = cellCount.toDouble() * perCellNominal
+            val standardTiers = listOf(36.0, 48.0, 60.0, 72.0, 84.0, 96.0, 108.0, 120.0)
+            val nearest = standardTiers.minByOrNull { abs(it - rawNominal) }
+            if (nearest != null && abs(nearest - rawNominal) <= 8.0) {
+                return nearest
+            }
+            return rawNominal.roundToLong().toDouble()
+        }
+
+        /**
+         * Computes a deterministic nominal pack voltage from BMS cell count and an optional known chemistry.
+         */
+        fun nominalVoltageFromBMSCellSpec(
+            telemetry: BMSTelemetry,
+            chemistry: BatteryChemistry? = null
+        ): Double? {
+            val count = when {
+                telemetry.cellCount != null && telemetry.cellCount in 6..36 -> telemetry.cellCount!!
+                telemetry.cellVoltagesVolts.size in 6..36 -> telemetry.cellVoltagesVolts.size
+                else -> return null
+            }
+
+            if (chemistry != null) {
+                return nominalVoltageForSpec(cellCount = count, chemistry = chemistry)
+            }
+
+            return when (count) {
+                13, 14 -> 48.0
+                17 -> 60.0
+                28, 30 -> 96.0
+                else -> null
+            }
+        }
     }
 }

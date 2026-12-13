@@ -217,8 +217,21 @@ public struct BMSTelemetry: Sendable, Equatable {
 
     public var lastUpdatedAt: Date?
     public var lastUpdatedUptime: TimeInterval?
+    /// Dedicated monotonic uptime stamped ONLY by frames that actually refresh voltage & current (power).
+    /// Non-power frames (SOC, temperatures, cell voltages, status/faults) must NEVER advance this timestamp.
+    public var powerUpdatedUptime: TimeInterval?
 
     public init() {}
+
+    /// Authoritative monotonic uptime for `dischargePowerWatts` freshness.
+    /// Uses dedicated `powerUpdatedUptime` whenever stamped by a driver (e.g. `YanyangBMSDriver`);
+    /// falls back to `lastUpdatedUptime` only for legacy/direct callers that never stamp `powerUpdatedUptime`.
+    public var effectivePowerUpdatedUptime: TimeInterval? {
+        if let powerUpdatedUptime {
+            return powerUpdatedUptime
+        }
+        return dischargePowerWatts != nil ? lastUpdatedUptime : nil
+    }
 
     public var hasValidBatteryData: Bool {
         socPercent != nil || (packVoltageVolts.map { $0 >= 10.0 && $0 <= 130.0 } ?? false)
@@ -281,6 +294,7 @@ public struct BMSTelemetry: Sendable, Equatable {
         faultSummary = nil
         lastUpdatedAt = nil
         lastUpdatedUptime = nil
+        powerUpdatedUptime = nil
     }
 }
 

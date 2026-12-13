@@ -60,6 +60,7 @@ public final class SmartBMSBLEClient {
     private var tailWriteSeq: UInt64 = 0
 
     private var _state: BMSConnectionState = .disconnected
+    private var _connectedDeviceID: String?
     private var _rawTelemetry = BMSTelemetry()
     private var _telemetry = BMSTelemetry()
     private var _peakPowerWatts: Double = 0.0
@@ -74,6 +75,11 @@ public final class SmartBMSBLEClient {
 
     public var state: BMSConnectionState {
         stateLock.withLock { _state }
+    }
+
+    /// Actual online peripheral UUID/ID reported by the BLE transport when connected (distinct from `preferredDeviceID`).
+    public var connectedDeviceID: String? {
+        stateLock.withLock { _connectedDeviceID }
     }
 
     public var telemetry: BMSTelemetry {
@@ -161,6 +167,7 @@ public final class SmartBMSBLEClient {
             self.hasFlippedWriteModeInSession = false
 
             let cleared = self.stateLock.withLock { () -> BMSTelemetry in
+                self._connectedDeviceID = nil
                 self._peakPowerWatts = 0.0
                 self._peakRegenWatts = 0.0
                 self._rawTelemetry.clearLiveReadings()
@@ -198,6 +205,7 @@ public final class SmartBMSBLEClient {
             self.lastValidFrameUptime = nil
             self.lastPollUptime = nil
             let cleared = self.stateLock.withLock { () -> BMSTelemetry in
+                self._connectedDeviceID = nil
                 self._peakPowerWatts = 0.0
                 self._peakRegenWatts = 0.0
                 self._rawTelemetry.clearLiveReadings()
@@ -329,6 +337,10 @@ public final class SmartBMSBLEClient {
         preferWriteWithResponse = false
         hasFlippedWriteModeInSession = false
 
+        let cleanedID = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        stateLock.withLock {
+            _connectedDeviceID = cleanedID.isEmpty ? nil : cleanedID
+        }
         let displayLabel = deviceName.isEmpty
             ? (activeConfig.deviceNameHint.isEmpty ? activeConfig.kind.displayName : activeConfig.deviceNameHint)
             : deviceName
@@ -357,6 +369,7 @@ public final class SmartBMSBLEClient {
         lastPollUptime = nil
 
         let cleared = stateLock.withLock { () -> BMSTelemetry in
+            _connectedDeviceID = nil
             _peakPowerWatts = 0.0
             _peakRegenWatts = 0.0
             _rawTelemetry.clearLiveReadings()
@@ -513,6 +526,7 @@ public final class SmartBMSBLEClient {
         isReconnectingDisconnect = true
         transport.disconnect()
         let cleared = stateLock.withLock { () -> BMSTelemetry in
+            _connectedDeviceID = nil
             _peakPowerWatts = 0.0
             _peakRegenWatts = 0.0
             _rawTelemetry.clearLiveReadings()

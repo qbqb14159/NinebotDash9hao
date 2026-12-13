@@ -80,6 +80,8 @@ public final class DashboardRenderer {
     private let reactiveFX = ReactiveThemeState()
     private let nitroFX = NitroOverlayFXState()
     private let customOverlayHub = CustomOverlayHub()
+    public var overlaySessionHub: CustomRideSessionHub? = .shared
+    public var isPreviewRenderer: Bool = false
     public var nitroEffectOverride: NitroEffectOverride? = nil
     public var hotThemeStore: HotThemeStore? = nil
 
@@ -373,7 +375,9 @@ public final class DashboardRenderer {
             customOverlayHub.drawPostFrame(
                 canvas: canvas,
                 snapshot: snapshot,
-                isLightTheme: effectiveLight
+                isLightTheme: effectiveLight,
+                sessionHub: overlaySessionHub,
+                isPreview: isPreviewRenderer
             )
         }
 
@@ -567,7 +571,9 @@ public final class DashboardRenderer {
             customOverlayHub.drawPostFrame(
                 canvas: canvas,
                 snapshot: snapshot,
-                isLightTheme: effectiveLight
+                isLightTheme: effectiveLight,
+                sessionHub: overlaySessionHub,
+                isPreview: isPreviewRenderer
             )
         }
 

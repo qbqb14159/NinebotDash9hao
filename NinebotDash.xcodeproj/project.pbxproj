@@ -49,6 +49,7 @@
 		4991EC0D137DD05AF0522237 /* CustomRideSessionHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E80EAC5320B721A44190B4C /* CustomRideSessionHub.swift */; };
 		C7971A54013FC04D060752E7 /* HallGPSSpeedCalibrator.swift in Sources */ = {isa = PBXBuildFile; fileRef = DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */; };
 		669EF55DA5B6EB70C14F20B6 /* LightAppearanceDashCanvasProxy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */; };
+		48D376F7336B8F06BBAF3F44 /* LiveTelemetryScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C642A32961A69A02DF8FEB5 /* LiveTelemetryScheduler.swift */; };
 		8A2028170152C5636EDDAB6F /* PowerWaveformOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */; };
 		649A155AF941910F712B1139 /* SafetyGuardianOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */; };
 		8D67994B19BEA73666197038 /* TripRecorderStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32E253E3772BC140B443E628 /* TripRecorderStore.swift */; };
@@ -322,6 +323,7 @@
 		8E80EAC5320B721A44190B4C /* CustomRideSessionHub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomRideSessionHub.swift"; path = "Sources/NinebotDashCore/Custom/CustomRideSessionHub.swift"; sourceTree = "<group>"; };
 		DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "HallGPSSpeedCalibrator.swift"; path = "Sources/NinebotDashCore/Custom/HallGPSSpeedCalibrator.swift"; sourceTree = "<group>"; };
 		32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LightAppearanceDashCanvasProxy.swift"; path = "Sources/NinebotDashCore/Custom/LightAppearanceDashCanvasProxy.swift"; sourceTree = "<group>"; };
+		0C642A32961A69A02DF8FEB5 /* LiveTelemetryScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LiveTelemetryScheduler.swift"; path = "Sources/NinebotDashCore/Custom/LiveTelemetryScheduler.swift"; sourceTree = "<group>"; };
 		3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PowerWaveformOverlay.swift"; path = "Sources/NinebotDashCore/Custom/PowerWaveformOverlay.swift"; sourceTree = "<group>"; };
 		9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SafetyGuardianOverlay.swift"; path = "Sources/NinebotDashCore/Custom/SafetyGuardianOverlay.swift"; sourceTree = "<group>"; };
 		32E253E3772BC140B443E628 /* TripRecorderStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TripRecorderStore.swift"; path = "Sources/NinebotDashCore/Custom/TripRecorderStore.swift"; sourceTree = "<group>"; };
@@ -616,6 +618,7 @@
 				8E80EAC5320B721A44190B4C /* CustomRideSessionHub.swift */,
 				DFB3F93B403E06AB4FFB8B22 /* HallGPSSpeedCalibrator.swift */,
 				32C41C85F9BC8E674859382D /* LightAppearanceDashCanvasProxy.swift */,
+				0C642A32961A69A02DF8FEB5 /* LiveTelemetryScheduler.swift */,
 				3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */,
 				9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */,
 				32E253E3772BC140B443E628 /* TripRecorderStore.swift */,
@@ -1087,6 +1090,7 @@
 				4991EC0D137DD05AF0522237 /* CustomRideSessionHub.swift in Sources */,
 				C7971A54013FC04D060752E7 /* HallGPSSpeedCalibrator.swift in Sources */,
 				669EF55DA5B6EB70C14F20B6 /* LightAppearanceDashCanvasProxy.swift in Sources */,
+				48D376F7336B8F06BBAF3F44 /* LiveTelemetryScheduler.swift in Sources */,
 				8A2028170152C5636EDDAB6F /* PowerWaveformOverlay.swift in Sources */,
 				649A155AF941910F712B1139 /* SafetyGuardianOverlay.swift in Sources */,
 				8D67994B19BEA73666197038 /* TripRecorderStore.swift in Sources */,

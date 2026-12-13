@@ -119,12 +119,26 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
         val fixUptimeSec: Double
     )
 
+    data class LatestGpsSampleMetadata(
+        val sampleTimestampSec: Double,
+        val receivedUptimeSec: Double,
+        val initialFixAgeSec: Double,
+        val speedKmh: Double?,
+        val horizontalAccuracyMeters: Double,
+        val speedAccuracyMps: Double?,
+        val hasValidFix: Boolean
+    ) {
+        fun ageSeconds(atUptimeSec: Double): Double =
+            max(0.0, initialFixAgeSec + max(0.0, atUptimeSec - receivedUptimeSec))
+    }
+
     private var maxSpeedKmh = 0.0
     private var tripDistanceMeters = 0.0
     private var tripStartedMs: Long? = null
     private var lastValidLocation: Location? = null
     private var lastCourseAnchorLocation: Location? = null
     private var latestValidCoordinate: LiveGpsCoordinate? = null
+    private var latestGpsSample: LatestGpsSampleMetadata? = null
     private var altitudeMeters = 0.0
     private var headingDegrees = 0.0
     private var gpsAccuracyMeters = -1.0
@@ -157,6 +171,16 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
 
     val latestCoordinate: LiveGpsCoordinate?
         get() = synchronized(lock) { latestValidCoordinate }
+
+    val latestGpsSampleMetadata: LatestGpsSampleMetadata?
+        get() = synchronized(lock) { latestGpsSample }
+
+    fun freshCoordinate(atUptimeSec: Double, maxAgeSec: Double = 3.0): Pair<LiveGpsCoordinate, Double?>? = synchronized(lock) {
+        val coord = latestValidCoordinate ?: return@synchronized null
+        val age = max(0.0, atUptimeSec - coord.fixUptimeSec)
+        if (age > maxAgeSec) return@synchronized null
+        coord to latestGpsSample?.speedKmh
+    }
 
     fun hasLocationPermission(): Boolean =
         ContextCompat.checkSelfPermission(appContext, Manifest.permission.ACCESS_FINE_LOCATION) ==
@@ -244,6 +268,8 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             fusion.reset()
             lastValidLocation = null
             lastCourseAnchorLocation = null
+            latestValidCoordinate = null
+            latestGpsSample = null
             hasGpsFix = false
             gpsAccuracyMeters = -1.0
             hasRotationMatrix = false
@@ -505,7 +531,11 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             if (pausedForBackground) return
             gpsAccuracyMeters = acc
             hasGpsFix = validFix
-            if (!validFix) return
+            if (!validFix) {
+                latestValidCoordinate = null
+                latestGpsSample = null
+                return
+            }
 
             if (tripStartedMs == null) tripStartedMs = System.currentTimeMillis()
 
@@ -607,6 +637,20 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 accuracyMeters = acc,
                 bearingDegrees = reliableBearingDeg,
                 fixUptimeSec = max(0.0, uptimeSec - max(0.0, fixAgeSec))
+            )
+            val speedAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
+                loc.speedAccuracyMetersPerSecond.toDouble()
+            } else {
+                null
+            }
+            latestGpsSample = LatestGpsSampleMetadata(
+                sampleTimestampSec = loc.elapsedRealtimeNanos / 1_000_000_000.0,
+                receivedUptimeSec = uptimeSec,
+                initialFixAgeSec = fixAgeSec,
+                speedKmh = measuredSpeedMps?.times(3.6),
+                horizontalAccuracyMeters = acc,
+                speedAccuracyMps = speedAcc,
+                hasValidFix = true
             )
 
             if (uptimeSec - lastHistoryRecordedSec >= 0.4 || speedHistory.isEmpty()) {

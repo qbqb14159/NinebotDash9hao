@@ -65,6 +65,9 @@ import com.zyfzsi.ninebotdash.core.controller.ExternalControllerKind
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerRegistry
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerTelemetry
 import com.zyfzsi.ninebotdash.core.controller.TelemetrySourceArbiter
+import com.zyfzsi.ninebotdash.custom.CustomRideSessionHub
+import com.zyfzsi.ninebotdash.custom.LiveTelemetryScheduler
+import com.zyfzsi.ninebotdash.custom.LiveTrackCoordinateSample
 import com.zyfzsi.ninebotdash.core.hottheme.AccelerationNodeProbeResult
 import com.zyfzsi.ninebotdash.core.hottheme.AnyThemeDescriptor
 import com.zyfzsi.ninebotdash.core.hottheme.GitAccelerationConfig
@@ -386,7 +389,30 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     private val renderExecutor = Executors.newSingleThreadScheduledExecutor { r ->
         Thread(r, "NinebotDash-Render").apply { isDaemon = true }
     }
+    private val telemetryExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "NinebotDash-Telemetry").apply { isDaemon = true }
+    }
+    private val liveTelemetryScheduler = LiveTelemetryScheduler()
+    private val telemetryTimerLock = Any()
+    private var telemetryTimer: ScheduledFuture<*>? = null
+    @Volatile
+    private var telemetryLoopActive = false
     private val renderLock = Any()
+
+    val connectedBmsDeviceId: String?
+        get() = smartBMSClient.connectedDeviceID
+
+    val connectedVehicleBleDeviceId: String?
+        get() = bleTransport.connectedDeviceAddress
+
+    val activeOnlineDeviceId: String?
+        get() {
+            val bmsId = connectedBmsDeviceId
+            if (CustomRideSessionHub.isValidStableDeviceUUID(bmsId)) return bmsId
+            val bleId = connectedVehicleBleDeviceId
+            if (CustomRideSessionHub.isValidStableDeviceUUID(bleId)) return bleId
+            return null
+        }
 
     val hotThemeStore = AndroidHotThemeStore(appContext)
     private val hotThemeIoExecutor = Executors.newSingleThreadExecutor { r ->
@@ -681,6 +707,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         darkMapTiles.onLog = { msg -> appendLog(msg, "NAV") }
         val customStore = CustomFeatureStore.get(appContext)
         customStore.bind(darkMapTiles)
+        customStore.bindRuntime(this)
         customStore.ensurePreinstalledThemes(hotThemeStore)
         customStore.onDashboardLightModeChanged = {
             syncTFTNaviThemeToBleClient(forceSend = false)
@@ -708,6 +735,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             startPreviewServer()
         }
         startRenderTimer(_uiState.value.targetFps)
+        startLiveTelemetryTimer()
         syncBackgroundPowerState()
         checkForUpdates(manual = false)
         checkHotThemeUpdates(manual = false)
@@ -3568,7 +3596,120 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
     }
 
+    private fun startLiveTelemetryTimer() {
+        synchronized(telemetryTimerLock) {
+            telemetryLoopActive = true
+            scheduleNextLiveTelemetryLocked(initialDelayMs = 0L)
+        }
+    }
+
+    private fun rescheduleLiveTelemetryTimer() {
+        synchronized(telemetryTimerLock) {
+            if (!telemetryLoopActive) return
+            val delayMs = liveTelemetryScheduler.nextDelayMs(uptimeSec())
+            scheduleNextLiveTelemetryLocked(initialDelayMs = delayMs)
+        }
+    }
+
+    private fun scheduleNextLiveTelemetryLocked(initialDelayMs: Long) {
+        telemetryTimer?.cancel(false)
+        telemetryTimer = telemetryExecutor.schedule({
+            try {
+                runCatching { tickLiveTelemetry() }
+            } finally {
+                synchronized(telemetryTimerLock) {
+                    if (telemetryLoopActive) {
+                        val nextMs = maxOf(1L, liveTelemetryScheduler.nextDelayMs(uptimeSec()))
+                        scheduleNextLiveTelemetryLocked(initialDelayMs = nextMs)
+                    }
+                }
+            }
+        }, maxOf(0L, initialDelayMs), TimeUnit.MILLISECONDS)
+    }
+
+    private fun tickLiveTelemetry() {
+        val now = uptimeSec()
+        if (!liveTelemetryScheduler.isSampleDue(now)) return
+        val state = _uiState.value
+        val stats = state.streamStats
+        val baseSnap = sensorProvider.currentSnapshot(
+            dashboardConnected = stats.isConnected,
+            maxScaleKmh = state.maxScaleKmh,
+            batteryLevel = cachedBatteryLevel,
+            isCharging = cachedBatteryCharging
+        )
+        val bleConnected = bleClient.state.isConnected
+        val ble = bleClient.telemetry
+        val ctrlConnected = externalControllerClient.state.isConnected
+        val ctrl = externalControllerClient.telemetry
+        val bmsConnected = smartBMSClient.state.isConnected
+        val bmsTel = smartBMSClient.telemetry
+        var ctrlImuDeltaKmh = 0.0
+        if (state.externalControllerConfig.enabled &&
+            state.externalControllerConfig.useControllerSpeed &&
+            ctrlConnected &&
+            state.externalControllerConfig.imuLeadCompensationEnabled
+        ) {
+            val rawAge = ctrl.lastSpeedUpdatedUptimeSec?.let { max(0.0, now - it) } ?: 0.0
+            val leadWindow = minOf(1.0, TelemetrySourceArbiter.DEFAULT_CONTROLLER_BASE_LAG_SEC + minOf(rawAge, 0.45))
+            ctrlImuDeltaKmh = sensorProvider.controllerLeadDiagnostics(leadWindow, now).imuDeltaKmh
+        }
+        val customStore = CustomFeatureStore.get(appContext)
+        val calParams = customStore.liveCalibrationParams()
+        val nbLeadDelta = customStore.computeNinebotLeadDeltaKmh(
+            rawHallSpeedKmh = ble.speedKmh,
+            longitudinalG = baseSnap.longitudinalG
+        )
+        val freshCoordPair = sensorProvider.freshCoordinate(now)
+        val gpsSampleMeta = sensorProvider.latestGpsSampleMetadata
+        val coordSample = freshCoordPair?.let { (coord, _) ->
+            LiveTrackCoordinateSample(
+                latitude = coord.latitude,
+                longitude = coord.longitude,
+                altitudeMeters = baseSnap.altitudeMeters,
+                fixUptimeSec = coord.fixUptimeSec,
+                sampleTimestampSec = gpsSampleMeta?.sampleTimestampSec,
+                isValidFix = true
+            )
+        }
+        liveTelemetryScheduler.sampleAndIngest(
+            LiveTelemetryScheduler.RawSampleInput(
+                baseGpsSnapshot = baseSnap,
+                monotonicUptimeSec = now,
+                wallTimestampSec = System.currentTimeMillis() / 1000.0,
+                isDemoMode = state.isDemoMode,
+                isStreaming = state.isStreamingToNinebot,
+                preferNinebotBLE = state.preferBleTelemetry,
+                ninebotConnected = bleConnected,
+                ninebotTelemetry = ble,
+                ninebotSpeedHz = bleClient.speedPollHz,
+                ninebotRangeMode = state.vehicleProfile.rangeMode,
+                controllerEnabled = state.externalControllerConfig.enabled,
+                useControllerSpeed = state.externalControllerConfig.useControllerSpeed,
+                controllerConnected = ctrlConnected,
+                controllerTelemetry = ctrl,
+                controllerSpeedHz = externalControllerClient.speedPollHz,
+                controllerImuDeltaKmh = ctrlImuDeltaKmh,
+                bmsEnabled = state.bmsConfig.enabled,
+                bmsUsePowerFallback = state.bmsConfig.usePowerFallbackWhenNoVehicleOrController,
+                bmsConnected = bmsConnected,
+                bmsTelemetry = bmsTel,
+                ninebotSpeedMultiplier = calParams.multiplier,
+                ninebotSpeedLeadDeltaKmh = nbLeadDelta,
+                gpsSpeedValid = baseSnap.hasGPSFix,
+                gpsAgeSeconds = gpsSampleMeta?.ageSeconds(now),
+                coordinateSample = coordSample,
+                stableDeviceId = activeOnlineDeviceId
+            )
+        )
+    }
+
     private fun setRenderPaused(paused: Boolean) {
+        val prevPaused = liveTelemetryScheduler.isRenderPaused
+        liveTelemetryScheduler.isRenderPaused = paused
+        if (prevPaused != paused) {
+            rescheduleLiveTelemetryTimer()
+        }
         val shouldResetGate: Boolean
         synchronized(renderTimerLock) {
             if (renderPaused == paused) return
@@ -3713,6 +3854,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 bmsPowerFallbackWatts = bmsPowerFallback,
                 bmsPeakPowerWatts = if (bmsPowerFallback != null) bmsTel.peakPowerWatts else 0.0,
                 bmsPeakRegenWatts = if (bmsPowerFallback != null) bmsTel.peakRegenWatts else 0.0,
+                bmsUpdatedUptimeSec = bmsTel.effectivePowerUpdatedUptimeSec,
+                bmsMaxAgeSec = CustomRideSessionHub.shared.config.bmsMaxAgeSec,
                 ninebotSpeedMultiplier = calParams.multiplier,
                 ninebotSpeedLeadDeltaKmh = nbLeadDelta,
                 speedHistory = bleSpeedHistory,
@@ -3723,7 +3866,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     uptimeSec = now,
                     rawHallSpeedKmh = arb.rawDirectSpeedForDiag,
                     hallAgeSeconds = arb.directSpeedAgeSec,
-                    baseGpsSnapshot = baseGpsSnap
+                    baseGpsSnapshot = baseGpsSnap,
+                    gpsSample = sensorProvider.latestGpsSampleMetadata
                 )
             }
             snap = arb.snapshot
@@ -3854,9 +3998,6 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         // (Demo mode and live guidance are strictly mutually exclusive).
         if (!state.isDemoMode) {
             val liveCoord = sensorProvider.latestCoordinate
-            com.zyfzsi.ninebotdash.custom.CustomRideSessionHub.shared.updateLiveCoordinate(
-                liveCoord?.latitude, liveCoord?.longitude, snap.altitudeMeters
-            )
             val wgsPt = liveCoord?.let { NavigationGeoPoint(it.latitude, it.longitude) }
             val tileQueryGcj = wgsPt?.let { GeoCoordMath.wgs84ToGcj02(it) } ?: navEngine.currentRoute?.origin
             val curKey = storedAmapKey
@@ -5123,6 +5264,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 bmsPowerFallbackWatts = bmsPowerFallback,
                 bmsPeakPowerWatts = if (bmsPowerFallback != null) bmsTel.peakPowerWatts else 0.0,
                 bmsPeakRegenWatts = if (bmsPowerFallback != null) bmsTel.peakRegenWatts else 0.0,
+                bmsUpdatedUptimeSec = bmsTel.effectivePowerUpdatedUptimeSec,
+                bmsMaxAgeSec = CustomRideSessionHub.shared.config.bmsMaxAgeSec,
                 ninebotSpeedMultiplier = calParams.multiplier,
                 speedHistory = bleSpeedHistory,
                 lastHistoryUptimeSec = lastBleHistoryUptime

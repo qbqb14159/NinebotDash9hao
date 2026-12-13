@@ -36,12 +36,27 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         let fixUptime: Double
     }
 
+    struct LatestGPSSampleMetadata: Sendable {
+        let sampleTimestampSec: TimeInterval
+        let receivedUptimeSec: TimeInterval
+        let initialFixAgeSec: TimeInterval
+        let speedKmh: Double?
+        let horizontalAccuracyMeters: Double
+        let speedAccuracyMps: Double?
+        let hasValidFix: Bool
+
+        func ageSeconds(atUptime nowUptime: TimeInterval) -> TimeInterval {
+            max(0.0, initialFixAgeSec + max(0.0, nowUptime - receivedUptimeSec))
+        }
+    }
+
     private var maxSpeedKmh: Double = 0
     private var tripDistanceMeters: Double = 0
     private var tripStartedAt: Date?
     private var lastValidLocation: CLLocation?
     private var lastCourseAnchorLocation: CLLocation?
     private var latestValidCoordinate: LiveGPSCoordinate?
+    private var latestGPSSample: LatestGPSSampleMetadata?
     private var altitudeMeters: Double = 0
     private var headingDegrees: Double = 0
     private var gpsAccuracyMeters: Double = -1
@@ -85,6 +100,23 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
 
     var latestCoordinate: LiveGPSCoordinate? {
         lock.withLock { latestValidCoordinate }
+    }
+
+    /// Returns the latest GPS coordinate ONLY if GPS fix is currently valid and fresher than `maxAgeSec`.
+    func freshCoordinate(
+        atUptime nowUptime: TimeInterval,
+        maxAgeSec: TimeInterval = 3.0
+    ) -> (coord: LiveGPSCoordinate, sampleTimestampSec: TimeInterval?)? {
+        lock.withLock {
+            guard hasGPSFix, let coord = latestValidCoordinate else { return nil }
+            let age = nowUptime - coord.fixUptime
+            guard age.isFinite, age >= -1.0, age <= max(0.5, maxAgeSec) else { return nil }
+            return (coord, latestGPSSample?.sampleTimestampSec)
+        }
+    }
+
+    var latestGPSSampleMetadata: LatestGPSSampleMetadata? {
+        lock.withLock { latestGPSSample }
     }
 
     override init() {
@@ -302,7 +334,11 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         lock.withLock {
             gpsAccuracyMeters = acc
             hasGPSFix = validFix
-            guard validFix else { return }
+            guard validFix else {
+                latestValidCoordinate = nil
+                latestGPSSample = nil
+                return
+            }
 
             if tripStartedAt == nil {
                 tripStartedAt = loc.timestamp
@@ -339,6 +375,16 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                     courseAccuracyDeg: loc.courseAccuracy
                 )
             }
+
+            latestGPSSample = LatestGPSSampleMetadata(
+                sampleTimestampSec: loc.timestamp.timeIntervalSince1970,
+                receivedUptimeSec: uptime,
+                initialFixAgeSec: fixAge,
+                speedKmh: measuredSpeedMps.map { $0 * 3.6 },
+                horizontalAccuracyMeters: acc,
+                speedAccuracyMps: effectiveSpeedAccuracyMps >= 0 ? effectiveSpeedAccuracyMps : nil,
+                hasValidFix: validFix
+            )
 
             let fusedKmh = fusion.speedKmh
             maxSpeedKmh = max(maxSpeedKmh, fusedKmh)
@@ -476,6 +522,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             isMotionUpdating = false
         }
         lock.withLock {
+            hasGPSFix = false
+            latestValidCoordinate = nil
+            latestGPSSample = nil
             lastValidLocation = nil
             lastCourseAnchorLocation = nil
             imuRateWindowStart = 0

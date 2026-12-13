@@ -28,6 +28,9 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         static let safetyTireLowBar = "custom.safetyTireLowBar"
         static let safetyTireHighBar = "custom.safetyTireHighBar"
         static let autoStopOnPowerOff = "custom.autoStopOnPowerOffEnabled"
+        static let deviceNominalVoltages = "custom.deviceNominalVoltages.v1"
+        static let deviceBatteryProfiles = "custom.deviceBatteryProfiles.v1"
+        static let defaultBatteryProfile = "custom.defaultBatteryProfile.v1"
     }
 
     struct LiveCalibrationParams: Sendable {
@@ -187,6 +190,17 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    // 用户显式可配置的电池规格（标称电压、化学体系、串数、容量），按稳定设备 UUID 持久化
+    @Published var batteryConfigChemistry: BatteryChemistry = .ternaryLithium
+    /// 0 表示未手动指定串数（或由 BMS 串数配合化学体系推导）
+    @Published var batteryConfigCellCount: Int = 20
+    /// 0 表示按串数 + 化学体系确定性推导，非 0 表示显式标称电压（48/60/72/84/96/108V）
+    @Published var batteryConfigNominalVoltage: Double = 0.0
+    @Published var batteryConfigCapacityAh: Double = 32.0
+    @Published var batteryConfigIsUserConfirmed: Bool = false
+    @Published private(set) var activeBatteryProfileTarget: CustomBatteryProfileTarget = .globalDefault
+    @Published private(set) var activeBatteryProfileDeviceUUID: String? = nil
+
     @Published var lastAutoArchivedTrip: CustomTripArchiveSummary?
     @Published var recordedTrips: [RecordedTrip] = []
     @Published var pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion?
@@ -254,6 +268,39 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         self.safetyTireHighBar = savedTireHigh
         self.autoStopOnPowerOffEnabled = savedAutoStop
         self.recordedTrips = TripRecorderStore.shared.loadAll()
+        if let savedData = ud.data(forKey: Keys.deviceBatteryProfiles),
+           let decoded = try? JSONDecoder().decode([String: CustomBatteryPackProfile].self, from: savedData) {
+            CustomRideSessionHub.shared.setPersistedBatteryProfiles(decoded)
+        }
+        if let defaultData = ud.data(forKey: Keys.defaultBatteryProfile),
+           let defaultProfile = try? JSONDecoder().decode(CustomBatteryPackProfile.self, from: defaultData),
+           defaultProfile.isUserConfirmed {
+            self.batteryConfigChemistry = defaultProfile.chemistry ?? .ternaryLithium
+            self.batteryConfigCellCount = defaultProfile.cellCount ?? 0
+            self.batteryConfigNominalVoltage = defaultProfile.nominalVoltageV ?? 0.0
+            self.batteryConfigCapacityAh = defaultProfile.capacityAh ?? 32.0
+            self.batteryConfigIsUserConfirmed = true
+            var cfg = CustomRideSessionHub.shared.config
+            cfg.defaultBatteryProfile = defaultProfile
+            CustomRideSessionHub.shared.config = cfg
+        }
+        CustomRideSessionHub.shared.setOnDeviceBatteryProfileUpdated { deviceUUID, profile in
+            var map: [String: CustomBatteryPackProfile] = {
+                guard let data = UserDefaults.standard.data(forKey: Keys.deviceBatteryProfiles),
+                      let decoded = try? JSONDecoder().decode([String: CustomBatteryPackProfile].self, from: data) else {
+                    return [:]
+                }
+                return decoded
+            }()
+            if let profile, profile.isUserConfirmed {
+                map[deviceUUID] = profile
+            } else {
+                map.removeValue(forKey: deviceUUID)
+            }
+            if let encoded = try? JSONEncoder().encode(map) {
+                UserDefaults.standard.set(encoded, forKey: Keys.deviceBatteryProfiles)
+            }
+        }
         syncSafetyGuardianConfig()
         syncRideSessionConfig()
     }
@@ -291,12 +338,42 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             controller.refreshInstalledHotThemesList()
         }
 
+        syncBatteryProfileTarget(
+            onlineBMSDeviceUUID: controller.connectedBMSDeviceUUID,
+            onlineVehicleBLEDeviceUUID: controller.connectedVehicleBLEDeviceUUID,
+            preferredBMSDeviceUUID: controller.bmsConfig.preferredDeviceID
+        )
+
+        controller.$bmsState
+            .combineLatest(controller.$bleState, controller.$bmsConfig)
+            .sink { [weak self, weak controller] _, _, _ in
+                Task { @MainActor in
+                    guard let self, let controller else { return }
+                    self.syncBatteryProfileTarget(
+                        onlineBMSDeviceUUID: controller.connectedBMSDeviceUUID,
+                        onlineVehicleBLEDeviceUUID: controller.connectedVehicleBLEDeviceUUID,
+                        preferredBMSDeviceUUID: controller.bmsConfig.preferredDeviceID
+                    )
+                }
+            }
+            .store(in: &controllerCancellables)
+
         controller.$bmsTelemetry
             .combineLatest(controller.$bmsState)
-            .sink { telemetry, state in
+            .sink { [weak self, weak controller] telemetry, state in
+                // Prefer actual online connected BMS UUID; never conflate offline `preferredDeviceID` with live device.
+                let onlineUUID: String? = state.isConnected ? controller?.connectedBMSDeviceUUID : nil
+                self?.syncBatteryProfileTarget(
+                    onlineBMSDeviceUUID: onlineUUID,
+                    onlineVehicleBLEDeviceUUID: controller?.connectedVehicleBLEDeviceUUID,
+                    preferredBMSDeviceUUID: controller?.bmsConfig.preferredDeviceID
+                )
                 CustomRideSessionHub.shared.updateBMSTelemetry(
                     telemetry,
-                    connected: state.isConnected
+                    connected: state.isConnected,
+                    at: Date().timeIntervalSince1970,
+                    monotonicUptime: telemetry.lastUpdatedUptime ?? ProcessInfo.processInfo.systemUptime,
+                    deviceId: onlineUUID
                 )
             }
             .store(in: &controllerCancellables)
@@ -482,28 +559,177 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    /// 使用唯一真源解析当前目标设备，并在目标变化时自动刷新表单（未配置则清零为未确认默认，防止串写）。
+    func syncBatteryProfileTarget(
+        onlineBMSDeviceUUID: String?,
+        onlineVehicleBLEDeviceUUID: String?,
+        preferredBMSDeviceUUID: String?
+    ) {
+        let target = CustomRideSessionHub.resolveBatteryProfileTarget(
+            onlineBMSDeviceUUID: onlineBMSDeviceUUID,
+            onlineVehicleBLEDeviceUUID: onlineVehicleBLEDeviceUUID,
+            preferredBMSDeviceUUID: preferredBMSDeviceUUID
+        )
+        if activeBatteryProfileTarget != target || activeBatteryProfileDeviceUUID != target.deviceUUID {
+            activeBatteryProfileTarget = target
+            loadBatteryProfileForDeviceUUID(target.deviceUUID)
+        }
+    }
+
+    /// 加载指定稳定设备 UUID 的已确认电池规格。
+    /// 切换至未配置的新设备时，必须重置为未确认初始状态，严禁继承上一设备的已确认参数或确认状态。
+    func loadBatteryProfileForDeviceUUID(_ deviceUUID: String?) {
+        if let deviceUUID, CustomRideSessionHub.isValidStableDeviceUUID(deviceUUID) {
+            let normUUID = deviceUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            activeBatteryProfileDeviceUUID = normUUID
+            if let profile = CustomRideSessionHub.shared.batteryProfile(forDeviceUUID: normUUID),
+               profile.isUserConfirmed {
+                batteryConfigChemistry = profile.chemistry ?? .ternaryLithium
+                batteryConfigCellCount = profile.cellCount ?? 0
+                batteryConfigNominalVoltage = profile.nominalVoltageV ?? 0.0
+                batteryConfigCapacityAh = profile.capacityAh ?? 32.0
+                batteryConfigIsUserConfirmed = true
+            } else {
+                // Unconfigured new device: reset cleanly so previous device's confirmed settings never leak.
+                batteryConfigChemistry = .ternaryLithium
+                batteryConfigCellCount = 0
+                batteryConfigNominalVoltage = 0.0
+                batteryConfigCapacityAh = 32.0
+                batteryConfigIsUserConfirmed = false
+            }
+            return
+        }
+
+        // No online device UUID: show explicit global default if present, otherwise unconfirmed defaults.
+        activeBatteryProfileDeviceUUID = nil
+        if let defaultProfile = CustomRideSessionHub.shared.config.defaultBatteryProfile,
+           defaultProfile.isUserConfirmed {
+            batteryConfigChemistry = defaultProfile.chemistry ?? .ternaryLithium
+            batteryConfigCellCount = defaultProfile.cellCount ?? 0
+            batteryConfigNominalVoltage = defaultProfile.nominalVoltageV ?? 0.0
+            batteryConfigCapacityAh = defaultProfile.capacityAh ?? 32.0
+            batteryConfigIsUserConfirmed = true
+        } else {
+            batteryConfigChemistry = .ternaryLithium
+            batteryConfigCellCount = 0
+            batteryConfigNominalVoltage = 0.0
+            batteryConfigCapacityAh = 32.0
+            batteryConfigIsUserConfirmed = false
+        }
+    }
+
+    /// 按解析后的明确目标保存用户确认的电池规格，避免 `.globalDefault` 在任何时序下回退到旧设备 UUID。
+    @discardableResult
+    func saveUserConfirmedBatteryProfile(forTarget target: CustomBatteryProfileTarget) -> CustomBatteryPackProfile {
+        activeBatteryProfileTarget = target
+        let profile = CustomBatteryPackProfile(
+            nominalVoltageV: batteryConfigNominalVoltage >= 24.0 ? batteryConfigNominalVoltage : nil,
+            chemistry: batteryConfigChemistry,
+            cellCount: batteryConfigCellCount >= 6 ? batteryConfigCellCount : nil,
+            capacityAh: batteryConfigCapacityAh >= 5.0 ? batteryConfigCapacityAh : nil,
+            isUserConfirmed: true
+        )
+        batteryConfigIsUserConfirmed = true
+
+        if let targetUUID = target.deviceUUID, CustomRideSessionHub.isValidStableDeviceUUID(targetUUID) {
+            let normUUID = targetUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            activeBatteryProfileDeviceUUID = normUUID
+            _ = CustomRideSessionHub.shared.setUserConfirmedBatteryProfile(profile, forDeviceUUID: normUUID)
+            return profile
+        }
+
+        // Explicit global default target: persist ONLY as global default profile.
+        // Never overwrite `cfg.fallbackNominalPackWh` here so unknown/unconfigured UUID devices
+        // never inherit global fallback capacity.
+        activeBatteryProfileDeviceUUID = nil
+        if let encoded = try? JSONEncoder().encode(profile) {
+            UserDefaults.standard.set(encoded, forKey: Keys.defaultBatteryProfile)
+        }
+        var cfg = CustomRideSessionHub.shared.config
+        cfg.defaultBatteryProfile = profile
+        CustomRideSessionHub.shared.config = cfg
+        return profile
+    }
+
+    /// 保存用户明确确认的电池规格（标称电压、化学体系、串数、容量）。
+    /// - 当提供或存在稳定设备 UUID 时，仅按该 UUID 独立持久化，严禁隐式覆盖全局默认配置。
+    /// - 仅当无目标设备 UUID 时，才保存为全局默认确认规格。
+    @discardableResult
+    func saveUserConfirmedBatteryProfile(forDeviceUUID deviceUUID: String? = nil) -> CustomBatteryPackProfile {
+        let targetUUID = deviceUUID ?? activeBatteryProfileTarget.deviceUUID
+        if let targetUUID, CustomRideSessionHub.isValidStableDeviceUUID(targetUUID) {
+            return saveUserConfirmedBatteryProfile(forTarget: .onlineBMS(targetUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()))
+        }
+        return saveUserConfirmedBatteryProfile(forTarget: .globalDefault)
+    }
+
+    /// 统一遥测输入网关（完全独立于仪表渲染器）：
+    /// 仅接受真实骑行遥测并喂入 `CustomRideSessionHub.shared`，模拟骑行、主题画廊与 HTTP 只读查询绝不进入。
+    func ingestLiveTelemetry(
+        snapshot: TelemetrySnapshot,
+        monotonicUptimeSec: TimeInterval,
+        wallTimestampSec: TimeInterval = Date().timeIntervalSince1970,
+        isStreaming: Bool,
+        isDemoMode: Bool,
+        gpsSample: LocationMotionProvider.LatestGPSSampleMetadata?,
+        stableDeviceUUID: String?,
+        configuredNominalVoltage: Double? = nil,
+        powerSource: TelemetryPowerSource? = nil,
+        powerAgeSeconds: TimeInterval? = nil,
+        coordinateSample: LiveTrackCoordinateSample? = nil
+    ) {
+        guard !isDemoMode, !snapshot.isSimulated, snapshot.telemetrySource != .demo else {
+            return
+        }
+        let gpsAge = gpsSample?.ageSeconds(atUptime: monotonicUptimeSec)
+        let gpsValid = (gpsSample?.hasValidFix ?? false) && snapshot.hasGPSFix
+        let validatedUUID = CustomRideSessionHub.isValidStableDeviceUUID(stableDeviceUUID) ? stableDeviceUUID : nil
+        let input = LiveRideTelemetryInput(
+            snapshot: snapshot,
+            monotonicUptimeSec: monotonicUptimeSec,
+            wallTimestampSec: wallTimestampSec,
+            isStreaming: isStreaming,
+            isLiveSession: true,
+            gpsSpeedValid: gpsValid,
+            gpsAgeSeconds: gpsAge,
+            deviceId: validatedUUID,
+            configuredNominalVoltage: configuredNominalVoltage,
+            powerSource: powerSource,
+            powerAgeSeconds: powerAgeSeconds,
+            coordinateSample: coordinateSample
+        )
+        _ = CustomRideSessionHub.shared.ingestTelemetry(input)
+    }
+
     /// 喂入实车原车霍尔车速 + GPS 车速配对样本，检测稳态偏差并弹窗建议校准
+    /// 严格传递真实 GPS 采样时间戳、真实年龄、速度精度与定位精度，禁止硬编码与重复消费。
     func ingestLiveCalibrationSample(
         uptime: TimeInterval,
         rawHallSpeedKmh: Double?,
         hallAgeSeconds: TimeInterval?,
-        baseGpsSnapshot: TelemetrySnapshot
+        baseGpsSnapshot: TelemetrySnapshot,
+        gpsSample: LocationMotionProvider.LatestGPSSampleMetadata?
     ) {
         let p = liveCalibrationParams()
         guard p.autoEnabled,
               let rawHall = rawHallSpeedKmh,
-              let hallAge = hallAgeSeconds else {
+              let hallAge = hallAgeSeconds,
+              let gpsSample,
+              gpsSample.hasValidFix else {
             return
         }
+        let trueGpsAge = gpsSample.ageSeconds(atUptime: uptime)
+        let gpsSpeedKmh = gpsSample.speedKmh ?? baseGpsSnapshot.speedKmh
         let sample = HallGPSSpeedCalibrator.PairedSample(
             uptime: uptime,
             rawHallSpeedKmh: rawHall,
             hallAgeSeconds: hallAge,
-            gpsSpeedKmh: baseGpsSnapshot.speedKmh,
-            gpsLocked: baseGpsSnapshot.hasGPSFix,
-            gpsHorizontalAccuracy: baseGpsSnapshot.gpsAccuracyMeters > 0 ? baseGpsSnapshot.gpsAccuracyMeters : nil,
-            gpsSpeedAccuracy: nil,
-            gpsAgeSeconds: 0.25,
+            gpsSpeedKmh: gpsSpeedKmh,
+            gpsLocked: gpsSample.hasValidFix && baseGpsSnapshot.hasGPSFix,
+            gpsHorizontalAccuracy: gpsSample.horizontalAccuracyMeters > 0 ? gpsSample.horizontalAccuracyMeters : nil,
+            gpsSpeedAccuracy: gpsSample.speedAccuracyMps,
+            gpsAgeSeconds: trueGpsAge,
+            gpsSampleTimestamp: gpsSample.sampleTimestampSec,
             longitudinalG: baseGpsSnapshot.longitudinalG,
             bumpIntensity: 0
         )

@@ -82,6 +82,13 @@ private final class RenderPipeline {
     private var lastBLEHistoryAt: Double = 0
 
     private var timer: DispatchSourceTimer?
+    private let telemetryQueue = DispatchQueue(label: "NinebotDash.telemetry", qos: .userInitiated)
+    private var telemetryTimer: DispatchSourceTimer?
+    private var telemetryTimerCadenceHz: Double = 0
+    private let liveTelemetryScheduler = LiveTelemetryScheduler(
+        config: .init(activeHz: 10.0, backgroundHz: 1.0, bmsMaxAgeSec: 5.0),
+        sessionHub: .shared
+    )
     private var configuredFps: Int = 15
     private var isTimerPaused: Bool = false
     private var lastTickUptime: Double = ProcessInfo.processInfo.systemUptime
@@ -267,6 +274,7 @@ private final class RenderPipeline {
             guard let self else { return }
             self.configuredFps = max(12, min(60, fps))
             self.rebuildTimerOnQueue()
+            self.syncTelemetryTimer(renderPaused: self.isTimerPaused)
         }
     }
 
@@ -278,7 +286,159 @@ private final class RenderPipeline {
                 self.frameGate.reset()
             }
             self.rebuildTimerOnQueue()
+            // Independent telemetry loop is NEVER cancelled when rendering pauses;
+            // it smoothly steps down to lightweight 1 Hz sampling for background/lock continuity.
+            self.syncTelemetryTimer(renderPaused: paused)
         }
+    }
+
+    deinit {
+        timer?.cancel()
+        telemetryTimer?.cancel()
+    }
+
+    /// Truly independent telemetry timer decoupled from the render timer.
+    /// Runs at 10 Hz while rendering is active and 1 Hz while rendering is paused.
+    private func syncTelemetryTimer(renderPaused: Bool) {
+        liveTelemetryScheduler.isRenderPaused = renderPaused
+        let targetHz = renderPaused ? 1.0 : 10.0
+        telemetryQueue.async { [weak self] in
+            guard let self else { return }
+            if self.telemetryTimer != nil && abs(self.telemetryTimerCadenceHz - targetHz) < 1e-3 {
+                return
+            }
+            self.telemetryTimer?.cancel()
+            self.telemetryTimer = nil
+            self.telemetryTimerCadenceHz = targetHz
+
+            let intervalNs = Int((1_000_000_000.0 / targetHz).rounded())
+            let leeway: DispatchTimeInterval = renderPaused ? .milliseconds(50) : .milliseconds(10)
+            let t = DispatchSource.makeTimerSource(queue: self.telemetryQueue)
+            t.schedule(deadline: .now(), repeating: .nanoseconds(intervalNs), leeway: leeway)
+            t.setEventHandler { [weak self] in
+                self?.telemetryTickOnTelemetryQueue()
+            }
+            self.telemetryTimer = t
+            t.resume()
+        }
+    }
+
+    /// Sole authoritative live telemetry ingestion entry point (completely independent of renderer,
+    /// theme gallery, HTTP `/api/status`, and on-demand `/frame.jpg`).
+    private func telemetryTickOnTelemetryQueue() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let wallTs = Date().timeIntervalSince1970
+        let (curDemo, curRangeMode, curPreferBLE, curCtrlCfg, curBmsCfg, curMaxScale, curStreaming, curBat, curChg) = lock.withLock {
+            (demoMode, ninebotRangeMode, preferBLE, controllerConfig, bmsConfig, maxScaleKmh, streaming, batteryLevel, isCharging)
+        }
+        guard !curDemo else { return }
+
+        let bleConnected = bleClient.state.isConnected
+        let ctrlConnected = externalControllerClient.state.isConnected
+        let bmsConnected = smartBMSClient.state.isConnected
+        let renderPaused = liveTelemetryScheduler.isRenderPaused
+        // When rendering is paused, only sample if a live vehicle/controller/BMS link is active.
+        if renderPaused && !bleConnected && !ctrlConnected && !bmsConnected {
+            return
+        }
+
+        let baseSnap = sensorProvider.currentSnapshot(
+            dashboardConnected: curStreaming && streamer.stats.isConnected,
+            maxScaleKmh: curMaxScale,
+            batteryLevel: curBat,
+            isCharging: curChg
+        )
+        let ble = bleClient.telemetry
+        let ctrl = externalControllerClient.telemetry
+        let bmsTel = smartBMSClient.telemetry
+        let calParams = CustomFeatureStore.shared.liveCalibrationParams()
+        let nbLeadDelta = CustomFeatureStore.shared.computeNinebotLeadDeltaKmh(
+            rawHallSpeedKmh: ble.speedKmh,
+            longitudinalG: baseSnap.longitudinalG
+        )
+        let gpsSample = sensorProvider.latestGPSSampleMetadata
+        let gpsAge = gpsSample?.ageSeconds(atUptime: now)
+        let gpsValid = (gpsSample?.hasValidFix ?? false) && baseSnap.hasGPSFix
+        let coordSample: LiveTrackCoordinateSample? = sensorProvider
+            .freshCoordinate(atUptime: now, maxAgeSec: CustomRideSessionHub.shared.config.maxGPSAgeForDistanceSec)
+            .map { fresh in
+                LiveTrackCoordinateSample(
+                    latitude: fresh.coord.latitude,
+                    longitude: fresh.coord.longitude,
+                    altitudeMeters: baseSnap.altitudeMeters,
+                    fixUptimeSec: fresh.coord.fixUptime,
+                    sampleTimestampSec: fresh.sampleTimestampSec,
+                    isValidFix: true
+                )
+            }
+
+        // Prefer actual online connected device UUID (distinct from offline `preferredDeviceID`).
+        let stableUUID: String? = {
+            if bmsConnected,
+               let liveBmsUUID = smartBMSClient.connectedDeviceID,
+               CustomRideSessionHub.isValidStableDeviceUUID(liveBmsUUID) {
+                return liveBmsUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            }
+            if bleConnected,
+               let liveBleUUID = bleTransport.connectedPeripheralID,
+               CustomRideSessionHub.isValidStableDeviceUUID(liveBleUUID) {
+                return liveBleUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            }
+            return nil
+        }()
+
+        let raw = LiveTelemetryScheduler.RawSampleInput(
+            baseGpsSnapshot: baseSnap,
+            monotonicUptimeSec: now,
+            wallTimestampSec: wallTs,
+            isDemoMode: false,
+            isStreaming: curStreaming,
+            preferNinebotBLE: curPreferBLE,
+            ninebotConnected: bleConnected,
+            ninebotTelemetry: ble,
+            ninebotSpeedHz: bleClient.speedPollHz,
+            ninebotRangeMode: curRangeMode,
+            controllerEnabled: curCtrlCfg.enabled,
+            useControllerSpeed: curCtrlCfg.useControllerSpeed,
+            controllerConnected: ctrlConnected,
+            controllerTelemetry: ctrl,
+            controllerSpeedHz: externalControllerClient.speedPollHz,
+            controllerImuDeltaKmh: 0,
+            bmsEnabled: curBmsCfg.enabled,
+            bmsUsePowerFallback: curBmsCfg.usePowerFallbackWhenNoVehicleOrController,
+            bmsConnected: bmsConnected,
+            bmsTelemetry: bmsTel,
+            ninebotSpeedMultiplier: calParams.multiplier,
+            ninebotSpeedLeadDeltaKmh: nbLeadDelta,
+            gpsSpeedValid: gpsValid,
+            gpsAgeSeconds: gpsAge,
+            coordinateSample: coordSample,
+            stableDeviceUUID: stableUUID,
+            configuredNominalVoltage: nil
+        )
+        _ = liveTelemetryScheduler.sampleAndIngest(raw)
+    }
+
+    private func freshBMSPowerFallback(
+        config: BMSConfig,
+        connected: Bool,
+        telemetry: BMSTelemetry,
+        nowUptime: TimeInterval
+    ) -> Double? {
+        guard config.enabled,
+              config.usePowerFallbackWhenNoVehicleOrController,
+              connected,
+              let power = telemetry.dischargePowerWatts,
+              power.isFinite,
+              let updatedAt = telemetry.effectivePowerUpdatedUptime else {
+            return nil
+        }
+        let maxAge = max(0.5, CustomRideSessionHub.shared.config.bmsMaxAgeSec)
+        let age = nowUptime - updatedAt
+        guard age.isFinite, age >= -1.0, age <= maxAge else {
+            return nil
+        }
+        return power
     }
 
     private func rebuildTimerOnQueue() {
@@ -392,9 +552,13 @@ private final class RenderPipeline {
             let bmsStateSnapshot = smartBMSClient.state
             let bmsConnected = bmsStateSnapshot.isConnected
             let bmsTel = smartBMSClient.telemetry
-            let bmsPowerFallback: Double? = (curBmsCfg.enabled && curBmsCfg.usePowerFallbackWhenNoVehicleOrController && bmsConnected)
-                ? bmsTel.dischargePowerWatts
-                : nil
+            let bmsMaxAge = CustomRideSessionHub.shared.config.bmsMaxAgeSec
+            let bmsPowerFallback = freshBMSPowerFallback(
+                config: curBmsCfg,
+                connected: bmsConnected,
+                telemetry: bmsTel,
+                nowUptime: now
+            )
 
             var ctrlImuDeltaKmh: Double = 0
             if curCtrlCfg.enabled && curCtrlCfg.useControllerSpeed && ctrlConnected {
@@ -430,6 +594,8 @@ private final class RenderPipeline {
                 bmsPowerFallbackWatts: bmsPowerFallback,
                 bmsPeakPowerWatts: bmsPowerFallback != nil ? bmsTel.peakPowerWatts : 0,
                 bmsPeakRegenWatts: bmsPowerFallback != nil ? bmsTel.peakRegenWatts : 0,
+                bmsUpdatedUptime: bmsTel.effectivePowerUpdatedUptime,
+                bmsMaxAgeSec: bmsMaxAge,
                 ninebotSpeedMultiplier: calParams.multiplier,
                 ninebotSpeedLeadDeltaKmh: nbLeadDelta,
                 speedHistory: &bleSpeedHistory,
@@ -440,7 +606,8 @@ private final class RenderPipeline {
                     uptime: now,
                     rawHallSpeedKmh: arb.rawDirectSpeedForDiag,
                     hallAgeSeconds: arb.directSpeedAgeSec,
-                    baseGpsSnapshot: baseSnap
+                    baseGpsSnapshot: baseSnap,
+                    gpsSample: sensorProvider.latestGPSSampleMetadata
                 )
             }
             snap = arb.snapshot
@@ -496,6 +663,8 @@ private final class RenderPipeline {
         snap.batterySourceKind = resolvedBat.sourceKind
         snap.batteryNominalVoltage = resolvedBat.nominalVoltage
         snap.batteryIsEstimated = resolvedBat.isEstimated
+        // NOTE: Render loop is strictly read-only with respect to `CustomRideSessionHub`;
+        // all live ride telemetry ingestion occurs exclusively on `telemetryQueue` via `LiveTelemetryScheduler`.
 
         // Step dual-mode Nitro Boost engine (factory DIS 0x01:0x5E or cross-power algorithmic boost)
         let nbConnForNitro = !curDemo && bleClient.state.isConnected
@@ -577,7 +746,6 @@ private final class RenderPipeline {
         // (Demo mode and live guidance are strictly mutually exclusive).
         if !curDemo {
             let liveCoord = sensorProvider.latestCoordinate
-            CustomRideSessionHub.shared.updateLiveCoordinate(latitude: liveCoord?.latitude, longitude: liveCoord?.longitude, altitudeMeters: snap.altitudeMeters)
             let wgsPt = liveCoord.map { NavigationGeoPoint(latitude: $0.latitude, longitude: $0.longitude) }
             let tileQueryGcj = wgsPt.map { GeoCoordMath.wgs84ToGcj02($0) } ?? navEngine.currentRoute?.origin
             var tileAlign: NavigationTileAlignment?
@@ -913,9 +1081,13 @@ private final class RenderPipeline {
             let bmsStateSnapshot = smartBMSClient.state
             let bmsConnected = bmsStateSnapshot.isConnected
             let bmsTel = smartBMSClient.telemetry
-            let bmsPowerFallback: Double? = (curBmsCfg.enabled && curBmsCfg.usePowerFallbackWhenNoVehicleOrController && bmsConnected)
-                ? bmsTel.dischargePowerWatts
-                : nil
+            let bmsMaxAge = CustomRideSessionHub.shared.config.bmsMaxAgeSec
+            let bmsPowerFallback = freshBMSPowerFallback(
+                config: curBmsCfg,
+                connected: bmsConnected,
+                telemetry: bmsTel,
+                nowUptime: now
+            )
             var tempHistory = bleSpeedHistory
             var tempHistoryAt = lastBLEHistoryAt
             let calParams = CustomFeatureStore.shared.liveCalibrationParams()
@@ -936,6 +1108,8 @@ private final class RenderPipeline {
                 bmsPowerFallbackWatts: bmsPowerFallback,
                 bmsPeakPowerWatts: bmsPowerFallback != nil ? bmsTel.peakPowerWatts : 0,
                 bmsPeakRegenWatts: bmsPowerFallback != nil ? bmsTel.peakRegenWatts : 0,
+                bmsUpdatedUptime: bmsTel.effectivePowerUpdatedUptime,
+                bmsMaxAgeSec: bmsMaxAge,
                 ninebotSpeedMultiplier: calParams.multiplier,
                 speedHistory: &tempHistory,
                 lastHistoryUptime: &tempHistoryAt
@@ -969,9 +1143,9 @@ private final class RenderPipeline {
         snap.batterySourceKind = resolvedBat.sourceKind
         snap.batteryNominalVoltage = resolvedBat.nominalVoltage
         snap.batteryIsEstimated = resolvedBat.isEstimated
+
+        // Strictly read-only: on-demand HTTP `/api/status` and `/frame.jpg` NEVER write to `CustomRideSessionHub`.
         if !curDemo {
-            let liveCoordForTrip = sensorProvider.latestCoordinate
-            CustomRideSessionHub.shared.updateLiveCoordinate(latitude: liveCoordForTrip?.latitude, longitude: liveCoordForTrip?.longitude, altitudeMeters: snap.altitudeMeters)
             let navStatusNow = navEngine.currentStatus
             let navSessionActive = navStatusNow == .planning
                 || navStatusNow == .navigating
@@ -2349,6 +2523,31 @@ final class DashboardController: ObservableObject {
     private lazy var blePairingClient = NinebotBLEPairingClient(transport: bleTransportSwitch.pairingPort)
     private lazy var externalControllerClient = ExternalControllerBLEClient(transport: bleTransport.controllerChannel)
     private lazy var smartBMSClient = SmartBMSBLEClient(transport: bleTransport.bmsChannel)
+
+    /// Actual online Smart BMS peripheral UUID when connected (distinct from offline `bmsConfig.preferredDeviceID`).
+    var connectedBMSDeviceUUID: String? {
+        guard smartBMSClient.state.isConnected,
+              let id = smartBMSClient.connectedDeviceID,
+              CustomRideSessionHub.isValidStableDeviceUUID(id) else {
+            return nil
+        }
+        return id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    /// Actual online Ninebot BLE peripheral UUID when connected.
+    var connectedVehicleBLEDeviceUUID: String? {
+        guard bleClient.state.isConnected,
+              let id = bleTransport.connectedPeripheralID,
+              CustomRideSessionHub.isValidStableDeviceUUID(id) else {
+            return nil
+        }
+        return id.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    /// Best currently online stable device UUID (live BMS first, then live vehicle BLE).
+    var activeOnlineDeviceUUID: String? {
+        connectedBMSDeviceUUID ?? connectedVehicleBLEDeviceUUID
+    }
     private lazy var pipeline = RenderPipeline(
         hotThemeStore: hotThemeStore,
         streamer: streamer,

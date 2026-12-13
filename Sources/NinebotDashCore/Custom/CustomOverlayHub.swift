@@ -5,9 +5,11 @@ import Foundation
 
 /// Single-gateway post-frame overlay hub invoked from the existing 1-line hook in `DashboardRenderer`.
 ///
-/// Zero-conflict guarantee:
-/// - Replaces the existing `powerWaveformFX.recordAndDrawIfEnabled(...)` call in `DashboardRenderer`
-///   with `customOverlayHub.drawPostFrame(...)` (0 new hook lines in upstream files).
+/// Architectural invariants:
+/// - **Strictly read-only**: NEVER calls `ingestTelemetry` or mutates `CustomRideSessionHub`.
+/// - **Preview / Demo isolated**: When `isPreview == true`, `snapshot.isSimulated == true`,
+///   `snapshot.telemetrySource == .demo`, or `sessionHub == nil`, real ride session metrics and BMS state
+///   are never accessed or displayed.
 /// - Automatically covers all built-in themes, FluxVM hot-loaded themes, and daytime light mode.
 public final class CustomOverlayHub: @unchecked Sendable {
     public let powerWaveform: PowerWaveformOverlayState
@@ -26,28 +28,32 @@ public final class CustomOverlayHub: @unchecked Sendable {
         safetyGuardian.reset()
     }
 
-    /// Executes all custom post-frame overlays in a single unified pass.
+    /// Executes all custom post-frame overlays in a single unified pass using read-only snapshots.
     public func drawPostFrame(
         canvas: DashCanvas,
         snapshot: TelemetrySnapshot,
         isLightTheme: Bool,
-        sessionHub: CustomRideSessionHub = .shared
+        sessionHub: CustomRideSessionHub? = .shared,
+        isPreview: Bool = false,
+        monotonicUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
     ) {
-        let energyMetrics = sessionHub.ingestRenderSnapshot(snapshot)
-        let bmsState = sessionHub.currentBMSState()
+        let isolated = isPreview || snapshot.isSimulated || snapshot.telemetrySource == .demo || sessionHub == nil
+        let overlaySnapshot: CustomRideOverlaySnapshot = isolated
+            ? CustomRideOverlaySnapshot()
+            : (sessionHub?.currentOverlaySnapshot(atMonotonicUptime: monotonicUptime) ?? CustomRideOverlaySnapshot())
 
         powerWaveform.recordAndDrawIfEnabled(
             canvas: canvas,
             snapshot: snapshot,
-            energyMetrics: energyMetrics,
+            energyMetrics: overlaySnapshot.energyMetrics,
             isLightTheme: isLightTheme
         )
 
         safetyGuardian.evaluateAndDrawIfNeeded(
             canvas: canvas,
             snapshot: snapshot,
-            bms: bmsState.telemetry,
-            bmsConnected: bmsState.connected,
+            bms: overlaySnapshot.bmsIsFresh ? overlaySnapshot.bmsTelemetry : nil,
+            bmsConnected: overlaySnapshot.bmsIsFresh && overlaySnapshot.bmsConnected,
             isLightTheme: isLightTheme
         )
     }

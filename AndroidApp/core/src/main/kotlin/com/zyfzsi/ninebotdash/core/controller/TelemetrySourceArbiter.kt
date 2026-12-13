@@ -15,6 +15,14 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 
+/** Authoritative source of the arbitrated `vehiclePowerWatts` field in `TelemetrySnapshot`. */
+enum class TelemetryPowerSource(val rawValue: String) {
+    EXTERNAL_CONTROLLER("external_controller"),
+    VEHICLE_BLE("vehicle_ble"),
+    SMART_BMS("smart_bms"),
+    NONE("none")
+}
+
 /**
  * Stateless telemetry arbitration across Phone GPS+IMU, Ninebot BLE, and External Controller BLE.
  * Exact 1:1 Kotlin port of Swift `TelemetrySourceArbiter.swift`.
@@ -34,7 +42,9 @@ object TelemetrySourceArbiter {
         val effectiveBleBatteryPercent: Int?,
         val effectiveBleVoltageVolts: Double?,
         val effectiveBlePowerWatts: Double?,
-        val updatedLastHistoryUptimeSec: Double
+        val updatedLastHistoryUptimeSec: Double,
+        val powerSource: TelemetryPowerSource = TelemetryPowerSource.NONE,
+        val powerAgeSec: Double? = null
     )
 
     fun merge(
@@ -55,6 +65,8 @@ object TelemetrySourceArbiter {
         bmsPowerFallbackWatts: Double? = null,
         bmsPeakPowerWatts: Double = 0.0,
         bmsPeakRegenWatts: Double = 0.0,
+        bmsUpdatedUptimeSec: Double? = null,
+        bmsMaxAgeSec: Double = 5.0,
         ninebotSpeedMultiplier: Double = 1.0,
         ninebotSpeedLeadDeltaKmh: Double = 0.0,
         speedHistory: MutableList<Double>,
@@ -85,30 +97,63 @@ object TelemetrySourceArbiter {
         }
         snap = snap.copy(vehicleGear = resolvedGear)
 
-        if (activeControllerConnected && controllerTelemetry.powerWatts != null) {
+        // Freshness-gated BMS power fallback: stale BMS readings must NEVER leak into `vehiclePowerWatts`.
+        val bmsPowerAgeSec: Double? = bmsUpdatedUptimeSec?.let { max(0.0, nowUptimeSec - it) }
+        val bmsPowerFresh: Boolean = run {
+            val bmsWatts = bmsPowerFallbackWatts
+            if (bmsWatts == null || !bmsWatts.isFinite()) return@run false
+            val updatedAt = bmsUpdatedUptimeSec
+            if (updatedAt != null) {
+                val age = nowUptimeSec - updatedAt
+                age.isFinite() && age >= -1.0 && age <= max(0.5, bmsMaxAgeSec)
+            } else {
+                true
+            }
+        }
+        val freshBmsPowerFallbackWatts: Double? = if (bmsPowerFresh) bmsPowerFallbackWatts else null
+
+        val resolvedPowerSource: TelemetryPowerSource
+        val resolvedPowerAgeSec: Double?
+        val ctrlWatts = controllerTelemetry.powerWatts
+        val nbWatts = freshNinebot.powerWatts
+
+        if (activeControllerConnected && ctrlWatts != null && ctrlWatts.isFinite()) {
             snap = snap.copy(
-                vehiclePowerWatts = controllerTelemetry.powerWatts,
+                vehiclePowerWatts = ctrlWatts,
                 peakPowerWatts = max(controllerTelemetry.peakPowerWatts, ninebotTelemetry.peakPowerWatts),
                 peakRegenWatts = min(controllerTelemetry.peakRegenWatts, ninebotTelemetry.peakRegenWatts)
             )
-        } else if (ninebotConnected && freshNinebot.powerWatts != null) {
+            resolvedPowerSource = TelemetryPowerSource.EXTERNAL_CONTROLLER
+            resolvedPowerAgeSec = controllerTelemetry.lastSpeedUpdatedUptimeSec?.let { max(0.0, nowUptimeSec - it) }
+                ?: controllerTelemetry.lastUpdatedMs?.let { max(0.0, (nowWallMs - it) / 1000.0) }
+        } else if (ninebotConnected && nbWatts != null && nbWatts.isFinite()) {
             snap = snap.copy(
-                vehiclePowerWatts = freshNinebot.powerWatts,
+                vehiclePowerWatts = nbWatts,
                 peakPowerWatts = ninebotTelemetry.peakPowerWatts,
                 peakRegenWatts = ninebotTelemetry.peakRegenWatts
             )
-        } else if (bmsPowerFallbackWatts != null) {
+            resolvedPowerSource = TelemetryPowerSource.VEHICLE_BLE
+            resolvedPowerAgeSec = ninebotTelemetry.lastPowerUpdatedUptimeSec?.let { max(0.0, nowUptimeSec - it) }
+        } else if (freshBmsPowerFallbackWatts != null) {
             snap = snap.copy(
-                vehiclePowerWatts = bmsPowerFallbackWatts,
-                peakPowerWatts = max(snap.peakPowerWatts, max(bmsPeakPowerWatts, max(0.0, bmsPowerFallbackWatts))),
-                peakRegenWatts = min(snap.peakRegenWatts, min(bmsPeakRegenWatts, min(0.0, bmsPowerFallbackWatts)))
+                vehiclePowerWatts = freshBmsPowerFallbackWatts,
+                peakPowerWatts = max(snap.peakPowerWatts, max(bmsPeakPowerWatts, max(0.0, freshBmsPowerFallbackWatts))),
+                peakRegenWatts = min(snap.peakRegenWatts, min(bmsPeakRegenWatts, min(0.0, freshBmsPowerFallbackWatts)))
             )
+            resolvedPowerSource = TelemetryPowerSource.SMART_BMS
+            resolvedPowerAgeSec = bmsPowerAgeSec
         } else if (ninebotConnected) {
             snap = snap.copy(
-                vehiclePowerWatts = freshNinebot.powerWatts,
+                vehiclePowerWatts = null,
                 peakPowerWatts = ninebotTelemetry.peakPowerWatts,
                 peakRegenWatts = ninebotTelemetry.peakRegenWatts
             )
+            resolvedPowerSource = TelemetryPowerSource.NONE
+            resolvedPowerAgeSec = null
+        } else {
+            snap = snap.copy(vehiclePowerWatts = null)
+            resolvedPowerSource = TelemetryPowerSource.NONE
+            resolvedPowerAgeSec = null
         }
 
         val ctrlSpeedAge: Double? = if (activeControllerConnected) {
@@ -222,7 +267,9 @@ object TelemetrySourceArbiter {
             effectiveBleBatteryPercent = effectiveSoc,
             effectiveBleVoltageVolts = effectiveVoltage,
             effectiveBlePowerWatts = effectivePower,
-            updatedLastHistoryUptimeSec = nextHistoryUptime
+            updatedLastHistoryUptimeSec = nextHistoryUptime,
+            powerSource = resolvedPowerSource,
+            powerAgeSec = resolvedPowerAgeSec
         )
     }
 

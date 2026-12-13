@@ -17,6 +17,8 @@ public struct CustomEnergyMetrics: Equatable, Sendable {
     public var sessionDistanceKm: Double
     /// Distance span currently inside the rolling Wh/km window (km).
     public var windowDistanceKm: Double
+    /// Observed vehicle 100m-quantized odometer delta for calibration cross-check only (never added to `sessionDistanceKm`).
+    public var vehicleOdometerCheckDeltaKm: Double
 
     public init(
         whPerKm: Double? = nil,
@@ -24,7 +26,8 @@ public struct CustomEnergyMetrics: Equatable, Sendable {
         consumedWh: Double = 0,
         regenWh: Double = 0,
         sessionDistanceKm: Double = 0,
-        windowDistanceKm: Double = 0
+        windowDistanceKm: Double = 0,
+        vehicleOdometerCheckDeltaKm: Double = 0
     ) {
         self.whPerKm = whPerKm
         self.dynamicRangeKm = dynamicRangeKm
@@ -32,10 +35,11 @@ public struct CustomEnergyMetrics: Equatable, Sendable {
         self.regenWh = regenWh
         self.sessionDistanceKm = sessionDistanceKm
         self.windowDistanceKm = windowDistanceKm
+        self.vehicleOdometerCheckDeltaKm = vehicleOdometerCheckDeltaKm
     }
 
     /// Compact single-line label for the top-right header of `PowerWaveformOverlay`,
-    /// e.g. `"31 Wh/km · 剩 46 km"` or `"-- Wh/km"`.
+    /// e.g. `"31 Wh/km · 剩 46 km"`, `"31 Wh/km · 剩 -- km"`, or `"-- Wh/km"`.
     public var compactOverlayLabel: String {
         guard let wh = whPerKm, wh.isFinite, wh > 0 else {
             return "-- Wh/km"
@@ -44,7 +48,223 @@ public struct CustomEnergyMetrics: Equatable, Sendable {
         if let range = dynamicRangeKm, range.isFinite, range >= 0 {
             return "\(whInt) Wh/km · 剩 \(Int(range.rounded())) km"
         }
-        return "\(whInt) Wh/km"
+        return "\(whInt) Wh/km · 剩 -- km"
+    }
+}
+
+/// Read-only snapshot consumed by `CustomOverlayHub.drawPostFrame` so rendering never mutates ride state.
+public struct CustomRideOverlaySnapshot: Equatable, Sendable {
+    public let energyMetrics: CustomEnergyMetrics
+    public let bmsTelemetry: BMSTelemetry?
+    public let bmsConnected: Bool
+    public let bmsIsFresh: Bool
+
+    public init(
+        energyMetrics: CustomEnergyMetrics = CustomEnergyMetrics(),
+        bmsTelemetry: BMSTelemetry? = nil,
+        bmsConnected: Bool = false,
+        bmsIsFresh: Bool = false
+    ) {
+        self.energyMetrics = energyMetrics
+        self.bmsTelemetry = bmsTelemetry
+        self.bmsConnected = bmsConnected
+        self.bmsIsFresh = bmsIsFresh
+    }
+}
+
+/// User-confirmed per-device battery pack specification persisted strictly by stable device UUID
+/// (NEVER by mutable device name and NEVER auto-persisted from unconfirmed transient voltage heuristics).
+public struct CustomBatteryPackProfile: Codable, Equatable, Sendable {
+    /// Explicit nominal pack voltage in volts (e.g. 48, 60, 72, 84, 96). If `nil`, derived deterministically
+    /// from `chemistry` + `cellCount` without reading instantaneous cell voltage.
+    public var nominalVoltageV: Double?
+    /// Explicit battery chemistry (NCM / LFP / Lead-Acid).
+    public var chemistry: BatteryChemistry?
+    /// Explicit series cell count (e.g. 16, 20, 24).
+    public var cellCount: Int?
+    /// Explicit pack capacity in Ah (e.g. 32, 50, 60).
+    public var capacityAh: Double?
+    /// Must be `true` for this profile to be persisted and treated as authoritative.
+    public var isUserConfirmed: Bool
+
+    public init(
+        nominalVoltageV: Double? = nil,
+        chemistry: BatteryChemistry? = nil,
+        cellCount: Int? = nil,
+        capacityAh: Double? = nil,
+        isUserConfirmed: Bool = true
+    ) {
+        if let v = nominalVoltageV, v.isFinite, v >= 24.0, v <= 120.0 {
+            self.nominalVoltageV = v
+        } else {
+            self.nominalVoltageV = nil
+        }
+        self.chemistry = chemistry
+        if let c = cellCount, c >= 6, c <= 36 {
+            self.cellCount = c
+        } else {
+            self.cellCount = nil
+        }
+        if let ah = capacityAh, ah.isFinite, ah >= 5.0, ah <= 300.0 {
+            self.capacityAh = ah
+        } else {
+            self.capacityAh = nil
+        }
+        self.isUserConfirmed = isUserConfirmed
+    }
+
+    /// Deterministic nominal pack voltage from explicit voltage OR (chemistry + cellCount),
+    /// strictly independent of instantaneous cell/pack voltage.
+    public var effectiveNominalVoltageV: Double? {
+        if let v = nominalVoltageV, v.isFinite, v >= 24.0, v <= 120.0 {
+            return v
+        }
+        if let chem = chemistry, let cells = cellCount {
+            return CustomRideSessionHub.nominalVoltageForSpec(cellCount: cells, chemistry: chem)
+        }
+        return nil
+    }
+
+    /// Deterministic pack energy in Wh when capacity and nominal voltage are available.
+    public var effectivePackWh: Double? {
+        guard let ah = capacityAh, ah.isFinite, ah > 1.0,
+              let v = effectiveNominalVoltageV, v.isFinite, v >= 24.0 else {
+            return nil
+        }
+        return ah * v
+    }
+}
+
+/// Freshness-stamped WGS-84 GPS coordinate sample for track recording.
+public struct LiveTrackCoordinateSample: Equatable, Sendable {
+    public let latitude: Double
+    public let longitude: Double
+    public let altitudeMeters: Double
+    public let fixUptimeSec: TimeInterval
+    public let sampleTimestampSec: TimeInterval?
+    public let isValidFix: Bool
+
+    public init(
+        latitude: Double,
+        longitude: Double,
+        altitudeMeters: Double = 0,
+        fixUptimeSec: TimeInterval,
+        sampleTimestampSec: TimeInterval? = nil,
+        isValidFix: Bool = true
+    ) {
+        self.latitude = latitude
+        self.longitude = longitude
+        self.altitudeMeters = altitudeMeters
+        self.fixUptimeSec = fixUptimeSec
+        self.sampleTimestampSec = sampleTimestampSec
+        self.isValidFix = isValidFix
+    }
+}
+
+/// Single source of truth for resolving which battery profile target (device UUID or global default)
+/// is currently active across UI display, form loading, and persistence.
+public enum CustomBatteryProfileTarget: Equatable, Sendable {
+    case onlineBMS(String)
+    case onlineVehicleBLE(String)
+    case offlinePreferredBMS(String)
+    case globalDefault
+
+    public var deviceUUID: String? {
+        switch self {
+        case .onlineBMS(let uuid),
+             .onlineVehicleBLE(let uuid),
+             .offlinePreferredBMS(let uuid):
+            return uuid
+        case .globalDefault:
+            return nil
+        }
+    }
+
+    public var isOnline: Bool {
+        switch self {
+        case .onlineBMS, .onlineVehicleBLE:
+            return true
+        case .offlinePreferredBMS, .globalDefault:
+            return false
+        }
+    }
+
+    public var displayLabel: String {
+        switch self {
+        case .onlineBMS:
+            return "当前在线 BMS 设备 UUID"
+        case .onlineVehicleBLE:
+            return "当前在线原车 BLE 设备 UUID"
+        case .offlinePreferredBMS:
+            return "预设目标设备 UUID（离线）"
+        case .globalDefault:
+            return "全局默认配置（无绑定设备）"
+        }
+    }
+}
+
+/// Source used to resolve nominal pack voltage for dynamic range calculation.
+public enum NominalVoltageSource: String, Codable, Equatable, Sendable {
+    case userConfigured = "user_configured"
+    case bmsCellSpec = "bms_cell_spec"
+    case snapshotNominal = "snapshot_nominal"
+    case persistedDeviceSpec = "persisted_device_spec"
+    case transientVoltageEstimate = "transient_voltage_estimate"
+    case defaultFallback = "default_fallback"
+}
+
+/// Structured live telemetry sample fed into `CustomRideSessionHub` from the telemetry pipeline (never from renderers).
+public struct LiveRideTelemetryInput: Sendable {
+    public let snapshot: TelemetrySnapshot
+    /// Monotonic clock timestamp in seconds (e.g. `ProcessInfo.processInfo.systemUptime`).
+    /// Used for all `dt` integrations so wall-clock jumps never corrupt or reset sessions.
+    public let monotonicUptimeSec: TimeInterval
+    /// Wall-clock timestamp in seconds since 1970 (for trip start/end metadata and track point timestamps).
+    public let wallTimestampSec: TimeInterval
+    public let isStreaming: Bool
+    /// Explicit guard: must be `true` for real ride telemetry; `false` for demo/preview/gallery.
+    public let isLiveSession: Bool
+    /// Whether GPS speed is currently valid and usable as a fallback when direct BLE speed is unavailable.
+    public let gpsSpeedValid: Bool
+    /// True age of the underlying GPS fix in seconds (when available).
+    public let gpsAgeSeconds: TimeInterval?
+    /// Stable device UUID (e.g. CoreBluetooth peripheral UUID) for per-device battery profile lookup.
+    public let deviceId: String?
+    /// Explicit user-configured nominal pack voltage (V), if set for this device.
+    public let configuredNominalVoltage: Double?
+    /// Authoritative source of `snapshot.vehiclePowerWatts` from `TelemetrySourceArbiter`.
+    public let powerSource: TelemetryPowerSource?
+    /// Age (seconds) of the arbitrated `snapshot.vehiclePowerWatts` reading.
+    public let powerAgeSeconds: TimeInterval?
+    /// Optional freshness-stamped GPS coordinate sample (prevents stale coordinate replay after GPS loss).
+    public let coordinateSample: LiveTrackCoordinateSample?
+
+    public init(
+        snapshot: TelemetrySnapshot,
+        monotonicUptimeSec: TimeInterval,
+        wallTimestampSec: TimeInterval? = nil,
+        isStreaming: Bool = false,
+        isLiveSession: Bool = true,
+        gpsSpeedValid: Bool = true,
+        gpsAgeSeconds: TimeInterval? = nil,
+        deviceId: String? = nil,
+        configuredNominalVoltage: Double? = nil,
+        powerSource: TelemetryPowerSource? = nil,
+        powerAgeSeconds: TimeInterval? = nil,
+        coordinateSample: LiveTrackCoordinateSample? = nil
+    ) {
+        self.snapshot = snapshot
+        self.monotonicUptimeSec = monotonicUptimeSec
+        self.wallTimestampSec = wallTimestampSec ?? snapshot.timestamp.timeIntervalSince1970
+        self.isStreaming = isStreaming
+        self.isLiveSession = isLiveSession
+        self.gpsSpeedValid = gpsSpeedValid
+        self.gpsAgeSeconds = gpsAgeSeconds
+        self.deviceId = deviceId
+        self.configuredNominalVoltage = configuredNominalVoltage
+        self.powerSource = powerSource
+        self.powerAgeSeconds = powerAgeSeconds
+        self.coordinateSample = coordinateSample
     }
 }
 
@@ -177,27 +397,52 @@ public struct CustomRideSessionConfig: Equatable, Sendable {
     public var powerOffDebounceSec: TimeInterval = 5.0
     /// Minimum trip distance (km) to keep when archiving (shorter moves are discarded).
     public var minimumArchiveDistanceKm: Double = 0.10
+    /// Maximum age (seconds) before YYBMS telemetry is treated as stale and excluded from power integration.
+    public var bmsMaxAgeSec: TimeInterval = 5.0
+    /// Maximum age (seconds) for fallback GPS speed to contribute to distance integration.
+    public var maxGPSAgeForDistanceSec: TimeInterval = 3.0
+    /// Maximum age (seconds) for vehicle/controller power reading before treated as stale.
+    public var vehiclePowerMaxAgeSec: TimeInterval = 6.0
+    /// Optional explicit user-configured nominal pack voltage (V).
+    public var configuredNominalVoltage: Double? = nil
+    /// Optional explicit user-confirmed default battery pack profile.
+    public var defaultBatteryProfile: CustomBatteryPackProfile? = nil
 
     public init(
         fallbackNominalPackWh: Double = 2160.0,
         autoStopOnPowerOffEnabled: Bool = true,
         powerOffDebounceSec: TimeInterval = 5.0,
-        minimumArchiveDistanceKm: Double = 0.10
+        minimumArchiveDistanceKm: Double = 0.10,
+        bmsMaxAgeSec: TimeInterval = 5.0,
+        maxGPSAgeForDistanceSec: TimeInterval = 3.0,
+        vehiclePowerMaxAgeSec: TimeInterval = 6.0,
+        configuredNominalVoltage: Double? = nil,
+        defaultBatteryProfile: CustomBatteryPackProfile? = nil
     ) {
         self.fallbackNominalPackWh = fallbackNominalPackWh
         self.autoStopOnPowerOffEnabled = autoStopOnPowerOffEnabled
         self.powerOffDebounceSec = powerOffDebounceSec
         self.minimumArchiveDistanceKm = minimumArchiveDistanceKm
+        self.bmsMaxAgeSec = bmsMaxAgeSec
+        self.maxGPSAgeForDistanceSec = maxGPSAgeForDistanceSec
+        self.vehiclePowerMaxAgeSec = vehiclePowerMaxAgeSec
+        self.configuredNominalVoltage = configuredNominalVoltage
+        self.defaultBatteryProfile = defaultBatteryProfile
     }
 }
 
-/// Unified, zero-conflict ride telemetry & session hub.
+/// Unified, renderer-decoupled ride telemetry & session hub.
 ///
-/// Responsibilities (Stage 1):
-/// - Integrates YYBMS / vehicle power with deadband (`±15W`) & `NaN/Inf` filtering into `consumedWh` / `regenWh`.
-/// - Maintains a 3–5 km rolling distance window to compute stable `Wh/km` (`--` below 0.3 km) and dynamic range (km).
-/// - Caches latest YYBMS telemetry & session extremes for `SafetyGuardianOverlay` (#2) and future Stage 2 views.
-/// - Runs a 5-second debounced power-off / BLE-disconnect monitor (#10) that stops streaming and archives the trip.
+/// Key guarantees:
+/// - **Renderer decoupled**: `CustomOverlayHub.drawPostFrame` only reads immutable `CustomRideOverlaySnapshot`
+///   and NEVER mutates ride session state. Demo rides and theme gallery previews are strictly isolated.
+/// - **Single-source distance integration**: Integrates calibrated Hall/controller speed as primary source
+///   (and fresh valid GPS speed as fallback) using monotonic uptime `dt`. Vehicle 100m-quantized `tripDistanceKm`
+///   is tracked solely for calibration cross-check and NEVER double-counted.
+/// - **BMS freshness**: Stale BMS telemetry (> `bmsMaxAgeSec`) is never integrated even if BLE remains connected;
+///   power seamlessly falls back to fresh vehicle BLE power or skips integration.
+/// - **Per-device nominal voltage**: Prefers user config or reliable BMS cell spec (persisted per device),
+///   never permanently locking battery spec from instantaneous terminal voltage.
 public final class CustomRideSessionHub: @unchecked Sendable {
     public static let shared = CustomRideSessionHub()
 
@@ -225,14 +470,32 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     // Configuration
     private var _config = CustomRideSessionConfig()
 
-    // Latest BMS snapshot observed from DashboardController / CustomUI
+    // Latest BMS snapshot observed from telemetry layer
     private var _bmsTelemetry: BMSTelemetry?
     private var _bmsConnected: Bool = false
     private var _bmsUpdatedAt: TimeInterval?
+    private var _bmsUpdatedMonotonicUptime: TimeInterval?
+    private var _bmsPowerUpdatedMonotonicUptime: TimeInterval?
+    /// Monotonic uptime of the last BMS power frame present when the previous session was reset/archived.
+    /// Prevents a previous trip's still-cached BMS power frame from bleeding into a new session's integration or peaks
+    /// while preserving `_bmsTelemetry` for live display without disconnecting BLE.
+    private var lastResetBMSPowerMonotonicUptime: TimeInterval?
+    private var _bmsDeviceId: String?
 
-    // Energy & rolling window state
-    private var lastFrameTimestamp: TimeInterval?
-    private var lastTripDistanceKm: Double?
+    // Per-device user-confirmed battery specs persisted strictly by stable device UUID
+    private var _persistedBatteryProfilesByUUID: [String: CustomBatteryPackProfile] = [:]
+    private var _persistedNominalVoltageByDevice: [String: Double] = [:]
+    private var _lastResolvedNominalVoltageSource: NominalVoltageSource = .defaultFallback
+    private var _lastResolvedDeviceUUID: String?
+    private var _onDeviceNominalVoltageLearned: ((String, Double) -> Void)?
+    private var _onDeviceBatteryProfileUpdated: ((String, CustomBatteryPackProfile?) -> Void)?
+    private var sessionLockedTransientNominalV: Double? = nil
+
+    // Energy & rolling window state (integrated strictly via monotonic uptime)
+    private var lastMonotonicUptimeSec: TimeInterval?
+    private var lastVehicleOdoKm: Double?
+    private var lastBleConnected: Bool = false
+    private var observedVehicleOdoDeltaKm: Double = 0.0
     private var sessionDistanceKm: Double = 0.0
     private var consumedWh: Double = 0.0
     private var regenWh: Double = 0.0
@@ -242,6 +505,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     // Session summary & extremes tracking
     private var sessionActive: Bool = false
     private var sessionStartedAt: TimeInterval?
+    private var sessionStartedMonotonicUptime: TimeInterval?
     private var sessionMaxSpeedKmh: Double = 0.0
     private var sessionPeakPowerW: Double = 0.0
     private var sessionPeakRegenW: Double = 0.0
@@ -253,7 +517,9 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var archivedTripsHistory: [CustomTripArchiveSummary] = []
 
     // Stage 2 Blackbox live coordinate & downsampled trajectory
-    private var latestCoordinate: (latitude: Double, longitude: Double, altitudeMeters: Double)?
+    private var latestCoordinate: LiveTrackCoordinateSample?
+    private var lastRecordedCoordFixUptime: TimeInterval?
+    private var lastRecordedCoordSampleTimestamp: TimeInterval?
     private var sessionTrackPoints: [TripTrackPoint] = []
 
     // #10 Power-off / BLE-disconnect 5s debounce state
@@ -283,6 +549,140 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         lock.withLock { _onRecordedTripArchived = handler }
     }
 
+    public func setOnDeviceNominalVoltageLearned(_ handler: ((String, Double) -> Void)?) {
+        lock.withLock { _onDeviceNominalVoltageLearned = handler }
+    }
+
+    public func setOnDeviceBatteryProfileUpdated(_ handler: ((String, CustomBatteryPackProfile?) -> Void)?) {
+        lock.withLock { _onDeviceBatteryProfileUpdated = handler }
+    }
+
+    /// Validates that a device identifier is a stable UUID (e.g. CoreBluetooth peripheral UUID)
+    /// and NOT a mutable advertised device name.
+    public static func isValidStableDeviceUUID(_ deviceId: String?) -> Bool {
+        guard let raw = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return false
+        }
+        return UUID(uuidString: raw) != nil
+    }
+
+    /// Single source of truth for resolving the active battery profile target.
+    /// Priority: online BMS UUID > online vehicle BLE UUID > offline preferred BMS UUID > global default.
+    public static func resolveBatteryProfileTarget(
+        onlineBMSDeviceUUID: String?,
+        onlineVehicleBLEDeviceUUID: String?,
+        preferredBMSDeviceUUID: String?
+    ) -> CustomBatteryProfileTarget {
+        if isValidStableDeviceUUID(onlineBMSDeviceUUID),
+           let uuid = onlineBMSDeviceUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+            return .onlineBMS(uuid)
+        }
+        if isValidStableDeviceUUID(onlineVehicleBLEDeviceUUID),
+           let uuid = onlineVehicleBLEDeviceUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+            return .onlineVehicleBLE(uuid)
+        }
+        if isValidStableDeviceUUID(preferredBMSDeviceUUID),
+           let uuid = preferredBMSDeviceUUID?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+            return .offlinePreferredBMS(uuid)
+        }
+        return .globalDefault
+    }
+
+    /// Loads per-device user-confirmed battery pack profiles (keyed strictly by stable device UUID).
+    public func setPersistedBatteryProfiles(_ map: [String: CustomBatteryPackProfile]) {
+        lock.withLock {
+            for (k, profile) in map where Self.isValidStableDeviceUUID(k) && profile.isUserConfirmed {
+                let normKey = k.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                _persistedBatteryProfilesByUUID[normKey] = profile
+                if let v = profile.effectiveNominalVoltageV {
+                    _persistedNominalVoltageByDevice[normKey] = v
+                }
+            }
+        }
+    }
+
+    /// Persists an explicit user-confirmed battery pack profile for a stable device UUID.
+    /// Rejects non-UUID device names and unconfirmed profiles.
+    @discardableResult
+    public func setUserConfirmedBatteryProfile(
+        _ profile: CustomBatteryPackProfile?,
+        forDeviceUUID deviceUUID: String
+    ) -> Bool {
+        guard Self.isValidStableDeviceUUID(deviceUUID) else { return false }
+        let normKey = deviceUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        if let profile, !profile.isUserConfirmed {
+            return false
+        }
+        var callback: ((String, CustomBatteryPackProfile?) -> Void)?
+        lock.withLock {
+            if let profile {
+                _persistedBatteryProfilesByUUID[normKey] = profile
+                if let v = profile.effectiveNominalVoltageV {
+                    _persistedNominalVoltageByDevice[normKey] = v
+                } else {
+                    _persistedNominalVoltageByDevice.removeValue(forKey: normKey)
+                }
+            } else {
+                _persistedBatteryProfilesByUUID.removeValue(forKey: normKey)
+                _persistedNominalVoltageByDevice.removeValue(forKey: normKey)
+            }
+            callback = _onDeviceBatteryProfileUpdated
+        }
+        callback?(normKey, profile)
+        return true
+    }
+
+    public func batteryProfile(forDeviceUUID deviceUUID: String) -> CustomBatteryPackProfile? {
+        guard Self.isValidStableDeviceUUID(deviceUUID) else { return nil }
+        let normKey = deviceUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return lock.withLock { _persistedBatteryProfilesByUUID[normKey] }
+    }
+
+    /// Loads or updates per-device persisted nominal voltages (strictly keyed by stable device UUID).
+    public func setPersistedNominalVoltages(_ map: [String: Double]) {
+        lock.withLock {
+            for (k, v) in map where Self.isValidStableDeviceUUID(k) && v.isFinite && v >= 24.0 && v <= 120.0 {
+                let normKey = k.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                _persistedNominalVoltageByDevice[normKey] = v
+            }
+        }
+    }
+
+    /// Explicitly persists a user-confirmed nominal voltage for a stable device UUID (rejects device names).
+    public func setNominalVoltage(_ voltage: Double?, forDeviceId deviceId: String) {
+        guard Self.isValidStableDeviceUUID(deviceId) else { return }
+        let normKey = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        var callback: ((String, Double) -> Void)?
+        lock.withLock {
+            if let v = voltage, v.isFinite, v >= 24.0, v <= 120.0 {
+                _persistedNominalVoltageByDevice[normKey] = v
+                var existing = _persistedBatteryProfilesByUUID[normKey] ?? CustomBatteryPackProfile(isUserConfirmed: true)
+                existing.nominalVoltageV = v
+                existing.isUserConfirmed = true
+                _persistedBatteryProfilesByUUID[normKey] = existing
+                callback = _onDeviceNominalVoltageLearned
+            } else {
+                _persistedNominalVoltageByDevice.removeValue(forKey: normKey)
+                _persistedBatteryProfilesByUUID.removeValue(forKey: normKey)
+            }
+        }
+        if let v = voltage, let cb = callback {
+            cb(normKey, v)
+        }
+    }
+
+    public func persistedNominalVoltage(forDeviceId deviceId: String) -> Double? {
+        guard Self.isValidStableDeviceUUID(deviceId) else { return nil }
+        let normKey = deviceId.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return lock.withLock {
+            _persistedBatteryProfilesByUUID[normKey]?.effectiveNominalVoltageV ?? _persistedNominalVoltageByDevice[normKey]
+        }
+    }
+
+    public var lastResolvedNominalVoltageSource: NominalVoltageSource {
+        lock.withLock { _lastResolvedNominalVoltageSource }
+    }
+
     public var latestEnergyMetrics: CustomEnergyMetrics {
         lock.withLock { latestMetrics }
     }
@@ -303,6 +703,18 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         lock.withLock { sessionDistanceKm }
     }
 
+    public var isSessionActive: Bool {
+        lock.withLock { sessionActive }
+    }
+
+    public var currentSessionMaxSpeedKmh: Double {
+        lock.withLock { sessionMaxSpeedKmh }
+    }
+
+    public var vehicleOdometerCheckDeltaKm: Double {
+        lock.withLock { observedVehicleOdoDeltaKm }
+    }
+
     /// Returns session-scoped BMS & power extremes for the YYBMS Health Detail page (#5).
     public func currentSessionBMSExtremes() -> CustomSessionBMSExtremes {
         lock.withLock {
@@ -319,15 +731,27 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     }
 
     /// Updates the latest WGS-84 GPS coordinate observed by the app layer (for #6 Blackbox track sampling).
+    /// Passing `nil` or `isValidFix: false` clears the cached coordinate so stale positions are never replayed.
     public func updateLiveCoordinate(
         latitude: Double?,
         longitude: Double?,
-        altitudeMeters: Double = 0
+        altitudeMeters: Double = 0,
+        fixUptimeSec: TimeInterval? = nil,
+        sampleTimestampSec: TimeInterval? = nil,
+        isValidFix: Bool = true
     ) {
         lock.withLock {
-            if let lat = latitude, let lon = longitude,
+            if isValidFix,
+               let lat = latitude, let lon = longitude,
                TripGeoMath.isValidCoordinate(latitude: lat, longitude: lon) {
-                latestCoordinate = (lat, lon, altitudeMeters.isFinite ? altitudeMeters : 0)
+                latestCoordinate = LiveTrackCoordinateSample(
+                    latitude: lat,
+                    longitude: lon,
+                    altitudeMeters: altitudeMeters.isFinite ? altitudeMeters : 0,
+                    fixUptimeSec: fixUptimeSec ?? ProcessInfo.processInfo.systemUptime,
+                    sampleTimestampSec: sampleTimestampSec,
+                    isValidFix: true
+                )
             } else {
                 latestCoordinate = nil
             }
@@ -341,57 +765,163 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         }
     }
 
-    /// Updates the latest YYBMS telemetry observed from the app layer (read-only, zero upstream intrusion).
+    /// Updates the latest YYBMS telemetry observed from the telemetry layer.
+    ///
+    /// - Parameters:
+    ///   - telemetry: Latest parsed `BMSTelemetry`.
+    ///   - connected: Whether BMS BLE transport is currently connected.
+    ///   - timestamp: Wall-clock timestamp (seconds since 1970).
+    ///   - monotonicUptime: Monotonic uptime when the BMS sample was received. Falls back to `telemetry.lastUpdatedUptime`
+    ///     or `timestamp` when omitted (e.g. legacy tests).
+    ///   - deviceId: Optional BMS device identifier used to persist reliable cell-count nominal voltage.
     public func updateBMSTelemetry(
         _ telemetry: BMSTelemetry,
         connected: Bool,
-        at timestamp: TimeInterval = Date().timeIntervalSince1970
+        at timestamp: TimeInterval = Date().timeIntervalSince1970,
+        monotonicUptime: TimeInterval? = nil,
+        deviceId: String? = nil
     ) {
         lock.withLock {
             _bmsConnected = connected
             if connected {
+                if Self.isValidStableDeviceUUID(deviceId),
+                   let normId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+                    if _bmsDeviceId != normId {
+                        sessionLockedTransientNominalV = nil
+                    }
+                    _bmsDeviceId = normId
+                }
                 _bmsTelemetry = telemetry
                 _bmsUpdatedAt = timestamp
-                updateSessionBMSExtremesLocked(telemetry)
+                let generalUptime = monotonicUptime ?? telemetry.lastUpdatedUptime ?? timestamp
+                _bmsUpdatedMonotonicUptime = generalUptime
+                if let explicitPowerUptime = telemetry.powerUpdatedUptime {
+                    _bmsPowerUpdatedMonotonicUptime = explicitPowerUptime
+                } else if telemetry.dischargePowerWatts != nil {
+                    _bmsPowerUpdatedMonotonicUptime = generalUptime
+                } else {
+                    _bmsPowerUpdatedMonotonicUptime = nil
+                }
+                if sessionActive {
+                    let powerFresh = isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptime: generalUptime)
+                    updateSessionBMSExtremesLocked(telemetry, includePowerExtremes: powerFresh)
+                }
+                // NOTE: Unconfirmed BMS voltage/chemistry inferences are NEVER auto-persisted.
             } else {
                 _bmsTelemetry = nil
                 _bmsUpdatedAt = nil
+                _bmsUpdatedMonotonicUptime = nil
+                _bmsPowerUpdatedMonotonicUptime = nil
+                lastResetBMSPowerMonotonicUptime = nil
+                _bmsDeviceId = nil
+                sessionLockedTransientNominalV = nil
             }
         }
     }
 
-    /// Returns the latest cached BMS telemetry and connection status.
-    public func currentBMSState() -> (telemetry: BMSTelemetry?, connected: Bool) {
-        lock.withLock { (_bmsTelemetry, _bmsConnected) }
+    /// Returns the latest cached BMS telemetry and connection status (checking freshness when `monotonicUptime` is given).
+    public func currentBMSState(atMonotonicUptime monotonicUptime: TimeInterval? = nil) -> (telemetry: BMSTelemetry?, connected: Bool) {
+        lock.withLock {
+            guard _bmsConnected, let tel = _bmsTelemetry else {
+                return (nil, false)
+            }
+            if let now = monotonicUptime, !isBMSFreshLocked(atMonotonicUptime: now) {
+                return (nil, false)
+            }
+            return (tel, true)
+        }
     }
 
-    /// Ingests a per-frame `TelemetrySnapshot` (invoked by `CustomOverlayHub.drawPostFrame` or tests)
-    /// and returns the updated `CustomEnergyMetrics`.
+    /// Pure read-only snapshot for `CustomOverlayHub.drawPostFrame`. NEVER mutates session state.
+    public func currentOverlaySnapshot(
+        atMonotonicUptime monotonicUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> CustomRideOverlaySnapshot {
+        lock.withLock {
+            let fresh = isBMSFreshLocked(atMonotonicUptime: monotonicUptime)
+            return CustomRideOverlaySnapshot(
+                energyMetrics: latestMetrics,
+                bmsTelemetry: fresh ? _bmsTelemetry : nil,
+                bmsConnected: _bmsConnected,
+                bmsIsFresh: fresh
+            )
+        }
+    }
+
+    /// Primary telemetry ingestion entry point (called from telemetry pipeline, NEVER from renderers).
+    ///
+    /// Guarantees:
+    /// - Demo/simulated/preview inputs are ignored without mutating real ride state.
+    /// - All `dt` integrations use monotonic uptime so wall-clock jumps never reset or corrupt sessions.
+    /// - Distance uses a single continuous source (calibrated Hall/controller speed primary, fresh GPS fallback);
+    ///   vehicle 100m-quantized `tripDistanceKm` is tracked separately for verification only.
+    /// - Stale BMS power (> `bmsMaxAgeSec`) is excluded from power integration.
     @discardableResult
-    public func ingestRenderSnapshot(
-        _ snapshot: TelemetrySnapshot,
-        isStreaming: Bool = false
-    ) -> CustomEnergyMetrics {
-        let ts = snapshot.timestamp.timeIntervalSince1970
+    public func ingestTelemetry(_ input: LiveRideTelemetryInput) -> CustomEnergyMetrics {
+        let snapshot = input.snapshot
+        let mono = input.monotonicUptimeSec
+        let wallTs = input.wallTimestampSec
+
         return lock.withLock {
-            // Auto-start session once streaming or moving > 3 km/h (non-simulated or simulated preview).
-            if !sessionActive && (isStreaming || snapshot.dashboardConnected || snapshot.speedKmh > Self.rideStartSpeedThresholdKmh) {
+            // Strict isolation: simulated / demo / non-live frames NEVER touch real session state.
+            guard input.isLiveSession,
+                  !snapshot.isSimulated,
+                  snapshot.telemetrySource != .demo,
+                  mono.isFinite else {
+                return latestMetrics
+            }
+
+            let validSpeedKmh = resolveDistanceSpeedKmhLocked(input: input)
+
+            // Auto-start real session once streaming, connected to dashboard/BLE, or validly moving > 3 km/h.
+            var sessionJustStarted = false
+            if !sessionActive {
+                let shouldStart = input.isStreaming
+                    || snapshot.dashboardConnected
+                    || snapshot.bleConnected
+                    || ((validSpeedKmh ?? 0.0) > Self.rideStartSpeedThresholdKmh)
+                guard shouldStart else {
+                    lastBleConnected = snapshot.bleConnected
+                    lastMonotonicUptimeSec = nil
+                    if !snapshot.hasGPSFix {
+                        latestCoordinate = nil
+                    }
+                    latestMetrics = computeEnergyMetricsLocked(
+                        snapshot: snapshot,
+                        monotonicUptime: mono,
+                        deviceId: input.deviceId,
+                        configuredNominalVoltage: input.configuredNominalVoltage
+                    )
+                    return latestMetrics
+                }
                 sessionActive = true
-                sessionStartedAt = ts
-                if let bms = _bmsTelemetry, _bmsConnected {
-                    updateSessionBMSExtremesLocked(bms)
+                sessionJustStarted = true
+                sessionStartedAt = wallTs
+                sessionStartedMonotonicUptime = mono
+                // Re-anchor monotonic integration & odometer baseline when a new session starts.
+                lastMonotonicUptimeSec = mono
+                lastVehicleOdoKm = nil
+                if isBMSFreshLocked(atMonotonicUptime: mono), let bms = _bmsTelemetry {
+                    updateSessionBMSExtremesLocked(
+                        bms,
+                        includePowerExtremes: isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptime: mono)
+                    )
                 }
             }
 
-            let effectivePower = resolvePowerWattsLocked(snapshot: snapshot)
+            // Detect BLE reconnect so we refresh odometer baseline without injecting a jump.
+            let bleJustReconnected = snapshot.bleConnected && !lastBleConnected
+            lastBleConnected = snapshot.bleConnected
 
-            if let prevTs = lastFrameTimestamp {
-                let dt = ts - prevTs
+            // Update vehicle 100m-quantized odometer cross-check baseline (verification only; never added to sessionDistanceKm).
+            updateVehicleOdometerCheckLocked(snapshot: snapshot, resetBaseline: bleJustReconnected || sessionJustStarted)
+
+            let effectivePower = resolvePowerWattsLocked(input: input)
+
+            if !sessionJustStarted, let prevMono = lastMonotonicUptimeSec {
+                let dt = mono - prevMono
                 if dt < 0 {
-                    // Backward clock jump (e.g. simulator restart) -> reset cleanly
-                    resetSessionLocked()
-                    lastFrameTimestamp = ts
-                    lastTripDistanceKm = snapshot.tripDistanceKm
+                    // Monotonic clock should never go backwards; if a caller passes an out-of-order sample,
+                    // ignore integration without resetting the active ride session.
                     return latestMetrics
                 }
                 if dt > 0 && dt <= Self.maxIntegrationDtSec {
@@ -406,70 +936,123 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                         }
                     }
 
-                    // 2. Distance accumulation: prefer calibrated tripDistanceKm delta, fallback to speed * dt
-                    var deltaKm = 0.0
-                    if let prevDist = lastTripDistanceKm,
-                       snapshot.tripDistanceKm.isFinite,
-                       snapshot.tripDistanceKm >= prevDist {
-                        let d = snapshot.tripDistanceKm - prevDist
-                        if d > 0 && d < 2.0 {
-                            deltaKm = d
-                        }
-                    }
-                    if deltaKm == 0.0, snapshot.speedKmh.isFinite, snapshot.speedKmh > 0.5 {
-                        deltaKm = (snapshot.speedKmh * dt) / 3600.0
-                    }
-
-                    if deltaKm > 0 {
-                        sessionDistanceKm += deltaKm
-                        if let lastPt = energyWindow.last,
-                           sessionDistanceKm - lastPt.cumKm >= Self.windowSampleStepKm {
-                            energyWindow.append(
-                                EnergyWindowSample(
-                                    cumKm: sessionDistanceKm,
-                                    cumConsumedWh: consumedWh,
-                                    cumRegenWh: regenWh
+                    // 2. Single-source continuous distance integration:
+                    //    Primary: calibrated Hall / external controller speed (`isDirectBLE`).
+                    //    Fallback: fresh, valid GPS speed (`gpsIMU`).
+                    //    Vehicle 100m-quantized `tripDistanceKm` is NEVER added here.
+                    if let spd = validSpeedKmh, spd > 0.5 {
+                        let deltaKm = (spd * dt) / 3600.0
+                        if deltaKm > 0 && deltaKm < 2.0 {
+                            sessionDistanceKm += deltaKm
+                            if let lastPt = energyWindow.last,
+                               sessionDistanceKm - lastPt.cumKm >= Self.windowSampleStepKm {
+                                energyWindow.append(
+                                    EnergyWindowSample(
+                                        cumKm: sessionDistanceKm,
+                                        cumConsumedWh: consumedWh,
+                                        cumRegenWh: regenWh
+                                    )
                                 )
-                            )
-                            trimEnergyWindowLocked()
+                                trimEnergyWindowLocked()
+                            }
                         }
                     }
                 }
+                // Note: if dt > maxIntegrationDtSec (e.g. app resumed after lock/background/disconnect gap),
+                // we skip integrating across the blind gap and seamlessly continue the session from `mono`.
             }
 
-            lastFrameTimestamp = ts
-            if snapshot.tripDistanceKm.isFinite {
-                lastTripDistanceKm = snapshot.tripDistanceKm
+            lastMonotonicUptimeSec = mono
+            // Unified speed validity: distance, max speed, and track point speed all share `resolveDistanceSpeedKmhLocked`.
+            if let validSpeed = validSpeedKmh {
+                sessionMaxSpeedKmh = max(sessionMaxSpeedKmh, validSpeed)
             }
-            if snapshot.speedKmh.isFinite {
-                sessionMaxSpeedKmh = max(sessionMaxSpeedKmh, snapshot.speedKmh)
-            }
-            if snapshot.peakPowerWatts.isFinite {
-                sessionPeakPowerW = max(sessionPeakPowerW, snapshot.peakPowerWatts)
-            }
-            if snapshot.peakRegenWatts.isFinite {
-                sessionPeakRegenW = max(sessionPeakRegenW, snapshot.peakRegenWatts)
-            }
-
-            if sessionActive, !snapshot.isSimulated, let coord = latestCoordinate {
-                let alt = snapshot.altitudeMeters.isFinite && abs(snapshot.altitudeMeters) > 0.01
-                    ? snapshot.altitudeMeters
-                    : coord.altitudeMeters
-                let cellDelta = _bmsConnected ? _bmsTelemetry?.deltaCellMillivolts : nil
-                appendTrackPointIfNeededLocked(
-                    timestamp: ts,
-                    latitude: coord.latitude,
-                    longitude: coord.longitude,
-                    altitudeMeters: alt,
-                    speedKmh: snapshot.speedKmh.isFinite ? max(0.0, snapshot.speedKmh) : 0.0,
-                    powerWatts: effectivePower,
-                    cellDeltaMv: cellDelta
-                )
+            if let p = effectivePower, p.isFinite {
+                if p > Self.powerDeadbandWatts {
+                    sessionPeakPowerW = max(sessionPeakPowerW, p)
+                } else if p < -Self.powerDeadbandWatts {
+                    sessionPeakRegenW = max(sessionPeakRegenW, abs(p))
+                }
             }
 
-            latestMetrics = computeEnergyMetricsLocked(snapshot: snapshot)
+            if sessionActive {
+                let effectiveCoord: LiveTrackCoordinateSample?
+                if let sampleCoord = input.coordinateSample {
+                    effectiveCoord = sampleCoord
+                } else {
+                    effectiveCoord = latestCoordinate
+                }
+                if let coord = effectiveCoord,
+                   coord.isValidFix,
+                   snapshot.hasGPSFix,
+                   TripGeoMath.isValidCoordinate(latitude: coord.latitude, longitude: coord.longitude) {
+                    let coordAge = mono - coord.fixUptimeSec
+                    let maxCoordAge = max(0.5, _config.maxGPSAgeForDistanceSec)
+                    let isFreshCoord = coordAge.isFinite && coordAge >= -1.0 && coordAge <= maxCoordAge
+                    let isDuplicateSample: Bool = {
+                        if let sampleTs = coord.sampleTimestampSec, let prevTs = lastRecordedCoordSampleTimestamp {
+                            return abs(sampleTs - prevTs) < 1e-4
+                        }
+                        if let prevFix = lastRecordedCoordFixUptime {
+                            return abs(coord.fixUptimeSec - prevFix) < 1e-4
+                        }
+                        return false
+                    }()
+                    if isFreshCoord && !isDuplicateSample {
+                        let alt = snapshot.altitudeMeters.isFinite && abs(snapshot.altitudeMeters) > 0.01
+                            ? snapshot.altitudeMeters
+                            : coord.altitudeMeters
+                        let cellDelta = isBMSFreshLocked(atMonotonicUptime: mono) ? _bmsTelemetry?.deltaCellMillivolts : nil
+                        let didAppend = appendTrackPointIfNeededLocked(
+                            timestamp: wallTs,
+                            latitude: coord.latitude,
+                            longitude: coord.longitude,
+                            altitudeMeters: alt,
+                            speedKmh: validSpeedKmh ?? 0.0,
+                            powerWatts: effectivePower,
+                            cellDeltaMv: cellDelta
+                        )
+                        if didAppend {
+                            lastRecordedCoordFixUptime = coord.fixUptimeSec
+                            lastRecordedCoordSampleTimestamp = coord.sampleTimestampSec
+                        }
+                    }
+                } else if !snapshot.hasGPSFix {
+                    // GPS fix lost: clear cached coordinate immediately to prevent replaying stale coordinates.
+                    latestCoordinate = nil
+                }
+            }
+
+            latestMetrics = computeEnergyMetricsLocked(
+                snapshot: snapshot,
+                monotonicUptime: mono,
+                deviceId: input.deviceId,
+                configuredNominalVoltage: input.configuredNominalVoltage
+            )
             return latestMetrics
         }
+    }
+
+    /// Legacy compatibility shim; prefer `ingestTelemetry(_:)` from the telemetry pipeline.
+    @available(*, deprecated, message: "Use ingestTelemetry(_:) from telemetry pipeline instead of renderer")
+    @discardableResult
+    public func ingestRenderSnapshot(
+        _ snapshot: TelemetrySnapshot,
+        isStreaming: Bool = false
+    ) -> CustomEnergyMetrics {
+        let ts = snapshot.timestamp.timeIntervalSince1970
+        let input = LiveRideTelemetryInput(
+            snapshot: snapshot,
+            monotonicUptimeSec: ts,
+            wallTimestampSec: ts,
+            isStreaming: isStreaming,
+            isLiveSession: !snapshot.isSimulated && snapshot.telemetrySource != .demo,
+            gpsSpeedValid: snapshot.hasGPSFix || snapshot.telemetrySource.isDirectBLE,
+            gpsAgeSeconds: nil,
+            deviceId: nil,
+            configuredNominalVoltage: nil
+        )
+        return ingestTelemetry(input)
     }
 
     /// Evaluates the #10 power-off / BLE-disconnect 5-second debounced auto-stop state machine.
@@ -612,11 +1195,71 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         return recorded
     }
 
+    // MARK: - Static Helpers
+
+    /// Deterministically maps an explicit `(cellCount, chemistry)` pair to a standard nominal pack voltage.
+    /// NEVER reads instantaneous cell voltage and NEVER switches chemistry dynamically.
+    public static func nominalVoltageForSpec(cellCount: Int, chemistry: BatteryChemistry) -> Double? {
+        guard cellCount >= 6, cellCount <= 36 else { return nil }
+        let perCellNominal: Double
+        switch chemistry {
+        case .lfp:
+            perCellNominal = 3.2
+        case .ternaryLithium:
+            perCellNominal = 3.65
+        case .leadAcid:
+            perCellNominal = 2.0
+        }
+        let rawNominal = Double(cellCount) * perCellNominal
+        let standardTiers: [Double] = [36.0, 48.0, 60.0, 72.0, 84.0, 96.0, 108.0, 120.0]
+        if let nearest = standardTiers.min(by: { abs($0 - rawNominal) < abs($1 - rawNominal) }),
+           abs(nearest - rawNominal) <= 8.0 {
+            return nearest
+        }
+        return rawNominal.rounded()
+    }
+
+    /// Computes a deterministic nominal pack voltage from BMS cell count and an optional known chemistry.
+    ///
+    /// Guarantees:
+    /// - NEVER switches chemistry based on instantaneous cell voltage (eliminating 24S 3.55V tier-flipping).
+    /// - When `chemistry` is explicitly known, computes deterministically from `(cellCount, chemistry)`.
+    /// - When `chemistry` is unknown, ambiguous cell counts (such as 16S/20S/23S/24S, which overlap LFP vs NCM)
+    ///   return `nil` instead of guessing from terminal voltage.
+    public static func nominalVoltageFromBMSCellSpec(
+        _ telemetry: BMSTelemetry,
+        chemistry: BatteryChemistry? = nil
+    ) -> Double? {
+        let count: Int
+        if let c = telemetry.cellCount, c >= 6, c <= 36 {
+            count = c
+        } else if telemetry.cellVoltagesVolts.count >= 6, telemetry.cellVoltagesVolts.count <= 36 {
+            count = telemetry.cellVoltagesVolts.count
+        } else {
+            return nil
+        }
+
+        if let chemistry {
+            return nominalVoltageForSpec(cellCount: count, chemistry: chemistry)
+        }
+
+        // Without explicit chemistry, only return unambiguous single-chemistry cell counts;
+        // NEVER inspect instantaneous cell voltage to guess chemistry (e.g. 24S LFP vs 24S NCM).
+        switch count {
+        case 13, 14: return 48.0
+        case 17: return 60.0
+        case 28, 30: return 96.0
+        default: return nil
+        }
+    }
+
     // MARK: - Private Helpers (lock held)
 
     private func resetSessionLocked() {
-        lastFrameTimestamp = nil
-        lastTripDistanceKm = nil
+        lastMonotonicUptimeSec = nil
+        lastVehicleOdoKm = nil
+        lastBleConnected = false
+        observedVehicleOdoDeltaKm = 0.0
         sessionDistanceKm = 0.0
         consumedWh = 0.0
         regenWh = 0.0
@@ -624,6 +1267,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         latestMetrics = CustomEnergyMetrics()
         sessionActive = false
         sessionStartedAt = nil
+        sessionStartedMonotonicUptime = nil
         sessionMaxSpeedKmh = 0.0
         sessionPeakPowerW = 0.0
         sessionPeakRegenW = 0.0
@@ -633,8 +1277,98 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         sessionMaxCellTempC = nil
         sessionMaxMosTempC = nil
         sessionTrackPoints.removeAll(keepingCapacity: false)
+        lastRecordedCoordFixUptime = nil
+        lastRecordedCoordSampleTimestamp = nil
+        sessionLockedTransientNominalV = nil
+        // Seal any pre-reset BMS power cache so it cannot participate in the next session's
+        // energy integration or peak tracking, while keeping `_bmsTelemetry` intact for live UI display.
+        lastResetBMSPowerMonotonicUptime = _bmsPowerUpdatedMonotonicUptime
     }
 
+    private func isBMSFreshLocked(atMonotonicUptime now: TimeInterval) -> Bool {
+        guard _bmsConnected,
+              _bmsTelemetry != nil,
+              let updatedAt = _bmsUpdatedMonotonicUptime,
+              now.isFinite,
+              updatedAt.isFinite else {
+            return false
+        }
+        let age = now - updatedAt
+        return age >= -1.0 && age <= max(0.5, _config.bmsMaxAgeSec)
+    }
+
+    /// Dedicated freshness check for BMS voltage/current power readings.
+    /// Non-power frames (SOC, temperatures, cell voltages, faults) must NOT keep expired power fresh.
+    private func isBMSPowerFreshLocked(atMonotonicUptime now: TimeInterval) -> Bool {
+        guard _bmsConnected,
+              let tel = _bmsTelemetry,
+              let p = tel.dischargePowerWatts,
+              p.isFinite,
+              let powerUpdatedAt = _bmsPowerUpdatedMonotonicUptime,
+              now.isFinite,
+              powerUpdatedAt.isFinite else {
+            return false
+        }
+        let age = now - powerUpdatedAt
+        return age >= -1.0 && age <= max(0.5, _config.bmsMaxAgeSec)
+    }
+
+    /// Session-bounded freshness check for BMS power readings used in ride energy integration and peak stats.
+    /// Rejects power frames carried over from before the previous session reset or before the current session started,
+    /// allowing fallback to valid vehicle BLE power until a fresh BMS power frame arrives for this session.
+    private func isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptime now: TimeInterval) -> Bool {
+        guard isBMSPowerFreshLocked(atMonotonicUptime: now),
+              let powerUpdatedAt = _bmsPowerUpdatedMonotonicUptime else {
+            return false
+        }
+        if let resetFloor = lastResetBMSPowerMonotonicUptime, powerUpdatedAt <= resetFloor {
+            return false
+        }
+        if let sessionStart = sessionStartedMonotonicUptime, powerUpdatedAt < sessionStart {
+            return false
+        }
+        return true
+    }
+
+    private func resolveDistanceSpeedKmhLocked(input: LiveRideTelemetryInput) -> Double? {
+        let s = input.snapshot
+        guard s.speedKmh.isFinite, s.speedKmh >= 0 else { return nil }
+        // Primary: calibrated Hall / external controller speed
+        if s.telemetrySource.isDirectBLE {
+            return s.speedKmh
+        }
+        // Fallback: valid and fresh GPS speed
+        if s.telemetrySource == .gpsIMU {
+            guard input.gpsSpeedValid, s.hasGPSFix else { return nil }
+            if let age = input.gpsAgeSeconds {
+                guard age.isFinite, age >= 0, age <= max(0.5, _config.maxGPSAgeForDistanceSec) else {
+                    return nil
+                }
+            }
+            return s.speedKmh
+        }
+        return nil
+    }
+
+    private func updateVehicleOdometerCheckLocked(snapshot: TelemetrySnapshot, resetBaseline: Bool) {
+        guard snapshot.bleConnected, snapshot.tripDistanceKm.isFinite, snapshot.tripDistanceKm >= 0 else {
+            return
+        }
+        if resetBaseline || lastVehicleOdoKm == nil {
+            lastVehicleOdoKm = snapshot.tripDistanceKm
+            return
+        }
+        if let prev = lastVehicleOdoKm {
+            let d = snapshot.tripDistanceKm - prev
+            if d > 0 && d < 2.0 {
+                observedVehicleOdoDeltaKm += d
+            }
+            // If d < 0 (trip odometer reset on scooter) or d >= 2.0 (jump), simply re-anchor without adding.
+            lastVehicleOdoKm = snapshot.tripDistanceKm
+        }
+    }
+
+    @discardableResult
     private func appendTrackPointIfNeededLocked(
         timestamp: TimeInterval,
         latitude: Double,
@@ -643,13 +1377,13 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         speedKmh: Double,
         powerWatts: Double?,
         cellDeltaMv: Int?
-    ) {
-        guard sessionTrackPoints.count < Self.maxTrackPointsPerSession else { return }
-        guard TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude) else { return }
+    ) -> Bool {
+        guard sessionTrackPoints.count < Self.maxTrackPointsPerSession else { return false }
+        guard TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude) else { return false }
 
         if let last = sessionTrackPoints.last {
             let dt = timestamp - last.timestamp
-            if dt < 0 { return }
+            if dt < 0 { return false }
             let distMeters = TripGeoMath.haversineMeters(
                 lat1: last.latitude,
                 lon1: last.longitude,
@@ -658,7 +1392,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             )
             // Keep sample if >= 1 Hz OR moved >= 5 m
             guard dt >= Self.trackSampleIntervalSec || distMeters >= Self.trackSampleMinDisplacementMeters else {
-                return
+                return false
             }
         }
 
@@ -674,13 +1408,46 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 cellDeltaMv: cellDeltaMv
             )
         )
+        return true
     }
 
-    private func resolvePowerWattsLocked(snapshot: TelemetrySnapshot) -> Double? {
-        if _bmsConnected, let bmsPower = _bmsTelemetry?.dischargePowerWatts, bmsPower.isFinite {
+    private func resolvePowerWattsLocked(input: LiveRideTelemetryInput) -> Double? {
+        let snapshot = input.snapshot
+        let monotonicUptime = input.monotonicUptimeSec
+
+        // 1. Fresh Smart BMS power always takes priority when BMS power frame itself is fresh
+        //    AND arrived within the current session boundary (never reusing previous session's cached power).
+        if isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptime: monotonicUptime),
+           let bmsPower = _bmsTelemetry?.dischargePowerWatts,
+           bmsPower.isFinite {
             return bmsPower
         }
-        if let vehiclePower = snapshot.vehiclePowerWatts, vehiclePower.isFinite {
+
+        // 2. When TelemetrySourceArbiter explicitly annotated the power source, enforce source + freshness strictly:
+        //    - `.smartBMS` or `.none` MUST NEVER leak stale BMS power into integration.
+        //    - `.vehicleBLE` or `.externalController` is allowed only if finite and within freshness window.
+        if let source = input.powerSource {
+            switch source {
+            case .externalController, .vehicleBLE:
+                if let age = input.powerAgeSeconds {
+                    guard age.isFinite, age >= -1.0, age <= max(0.5, _config.vehiclePowerMaxAgeSec) else {
+                        return nil
+                    }
+                }
+                if let vehiclePower = snapshot.vehiclePowerWatts, vehiclePower.isFinite {
+                    return vehiclePower
+                }
+                return nil
+            case .smartBMS, .none:
+                return nil
+            }
+        }
+
+        // 3. Legacy callers that did not supply `powerSource`:
+        //    Fallback to vehicle BLE power only when vehicle BLE is connected and reading is finite.
+        if (snapshot.bleConnected || snapshot.telemetrySource.isDirectBLE),
+           let vehiclePower = snapshot.vehiclePowerWatts,
+           vehiclePower.isFinite {
             return vehiclePower
         }
         return nil
@@ -696,7 +1463,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         }
     }
 
-    private func computeEnergyMetricsLocked(snapshot: TelemetrySnapshot) -> CustomEnergyMetrics {
+    private func computeEnergyMetricsLocked(
+        snapshot: TelemetrySnapshot,
+        monotonicUptime: TimeInterval,
+        deviceId: String?,
+        configuredNominalVoltage: Double?
+    ) -> CustomEnergyMetrics {
         let oldest = energyWindow.first ?? EnergyWindowSample(cumKm: 0, cumConsumedWh: 0, cumRegenWh: 0)
         let windowKm = max(0.0, sessionDistanceKm - oldest.cumKm)
 
@@ -719,7 +1491,15 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         }
 
         var dynamicRangeKm: Double? = nil
-        if let wh = whPerKm, wh > 0, let remWh = estimateRemainingWhLocked(snapshot: snapshot), remWh > 0 {
+        if let wh = whPerKm,
+           wh > 0,
+           let remWh = estimateRemainingWhLocked(
+               snapshot: snapshot,
+               monotonicUptime: monotonicUptime,
+               deviceId: deviceId,
+               configuredNominalVoltage: configuredNominalVoltage
+           ),
+           remWh > 0 {
             dynamicRangeKm = min(Self.maxReasonableRangeKm, max(0.0, remWh / wh))
         }
 
@@ -729,49 +1509,149 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             consumedWh: consumedWh,
             regenWh: regenWh,
             sessionDistanceKm: sessionDistanceKm,
-            windowDistanceKm: windowKm
+            windowDistanceKm: windowKm,
+            vehicleOdometerCheckDeltaKm: observedVehicleOdoDeltaKm
         )
     }
 
-    private func estimateRemainingWhLocked(snapshot: TelemetrySnapshot) -> Double? {
-        let nominalV = resolveNominalVoltageLocked(snapshot: snapshot)
+    private func estimateRemainingWhLocked(
+        snapshot: TelemetrySnapshot,
+        monotonicUptime: TimeInterval,
+        deviceId: String?,
+        configuredNominalVoltage: Double?
+    ) -> Double? {
+        let nominalV = resolveNominalVoltageLocked(
+            snapshot: snapshot,
+            monotonicUptime: monotonicUptime,
+            deviceId: deviceId,
+            configuredNominalVoltage: configuredNominalVoltage
+        )
 
-        // 1. Prefer direct BMS remainingCapacityAh * nominalV
-        if _bmsConnected, let remAh = _bmsTelemetry?.remainingCapacityAh, remAh.isFinite, remAh > 0 {
+        let bmsFresh = isBMSFreshLocked(atMonotonicUptime: monotonicUptime)
+        let confirmedProfile = resolveConfirmedBatteryProfileLocked(deviceId: deviceId)
+
+        // 1. Prefer direct fresh BMS remainingCapacityAh * nominalV
+        if bmsFresh, let remAh = _bmsTelemetry?.remainingCapacityAh, remAh.isFinite, remAh > 0 {
             return remAh * nominalV
         }
 
-        // 2. Fallback to SOC% * packWh (prefer BMS designCapacityAh, else configured fallback)
-        let soc: Int? = (_bmsConnected ? _bmsTelemetry?.socPercent : nil) ?? snapshot.vehicleBatteryPercent
+        // 2. Fallback to SOC% * packWh (prefer fresh BMS designCapacityAh, then user-confirmed capacityAh).
+        //    When a known stable device UUID is active without BMS or per-device confirmed capacity,
+        //    NEVER fall back to `_config.fallbackNominalPackWh` (return nil so dynamic range displays `--`).
+        let soc: Int? = (bmsFresh ? _bmsTelemetry?.socPercent : nil) ?? snapshot.vehicleBatteryPercent
         guard let soc, soc >= 0, soc <= 100 else { return nil }
 
+        let candidateId = deviceId ?? _bmsDeviceId
+        let hasKnownDeviceUUID = Self.isValidStableDeviceUUID(candidateId)
+
         let packWh: Double
-        if _bmsConnected, let designAh = _bmsTelemetry?.designCapacityAh, designAh.isFinite, designAh > 1.0 {
+        if bmsFresh, let designAh = _bmsTelemetry?.designCapacityAh, designAh.isFinite, designAh > 1.0 {
             packWh = designAh * nominalV
-        } else {
+        } else if let userAh = confirmedProfile?.capacityAh, userAh.isFinite, userAh > 1.0 {
+            packWh = userAh * nominalV
+        } else if !hasKnownDeviceUUID {
             packWh = max(100.0, _config.fallbackNominalPackWh)
+        } else {
+            return nil
         }
         return (Double(soc) / 100.0) * packWh
     }
 
-    private func resolveNominalVoltageLocked(snapshot: TelemetrySnapshot) -> Double {
+    private func resolveConfirmedBatteryProfileLocked(deviceId: String?) -> CustomBatteryPackProfile? {
+        let candidateId = deviceId ?? _bmsDeviceId
+        if Self.isValidStableDeviceUUID(candidateId),
+           let normKey = candidateId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+            // Strict per-device isolation: when an online stable device UUID is known,
+            // ONLY use that UUID's confirmed profile and NEVER inherit another device's or global default profile.
+            if let deviceProfile = _persistedBatteryProfilesByUUID[normKey],
+               deviceProfile.isUserConfirmed {
+                return deviceProfile
+            }
+            return nil
+        }
+        if let defaultProfile = _config.defaultBatteryProfile, defaultProfile.isUserConfirmed {
+            return defaultProfile
+        }
+        return nil
+    }
+
+    private func resolveNominalVoltageLocked(
+        snapshot: TelemetrySnapshot,
+        monotonicUptime: TimeInterval,
+        deviceId: String?,
+        configuredNominalVoltage: Double?
+    ) -> Double {
+        let candidateId = deviceId ?? _bmsDeviceId
+        let normDeviceUUID: String? = Self.isValidStableDeviceUUID(candidateId)
+            ? candidateId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            : nil
+        if normDeviceUUID != _lastResolvedDeviceUUID {
+            _lastResolvedDeviceUUID = normDeviceUUID
+            sessionLockedTransientNominalV = nil
+        }
+
+        let confirmedProfile = resolveConfirmedBatteryProfileLocked(deviceId: normDeviceUUID)
+
+        // 1. Explicit user configuration (per-call voltage, per-device UUID user-confirmed profile, or global config)
+        if let userV = configuredNominalVoltage ?? (normDeviceUUID == nil ? _config.configuredNominalVoltage : nil),
+           userV.isFinite, userV >= 24.0, userV <= 120.0 {
+            _lastResolvedNominalVoltageSource = .userConfigured
+            return userV
+        }
+        if let profileV = confirmedProfile?.effectiveNominalVoltageV {
+            _lastResolvedNominalVoltageSource = .userConfigured
+            return profileV
+        }
+
+        // 2. User-confirmed per-device nominal voltage (keyed strictly by stable UUID)
+        if let normKey = normDeviceUUID,
+           let persistedV = _persistedNominalVoltageByDevice[normKey],
+           persistedV.isFinite, persistedV >= 24.0, persistedV <= 120.0 {
+            _lastResolvedNominalVoltageSource = .persistedDeviceSpec
+            return persistedV
+        }
+
+        // 3. Deterministic fresh BMS cell-count spec (using user-confirmed chemistry if present, NEVER instantaneous cell voltage)
+        if isBMSFreshLocked(atMonotonicUptime: monotonicUptime),
+           let bms = _bmsTelemetry,
+           let bmsSpecV = Self.nominalVoltageFromBMSCellSpec(bms, chemistry: confirmedProfile?.chemistry) {
+            _lastResolvedNominalVoltageSource = .bmsCellSpec
+            return bmsSpecV
+        }
+
+        // 4. Upstream snapshot nominal voltage (already resolved by BatteryResolver from user settings / vehicle spec)
         if let nom = snapshot.batteryNominalVoltage, nom >= 24, nom <= 120 {
+            _lastResolvedNominalVoltageSource = .snapshotNominal
             return Double(nom)
         }
-        let liveV = (_bmsConnected ? _bmsTelemetry?.packVoltageVolts : nil) ?? snapshot.vehicleBatteryVoltage
-        if let v = liveV, v.isFinite, v >= 20.0 {
-            switch v {
-            case ..<54.0: return 48.0
-            case ..<66.0: return 60.0
-            case ..<82.0: return 72.0
-            case ..<92.0: return 84.0
-            default: return 96.0
-            }
+
+        // 5. Transient terminal voltage estimate (NEVER persisted; locked within the current session once inferred
+        //    so voltage sag across a threshold cannot cause mid-ride tier jumping).
+        if let lockedTransient = sessionLockedTransientNominalV {
+            _lastResolvedNominalVoltageSource = .transientVoltageEstimate
+            return lockedTransient
         }
+        let liveV = (isBMSFreshLocked(atMonotonicUptime: monotonicUptime) ? _bmsTelemetry?.packVoltageVolts : nil)
+            ?? snapshot.vehicleBatteryVoltage
+        if let v = liveV, v.isFinite, v >= 20.0 {
+            _lastResolvedNominalVoltageSource = .transientVoltageEstimate
+            let tier: Double
+            switch v {
+            case ..<56.0: tier = 48.0
+            case ..<68.5: tier = 60.0
+            case ..<85.5: tier = 72.0
+            case ..<98.0: tier = 84.0
+            default: tier = 96.0
+            }
+            sessionLockedTransientNominalV = tier
+            return tier
+        }
+
+        _lastResolvedNominalVoltageSource = .defaultFallback
         return 72.0
     }
 
-    private func updateSessionBMSExtremesLocked(_ bms: BMSTelemetry) {
+    private func updateSessionBMSExtremesLocked(_ bms: BMSTelemetry, includePowerExtremes: Bool = true) {
         if let delta = bms.deltaCellMillivolts, delta >= 0 {
             sessionMaxCellDeltaMv = sessionMaxCellDeltaMv.map { max($0, delta) } ?? delta
         }
@@ -781,39 +1661,42 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         if let mosT = bms.mosfetTempC, mosT.isFinite, mosT > -40, mosT < 180 {
             sessionMaxMosTempC = sessionMaxMosTempC.map { max($0, mosT) } ?? mosT
         }
-        if let p = bms.dischargePowerWatts, p.isFinite {
-            if p > Self.powerDeadbandWatts {
-                sessionPeakPowerW = max(sessionPeakPowerW, p)
-            } else if p < -Self.powerDeadbandWatts {
-                sessionPeakRegenW = max(sessionPeakRegenW, abs(p))
+        if includePowerExtremes {
+            if let p = bms.dischargePowerWatts, p.isFinite {
+                if p > Self.powerDeadbandWatts {
+                    sessionPeakPowerW = max(sessionPeakPowerW, p)
+                } else if p < -Self.powerDeadbandWatts {
+                    sessionPeakRegenW = max(sessionPeakRegenW, abs(p))
+                }
             }
-        }
-        if bms.peakPowerWatts.isFinite {
-            sessionPeakPowerW = max(sessionPeakPowerW, bms.peakPowerWatts)
-        }
-        if bms.peakRegenWatts.isFinite {
-            sessionPeakRegenW = max(sessionPeakRegenW, bms.peakRegenWatts)
-        }
-        if let cur = bms.currentAmps, cur.isFinite {
-            // Convention: negative = discharging, positive = charging/regen
-            if cur < 0 {
-                sessionPeakDischargeCurrentA = max(sessionPeakDischargeCurrentA, abs(cur))
-            } else if cur > 0 {
-                sessionPeakChargeCurrentA = max(sessionPeakChargeCurrentA, cur)
+            if let cur = bms.currentAmps, cur.isFinite {
+                // Convention: negative = discharging, positive = charging/regen
+                if cur < 0 {
+                    sessionPeakDischargeCurrentA = max(sessionPeakDischargeCurrentA, abs(cur))
+                } else if cur > 0 {
+                    sessionPeakChargeCurrentA = max(sessionPeakChargeCurrentA, cur)
+                }
             }
         }
     }
 
     private func archiveCurrentSessionLocked(at endTs: TimeInterval, reason: String) -> CustomTripArchiveSummary? {
-        guard sessionDistanceKm >= _config.minimumArchiveDistanceKm else {
+        guard sessionActive, sessionDistanceKm >= _config.minimumArchiveDistanceKm else {
             return nil
         }
         let startTs = sessionStartedAt ?? endTs
-        let duration = max(1.0, endTs - startTs)
-        let avgSpeed = sessionDistanceKm / (duration / 3600.0)
+        let duration: TimeInterval
+        if let startMono = sessionStartedMonotonicUptime,
+           let endMono = lastMonotonicUptimeSec,
+           endMono >= startMono {
+            duration = max(1.0, endMono - startMono)
+        } else {
+            duration = max(1.0, endTs - startTs)
+        }
+        let avgSpeed = (sessionDistanceKm / duration) * 3600.0
         let netWh = max(0.0, consumedWh - regenWh)
-        let avgWhPerKm: Double? = sessionDistanceKm >= 0.05 && netWh > 0
-            ? min(Self.maxReasonableWhPerKm, max(Self.minReasonableWhPerKm, netWh / sessionDistanceKm))
+        let avgWhPerKm: Double? = sessionDistanceKm >= 0.1
+            ? (netWh > 0.01 ? netWh / sessionDistanceKm : (consumedWh > 0.01 ? consumedWh / sessionDistanceKm : nil))
             : nil
 
         return CustomTripArchiveSummary(

@@ -223,8 +223,18 @@ private final class ThemeGalleryPreviewEngine: ObservableObject {
     @Published var thumbnails: [GalleryThumbnailKey: CGImage] = [:]
 
     private let queue = DispatchQueue(label: "NinebotDash.themeGalleryPreview", qos: .userInitiated)
-    private let liveRenderer = DashboardRenderer()
-    private let thumbnailRenderer = DashboardRenderer(spriteCacheByteLimit: 12 * 1024 * 1024)
+    private let liveRenderer: DashboardRenderer = {
+        let r = DashboardRenderer()
+        r.overlaySessionHub = nil
+        r.isPreviewRenderer = true
+        return r
+    }()
+    private let thumbnailRenderer: DashboardRenderer = {
+        let r = DashboardRenderer(spriteCacheByteLimit: 12 * 1024 * 1024)
+        r.overlaySessionHub = nil
+        r.isPreviewRenderer = true
+        return r
+    }()
     private let simulator = DemoRideSimulator()
     private let colorSpace = CGColorSpaceCreateDeviceRGB()
 

@@ -546,7 +546,8 @@ class YanyangBMSDriver : BMSDriver {
             telemetry.copy(
                 cellCount = cellCount,
                 packVoltageVolts = voltageVolts,
-                currentAmps = currentAmps
+                currentAmps = currentAmps,
+                powerUpdatedUptimeSec = uptimeSec
             ),
             nowWallMs,
             uptimeSec

@@ -5,6 +5,7 @@ package com.zyfzsi.ninebotdash.custom
 
 import com.zyfzsi.ninebotdash.core.bms.BMSTelemetry
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
+import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -24,24 +25,38 @@ class CustomStage2TripAndHealthTests {
     fun testYYBMSSessionExtremesTrackDeltaTempPowerAndCurrents() {
         val hub = CustomRideSessionHub()
 
+        // Activate a real ride session first (inactive sessions must not accumulate session extremes).
+        val startSnap = TelemetrySnapshot(
+            telemetrySource = TelemetrySource.VEHICLE_BLE,
+            bleConnected = true,
+            speedKmh = 20.0
+        )
+        hub.ingestTelemetry(
+            LiveRideTelemetryInput(snapshot = startSnap, monotonicUptimeSec = 99.0, wallTimestampSec = 99.0, isStreaming = true)
+        )
+
         val bms1 = BMSTelemetry(
             packVoltageVolts = 76.0,
             currentAmps = -32.5, // discharging 32.5A
             dischargePowerWatts = 2470.0,
             deltaCellMillivolts = 28,
             temperaturesC = listOf(32.0, 35.5),
-            mosfetTempC = 48.0
+            mosfetTempC = 48.0,
+            lastUpdatedUptimeSec = 100.0,
+            powerUpdatedUptimeSec = 100.0
         )
-        hub.updateBMSTelemetry(bms1, connected = true, atTimestampSec = 100.0)
+        hub.updateBMSTelemetry(bms1, connected = true, atTimestampSec = 100.0, monotonicUptimeSec = 100.0)
 
         val bms2 = bms1.copy(
             currentAmps = 14.2, // regen / charging 14.2A
             dischargePowerWatts = -1080.0,
             deltaCellMillivolts = 64,
             temperaturesC = listOf(34.0, 41.2),
-            mosfetTempC = 61.5
+            mosfetTempC = 61.5,
+            lastUpdatedUptimeSec = 102.0,
+            powerUpdatedUptimeSec = 102.0
         )
-        hub.updateBMSTelemetry(bms2, connected = true, atTimestampSec = 102.0)
+        hub.updateBMSTelemetry(bms2, connected = true, atTimestampSec = 102.0, monotonicUptimeSec = 102.0)
 
         val ext = hub.currentSessionBMSExtremes()
         assertEquals(64, ext.maxCellDeltaMv)
@@ -69,57 +84,75 @@ class CustomStage2TripAndHealthTests {
             config = CustomRideSessionConfig(minimumArchiveDistanceKm = 0.10)
         )
 
-        val bms = BMSTelemetry(
+        var bms = BMSTelemetry(
             deltaCellMillivolts = 35,
-            dischargePowerWatts = 900.0
+            dischargePowerWatts = 900.0,
+            lastUpdatedUptimeSec = 1000.0,
+            powerUpdatedUptimeSec = 1000.0
         )
-        hub.updateBMSTelemetry(bms, connected = true, atTimestampSec = 1000.0)
+        hub.updateBMSTelemetry(bms, connected = true, atTimestampSec = 1000.0, monotonicUptimeSec = 1000.0)
 
         // Null-island (0, 0) must be ignored
-        hub.updateLiveCoordinate(latitude = 0.0, longitude = 0.0, altitudeMeters = 10.0)
+        hub.updateLiveCoordinate(latitude = 0.0, longitude = 0.0, altitudeMeters = 10.0, fixUptimeSec = 1000.0)
         val s0 = TelemetrySnapshot(
             timestampMs = 1_000_000L,
-            speedKmh = 30.0,
+            telemetrySource = TelemetrySource.VEHICLE_BLE,
+            bleConnected = true,
+            hasGPSFix = true,
+            speedKmh = 36.0,
             tripDistanceKm = 0.0,
             isSimulated = false
         )
-        hub.ingestRenderSnapshot(s0, isStreaming = true)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s0, monotonicUptimeSec = 1000.0, isStreaming = true))
         assertEquals(0, hub.currentSessionTrackPointCount)
 
         // Valid start point (Beijing) -> recorded (#1)
-        hub.updateLiveCoordinate(latitude = 39.904200, longitude = 116.407400, altitudeMeters = 43.0)
-        val s1 = s0.copy(timestampMs = 1_000_200L, tripDistanceKm = 0.05)
-        hub.ingestRenderSnapshot(s1, isStreaming = true)
+        hub.updateLiveCoordinate(latitude = 39.904200, longitude = 116.407400, altitudeMeters = 43.0, fixUptimeSec = 1000.2, sampleTimestampSec = 1000.2)
+        val s1 = s0.copy(timestampMs = 1_000_200L)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s1, monotonicUptimeSec = 1000.2, isStreaming = true))
         assertEquals(1, hub.currentSessionTrackPointCount)
 
         // 0.3s later and only ~1m away -> skipped
-        hub.updateLiveCoordinate(latitude = 39.904209, longitude = 116.407400, altitudeMeters = 43.0)
-        val s2 = s1.copy(timestampMs = 1_000_500L, tripDistanceKm = 0.06)
-        hub.ingestRenderSnapshot(s2, isStreaming = true)
+        hub.updateLiveCoordinate(latitude = 39.904209, longitude = 116.407400, altitudeMeters = 43.0, fixUptimeSec = 1000.5, sampleTimestampSec = 1000.5)
+        val s2 = s1.copy(timestampMs = 1_000_500L)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s2, monotonicUptimeSec = 1000.5, isStreaming = true))
         assertEquals(1, hub.currentSessionTrackPointCount)
 
         // 0.6s later but moved ~11m (>= 5m) -> recorded (#2)
-        hub.updateLiveCoordinate(latitude = 39.904300, longitude = 116.407400, altitudeMeters = 44.0)
-        val s3 = s2.copy(timestampMs = 1_000_800L, tripDistanceKm = 0.08)
-        hub.ingestRenderSnapshot(s3, isStreaming = true)
+        hub.updateLiveCoordinate(latitude = 39.904300, longitude = 116.407400, altitudeMeters = 44.0, fixUptimeSec = 1000.8, sampleTimestampSec = 1000.8)
+        val s3 = s2.copy(timestampMs = 1_000_800L)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s3, monotonicUptimeSec = 1000.8, isStreaming = true))
         assertEquals(2, hub.currentSessionTrackPointCount)
 
-        // 1.1s later at same spot (>= 1 Hz) -> recorded (#3)
-        val s4 = s3.copy(timestampMs = 1_001_900L, tripDistanceKm = 0.25)
-        hub.ingestRenderSnapshot(s4, isStreaming = true)
+        // 1.1s later with fresh GPS fix at same spot (>= 1 Hz) -> recorded (#3)
+        hub.updateLiveCoordinate(latitude = 39.904300, longitude = 116.407400, altitudeMeters = 44.0, fixUptimeSec = 1001.9, sampleTimestampSec = 1001.9)
+        val s4 = s3.copy(timestampMs = 1_001_900L)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s4, monotonicUptimeSec = 1001.9, isStreaming = true))
         assertEquals(3, hub.currentSessionTrackPointCount)
 
-        // Simulated frame must NOT append track points
-        val sim = s4.copy(timestampMs = 1_005_000L, isSimulated = true)
-        hub.ingestRenderSnapshot(sim, isStreaming = true)
+        // Continue riding at 36 km/h for 12s (without GPS coordinate updates, so no extra track points)
+        // to legitimately accumulate > 0.10 km via calibrated speed integration (never via fake tripDistanceKm jump)
+        hub.updateLiveCoordinate(latitude = null, longitude = null)
+        for (sec in 2..14) {
+            val t = 1000.0 + sec.toDouble()
+            bms = bms.copy(lastUpdatedUptimeSec = t, powerUpdatedUptimeSec = t)
+            hub.updateBMSTelemetry(bms, connected = true, atTimestampSec = t, monotonicUptimeSec = t)
+            val s = s4.copy(timestampMs = (t * 1000.0).toLong())
+            hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s, monotonicUptimeSec = t, isStreaming = true))
+        }
+
+        // Simulated frame must NOT append track points or pollute distance
+        hub.updateLiveCoordinate(latitude = 39.905000, longitude = 116.407400, altitudeMeters = 44.0, fixUptimeSec = 1015.0, sampleTimestampSec = 1015.0)
+        val sim = s4.copy(timestampMs = 1_015_000L, isSimulated = true)
+        hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = sim, monotonicUptimeSec = 1015.0, isStreaming = true))
         assertEquals(3, hub.currentSessionTrackPointCount)
 
         // Archive full recorded trip
-        val recorded = hub.finalizeAndArchiveRecordedTrip(atTimestampSec = 1010.0, reason = "manual")
+        val recorded = hub.finalizeAndArchiveRecordedTrip(atTimestampSec = 1015.0, reason = "manual")
         assertNotNull(recorded)
         assertEquals(3, recorded?.trackPoints?.size)
         assertEquals(35, recorded?.trackPoints?.firstOrNull()?.cellDeltaMv)
-        assertTrue((recorded?.summary?.distanceKm ?: 0.0) >= 0.25)
+        assertTrue((recorded?.summary?.distanceKm ?: 0.0) >= 0.12)
         assertEquals(0, hub.currentSessionTrackPointCount)
     }
 

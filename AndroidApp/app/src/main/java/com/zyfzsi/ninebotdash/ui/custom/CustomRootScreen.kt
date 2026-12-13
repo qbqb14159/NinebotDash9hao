@@ -107,6 +107,8 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.zyfzsi.ninebotdash.ble.AndroidBleTransport
+import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
+import com.zyfzsi.ninebotdash.core.battery.BatteryVoltagePlatform
 import com.zyfzsi.ninebotdash.core.bms.BMSKind
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
 import com.zyfzsi.ninebotdash.core.navigation.NavigationStatus
@@ -115,6 +117,7 @@ import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardBrand
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
 import com.zyfzsi.ninebotdash.core.hottheme.ThemeSelection
+import com.zyfzsi.ninebotdash.custom.CustomBatteryPackProfile
 import com.zyfzsi.ninebotdash.custom.CustomColorSchemePreference
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomFeatureUiState
@@ -1735,6 +1738,147 @@ private fun SettingsTabContent(
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+        }
+
+        // 3.5 电池规格与动态续航
+        CustomSectionCard {
+            Text("电池规格与动态续航", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            val targetLabel = buildString {
+                append(customState.activeBatteryProfileTarget.displayLabel)
+                customState.activeBatteryProfileDeviceId?.let { append(" ($it)") }
+            }
+            Text(
+                text = "当前绑定目标：$targetLabel",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.primary
+            )
+            if (!customState.batteryConfigIsUserConfirmed) {
+                Spacer(Modifier.height(6.dp))
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = Color(0xFFFF9500).copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, Color(0xFFFF9500).copy(alpha = 0.4f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        text = "当前电池规格尚未确认保存，动态续航将按保守策略抑制或仅作参考。",
+                        fontSize = 12.sp,
+                        color = Color(0xFFFF9500),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("电芯化学体系", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    FilterChip(
+                        selected = customState.batteryConfigChemistry == null,
+                        onClick = { customStore.setBatteryConfigChemistry(null) },
+                        label = { Text("未指定", fontSize = 12.sp) }
+                    )
+                }
+                items(BatteryChemistry.entries) { chem ->
+                    FilterChip(
+                        selected = customState.batteryConfigChemistry == chem,
+                        onClick = { customStore.setBatteryConfigChemistry(chem) },
+                        label = { Text(chem.displayName, fontSize = 12.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("串联串数 (S)", fontSize = 14.sp, modifier = Modifier.weight(1f))
+                OutlinedButton(
+                    onClick = {
+                        val cur = customState.batteryConfigCellCount
+                        val next = if (cur <= 6) 0 else cur - 1
+                        customStore.setBatteryConfigCellCount(next)
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) { Text("-", fontWeight = FontWeight.Bold) }
+                Spacer(Modifier.width(10.dp))
+                Text(
+                    text = if (customState.batteryConfigCellCount in 6..36) "${customState.batteryConfigCellCount}S" else "未指定",
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp
+                )
+                Spacer(Modifier.width(10.dp))
+                OutlinedButton(
+                    onClick = {
+                        val cur = customState.batteryConfigCellCount
+                        val next = if (cur < 6) 16 else (cur + 1).coerceAtMost(36)
+                        customStore.setBatteryConfigCellCount(next)
+                    },
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)
+                ) { Text("+", fontWeight = FontWeight.Bold) }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("标称电压平台 (V)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val voltageOptions = listOf(0.0, 48.0, 60.0, 72.0, 84.0, 96.0, 108.0)
+                items(voltageOptions) { v ->
+                    val selected = kotlin.math.abs(customState.batteryConfigNominalVoltage - v) < 0.5
+                    FilterChip(
+                        selected = selected,
+                        onClick = { customStore.setBatteryConfigNominalVoltage(v) },
+                        label = { Text(if (v <= 0.0) "自动" else "${v.roundToInt()}V", fontSize = 12.sp) }
+                    )
+                }
+            }
+            val effectiveSelectedNominalVoltage = CustomBatteryPackProfile(
+                nominalVoltageV = customState.batteryConfigNominalVoltage.takeIf { it in 24.0..120.0 },
+                chemistry = customState.batteryConfigChemistry,
+                cellCount = customState.batteryConfigCellCount.takeIf { it in 6..36 },
+                capacityAh = customState.batteryConfigCapacityAh.takeIf { it in 5.0..300.0 },
+                isUserConfirmed = true
+            ).effectiveNominalVoltageV ?: 0.0
+            if (effectiveSelectedNominalVoltage >= 84.0) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "84/96/108V 规格由定制动态续航与 BMS 独立生效；上游电压估算平台仅支持 48/60/72V，保存时将自动切回「自动」以避免档位冲突。",
+                    fontSize = 11.5.sp,
+                    color = Color(0xFFFF9500)
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("电池容量 (Ah)", fontSize = 14.sp, modifier = Modifier.weight(1f))
+                Text(
+                    text = if (customState.batteryConfigCapacityAh >= 5.0) {
+                        String.format(Locale.US, "%.0f Ah", customState.batteryConfigCapacityAh)
+                    } else {
+                        "未指定"
+                    },
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Slider(
+                value = customState.batteryConfigCapacityAh.toFloat().coerceIn(0f, 200f),
+                onValueChange = { raw ->
+                    val rounded = raw.roundToInt().toDouble()
+                    customStore.setBatteryConfigCapacityAh(if (rounded < 5.0) 0.0 else rounded)
+                },
+                valueRange = 0f..200f
+            )
+            Button(
+                onClick = {
+                    val profile = customStore.saveUserConfirmedBatteryProfile()
+                    val updatedBat = CustomFeatureStore.syncUpstreamBatterySettings(
+                        current = state.batterySettings,
+                        profile = profile
+                    )
+                    runtime.updateBatterySettings(updatedBat, resetEstimator = false)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text("确认并保存电池规格", fontWeight = FontWeight.SemiBold)
             }
         }
 
