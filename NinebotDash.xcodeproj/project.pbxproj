@@ -52,6 +52,7 @@
 		48D376F7336B8F06BBAF3F44 /* LiveTelemetryScheduler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0C642A32961A69A02DF8FEB5 /* LiveTelemetryScheduler.swift */; };
 		8A2028170152C5636EDDAB6F /* PowerWaveformOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */; };
 		649A155AF941910F712B1139 /* SafetyGuardianOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */; };
+		7A8B9C0D1E2F3A4B5C6D7E8F /* TripDraftCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6F7E8D9C0B1A2F3E4D5C6B7A /* TripDraftCoordinator.swift */; };
 		8D67994B19BEA73666197038 /* TripRecorderStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 32E253E3772BC140B443E628 /* TripRecorderStore.swift */; };
 		3CC34EFE87148B646C4E9630 /* CustomWallpaperStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8ABF268BC92CF80A54CE59AB /* CustomWallpaperStore.swift */; };
 		1B0C7B69C9ECCD9186B5AA4D /* DashboardRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */; };
@@ -326,6 +327,7 @@
 		0C642A32961A69A02DF8FEB5 /* LiveTelemetryScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "LiveTelemetryScheduler.swift"; path = "Sources/NinebotDashCore/Custom/LiveTelemetryScheduler.swift"; sourceTree = "<group>"; };
 		3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "PowerWaveformOverlay.swift"; path = "Sources/NinebotDashCore/Custom/PowerWaveformOverlay.swift"; sourceTree = "<group>"; };
 		9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SafetyGuardianOverlay.swift"; path = "Sources/NinebotDashCore/Custom/SafetyGuardianOverlay.swift"; sourceTree = "<group>"; };
+		6F7E8D9C0B1A2F3E4D5C6B7A /* TripDraftCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TripDraftCoordinator.swift"; path = "Sources/NinebotDashCore/Custom/TripDraftCoordinator.swift"; sourceTree = "<group>"; };
 		32E253E3772BC140B443E628 /* TripRecorderStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TripRecorderStore.swift"; path = "Sources/NinebotDashCore/Custom/TripRecorderStore.swift"; sourceTree = "<group>"; };
 		8ABF268BC92CF80A54CE59AB /* CustomWallpaperStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomWallpaperStore.swift"; path = "Sources/NinebotDashCore/CustomWallpaperStore.swift"; sourceTree = "<group>"; };
 		CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "DashboardRenderer.swift"; path = "Sources/NinebotDashCore/DashboardRenderer.swift"; sourceTree = "<group>"; };
@@ -621,6 +623,7 @@
 				0C642A32961A69A02DF8FEB5 /* LiveTelemetryScheduler.swift */,
 				3E08A5EA1F19A5A86205D193 /* PowerWaveformOverlay.swift */,
 				9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */,
+				6F7E8D9C0B1A2F3E4D5C6B7A /* TripDraftCoordinator.swift */,
 				32E253E3772BC140B443E628 /* TripRecorderStore.swift */,
 				8ABF268BC92CF80A54CE59AB /* CustomWallpaperStore.swift */,
 				CD8D6806AD3229784DC51233 /* DashboardRenderer.swift */,
@@ -1093,6 +1096,7 @@
 				48D376F7336B8F06BBAF3F44 /* LiveTelemetryScheduler.swift in Sources */,
 				8A2028170152C5636EDDAB6F /* PowerWaveformOverlay.swift in Sources */,
 				649A155AF941910F712B1139 /* SafetyGuardianOverlay.swift in Sources */,
+				7A8B9C0D1E2F3A4B5C6D7E8F /* TripDraftCoordinator.swift in Sources */,
 				8D67994B19BEA73666197038 /* TripRecorderStore.swift in Sources */,
 				3CC34EFE87148B646C4E9630 /* CustomWallpaperStore.swift in Sources */,
 				1B0C7B69C9ECCD9186B5AA4D /* DashboardRenderer.swift in Sources */,

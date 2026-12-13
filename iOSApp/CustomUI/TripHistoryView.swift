@@ -12,6 +12,7 @@ import NinebotDashCore
 struct TripHistoryView: View {
     @ObservedObject var customStore: CustomFeatureStore
     @State private var tripPendingDelete: RecordedTrip?
+    @State private var draftPendingDiscard: RecoverableTripDraft?
     @State private var liveDistanceKm: Double = 0
     @State private var livePointCount: Int = 0
 
@@ -34,6 +35,18 @@ struct TripHistoryView: View {
         ScrollView {
             VStack(spacing: 16) {
                 summaryOverviewCard
+
+                if let errorText = customStore.tripPersistenceErrorBanner {
+                    persistenceErrorBanner(errorText)
+                }
+
+                if !customStore.pendingFailedTrips.isEmpty {
+                    pendingRetryListCard
+                }
+
+                if !customStore.recoverableTripDrafts.isEmpty {
+                    recoverableDraftsCard
+                }
 
                 if liveDistanceKm >= TripRecorderStore.defaultMinimumDistanceKm {
                     activeSessionBanner
@@ -95,11 +108,142 @@ struct TripHistoryView: View {
         } message: {
             Text("删除后将从本地文档目录移除该趟轨迹与统计文件，无法恢复。")
         }
+        .confirmationDialog(
+            "放弃这条未保存的骑行草稿？",
+            isPresented: Binding(
+                get: { draftPendingDiscard != nil },
+                set: { if !$0 { draftPendingDiscard = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = draftPendingDiscard {
+                Button("确认放弃", role: .destructive) {
+                    customStore.discardDraft(sessionId: target.sessionId)
+                    draftPendingDiscard = nil
+                }
+            }
+            Button("取消", role: .cancel) {
+                draftPendingDiscard = nil
+            }
+        } message: {
+            Text("放弃后将永久删除该草稿记录且无法恢复；若草稿正被待重试行程依赖，系统将自动阻止单独删除。")
+        }
     }
 
     private func refreshLiveSessionStats() {
         liveDistanceKm = CustomRideSessionHub.shared.currentSessionDistanceKm
-        livePointCount = CustomRideSessionHub.shared.currentSessionTrackPointCount
+        livePointCount = CustomRideSessionHub.shared.totalRecordedTrackPointCount
+    }
+
+    private func persistenceErrorBanner(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+            Spacer()
+            Button {
+                customStore.dismissPersistenceError()
+            } label: {
+                Image(systemName: "xmark.circle.fill")
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(12)
+        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+
+    private var pendingRetryListCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            CustomCardHeader(
+                title: "待重试保存的行程",
+                systemImage: "arrow.triangle.2.circlepath.circle.fill",
+                trailingText: "\(customStore.pendingFailedTrips.count) 趟",
+                tint: .orange
+            )
+            ForEach(customStore.pendingFailedTrips) { item in
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(String(
+                            format: "%@ · %.2f km · %@",
+                            Self.formatDateHeader(item.trip.summary.startedAt),
+                            item.trip.summary.distanceKm,
+                            Self.formatDuration(item.trip.summary.durationSec)
+                        ))
+                        .font(.caption.weight(.semibold).monospacedDigit())
+                        Text("\(item.lastErrorMessage)（已尝试 \(item.retryCount) 次）")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    Spacer()
+                    Button("立即重试") {
+                        customStore.retryFailedTrip(sessionId: item.id)
+                    }
+                    .font(.caption.weight(.semibold))
+                    .buttonStyle(.borderedProminent)
+                    .tint(.orange)
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(14)
+        .customNativeCard()
+    }
+
+    private var recoverableDraftsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            CustomCardHeader(
+                title: "未保存骑行草稿（可恢复）",
+                systemImage: "clock.arrow.circlepath",
+                trailingText: "\(customStore.recoverableTripDrafts.count) 趟",
+                tint: .blue
+            )
+            ForEach(customStore.recoverableTripDrafts) { draft in
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(Self.formatDateHeader(draft.startedAt))
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                        Text(String(
+                            format: "%.2f km · %@ · %d 个轨迹点",
+                            draft.distanceKm,
+                            Self.formatDuration(draft.durationSec),
+                            draft.trackPointCount
+                        ))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    HStack(spacing: 6) {
+                        Button("放弃", role: .destructive) {
+                            draftPendingDiscard = draft
+                        }
+                        .font(.caption.weight(.medium))
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+
+                        Button("恢复保存") {
+                            customStore.recoverDraft(sessionId: draft.sessionId)
+                        }
+                        .font(.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .background(Color.blue.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+        }
+        .padding(14)
+        .customNativeCard()
     }
 
     private var summaryOverviewCard: some View {
@@ -273,8 +417,9 @@ struct TripHistoryView: View {
         switch raw {
         case PowerOffAutoStopReason.bleDisconnected.rawValue: return "断连归档"
         case PowerOffAutoStopReason.vehiclePoweredOff.rawValue: return "熄火归档"
-        case "stop_stream": return "停流归档"
+        case "stop_streaming", "stop_stream": return "停流归档"
         case "reset_trip": return "清零前归档"
+        case "crash_recovery": return "异常恢复"
         default: return "手动保存"
         }
     }

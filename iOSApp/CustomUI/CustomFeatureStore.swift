@@ -203,8 +203,12 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
 
     @Published var lastAutoArchivedTrip: CustomTripArchiveSummary?
     @Published var recordedTrips: [RecordedTrip] = []
+    @Published var recoverableTripDrafts: [RecoverableTripDraft] = []
+    @Published var pendingFailedTrips: [PendingRetryTripRecord] = []
+    @Published var tripPersistenceErrorBanner: String? = nil
     @Published var pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion?
     private var wasStreamingToNinebot: Bool = false
+    private let tripIOQueue = DispatchQueue(label: "com.ninebotdash9hao.trip.store.io", qos: .userInitiated)
 
     private init() {
         let ud = UserDefaults.standard
@@ -267,7 +271,6 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         self.safetyTireLowBar = savedTireLow
         self.safetyTireHighBar = savedTireHigh
         self.autoStopOnPowerOffEnabled = savedAutoStop
-        self.recordedTrips = TripRecorderStore.shared.loadAll()
         if let savedData = ud.data(forKey: Keys.deviceBatteryProfiles),
            let decoded = try? JSONDecoder().decode([String: CustomBatteryPackProfile].self, from: savedData) {
             CustomRideSessionHub.shared.setPersistedBatteryProfiles(decoded)
@@ -303,6 +306,30 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
         syncSafetyGuardianConfig()
         syncRideSessionConfig()
+        setupTripDraftCoordinator()
+    }
+
+    private func setupTripDraftCoordinator() {
+        let coordinator = TripDraftCoordinator.shared
+        coordinator.setOnStateChanged { [weak self] state in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.recoverableTripDrafts = state.recoverableDrafts
+                self.pendingFailedTrips = state.pendingFailedTrips
+                self.tripPersistenceErrorBanner = state.lastErrorMessage
+            }
+        }
+        coordinator.setOnTripSaved { [weak self] savedTrip in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.lastAutoArchivedTrip = savedTrip.summary
+                self.reloadRecordedTrips()
+            }
+        }
+        coordinator.startMonitoring()
+        coordinator.performStartupRecoveryAsync { [weak self] _ in
+            self?.reloadRecordedTrips()
+        }
     }
 
     private func syncSafetyGuardianConfig() {
@@ -384,7 +411,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 guard let self, let controller else { return }
                 Task { @MainActor in
                     if self.wasStreamingToNinebot && !isStreaming && !isDemo {
-                        self.archiveCurrentRideNow(reason: "stop_stream")
+                        self.archiveCurrentRideNow(reason: "stop_streaming")
                     }
                     self.wasStreamingToNinebot = isStreaming
                     self.evaluatePowerOffAutoStop(
@@ -452,46 +479,176 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             )
         }
 
-        if let recorded = action.recordedTrip {
+        if let frozen = action.frozenPacket {
+            lastAutoArchivedTrip = frozen.summary
+            TripDraftCoordinator.shared.archiveFrozenPacketAsync(frozen) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch result {
+                    case .success(let saved):
+                        self.lastAutoArchivedTrip = saved.summary
+                        self.reloadRecordedTrips()
+                    case .failure(let error):
+                        self.tripPersistenceErrorBanner = error.userFacingMessage
+                    }
+                }
+            }
+        } else if let recorded = action.recordedTrip {
             lastAutoArchivedTrip = recorded.summary
-            persistRecordedTrip(recorded)
+            let fallbackPacket = FrozenTripArchivePacket(
+                sessionId: recorded.summary.id,
+                summary: recorded.summary,
+                tailTrackPoints: recorded.trackPoints.enumerated().map { idx, pt in
+                    SequencedTripTrackPoint(seq: idx + 1, point: pt)
+                },
+                lastFlushedSequence: 0,
+                totalTrackPointCount: recorded.trackPoints.count,
+                reason: recorded.summary.archiveReason,
+                frozenAt: recorded.summary.endedAt
+            )
+            TripDraftCoordinator.shared.archiveFrozenPacketAsync(fallbackPacket) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.reloadRecordedTrips()
+                    case .failure(let error):
+                        self.tripPersistenceErrorBanner = error.userFacingMessage
+                    }
+                }
+            }
         } else if let archived = action.archivedTrip {
             lastAutoArchivedTrip = archived
-            persistRecordedTrip(RecordedTrip(summary: archived, trackPoints: []))
+            let fallbackPacket = FrozenTripArchivePacket(
+                sessionId: archived.id,
+                summary: archived,
+                tailTrackPoints: [],
+                lastFlushedSequence: 0,
+                totalTrackPointCount: 0,
+                reason: archived.archiveReason,
+                frozenAt: archived.endedAt
+            )
+            TripDraftCoordinator.shared.archiveFrozenPacketAsync(fallbackPacket) { [weak self] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        self.reloadRecordedTrips()
+                    case .failure(let error):
+                        self.tripPersistenceErrorBanner = error.userFacingMessage
+                    }
+                }
+            }
         }
     }
 
     func reloadRecordedTrips() {
-        let loaded = TripRecorderStore.shared.loadAll()
-        if Thread.isMainThread {
-            recordedTrips = loaded
-        } else {
-            DispatchQueue.main.async { [weak self] in
+        tripIOQueue.async { [weak self] in
+            let loaded = TripRecorderStore.shared.loadAll()
+            DispatchQueue.main.async {
                 self?.recordedTrips = loaded
             }
         }
     }
 
     @discardableResult
-    func archiveCurrentRideNow(reason: String = "manual") -> RecordedTrip? {
-        guard let recorded = CustomRideSessionHub.shared.finalizeAndArchiveRecordedTrip(reason: reason) else {
-            return nil
+    func archiveCurrentRideNow(reason: String = "manual") -> Bool {
+        guard let packet = CustomRideSessionHub.shared.freezeAndDetachActiveSessionForArchive(reason: reason) else {
+            return false
         }
-        persistRecordedTrip(recorded)
-        return recorded
+        TripDraftCoordinator.shared.archiveFrozenPacketAsync(packet) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let saved):
+                    self.lastAutoArchivedTrip = saved.summary
+                    self.reloadRecordedTrips()
+                case .failure(let error):
+                    self.tripPersistenceErrorBanner = error.userFacingMessage
+                }
+            }
+        }
+        return true
     }
 
     func deleteRecordedTrip(id: String) {
-        try? TripRecorderStore.shared.delete(tripId: id)
-        reloadRecordedTrips()
+        TripDraftCoordinator.shared.deleteFormalTripAsync(sessionId: id) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let outcome):
+                    if let auxError = outcome.auxiliaryCleanupError {
+                        if outcome.tombstonePersisted {
+                            self.tripPersistenceErrorBanner = "行程已删除，但辅助缓存清理失败（已记录防恢复删除标记，后续重启或重试将继续补清）：\(auxError.userFacingMessage)"
+                        } else {
+                            self.tripPersistenceErrorBanner = "删除未完全提交（删除标记未落盘，辅助缓存清理失败，请排查磁盘空间或权限后重试）：\(auxError.userFacingMessage)"
+                        }
+                    }
+                    self.reloadRecordedTrips()
+                case .failure(let persistenceError):
+                    if self.tripPersistenceErrorBanner?.isEmpty != false {
+                        self.tripPersistenceErrorBanner = "删除未提交（原始数据已保留，请排查磁盘空间或权限后重试）：\(persistenceError.userFacingMessage)"
+                    }
+                }
+            }
+        }
     }
 
-    private func persistRecordedTrip(_ trip: RecordedTrip) {
-        do {
-            _ = try TripRecorderStore.shared.save(trip)
-            reloadRecordedTrips()
-        } catch {
-            // Non-fatal: keep in-memory archive list intact
+    func recoverDraft(sessionId: String) {
+        TripDraftCoordinator.shared.recoverDraftAsync(sessionId: sessionId) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let saved):
+                    self.lastAutoArchivedTrip = saved.summary
+                    self.reloadRecordedTrips()
+                case .failure(let error):
+                    self.tripPersistenceErrorBanner = error.userFacingMessage
+                }
+            }
+        }
+    }
+
+    func discardDraft(sessionId: String, forceDiscardWholeTrip: Bool = false) {
+        TripDraftCoordinator.shared.discardDraftAsync(
+            sessionId: sessionId,
+            forceDiscardWholeTrip: forceDiscardWholeTrip
+        ) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success:
+                    self.reloadRecordedTrips()
+                case .failure(let error):
+                    self.tripPersistenceErrorBanner = "放弃草稿失败：\(error.userFacingMessage)"
+                }
+            }
+        }
+    }
+
+    func retryFailedTrip(sessionId: String) {
+        TripDraftCoordinator.shared.retryFailedTripAsync(sessionId: sessionId) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                switch result {
+                case .success(let saved):
+                    self.lastAutoArchivedTrip = saved.summary
+                    self.reloadRecordedTrips()
+                case .failure(let error):
+                    self.tripPersistenceErrorBanner = error.userFacingMessage
+                }
+            }
+        }
+    }
+
+    func dismissPersistenceError() {
+        TripDraftCoordinator.shared.dismissErrorBanner()
+        if Thread.isMainThread {
+            tripPersistenceErrorBanner = nil
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.tripPersistenceErrorBanner = nil
+            }
         }
     }
 

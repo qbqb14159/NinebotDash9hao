@@ -104,6 +104,7 @@ struct CustomCockpitHomeView: View {
     @State private var showThemeGallery = false
     @State private var showBLESettings = false
     @State private var confirmResetTrip = false
+    @State private var draftPendingDiscard: RecoverableTripDraft?
 
     private var previewAspectRatio: CGFloat {
         CGFloat(controller.dashboardModel.width) / CGFloat(max(1, controller.dashboardModel.height))
@@ -128,6 +129,14 @@ struct CustomCockpitHomeView: View {
                 VStack(spacing: 16) {
                     if controller.isStreamingToNinebot && controller.streamStats.portConflictDetected {
                         portConflictBanner
+                    }
+
+                    if customStore.tripPersistenceErrorBanner != nil || !customStore.pendingFailedTrips.isEmpty {
+                        tripPersistenceErrorBannerView
+                    }
+
+                    if let draft = customStore.recoverableTripDrafts.first {
+                        recoverableTripDraftBannerView(draft)
                     }
 
                     // 1. 实时仪表离屏渲染预览卡
@@ -197,6 +206,26 @@ struct CustomCockpitHomeView: View {
             } message: {
                 Text("将重置本次骑行的里程、极速与功率峰值（满 100 米的骑行将自动保存至骑行记录）。")
             }
+            .confirmationDialog(
+                "放弃这条未保存的骑行草稿？",
+                isPresented: Binding(
+                    get: { draftPendingDiscard != nil },
+                    set: { if !$0 { draftPendingDiscard = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = draftPendingDiscard {
+                    Button("确认放弃", role: .destructive) {
+                        customStore.discardDraft(sessionId: target.sessionId)
+                        draftPendingDiscard = nil
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    draftPendingDiscard = nil
+                }
+            } message: {
+                Text("放弃后将永久删除该草稿记录且无法恢复；若草稿正被待重试行程依赖，系统将自动阻止单独删除。")
+            }
         }
     }
 
@@ -219,6 +248,93 @@ struct CustomCockpitHomeView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.orange.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+
+    private var tripPersistenceErrorBannerView: some View {
+        let firstPending = customStore.pendingFailedTrips.first
+        let message = customStore.tripPersistenceErrorBanner
+            ?? firstPending?.lastErrorMessage
+            ?? "有未完成保存的骑行记录，请点击重试。"
+        return HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .font(.title3)
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(firstPending != nil ? "行程保存失败（待重试 \(customStore.pendingFailedTrips.count) 趟）" : "行程存储提示")
+                    .font(.subheadline.weight(.semibold))
+                Text(message)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+            Spacer()
+            if let pending = firstPending {
+                Button("立即重试") {
+                    customStore.retryFailedTrip(sessionId: pending.id)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            } else {
+                Button {
+                    customStore.dismissPersistenceError()
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(14)
+        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+
+    private func recoverableTripDraftBannerView(_ draft: RecoverableTripDraft) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: "arrow.clockwise.circle.fill")
+                .font(.title3)
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("发现上次未保存的骑行草稿")
+                    .font(.subheadline.weight(.semibold))
+                Text(String(
+                    format: "%@ · %.2f km · %@",
+                    TripHistoryView.formatDateHeader(draft.startedAt),
+                    draft.distanceKm,
+                    TripHistoryView.formatDuration(draft.durationSec)
+                ))
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            HStack(spacing: 6) {
+                Button("放弃", role: .destructive) {
+                    draftPendingDiscard = draft
+                }
+                .font(.caption.weight(.medium))
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button("恢复保存") {
+                    customStore.recoverDraft(sessionId: draft.sessionId)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .background(Color.blue.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.blue.opacity(0.35), lineWidth: 0.75)
         )
     }
 

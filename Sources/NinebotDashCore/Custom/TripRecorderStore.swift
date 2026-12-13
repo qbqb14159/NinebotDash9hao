@@ -183,6 +183,258 @@ public enum TripExportFormatter {
     }
 }
 
+/// A sequenced wrapper for a `TripTrackPoint` persisted in `track.jsonl`.
+/// Preserves all `TripTrackPoint` JSON fields intact under `"point"` while adding a strictly consecutive `"seq"` starting at 1.
+public struct SequencedTripTrackPoint: Codable, Equatable, Sendable {
+    public let seq: Int
+    public let point: TripTrackPoint
+
+    public init(seq: Int, point: TripTrackPoint) {
+        self.seq = seq
+        self.point = point
+    }
+}
+
+/// Structured persistence error with clear Chinese user-facing messages.
+public enum TripPersistenceError: Error, LocalizedError, Equatable, Sendable {
+    case outOfSpace(underlyingMessage: String? = nil)
+    case permissionDenied(underlyingMessage: String? = nil)
+    case encodingFailed(underlyingMessage: String? = nil)
+    case corruptedFile(fileName: String, reason: String)
+    case ioFailed(underlyingMessage: String)
+
+    public var userFacingMessage: String {
+        switch self {
+        case .outOfSpace:
+            return "设备存储空间不足，行程暂存于待重试队列，清理空间后可重试保存"
+        case .permissionDenied:
+            return "存储权限或系统文件保护受限，暂时无法写入行程文件，请解锁设备后重试"
+        case .encodingFailed:
+            return "行程数据编码失败，已保留原始记录供重试"
+        case .corruptedFile(let fileName, _):
+            return "检测到损坏的行程文件（\(fileName)），已移入隔离区保留"
+        case .ioFailed(let detail):
+            if detail.isEmpty {
+                return "行程文件写入失败，已保留副本供重试"
+            }
+            return "行程文件读写失败：\(detail)"
+        }
+    }
+
+    public var errorDescription: String? { userFacingMessage }
+
+    public static func classify(_ error: Error) -> TripPersistenceError {
+        if let already = error as? TripPersistenceError {
+            return already
+        }
+        if error is EncodingError {
+            return .encodingFailed(underlyingMessage: error.localizedDescription)
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            switch nsError.code {
+            case NSFileWriteOutOfSpaceError:
+                return .outOfSpace(underlyingMessage: nsError.localizedDescription)
+            case NSFileWriteNoPermissionError, NSFileReadNoPermissionError:
+                return .permissionDenied(underlyingMessage: nsError.localizedDescription)
+            default:
+                break
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain {
+            switch nsError.code {
+            case Int(ENOSPC), Int(EDQUOT):
+                return .outOfSpace(underlyingMessage: nsError.localizedDescription)
+            case Int(EACCES), Int(EPERM):
+                return .permissionDenied(underlyingMessage: nsError.localizedDescription)
+            default:
+                break
+            }
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            let classified = classify(underlying)
+            switch classified {
+            case .outOfSpace, .permissionDenied, .encodingFailed:
+                return classified
+            case .corruptedFile, .ioFailed:
+                break
+            }
+        }
+        return .ioFailed(underlyingMessage: nsError.localizedDescription)
+    }
+
+    /// Returns `true` strictly when the error represents a missing file/directory (`ENOENT` / Cocoa NoSuchFile).
+    /// Real I/O errors such as `EIO`, `EACCES`, or `EPERM` MUST return `false`.
+    public static func isFileNotFoundError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain {
+            if nsError.code == NSFileReadNoSuchFileError || nsError.code == NSFileNoSuchFileError {
+                return true
+            }
+        }
+        if nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(ENOENT) {
+            return true
+        }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isFileNotFoundError(underlying)
+        }
+        return false
+    }
+}
+
+/// Strict classification of reading & validating a persisted trip/draft artifact.
+/// Explicitly separates missing files, transient/hardware I/O failures, and truly corrupted content.
+public enum TripFileReadOutcome<T: Sendable>: Sendable {
+    case valid(T)
+    case notFound
+    case corrupted(reason: String)
+    case ioFailure(TripPersistenceError)
+}
+
+/// Injectable filesystem abstraction for deterministic fault injection and atomic/fsync persistence.
+public protocol TripFileSystem: Sendable {
+    func createDirectory(at url: URL, fileProtection: Bool) throws
+    func writeAtomic(_ data: Data, to url: URL, fileProtection: Bool) throws
+    func appendAndSync(_ data: Data, to url: URL, fileProtection: Bool) throws
+    func truncateFile(at url: URL, toLength length: UInt64) throws
+    func readData(from url: URL) throws -> Data
+    func contentsOfDirectory(at url: URL) throws -> [URL]
+    func fileExists(at url: URL) -> Bool
+    func removeItem(at url: URL) throws
+    func moveItem(from src: URL, to dst: URL) throws
+}
+
+public struct DefaultTripFileSystem: TripFileSystem {
+    public init() {}
+
+    public func createDirectory(at url: URL, fileProtection: Bool) throws {
+        var attributes: [FileAttributeKey: Any]? = nil
+        #if os(iOS) || os(tvOS) || os(watchOS)
+        if fileProtection {
+            attributes = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+        }
+        #endif
+        try FileManager.default.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: attributes
+        )
+        #if os(iOS) || os(tvOS) || os(watchOS)
+        if fileProtection {
+            try? FileManager.default.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: url.path
+            )
+        }
+        #endif
+    }
+
+    public func writeAtomic(_ data: Data, to url: URL, fileProtection: Bool) throws {
+        var options: Data.WritingOptions = [.atomic]
+        #if os(iOS) || os(tvOS) || os(watchOS)
+        if fileProtection {
+            options.insert(.completeFileProtectionUntilFirstUserAuthentication)
+        }
+        #endif
+        try data.write(to: url, options: options)
+    }
+
+    public func appendAndSync(_ data: Data, to url: URL, fileProtection: Bool) throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: url.path) {
+            var attributes: [FileAttributeKey: Any]? = nil
+            #if os(iOS) || os(tvOS) || os(watchOS)
+            if fileProtection {
+                attributes = [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication]
+            }
+            #endif
+            guard fm.createFile(atPath: url.path, contents: nil, attributes: attributes) else {
+                throw NSError(
+                    domain: NSCocoaErrorDomain,
+                    code: NSFileWriteNoPermissionError,
+                    userInfo: [NSLocalizedDescriptionKey: "Failed to create file at \(url.path)"]
+                )
+            }
+        }
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.seekToEnd()
+        try handle.write(contentsOf: data)
+        try handle.synchronize()
+    }
+
+    public func truncateFile(at url: URL, toLength length: UInt64) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        defer { try? handle.close() }
+        try handle.truncate(atOffset: length)
+        try handle.synchronize()
+    }
+
+    public func readData(from url: URL) throws -> Data {
+        try Data(contentsOf: url)
+    }
+
+    public func contentsOfDirectory(at url: URL) throws -> [URL] {
+        try FileManager.default.contentsOfDirectory(
+            at: url,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+    }
+
+    public func fileExists(at url: URL) -> Bool {
+        FileManager.default.fileExists(atPath: url.path)
+    }
+
+    public func removeItem(at url: URL) throws {
+        try FileManager.default.removeItem(at: url)
+    }
+
+    public func moveItem(from src: URL, to dst: URL) throws {
+        try FileManager.default.moveItem(at: src, to: dst)
+    }
+}
+
+/// Diagnostic scan result for formal `trip_*.json` files under `CustomTrips/`.
+public struct FormalTripScanResult: Sendable {
+    public struct ValidEntry: Sendable {
+        public let trip: RecordedTrip
+        public let url: URL
+    }
+
+    public struct CorruptedEntry: Sendable {
+        public let url: URL
+        public let sessionIdPrefixHint: String?
+        public let reason: String
+    }
+
+    public struct IOFailureEntry: Equatable, Sendable {
+        public let url: URL
+        public let sessionIdPrefixHint: String?
+        public let error: TripPersistenceError
+
+        public init(url: URL, sessionIdPrefixHint: String? = nil, error: TripPersistenceError) {
+            self.url = url
+            self.sessionIdPrefixHint = sessionIdPrefixHint
+            self.error = error
+        }
+    }
+
+    public let validBySessionId: [String: ValidEntry]
+    public let corruptedFiles: [CorruptedEntry]
+    public let ioFailures: [IOFailureEntry]
+
+    public init(
+        validBySessionId: [String: ValidEntry],
+        corruptedFiles: [CorruptedEntry],
+        ioFailures: [IOFailureEntry] = []
+    ) {
+        self.validBySessionId = validBySessionId
+        self.corruptedFiles = corruptedFiles
+        self.ioFailures = ioFailures
+    }
+}
+
 /// Per-trip JSON file store for the Riding Blackbox (#6).
 /// Stores each trip in an isolated file under `Documents/CustomTrips/` to prevent single-file corruption.
 public final class TripRecorderStore: @unchecked Sendable {
@@ -192,10 +444,12 @@ public final class TripRecorderStore: @unchecked Sendable {
     private let lock = NSLock()
     private let storageDirectory: URL
     private let minimumDistanceKm: Double
+    private let fileSystem: TripFileSystem
 
     public init(
         storageDirectory: URL? = nil,
-        minimumDistanceKm: Double = TripRecorderStore.defaultMinimumDistanceKm
+        minimumDistanceKm: Double = TripRecorderStore.defaultMinimumDistanceKm,
+        fileSystem: TripFileSystem = DefaultTripFileSystem()
     ) {
         if let dir = storageDirectory {
             self.storageDirectory = dir
@@ -205,9 +459,71 @@ public final class TripRecorderStore: @unchecked Sendable {
             self.storageDirectory = docs.appendingPathComponent("CustomTrips", isDirectory: true)
         }
         self.minimumDistanceKm = max(0.0, minimumDistanceKm)
+        self.fileSystem = fileSystem
     }
 
     public var directoryURL: URL { storageDirectory }
+    public var quarantineDirectoryURL: URL {
+        storageDirectory.appendingPathComponent("Quarantine", isDirectory: true)
+    }
+    public var underlyingFileSystem: TripFileSystem { fileSystem }
+
+    /// Strict validation of a trip summary's identity, timestamps, and numeric integrity.
+    public static func isValidSummary(_ summary: CustomTripArchiveSummary) -> Bool {
+        guard !summary.id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard summary.startedAt.isFinite, summary.startedAt > 0 else { return false }
+        guard summary.endedAt.isFinite, summary.endedAt >= summary.startedAt else { return false }
+        guard summary.distanceKm.isFinite, summary.distanceKm >= 0 else { return false }
+        guard summary.durationSec.isFinite, summary.durationSec >= 0 else { return false }
+        guard summary.maxSpeedKmh.isFinite, summary.maxSpeedKmh >= 0 else { return false }
+        guard summary.avgSpeedKmh.isFinite, summary.avgSpeedKmh >= 0 else { return false }
+        guard summary.peakPowerWatts.isFinite, summary.peakPowerWatts >= 0 else { return false }
+        guard summary.peakRegenWatts.isFinite, summary.peakRegenWatts >= 0 else { return false }
+        guard summary.consumedWh.isFinite, summary.consumedWh >= 0 else { return false }
+        guard summary.regenWh.isFinite, summary.regenWh >= 0 else { return false }
+        if let avgWh = summary.avgWhPerKm {
+            guard avgWh.isFinite, avgWh >= 0 else { return false }
+        }
+        if let t = summary.maxCellTempC, !t.isFinite { return false }
+        if let t = summary.maxMosTempC, !t.isFinite { return false }
+        return true
+    }
+
+    /// Strict validation of a decoded `RecordedTrip` (optionally enforcing `summary.id == expectedSessionId`).
+    public static func isValidRecordedTrip(_ trip: RecordedTrip, expectedSessionId: String? = nil) -> Bool {
+        guard trip.schemaVersion >= 1 else { return false }
+        guard isValidSummary(trip.summary) else { return false }
+        if let expectedSessionId, trip.summary.id != expectedSessionId {
+            return false
+        }
+        for pt in trip.trackPoints {
+            guard pt.timestamp.isFinite,
+                  pt.latitude.isFinite,
+                  pt.longitude.isFinite,
+                  pt.altitudeMeters.isFinite,
+                  pt.speedKmh.isFinite else {
+                return false
+            }
+            if let p = pt.powerWatts, !p.isFinite { return false }
+        }
+        return true
+    }
+
+    /// Decodes either a Stage 2 `RecordedTrip` JSON or a legacy Stage 1 summary-only JSON without mutating files.
+    public static func decodeValidTrip(from data: Data, expectedSessionId: String? = nil) -> RecordedTrip? {
+        let decoder = JSONDecoder()
+        if let full = try? decoder.decode(RecordedTrip.self, from: data),
+           isValidRecordedTrip(full, expectedSessionId: expectedSessionId) {
+            return full
+        }
+        if let legacySummary = try? decoder.decode(CustomTripArchiveSummary.self, from: data) {
+            let upgraded = RecordedTrip(summary: legacySummary, trackPoints: [])
+            if isValidRecordedTrip(upgraded, expectedSessionId: expectedSessionId) {
+                return upgraded
+            }
+        }
+        return nil
+    }
 
     /// Persists a `RecordedTrip` atomically. Returns `nil` if shorter than `minimumDistanceKm` (short moves discarded).
     @discardableResult
@@ -216,106 +532,383 @@ public final class TripRecorderStore: @unchecked Sendable {
             return nil
         }
         return try lock.withLock {
-            try FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
-            let fileURL = fileURLForTripLocked(trip.summary)
-            let encoder = JSONEncoder()
-            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-            let data = try encoder.encode(trip)
-            try data.write(to: fileURL, options: .atomic)
-            return fileURL
+            do {
+                try fileSystem.createDirectory(at: storageDirectory, fileProtection: true)
+                let fileURL = fileURLForTripLocked(trip.summary)
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                let data = try encoder.encode(trip)
+                try fileSystem.writeAtomic(data, to: fileURL, fileProtection: true)
+                return fileURL
+            } catch {
+                throw TripPersistenceError.classify(error)
+            }
+        }
+    }
+
+    /// Scans all top-level `.json` trip files in `storageDirectory`, strictly separating:
+    /// - valid decoded trips,
+    /// - corrupted files (bytes read successfully, JSON decode or field validation failed),
+    /// - I/O read failures (e.g. `EIO` / `EACCES`, which MUST NOT be quarantined or treated as corrupted).
+    /// Does NOT mutate or delete any files.
+    public func scanFormalTripFiles() -> FormalTripScanResult {
+        lock.withLock {
+            let urls: [URL]
+            do {
+                urls = try fileSystem.contentsOfDirectory(at: storageDirectory)
+            } catch {
+                if TripPersistenceError.isFileNotFoundError(error) {
+                    return FormalTripScanResult(validBySessionId: [:], corruptedFiles: [], ioFailures: [])
+                }
+                return FormalTripScanResult(
+                    validBySessionId: [:],
+                    corruptedFiles: [],
+                    ioFailures: [
+                        FormalTripScanResult.IOFailureEntry(
+                            url: storageDirectory,
+                            error: TripPersistenceError.classify(error)
+                        )
+                    ]
+                )
+            }
+            var validMap: [String: FormalTripScanResult.ValidEntry] = [:]
+            var corrupted: [FormalTripScanResult.CorruptedEntry] = []
+            var ioFailures: [FormalTripScanResult.IOFailureEntry] = []
+            for url in urls where url.pathExtension.lowercased() == "json" {
+                let data: Data
+                do {
+                    data = try fileSystem.readData(from: url)
+                } catch {
+                    if TripPersistenceError.isFileNotFoundError(error) {
+                        continue
+                    }
+                    ioFailures.append(
+                        FormalTripScanResult.IOFailureEntry(
+                            url: url,
+                            sessionIdPrefixHint: Self.extractSessionIdPrefixHint(from: url),
+                            error: TripPersistenceError.classify(error)
+                        )
+                    )
+                    continue
+                }
+                if let trip = Self.decodeValidTrip(from: data) {
+                    if let existing = validMap[trip.id] {
+                        if trip.trackPoints.count > existing.trip.trackPoints.count
+                            || (trip.trackPoints.count == existing.trip.trackPoints.count
+                                && trip.summary.endedAt > existing.trip.summary.endedAt) {
+                            validMap[trip.id] = FormalTripScanResult.ValidEntry(trip: trip, url: url)
+                        }
+                    } else {
+                        validMap[trip.id] = FormalTripScanResult.ValidEntry(trip: trip, url: url)
+                    }
+                } else {
+                    corrupted.append(
+                        FormalTripScanResult.CorruptedEntry(
+                            url: url,
+                            sessionIdPrefixHint: Self.extractSessionIdPrefixHint(from: url),
+                            reason: "JSON 解码失败或核心字段校验不通过"
+                        )
+                    )
+                }
+            }
+            return FormalTripScanResult(
+                validBySessionId: validMap,
+                corruptedFiles: corrupted,
+                ioFailures: ioFailures
+            )
+        }
+    }
+
+    /// Lightweight header-only envelope to check `summary.id` without decoding potentially huge `trackPoints`.
+    private struct TripSummaryHeaderEnvelope: Decodable {
+        let schemaVersion: Int?
+        let summary: CustomTripArchiveSummary
+    }
+
+    private static func decodeSummaryHeader(from data: Data) -> CustomTripArchiveSummary? {
+        let decoder = JSONDecoder()
+        if let env = try? decoder.decode(TripSummaryHeaderEnvelope.self, from: data) {
+            if let v = env.schemaVersion, v < 1 { return nil }
+            return env.summary
+        }
+        if let legacy = try? decoder.decode(CustomTripArchiveSummary.self, from: data) {
+            return legacy
+        }
+        return nil
+    }
+
+    /// Disk-backed full `sessionId` lookup for idempotent archiving & high-priority arbitration.
+    /// - Filters standard `trip_<ts>_<prefix8>.json` files by filename first so unrelated historical trips
+    ///   are NEVER opened or decoded (and their I/O errors never block new trips).
+    /// - Still checks non-standard legacy `.json` filenames via lightweight summary-header decode for compatibility.
+    /// - Only performs full `RecordedTrip` decoding when `summary.id == sessionId` matches.
+    public func findValidFormalTrip(sessionId: String) -> TripFileReadOutcome<RecordedTrip> {
+        lock.withLock {
+            let urls: [URL]
+            do {
+                urls = try fileSystem.contentsOfDirectory(at: storageDirectory)
+            } catch {
+                if TripPersistenceError.isFileNotFoundError(error) {
+                    return .notFound
+                }
+                return .ioFailure(TripPersistenceError.classify(error))
+            }
+
+            let targetPrefix = String(sessionId.prefix(8))
+            var directCandidates: [URL] = []
+            var legacyNonStandardCandidates: [URL] = []
+
+            for url in urls where url.pathExtension.lowercased() == "json" {
+                let fileName = url.lastPathComponent
+                if let prefixHint = Self.extractStandardSessionIdPrefix(from: url) {
+                    // Standard named file: only inspect if prefix matches target sessionId (or filename embeds full id).
+                    if prefixHint == targetPrefix || fileName.contains(sessionId) {
+                        directCandidates.append(url)
+                    }
+                    // Otherwise skip completely: zero disk I/O, zero JSON decode, zero cross-session EIO blocking.
+                } else {
+                    // Legacy / non-standard filename: keep compatible via lightweight summary header check.
+                    legacyNonStandardCandidates.append(url)
+                }
+            }
+
+            var bestMatch: RecordedTrip? = nil
+            var candidateIOFailure: TripPersistenceError? = nil
+            var directCorruptedReason: String? = nil
+
+            let orderedCandidates: [(URL, Bool)] = directCandidates.map { ($0, true) }
+                + legacyNonStandardCandidates.map { ($0, false) }
+
+            for (url, isDirectCandidate) in orderedCandidates {
+                let data: Data
+                do {
+                    data = try fileSystem.readData(from: url)
+                } catch {
+                    if TripPersistenceError.isFileNotFoundError(error) {
+                        continue
+                    }
+                    // Record I/O failure for target/ambiguous candidate; never treat as notFound or corrupted.
+                    if candidateIOFailure == nil {
+                        candidateIOFailure = TripPersistenceError.classify(error)
+                    }
+                    continue
+                }
+
+                // Step 1: Lightweight summary header check (avoids decoding huge trackPoints for non-matching files).
+                if let headerSummary = Self.decodeSummaryHeader(from: data) {
+                    if headerSummary.id != sessionId {
+                        continue // Prefix collision or unrelated legacy file -> skip full decode.
+                    }
+                    // Full decode & integrity validation only for exact full `sessionId` match.
+                    if let fullTrip = Self.decodeValidTrip(from: data, expectedSessionId: sessionId) {
+                        if let existing = bestMatch {
+                            if fullTrip.trackPoints.count > existing.trackPoints.count
+                                || (fullTrip.trackPoints.count == existing.trackPoints.count
+                                    && fullTrip.summary.endedAt > existing.summary.endedAt) {
+                                bestMatch = fullTrip
+                            }
+                        } else {
+                            bestMatch = fullTrip
+                        }
+                    } else if isDirectCandidate && directCorruptedReason == nil {
+                        directCorruptedReason = "正式行程文件（\(url.lastPathComponent)）完整校验失败"
+                    }
+                } else if isDirectCandidate && directCorruptedReason == nil {
+                    directCorruptedReason = "正式行程文件（\(url.lastPathComponent)）JSON 解码失败"
+                }
+            }
+
+            if let bestMatch {
+                return .valid(bestMatch)
+            }
+            if let candidateIOFailure {
+                return .ioFailure(candidateIOFailure)
+            }
+            if let directCorruptedReason {
+                return .corrupted(reason: directCorruptedReason)
+            }
+            return .notFound
+        }
+    }
+
+    /// Moves a corrupted file (or directory) into `CustomTrips/Quarantine/` with a timestamped suffix,
+    /// preserving the original filename and never silently destroying evidence.
+    @discardableResult
+    public func quarantineItem(at url: URL, now: TimeInterval = Date().timeIntervalSince1970) -> URL? {
+        lock.withLock {
+            guard fileSystem.fileExists(at: url) else { return nil }
+            do {
+                try fileSystem.createDirectory(at: quarantineDirectoryURL, fileProtection: true)
+                let stamp = Int64(now.rounded())
+                let suffix = String(UUID().uuidString.prefix(6))
+                let dstName = "\(url.lastPathComponent).quarantine_\(stamp)_\(suffix)"
+                let dstURL = quarantineDirectoryURL.appendingPathComponent(dstName)
+                try fileSystem.moveItem(from: url, to: dstURL)
+                return dstURL
+            } catch {
+                return nil
+            }
         }
     }
 
     /// Loads all valid recorded trips sorted newest-first.
-    /// Gracefully upgrades legacy Stage-1 summary-only JSON files (`trackPoints = []`) and skips corrupted files.
+    /// Gracefully upgrades legacy Stage-1 summary-only JSON files (`trackPoints = []`) and skips corrupted files
+    /// without rewriting legacy files.
     public func loadAll() -> [RecordedTrip] {
-        lock.withLock {
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: storageDirectory,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                return []
-            }
-            let decoder = JSONDecoder()
-            var trips: [RecordedTrip] = []
-            for url in urls where url.pathExtension.lowercased() == "json" {
-                guard let data = try? Data(contentsOf: url) else { continue }
-                if let full = try? decoder.decode(RecordedTrip.self, from: data) {
-                    trips.append(full)
-                } else if let legacySummary = try? decoder.decode(CustomTripArchiveSummary.self, from: data) {
-                    trips.append(RecordedTrip(summary: legacySummary, trackPoints: []))
-                }
-            }
-            return trips.sorted { $0.summary.startedAt > $1.summary.startedAt }
-        }
+        let scan = scanFormalTripFiles()
+        return scan.validBySessionId.values
+            .map(\.trip)
+            .sorted { $0.summary.startedAt > $1.summary.startedAt }
     }
 
-    /// Deletes the trip matching `tripId` from disk.
+    /// Deletes the trip matching `tripId` from disk. Throws `TripPersistenceError` on failure.
+    /// Reuses prefix-filtered lookup and strict I/O error classification so unreadable target files
+    /// (`EIO` / `EACCES`) NEVER silently succeed.
     public func delete(tripId: String) throws {
         try lock.withLock {
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: storageDirectory,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                return
+            let urls: [URL]
+            do {
+                urls = try fileSystem.contentsOfDirectory(at: storageDirectory)
+            } catch {
+                if TripPersistenceError.isFileNotFoundError(error) {
+                    return
+                }
+                throw TripPersistenceError.classify(error)
             }
-            let decoder = JSONDecoder()
+
+            let targetPrefix = String(tripId.prefix(8))
+            var directCandidates: [URL] = []
+            var legacyNonStandardCandidates: [URL] = []
+
             for url in urls where url.pathExtension.lowercased() == "json" {
-                guard let data = try? Data(contentsOf: url) else { continue }
-                if let full = try? decoder.decode(RecordedTrip.self, from: data), full.id == tripId {
-                    try FileManager.default.removeItem(at: url)
-                    return
-                }
-                if let legacy = try? decoder.decode(CustomTripArchiveSummary.self, from: data), legacy.id == tripId {
-                    try FileManager.default.removeItem(at: url)
-                    return
+                let fileName = url.lastPathComponent
+                if let prefixHint = Self.extractStandardSessionIdPrefix(from: url) {
+                    if prefixHint == targetPrefix || fileName.contains(tripId) {
+                        directCandidates.append(url)
+                    }
+                } else {
+                    legacyNonStandardCandidates.append(url)
                 }
             }
+
+            let orderedCandidates: [(URL, Bool)] = directCandidates.map { ($0, true) }
+                + legacyNonStandardCandidates.map { ($0, false) }
+
+            var candidateIOFailure: TripPersistenceError? = nil
+            var deletedCount = 0
+
+            for (url, _) in orderedCandidates {
+                let data: Data
+                do {
+                    data = try fileSystem.readData(from: url)
+                } catch {
+                    if TripPersistenceError.isFileNotFoundError(error) {
+                        continue
+                    }
+                    if candidateIOFailure == nil {
+                        candidateIOFailure = TripPersistenceError.classify(error)
+                    }
+                    continue
+                }
+
+                let matchesTarget: Bool
+                if let headerSummary = Self.decodeSummaryHeader(from: data) {
+                    matchesTarget = (headerSummary.id == tripId)
+                } else if let decoded = Self.decodeValidTrip(from: data) {
+                    matchesTarget = (decoded.id == tripId)
+                } else {
+                    matchesTarget = false
+                }
+
+                if matchesTarget {
+                    do {
+                        try fileSystem.removeItem(at: url)
+                        deletedCount += 1
+                    } catch {
+                        if !TripPersistenceError.isFileNotFoundError(error) {
+                            throw TripPersistenceError.classify(error)
+                        }
+                    }
+                }
+            }
+
+            if let candidateIOFailure {
+                throw candidateIOFailure
+            }
+            _ = deletedCount
         }
     }
 
-    /// Deletes all stored trips.
+    /// Deletes all stored trips. Throws `TripPersistenceError` on failure.
     public func deleteAll() throws {
         try lock.withLock {
-            guard let urls = try? FileManager.default.contentsOfDirectory(
-                at: storageDirectory,
-                includingPropertiesForKeys: nil,
-                options: [.skipsHiddenFiles]
-            ) else {
-                return
-            }
-            for url in urls where url.pathExtension.lowercased() == "json" {
-                try FileManager.default.removeItem(at: url)
+            do {
+                guard fileSystem.fileExists(at: storageDirectory) else { return }
+                let urls = try fileSystem.contentsOfDirectory(at: storageDirectory)
+                for url in urls where url.pathExtension.lowercased() == "json" {
+                    try fileSystem.removeItem(at: url)
+                }
+            } catch {
+                throw TripPersistenceError.classify(error)
             }
         }
     }
 
     /// Writes a GPX 1.1 file to a temporary export directory and returns its URL for Share Sheet.
     public func exportGPXFile(for trip: RecordedTrip, in directory: URL? = nil) throws -> URL {
-        let dir = directory ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("NinebotDashExports", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fileURL = dir.appendingPathComponent(TripExportFormatter.suggestedFileName(for: trip, ext: "gpx"))
-        let content = TripExportFormatter.makeGPX(for: trip)
-        try Data(content.utf8).write(to: fileURL, options: .atomic)
-        return fileURL
+        do {
+            let dir = directory ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("NinebotDashExports", isDirectory: true)
+            try fileSystem.createDirectory(at: dir, fileProtection: false)
+            let fileURL = dir.appendingPathComponent(TripExportFormatter.suggestedFileName(for: trip, ext: "gpx"))
+            let content = TripExportFormatter.makeGPX(for: trip)
+            try fileSystem.writeAtomic(Data(content.utf8), to: fileURL, fileProtection: false)
+            return fileURL
+        } catch {
+            throw TripPersistenceError.classify(error)
+        }
     }
 
     /// Writes a CSV file to a temporary export directory and returns its URL for Share Sheet.
     public func exportCSVFile(for trip: RecordedTrip, in directory: URL? = nil) throws -> URL {
-        let dir = directory ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
-            .appendingPathComponent("NinebotDashExports", isDirectory: true)
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fileURL = dir.appendingPathComponent(TripExportFormatter.suggestedFileName(for: trip, ext: "csv"))
-        let content = TripExportFormatter.makeCSV(for: trip)
-        try Data(content.utf8).write(to: fileURL, options: .atomic)
-        return fileURL
+        do {
+            let dir = directory ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+                .appendingPathComponent("NinebotDashExports", isDirectory: true)
+            try fileSystem.createDirectory(at: dir, fileProtection: false)
+            let fileURL = dir.appendingPathComponent(TripExportFormatter.suggestedFileName(for: trip, ext: "csv"))
+            let content = TripExportFormatter.makeCSV(for: trip)
+            try fileSystem.writeAtomic(Data(content.utf8), to: fileURL, fileProtection: false)
+            return fileURL
+        } catch {
+            throw TripPersistenceError.classify(error)
+        }
+    }
+
+    public func fileURLForTrip(_ summary: CustomTripArchiveSummary) -> URL {
+        lock.withLock { fileURLForTripLocked(summary) }
     }
 
     private func fileURLForTripLocked(_ summary: CustomTripArchiveSummary) -> URL {
         let prefix = String(summary.id.prefix(8))
         return storageDirectory.appendingPathComponent("trip_\(Int(summary.startedAt))_\(prefix).json")
+    }
+
+    private static func extractSessionIdPrefixHint(from url: URL) -> String? {
+        extractStandardSessionIdPrefix(from: url)
+    }
+
+    /// Returns the `<prefix>` component only when the filename strictly matches standard
+    /// `trip_<digits>_<prefix>.json` naming. Returns `nil` for legacy/non-standard `.json` files.
+    private static func extractStandardSessionIdPrefix(from url: URL) -> String? {
+        let base = url.deletingPathExtension().lastPathComponent
+        let parts = base.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0] == "trip",
+              !parts[1].isEmpty,
+              parts[1].allSatisfy(\.isNumber),
+              !parts[2].isEmpty else {
+            return nil
+        }
+        return String(parts[2])
     }
 }

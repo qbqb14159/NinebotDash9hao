@@ -84,6 +84,18 @@
   - iOS：`Sources/NinebotDashCore/Custom/LiveTelemetryScheduler.swift`、`Tests/NinebotDashCoreTests/CustomRideDataIntegrityRegressionTests.swift`（24 项）
   - Android：`AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/custom/LiveTelemetryScheduler.kt`、`AndroidApp/app/src/test/java/com/zyfzsi/ninebotdash/custom/CustomRideDataIntegrityRegressionTests.kt`（30 项）
 
+### 3.9 第二阶段：骑行持久化事务与崩溃恢复健壮性改造（iOS + Core 基线已冻结 · 待 Android 2B 同步）
+- **目标**：保障骑行记录在崩溃、强杀、磁盘满（`ENOSPC`）、权限/硬件 I/O 故障（`EACCES`/`EIO`）及并发删除恢复场景下不丢数据、不静默误报成功、不复活已删除行程。
+- **核心机制（iOS + Core 冻结基线 · Rev 5 Follow-up）**：
+  1. **原子草稿与待重试队列**：新增 `TripDraftCoordinator.swift`，协同 `TripRecorderStore.swift` 与 `CustomRideSessionHub.swift` 管理 `Drafts`、`PendingRetries` 与正式行程归档，支持失败重试与启动恢复。
+  2. **Tombstone-first 删除事务**：`deleteFormalTrip` 与 `forceDiscardWholeTrip` 严格先做非破坏性可读性校验 → 原子落盘 `Deleted/<sessionId>.deleted` 标记（失败则保留全部原始数据并明确报错）→ 删除正式文件与辅助副本 → 全部确认清理后再移除 Tombstone。
+  3. **目录故障防复活与最终守卫**：启动恢复 Step 0 扫描 `Deleted` 目录遇 `EIO`/`EACCES` 立即早停、保留全部文件并阻止自动恢复与 `PendingRetry` 回放；`saveTripWithRetry` 入口额外执行 `hasDeletionTombstone` 最终防复活守卫，拦截手动重试/恢复绕过；故障解除重启后自动完成补清。
+  4. **错误语义隔离**：删除路径 `ENOSPC` 独立格式化为存储空间不足提示，绝不复用保存路径 `"待重试队列"`/`"暂存"` 文案；严格按 `tombstonePersisted` 区分是否已记录防恢复标记。
+- **核心文件与验收**：
+  - iOS + Core：`Sources/NinebotDashCore/Custom/TripDraftCoordinator.swift`、`TripRecorderStore.swift`、`CustomRideSessionHub.swift`、`iOSApp/DashboardController.swift`、`iOSApp/CustomUI/CustomFeatureStore.swift`、`CustomRootView.swift`、`TripHistoryView.swift`
+  - 持久化专项测试：`Tests/NinebotDashCoreTests/TripPersistenceRobustnessTests.swift`（**33 / 33 通过**，涵盖崩溃快照、并发删除、复合故障注入与目录 `EIO` 防复活）
+  - 复审与冻结状态：**iOS + Core 已通过 ChatGPT 独立复审并冻结于本地 `custom` 分支**（全量 `swift test` 263/263、真机 Debug 编译通过、`verify_fork_invariants.py` 16/16 通过）；Android 同步交由新会话 2B 执行。
+
 ---
 
 ## 4. 每次同步上游新版本的 6 步验收清单

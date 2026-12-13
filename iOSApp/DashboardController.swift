@@ -3788,7 +3788,13 @@ final class DashboardController: ObservableObject {
                 self?.handleEnterBackground()
             }
         }
-        lifecycleObservers.append(contentsOf: [fg, active, bg])
+        let resign = nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
+            TripDraftCoordinator.shared.flushActiveDraftAsync()
+        }
+        let terminate = nc.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { _ in
+            TripDraftCoordinator.shared.flushActiveDraftAsync()
+        }
+        lifecycleObservers.append(contentsOf: [fg, active, bg, resign, terminate])
     }
 
     private func syncBackgroundPowerState() {
@@ -4009,6 +4015,34 @@ final class DashboardController: ObservableObject {
             sensorProvider.pauseForBackground()
         }
         syncBackgroundPowerState()
+
+        final class FlushTaskGuard: @unchecked Sendable {
+            private let lock = NSLock()
+            private var id: UIBackgroundTaskIdentifier = .invalid
+            func set(_ newID: UIBackgroundTaskIdentifier) {
+                lock.lock()
+                id = newID
+                lock.unlock()
+            }
+            func finish() {
+                lock.lock()
+                let current = id
+                id = .invalid
+                lock.unlock()
+                guard current != .invalid else { return }
+                DispatchQueue.main.async {
+                    UIApplication.shared.endBackgroundTask(current)
+                }
+            }
+        }
+        let flushGuard = FlushTaskGuard()
+        let bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "NinebotDash.TripDraftFlush") {
+            flushGuard.finish()
+        }
+        flushGuard.set(bgTaskID)
+        TripDraftCoordinator.shared.flushActiveDraftAsync { _ in
+            flushGuard.finish()
+        }
     }
 
     private func currentExportMetadata() -> [(String, String)] {
@@ -4625,6 +4659,9 @@ final class DashboardController: ObservableObject {
                 if action == "zero_lean" {
                     self.zeroLeanAngle()
                 } else if action == "reset_trip" {
+                    if !self.isDemoMode {
+                        CustomFeatureStore.shared.archiveCurrentRideNow(reason: "reset_trip")
+                    }
                     self.resetTrip()
                 } else if action == "toggle_demo_nav" {
                     if !self.isDemoMode {

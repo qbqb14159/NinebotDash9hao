@@ -366,23 +366,80 @@ public struct CustomSessionBMSExtremes: Equatable, Sendable {
     }
 }
 
+/// Immutable snapshot of an active ride session exported for background draft persistence.
+public struct ActiveTripDraftSnapshot: Equatable, Sendable {
+    public let sessionId: String
+    public let startedAt: TimeInterval
+    public let lastActiveWallTimestamp: TimeInterval
+    public let accumulatedActiveDurationSec: TimeInterval
+    public let distanceKm: Double
+    public let consumedWh: Double
+    public let regenWh: Double
+    public let maxSpeedKmh: Double
+    public let peakPowerWatts: Double
+    public let peakRegenWatts: Double
+    public let peakDischargeCurrentA: Double
+    public let peakChargeCurrentA: Double
+    public let maxCellDeltaMv: Int?
+    public let maxCellTempC: Double?
+    public let maxMosTempC: Double?
+    public let vehicleOdometerCheckDeltaKm: Double
+    public let deviceId: String?
+    public let totalRecordedTrackPointCount: Int
+    public let unflushedTrackPoints: [SequencedTripTrackPoint]
+    public let lastFlushedSequence: Int
+}
+
+/// Immutable, detached session packet produced atomically on archive trigger so new telemetry
+/// can immediately begin a fresh session without touching the frozen session.
+public struct FrozenTripArchivePacket: Codable, Equatable, Sendable {
+    public let sessionId: String
+    public let summary: CustomTripArchiveSummary
+    public let tailTrackPoints: [SequencedTripTrackPoint]
+    public let lastFlushedSequence: Int
+    public let totalTrackPointCount: Int
+    public let reason: String
+    public let frozenAt: TimeInterval
+
+    public init(
+        sessionId: String,
+        summary: CustomTripArchiveSummary,
+        tailTrackPoints: [SequencedTripTrackPoint],
+        lastFlushedSequence: Int,
+        totalTrackPointCount: Int,
+        reason: String,
+        frozenAt: TimeInterval
+    ) {
+        self.sessionId = sessionId
+        self.summary = summary
+        self.tailTrackPoints = tailTrackPoints
+        self.lastFlushedSequence = lastFlushedSequence
+        self.totalTrackPointCount = totalTrackPointCount
+        self.reason = reason
+        self.frozenAt = frozenAt
+    }
+}
+
 /// Result emitted once when 5-second power-off / BLE-disconnect debounce confirms.
 public struct PowerOffAutoStopAction: Equatable, Sendable {
     public let shouldStopStreaming: Bool
     public let reason: PowerOffAutoStopReason
     public let archivedTrip: CustomTripArchiveSummary?
     public let recordedTrip: RecordedTrip?
+    public let frozenPacket: FrozenTripArchivePacket?
 
     public init(
         shouldStopStreaming: Bool,
         reason: PowerOffAutoStopReason,
         archivedTrip: CustomTripArchiveSummary?,
-        recordedTrip: RecordedTrip? = nil
+        recordedTrip: RecordedTrip? = nil,
+        frozenPacket: FrozenTripArchivePacket? = nil
     ) {
         self.shouldStopStreaming = shouldStopStreaming
         self.reason = reason
         self.archivedTrip = archivedTrip
         self.recordedTrip = recordedTrip
+        self.frozenPacket = frozenPacket
     }
 }
 
@@ -457,7 +514,6 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     public static let rideStartSpeedThresholdKmh: Double = 3.0
     public static let trackSampleIntervalSec: TimeInterval = 1.0
     public static let trackSampleMinDisplacementMeters: Double = 5.0
-    public static let maxTrackPointsPerSession: Int = 20_000
 
     private struct EnergyWindowSample {
         let cumKm: Double
@@ -504,8 +560,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
     // Session summary & extremes tracking
     private var sessionActive: Bool = false
+    private var sessionId: String? = nil
     private var sessionStartedAt: TimeInterval?
+    private var sessionLastActiveWallTimestamp: TimeInterval?
     private var sessionStartedMonotonicUptime: TimeInterval?
+    private var accumulatedActiveDurationSec: TimeInterval = 0.0
+    private var sessionDeviceId: String? = nil
     private var sessionMaxSpeedKmh: Double = 0.0
     private var sessionPeakPowerW: Double = 0.0
     private var sessionPeakRegenW: Double = 0.0
@@ -515,12 +575,17 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var sessionMaxCellTempC: Double?
     private var sessionMaxMosTempC: Double?
     private var archivedTripsHistory: [CustomTripArchiveSummary] = []
+    private var frozenOrArchivedSessionIds: Set<String> = []
+    private var frozenOrArchivedSessionIdOrder: [String] = []
 
-    // Stage 2 Blackbox live coordinate & downsampled trajectory
+    // Stage 2 Blackbox live coordinate & sequenced trajectory (no 20,000 hard cap; supports bounded memory flushing)
     private var latestCoordinate: LiveTrackCoordinateSample?
     private var lastRecordedCoordFixUptime: TimeInterval?
     private var lastRecordedCoordSampleTimestamp: TimeInterval?
-    private var sessionTrackPoints: [TripTrackPoint] = []
+    private var bufferedTrackPoints: [SequencedTripTrackPoint] = []
+    private var nextTrackSequence: Int = 1
+    private var lastFlushedTrackSequence: Int = 0
+    private var lastAppendedTrackPoint: TripTrackPoint? = nil
 
     // #10 Power-off / BLE-disconnect 5s debounce state
     private var hasSeenActiveVehicle: Bool = false
@@ -528,9 +593,11 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var pendingPowerOffReason: PowerOffAutoStopReason?
     private var hasTriggeredForCurrentOff: Bool = false
 
-    // Optional archive listeners (Stage 2 TripRecorderStore / CustomFeatureStore)
+    // Optional archive & draft listeners (Stage 2 TripRecorderStore / TripDraftCoordinator / CustomFeatureStore)
     private var _onTripArchived: ((CustomTripArchiveSummary) -> Void)?
     private var _onRecordedTripArchived: ((RecordedTrip) -> Void)?
+    private var _onSessionDirty: ((String, Int) -> Void)?
+    private var _onShortSessionDiscarded: ((String) -> Void)?
 
     public init(config: CustomRideSessionConfig = CustomRideSessionConfig()) {
         self._config = config
@@ -547,6 +614,17 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
     public func setOnRecordedTripArchived(_ handler: ((RecordedTrip) -> Void)?) {
         lock.withLock { _onRecordedTripArchived = handler }
+    }
+
+    /// Notified outside the lock whenever an active session records new telemetry or track points.
+    /// Arguments: `(sessionId, unflushedTrackPointCount)`.
+    public func setOnSessionDirty(_ handler: ((String, Int) -> Void)?) {
+        lock.withLock { _onSessionDirty = handler }
+    }
+
+    /// Notified outside the lock when an active session is discarded for being shorter than `minimumArchiveDistanceKm`.
+    public func setOnShortSessionDiscarded(_ handler: ((String) -> Void)?) {
+        lock.withLock { _onShortSessionDiscarded = handler }
     }
 
     public func setOnDeviceNominalVoltageLearned(_ handler: ((String, Double) -> Void)?) {
@@ -695,8 +773,24 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         lock.withLock { pendingPowerOffSince != nil }
     }
 
+    public var currentSessionId: String? {
+        lock.withLock { sessionId }
+    }
+
+    public var totalRecordedTrackPointCount: Int {
+        lock.withLock { max(0, nextTrackSequence - 1) }
+    }
+
     public var currentSessionTrackPointCount: Int {
-        lock.withLock { sessionTrackPoints.count }
+        lock.withLock { max(0, nextTrackSequence - 1) }
+    }
+
+    public var inMemoryTrackPointCount: Int {
+        lock.withLock { bufferedTrackPoints.count }
+    }
+
+    public var currentSessionDurationSec: TimeInterval {
+        lock.withLock { accumulatedActiveDurationSec }
     }
 
     public var currentSessionDistanceKm: Double {
@@ -705,6 +799,52 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
     public var isSessionActive: Bool {
         lock.withLock { sessionActive }
+    }
+
+    /// Exports a consistent read-only draft snapshot of the active session for background disk flushing.
+    /// Never performs any disk I/O.
+    public func captureActiveDraftSnapshot() -> ActiveTripDraftSnapshot? {
+        lock.withLock {
+            guard sessionActive, let sid = sessionId else { return nil }
+            let started = sessionStartedAt ?? sessionLastActiveWallTimestamp ?? Date().timeIntervalSince1970
+            let lastWall = max(started, sessionLastActiveWallTimestamp ?? started)
+            let unflushed = bufferedTrackPoints.filter { $0.seq > lastFlushedTrackSequence }
+            return ActiveTripDraftSnapshot(
+                sessionId: sid,
+                startedAt: started,
+                lastActiveWallTimestamp: lastWall,
+                accumulatedActiveDurationSec: accumulatedActiveDurationSec,
+                distanceKm: sessionDistanceKm,
+                consumedWh: consumedWh,
+                regenWh: regenWh,
+                maxSpeedKmh: sessionMaxSpeedKmh,
+                peakPowerWatts: sessionPeakPowerW,
+                peakRegenWatts: sessionPeakRegenW,
+                peakDischargeCurrentA: sessionPeakDischargeCurrentA,
+                peakChargeCurrentA: sessionPeakChargeCurrentA,
+                maxCellDeltaMv: sessionMaxCellDeltaMv,
+                maxCellTempC: sessionMaxCellTempC,
+                maxMosTempC: sessionMaxMosTempC,
+                vehicleOdometerCheckDeltaKm: observedVehicleOdoDeltaKm,
+                deviceId: sessionDeviceId ?? _bmsDeviceId,
+                totalRecordedTrackPointCount: max(0, nextTrackSequence - 1),
+                unflushedTrackPoints: unflushed,
+                lastFlushedSequence: lastFlushedTrackSequence
+            )
+        }
+    }
+
+    /// Releases already-persisted track points from memory for the specified `sessionId`.
+    /// Strictly guarded by `sessionId` so an async flush of a previous session can NEVER affect a newer active session.
+    public func markTrackPointsFlushed(sessionId targetSessionId: String, upToSequence seq: Int) {
+        guard seq > 0 else { return }
+        lock.withLock {
+            guard sessionActive, sessionId == targetSessionId else { return }
+            if seq > lastFlushedTrackSequence {
+                lastFlushedTrackSequence = seq
+            }
+            bufferedTrackPoints.removeAll { $0.seq <= lastFlushedTrackSequence }
+        }
     }
 
     public var currentSessionMaxSpeedKmh: Double {
@@ -861,7 +1001,11 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         let mono = input.monotonicUptimeSec
         let wallTs = input.wallTimestampSec
 
-        return lock.withLock {
+        var dirtyCallback: ((String, Int) -> Void)?
+        var dirtySessionId: String?
+        var dirtyUnflushedCount: Int = 0
+
+        let metrics: CustomEnergyMetrics = lock.withLock {
             // Strict isolation: simulated / demo / non-live frames NEVER touch real session state.
             guard input.isLiveSession,
                   !snapshot.isSimulated,
@@ -895,8 +1039,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 }
                 sessionActive = true
                 sessionJustStarted = true
+                sessionId = UUID().uuidString
                 sessionStartedAt = wallTs
+                sessionLastActiveWallTimestamp = wallTs
                 sessionStartedMonotonicUptime = mono
+                accumulatedActiveDurationSec = 0.0
+                sessionDeviceId = input.deviceId ?? _bmsDeviceId
                 // Re-anchor monotonic integration & odometer baseline when a new session starts.
                 lastMonotonicUptimeSec = mono
                 lastVehicleOdoKm = nil
@@ -906,6 +1054,13 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                         includePowerExtremes: isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptime: mono)
                     )
                 }
+            }
+
+            if let inputDeviceId = input.deviceId, !inputDeviceId.isEmpty {
+                sessionDeviceId = inputDeviceId
+            }
+            if wallTs.isFinite && wallTs > 0 {
+                sessionLastActiveWallTimestamp = max(sessionLastActiveWallTimestamp ?? wallTs, wallTs)
             }
 
             // Detect BLE reconnect so we refresh odometer baseline without injecting a jump.
@@ -925,6 +1080,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     return latestMetrics
                 }
                 if dt > 0 && dt <= Self.maxIntegrationDtSec {
+                    accumulatedActiveDurationSec += dt
                     // 1. Power integration with ±15W deadband and NaN/Inf rejection
                     if let p = effectivePower, p.isFinite {
                         if p > Self.powerDeadbandWatts {
@@ -1021,6 +1177,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     // GPS fix lost: clear cached coordinate immediately to prevent replaying stale coordinates.
                     latestCoordinate = nil
                 }
+
+                if let sid = sessionId, let cb = _onSessionDirty {
+                    dirtyCallback = cb
+                    dirtySessionId = sid
+                    dirtyUnflushedCount = bufferedTrackPoints.count
+                }
             }
 
             latestMetrics = computeEnergyMetricsLocked(
@@ -1031,6 +1193,11 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             )
             return latestMetrics
         }
+
+        if let sid = dirtySessionId, let cb = dirtyCallback {
+            cb(sid, dirtyUnflushedCount)
+        }
+        return metrics
     }
 
     /// Legacy compatibility shim; prefer `ingestTelemetry(_:)` from the telemetry pipeline.
@@ -1073,6 +1240,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         var archivedToNotify: CustomTripArchiveSummary?
         var recordedCallback: ((RecordedTrip) -> Void)?
         var recordedToNotify: RecordedTrip?
+        var discardedCallback: ((String) -> Void)?
+        var discardedSessionId: String?
 
         let action: PowerOffAutoStopAction? = lock.withLock {
             guard !isSimulated else {
@@ -1114,27 +1283,33 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     pendingPowerOffSince = nil
                     pendingPowerOffReason = nil
 
-                    let archived = archiveCurrentSessionLocked(at: now, reason: finalReason.rawValue)
+                    let (packet, discardedId) = freezeAndDetachActiveSessionLocked(
+                        at: now,
+                        reason: finalReason.rawValue,
+                        bypassMinimumDistance: false
+                    )
+                    discardedSessionId = discardedId
+                    discardedCallback = _onShortSessionDiscarded
+
                     var recorded: RecordedTrip? = nil
-                    if let archived {
-                        archivedTripsHistory.insert(archived, at: 0)
-                        if archivedTripsHistory.count > 50 {
-                            archivedTripsHistory.removeLast(archivedTripsHistory.count - 50)
-                        }
+                    if let packet {
                         archivedCallback = _onTripArchived
-                        archivedToNotify = archived
-                        let fullTrip = RecordedTrip(summary: archived, trackPoints: sessionTrackPoints)
+                        archivedToNotify = packet.summary
+                        let fullTrip = RecordedTrip(
+                            summary: packet.summary,
+                            trackPoints: packet.tailTrackPoints.map(\.point)
+                        )
                         recorded = fullTrip
                         recordedCallback = _onRecordedTripArchived
                         recordedToNotify = fullTrip
                     }
-                    resetSessionLocked()
 
                     return PowerOffAutoStopAction(
                         shouldStopStreaming: isStreaming,
                         reason: finalReason,
-                        archivedTrip: archived,
-                        recordedTrip: recorded
+                        archivedTrip: packet?.summary,
+                        recordedTrip: recorded,
+                        frozenPacket: packet
                     )
                 }
                 return nil
@@ -1145,6 +1320,9 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             }
         }
 
+        if let sid = discardedSessionId, let dcb = discardedCallback {
+            dcb(sid)
+        }
         if let trip = archivedToNotify, let cb = archivedCallback {
             cb(trip)
         }
@@ -1152,6 +1330,46 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             rcb(rec)
         }
         return action
+    }
+
+    /// Atomically freezes and detaches the active session into an immutable `FrozenTripArchivePacket`
+    /// while immediately resetting the active session to idle.
+    ///
+    /// Guarantees:
+    /// - Strictly idempotent per `sessionId`: repeated manual / stop_streaming / power-off calls never produce duplicates.
+    /// - New telemetry immediately starts a brand-new session with a fresh `sessionId` and never touches the frozen packet.
+    /// - Zero disk I/O occurs inside the lock.
+    @discardableResult
+    public func freezeAndDetachActiveSessionForArchive(
+        at now: TimeInterval = Date().timeIntervalSince1970,
+        reason: String = "manual",
+        bypassMinimumDistance: Bool = false
+    ) -> FrozenTripArchivePacket? {
+        var summaryCallback: ((CustomTripArchiveSummary) -> Void)?
+        var discardedCallback: ((String) -> Void)?
+        var discardedSessionId: String?
+
+        let packet: FrozenTripArchivePacket? = lock.withLock {
+            let (frozen, discardedId) = freezeAndDetachActiveSessionLocked(
+                at: now,
+                reason: reason,
+                bypassMinimumDistance: bypassMinimumDistance
+            )
+            discardedSessionId = discardedId
+            discardedCallback = _onShortSessionDiscarded
+            if frozen != nil {
+                summaryCallback = _onTripArchived
+            }
+            return frozen
+        }
+
+        if let sid = discardedSessionId, let dcb = discardedCallback {
+            dcb(sid)
+        }
+        if let packet {
+            summaryCallback?(packet.summary)
+        }
+        return packet
     }
 
     /// Manually archives the current session (if >= minimum distance) and resets accumulators.
@@ -1164,7 +1382,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     }
 
     /// Manually archives the current session with its full downsampled track (if >= minimum distance)
-    /// and resets accumulators.
+    /// and resets accumulators. Preserved for backward compatibility with existing tests.
     @discardableResult
     public func finalizeAndArchiveRecordedTrip(
         at now: TimeInterval = Date().timeIntervalSince1970,
@@ -1172,21 +1390,28 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     ) -> RecordedTrip? {
         var summaryCallback: ((CustomTripArchiveSummary) -> Void)?
         var recordedCallback: ((RecordedTrip) -> Void)?
+        var discardedCallback: ((String) -> Void)?
+        var discardedSessionId: String?
+
         let recorded: RecordedTrip? = lock.withLock {
-            let archived = archiveCurrentSessionLocked(at: now, reason: reason)
-            var result: RecordedTrip? = nil
-            if let archived {
-                archivedTripsHistory.insert(archived, at: 0)
-                if archivedTripsHistory.count > 50 {
-                    archivedTripsHistory.removeLast(archivedTripsHistory.count - 50)
-                }
-                let fullTrip = RecordedTrip(summary: archived, trackPoints: sessionTrackPoints)
-                result = fullTrip
-                summaryCallback = _onTripArchived
-                recordedCallback = _onRecordedTripArchived
-            }
-            resetSessionLocked()
-            return result
+            let (packet, discardedId) = freezeAndDetachActiveSessionLocked(
+                at: now,
+                reason: reason,
+                bypassMinimumDistance: false
+            )
+            discardedSessionId = discardedId
+            discardedCallback = _onShortSessionDiscarded
+            guard let packet else { return nil }
+            let fullTrip = RecordedTrip(
+                summary: packet.summary,
+                trackPoints: packet.tailTrackPoints.map(\.point)
+            )
+            summaryCallback = _onTripArchived
+            recordedCallback = _onRecordedTripArchived
+            return fullTrip
+        }
+        if let sid = discardedSessionId, let dcb = discardedCallback {
+            dcb(sid)
         }
         if let recorded {
             summaryCallback?(recorded.summary)
@@ -1266,8 +1491,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         energyWindow = [EnergyWindowSample(cumKm: 0, cumConsumedWh: 0, cumRegenWh: 0)]
         latestMetrics = CustomEnergyMetrics()
         sessionActive = false
+        sessionId = nil
         sessionStartedAt = nil
+        sessionLastActiveWallTimestamp = nil
         sessionStartedMonotonicUptime = nil
+        accumulatedActiveDurationSec = 0.0
+        sessionDeviceId = nil
         sessionMaxSpeedKmh = 0.0
         sessionPeakPowerW = 0.0
         sessionPeakRegenW = 0.0
@@ -1276,13 +1505,71 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         sessionMaxCellDeltaMv = nil
         sessionMaxCellTempC = nil
         sessionMaxMosTempC = nil
-        sessionTrackPoints.removeAll(keepingCapacity: false)
+        bufferedTrackPoints.removeAll(keepingCapacity: false)
+        nextTrackSequence = 1
+        lastFlushedTrackSequence = 0
+        lastAppendedTrackPoint = nil
         lastRecordedCoordFixUptime = nil
         lastRecordedCoordSampleTimestamp = nil
         sessionLockedTransientNominalV = nil
         // Seal any pre-reset BMS power cache so it cannot participate in the next session's
         // energy integration or peak tracking, while keeping `_bmsTelemetry` intact for live UI display.
         lastResetBMSPowerMonotonicUptime = _bmsPowerUpdatedMonotonicUptime
+    }
+
+    private func markSessionFrozenOrArchivedLocked(_ sid: String) {
+        if frozenOrArchivedSessionIds.insert(sid).inserted {
+            frozenOrArchivedSessionIdOrder.append(sid)
+            if frozenOrArchivedSessionIdOrder.count > 200 {
+                let evicted = frozenOrArchivedSessionIdOrder.removeFirst()
+                frozenOrArchivedSessionIds.remove(evicted)
+            }
+        }
+    }
+
+    private func freezeAndDetachActiveSessionLocked(
+        at now: TimeInterval,
+        reason: String,
+        bypassMinimumDistance: Bool
+    ) -> (packet: FrozenTripArchivePacket?, discardedShortSessionId: String?) {
+        guard sessionActive, let sid = sessionId else {
+            return (nil, nil)
+        }
+        guard !frozenOrArchivedSessionIds.contains(sid) else {
+            resetSessionLocked()
+            return (nil, nil)
+        }
+        markSessionFrozenOrArchivedLocked(sid)
+
+        let summary = archiveCurrentSessionLocked(
+            sessionId: sid,
+            at: now,
+            reason: reason,
+            bypassMinimumDistance: bypassMinimumDistance
+        )
+        let packet: FrozenTripArchivePacket?
+        let discardedId: String?
+        if let summary {
+            archivedTripsHistory.insert(summary, at: 0)
+            if archivedTripsHistory.count > 50 {
+                archivedTripsHistory.removeLast(archivedTripsHistory.count - 50)
+            }
+            packet = FrozenTripArchivePacket(
+                sessionId: sid,
+                summary: summary,
+                tailTrackPoints: bufferedTrackPoints,
+                lastFlushedSequence: lastFlushedTrackSequence,
+                totalTrackPointCount: max(0, nextTrackSequence - 1),
+                reason: reason,
+                frozenAt: now
+            )
+            discardedId = nil
+        } else {
+            packet = nil
+            discardedId = sid
+        }
+        resetSessionLocked()
+        return (packet, discardedId)
     }
 
     private func isBMSFreshLocked(atMonotonicUptime now: TimeInterval) -> Bool {
@@ -1378,10 +1665,9 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         powerWatts: Double?,
         cellDeltaMv: Int?
     ) -> Bool {
-        guard sessionTrackPoints.count < Self.maxTrackPointsPerSession else { return false }
         guard TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude) else { return false }
 
-        if let last = sessionTrackPoints.last {
+        if let last = lastAppendedTrackPoint {
             let dt = timestamp - last.timestamp
             if dt < 0 { return false }
             let distMeters = TripGeoMath.haversineMeters(
@@ -1397,17 +1683,19 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         }
 
         let cleanPower = powerWatts.flatMap { $0.isFinite ? $0 : nil }
-        sessionTrackPoints.append(
-            TripTrackPoint(
-                timestamp: timestamp,
-                latitude: latitude,
-                longitude: longitude,
-                altitudeMeters: altitudeMeters.isFinite ? altitudeMeters : 0,
-                speedKmh: speedKmh.isFinite ? max(0.0, speedKmh) : 0,
-                powerWatts: cleanPower,
-                cellDeltaMv: cellDeltaMv
-            )
+        let point = TripTrackPoint(
+            timestamp: timestamp,
+            latitude: latitude,
+            longitude: longitude,
+            altitudeMeters: altitudeMeters.isFinite ? altitudeMeters : 0,
+            speedKmh: speedKmh.isFinite ? max(0.0, speedKmh) : 0,
+            powerWatts: cleanPower,
+            cellDeltaMv: cellDeltaMv
         )
+        let seq = nextTrackSequence
+        nextTrackSequence += 1
+        bufferedTrackPoints.append(SequencedTripTrackPoint(seq: seq, point: point))
+        lastAppendedTrackPoint = point
         return true
     }
 
@@ -1680,18 +1968,26 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         }
     }
 
-    private func archiveCurrentSessionLocked(at endTs: TimeInterval, reason: String) -> CustomTripArchiveSummary? {
-        guard sessionActive, sessionDistanceKm >= _config.minimumArchiveDistanceKm else {
+    private func archiveCurrentSessionLocked(
+        sessionId: String,
+        at endTs: TimeInterval,
+        reason: String,
+        bypassMinimumDistance: Bool = false
+    ) -> CustomTripArchiveSummary? {
+        guard sessionActive, (bypassMinimumDistance || sessionDistanceKm >= _config.minimumArchiveDistanceKm) else {
             return nil
         }
         let startTs = sessionStartedAt ?? endTs
+        let effectiveEndTs = max(startTs, sessionLastActiveWallTimestamp ?? endTs, endTs)
         let duration: TimeInterval
-        if let startMono = sessionStartedMonotonicUptime,
-           let endMono = lastMonotonicUptimeSec,
-           endMono >= startMono {
+        if accumulatedActiveDurationSec > 0 {
+            duration = max(1.0, accumulatedActiveDurationSec)
+        } else if let startMono = sessionStartedMonotonicUptime,
+                  let endMono = lastMonotonicUptimeSec,
+                  endMono >= startMono {
             duration = max(1.0, endMono - startMono)
         } else {
-            duration = max(1.0, endTs - startTs)
+            duration = max(1.0, effectiveEndTs - startTs)
         }
         let avgSpeed = (sessionDistanceKm / duration) * 3600.0
         let netWh = max(0.0, consumedWh - regenWh)
@@ -1700,8 +1996,9 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             : nil
 
         return CustomTripArchiveSummary(
+            id: sessionId,
             startedAt: startTs,
-            endedAt: endTs,
+            endedAt: effectiveEndTs,
             distanceKm: sessionDistanceKm,
             durationSec: duration,
             maxSpeedKmh: sessionMaxSpeedKmh,
