@@ -217,8 +217,14 @@ class MainActivity : ComponentActivity() {
         runtime.refreshLocationPermissionState(upgradeRunningServiceIfNeeded = true)
     }
 
+    override fun onPause() {
+        super.onPause()
+        com.zyfzsi.ninebotdash.custom.CustomFeatureStore.get(this).flushActiveTripDraftAsync()
+    }
+
     override fun onStop() {
         super.onStop()
+        com.zyfzsi.ninebotdash.custom.CustomFeatureStore.get(this).flushActiveTripDraftAsync()
         runtime.setAppForeground(false)
     }
 

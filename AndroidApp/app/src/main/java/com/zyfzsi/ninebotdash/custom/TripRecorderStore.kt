@@ -4,15 +4,30 @@
 package com.zyfzsi.ninebotdash.custom
 
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
+import java.nio.file.AccessDeniedException
+import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import java.util.UUID
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.roundToLong
 import kotlin.math.sin
 import kotlin.math.sqrt
 
@@ -45,6 +60,15 @@ data class RecordedTrip(
         const val CURRENT_SCHEMA_VERSION: Int = 1
     }
 }
+
+/**
+ * A sequenced wrapper for a [TripTrackPoint] persisted in `track.jsonl`.
+ * Preserves all [TripTrackPoint] JSON fields intact under `"point"` while adding a strictly consecutive `"seq"` starting at 1.
+ */
+data class SequencedTripTrackPoint(
+    val seq: Int,
+    val point: TripTrackPoint
+)
 
 /** Pure geodesic helpers for trajectory filtering & distance downsampling. */
 object TripGeoMath {
@@ -186,96 +210,715 @@ object TripExportFormatter {
     }
 }
 
+/** Structured persistence error with clear Chinese user-facing messages (1:1 port of iOS `TripPersistenceError`). */
+sealed class TripPersistenceError(
+    val userFacingMessage: String,
+    val underlyingMessage: String? = null
+) : Exception(userFacingMessage) {
+
+    data class OutOfSpace(val detail: String? = null) : TripPersistenceError(
+        userFacingMessage = "设备存储空间不足，行程暂存于待重试队列，清理空间后可重试保存",
+        underlyingMessage = detail
+    )
+
+    data class PermissionDenied(val detail: String? = null) : TripPersistenceError(
+        userFacingMessage = "存储权限或系统文件保护受限，暂时无法写入行程文件，请解锁设备后重试",
+        underlyingMessage = detail
+    )
+
+    data class EncodingFailed(val detail: String? = null) : TripPersistenceError(
+        userFacingMessage = "行程数据编码失败，已保留原始记录供重试",
+        underlyingMessage = detail
+    )
+
+    data class CorruptedFile(val fileName: String, val reason: String) : TripPersistenceError(
+        userFacingMessage = "检测到损坏的行程文件（$fileName），已移入隔离区保留",
+        underlyingMessage = reason
+    )
+
+    data class IOFailed(val detail: String) : TripPersistenceError(
+        userFacingMessage = if (detail.isEmpty()) "行程文件写入失败，已保留副本供重试" else "行程文件读写失败：$detail",
+        underlyingMessage = detail
+    )
+
+    companion object {
+        // POSIX errno constants (Linux / Android Bionic).
+        private const val ERRNO_EPERM = 1
+        private const val ERRNO_ENOENT = 2
+        private const val ERRNO_EIO = 5
+        private const val ERRNO_EACCES = 13
+        private const val ERRNO_EISDIR = 21
+        private const val ERRNO_ENOSPC = 28
+        private const val ERRNO_EROFS = 30
+        private const val ERRNO_EDQUOT = 122
+
+        private val NON_ENOENT_ERRNO_TOKEN_REGEX =
+            Regex("""\b(eacces|eperm|erofs|eio|enospc|edquot|eisdir)\b""")
+        private val PERMISSION_ERRNO_TOKEN_REGEX =
+            Regex("""\b(eacces|eperm|erofs)\b""")
+        private val OUT_OF_SPACE_ERRNO_TOKEN_REGEX =
+            Regex("""\b(enospc|edquot)\b""")
+        private val ENOENT_TOKEN_REGEX =
+            Regex("""\benoent\b""")
+
+        private val NON_ENOENT_MESSAGE_PHRASES = listOf(
+            "permission denied",
+            "access denied",
+            "operation not permitted",
+            "input/output error",
+            "no space left",
+            "disk full",
+            "not enough space",
+            "read-only file system",
+            "is a directory"
+        )
+
+        /**
+         * Safely extracts POSIX `errno` from `android.system.ErrnoException` (or any exception
+         * exposing an integer `errno` field) via reflection without hard-linking Android runtime
+         * classes so pure JVM unit tests remain portable.
+         */
+        internal fun extractErrno(error: Throwable): Int? {
+            val cls = error.javaClass
+            if (cls.name != "android.system.ErrnoException" && cls.simpleName != "ErrnoException") {
+                return null
+            }
+            return runCatching {
+                val field = cls.getField("errno")
+                field.getInt(error)
+            }.getOrNull()
+        }
+
+        private fun collectCauseChain(root: Throwable): List<Throwable> {
+            val chain = ArrayList<Throwable>(4)
+            val seen = java.util.IdentityHashMap<Throwable, Boolean>()
+            var current: Throwable? = root
+            while (current != null && !seen.containsKey(current) && chain.size < 16) {
+                seen[current] = true
+                chain.add(current)
+                current = current.cause
+            }
+            return chain
+        }
+
+        fun classify(error: Throwable): TripPersistenceError {
+            if (error is TripPersistenceError) return error
+            val chain = collectCauseChain(error)
+            for (node in chain) {
+                if (node is TripPersistenceError) return node
+                val errno = extractErrno(node)
+                val msg = node.message.orEmpty()
+                val lower = msg.lowercase(Locale.US)
+                if (node is AccessDeniedException ||
+                    node is SecurityException ||
+                    errno == ERRNO_EACCES ||
+                    errno == ERRNO_EPERM ||
+                    errno == ERRNO_EROFS ||
+                    lower.contains("permission denied") ||
+                    lower.contains("access denied") ||
+                    lower.contains("operation not permitted") ||
+                    lower.contains("read-only file system") ||
+                    PERMISSION_ERRNO_TOKEN_REGEX.containsMatchIn(lower)
+                ) {
+                    return PermissionDenied(msg.ifEmpty { node.javaClass.simpleName })
+                }
+                if (errno == ERRNO_ENOSPC ||
+                    errno == ERRNO_EDQUOT ||
+                    lower.contains("no space left") ||
+                    lower.contains("disk full") ||
+                    lower.contains("not enough space") ||
+                    OUT_OF_SPACE_ERRNO_TOKEN_REGEX.containsMatchIn(lower)
+                ) {
+                    return OutOfSpace(msg.ifEmpty { node.javaClass.simpleName })
+                }
+            }
+            val topMsg = error.message.orEmpty()
+            return IOFailed(topMsg.ifEmpty { error.javaClass.simpleName })
+        }
+
+        /**
+         * Returns `true` strictly when the error is confirmed to represent a missing file/directory
+         * (`ENOENT` / `NoSuchFileException`).
+         *
+         * On Android/Java, `FileInputStream` throws `FileNotFoundException` for `EACCES`, `EPERM`,
+         * `EIO`, `EISDIR`, `EROFS`, etc. Therefore:
+         * 1. Any permission / I/O / space / directory error anywhere in the `cause` chain ALWAYS
+         *    returns `false`.
+         * 2. Returns `true` ONLY when explicit `ENOENT` evidence exists (`NoSuchFileException`,
+         *    `ErrnoException(ENOENT)`, or `ENOENT` / `No such file` message).
+         * 3. Unknown/ambiguous `FileNotFoundException` without `ENOENT` evidence conservatively
+         *    returns `false` (treated as `IOFailure` to preserve data).
+         */
+        fun isFileNotFoundError(error: Throwable): Boolean {
+            val chain = collectCauseChain(error)
+
+            // Pass 1: Reject immediately if ANY node in the cause chain indicates permission,
+            // I/O, disk-full, read-only, or directory error.
+            for (node in chain) {
+                if (node is AccessDeniedException || node is SecurityException) {
+                    return false
+                }
+                val errno = extractErrno(node)
+                if (errno != null && errno != ERRNO_ENOENT) {
+                    return false
+                }
+                val lower = node.message.orEmpty().lowercase(Locale.US)
+                if (NON_ENOENT_ERRNO_TOKEN_REGEX.containsMatchIn(lower) ||
+                    NON_ENOENT_MESSAGE_PHRASES.any { phrase -> lower.contains(phrase) }
+                ) {
+                    return false
+                }
+            }
+
+            // Pass 2: Return true ONLY with explicit ENOENT confirmation.
+            for (node in chain) {
+                if (node is NoSuchFileException) {
+                    return true
+                }
+                if (extractErrno(node) == ERRNO_ENOENT) {
+                    return true
+                }
+                val lower = node.message.orEmpty().lowercase(Locale.US)
+                if (ENOENT_TOKEN_REGEX.containsMatchIn(lower) ||
+                    lower.contains("no such file or directory") ||
+                    lower.contains("no such file") ||
+                    lower.contains("no such directory")
+                ) {
+                    return true
+                }
+            }
+
+            // Pass 3: Unknown / ambiguous FileNotFoundException -> conservative false.
+            return false
+        }
+    }
+}
+
+/**
+ * Strict classification of reading & validating a persisted trip/draft artifact.
+ * Explicitly separates missing files, transient/hardware I/O failures, and truly corrupted content.
+ */
+sealed class TripFileReadOutcome<out T> {
+    data class Valid<T>(val value: T) : TripFileReadOutcome<T>()
+    data object NotFound : TripFileReadOutcome<Nothing>()
+    data class Corrupted(val reason: String) : TripFileReadOutcome<Nothing>()
+    data class IOFailure(val error: TripPersistenceError) : TripFileReadOutcome<Nothing>()
+}
+
+/**
+ * Three-state existence probe outcome for data-protection critical paths.
+ * Unlike `File.exists()` / `Files.exists()` (which silently collapse `EACCES`/`EIO` into `false`),
+ * this explicitly distinguishes confirmed `ENOENT` from permission/I/O failures.
+ */
+sealed class FileExistenceOutcome {
+    data object Exists : FileExistenceOutcome()
+    data object NotFound : FileExistenceOutcome()
+    data class IOFailure(val error: TripPersistenceError) : FileExistenceOutcome()
+}
+
+/** Injectable filesystem abstraction for deterministic fault injection and atomic/fsync persistence. */
+interface TripFileSystem {
+    @Throws(IOException::class)
+    fun createDirectory(dir: File, fileProtection: Boolean)
+
+    @Throws(IOException::class)
+    fun writeAtomic(data: ByteArray, to: File, fileProtection: Boolean)
+
+    @Throws(IOException::class)
+    fun appendAndSync(data: ByteArray, to: File, fileProtection: Boolean)
+
+    @Throws(IOException::class)
+    fun truncateFile(file: File, toLength: Long)
+
+    @Throws(IOException::class)
+    fun readData(from: File): ByteArray
+
+    @Throws(IOException::class)
+    fun contentsOfDirectory(dir: File): List<File>
+
+    fun probeFileExistence(file: File): FileExistenceOutcome
+
+    fun fileExists(file: File): Boolean = probeFileExistence(file) == FileExistenceOutcome.Exists
+
+    @Throws(IOException::class)
+    fun removeItem(file: File)
+
+    @Throws(IOException::class)
+    fun moveItem(from: File, to: File)
+}
+
+/**
+ * Default Android/JVM filesystem implementation (API 26+ `java.nio.file.Files`) with fsync +
+ * atomic temp-file replace. Preserves genuine underlying OS/NIO exceptions (`NoSuchFileException`,
+ * `AccessDeniedException`, `NotDirectoryException`, `FileSystemException`, `IOException`) without
+ * pre-checking `File.exists()` or synthesizing `ENOENT`.
+ */
+class DefaultTripFileSystem : TripFileSystem {
+    override fun createDirectory(dir: File, fileProtection: Boolean) {
+        Files.createDirectories(dir.toPath())
+    }
+
+    override fun writeAtomic(data: ByteArray, to: File, fileProtection: Boolean) {
+        val parent = to.parentFile ?: throw IOException("Missing parent directory for ${to.absolutePath}")
+        Files.createDirectories(parent.toPath())
+        val tmp = File(parent, ".${to.name}.tmp.${UUID.randomUUID().toString().take(8)}")
+        try {
+            FileOutputStream(tmp).use { fos ->
+                fos.write(data)
+                fos.flush()
+                fos.fd.sync()
+            }
+            try {
+                Files.move(
+                    tmp.toPath(),
+                    to.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(tmp.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
+            }
+        } catch (t: Throwable) {
+            runCatching { Files.deleteIfExists(tmp.toPath()) }
+            if (t is IOException) throw t
+            throw IOException(t.message ?: "Atomic write failed", t)
+        }
+    }
+
+    override fun appendAndSync(data: ByteArray, to: File, fileProtection: Boolean) {
+        FileChannel.open(
+            to.toPath(),
+            StandardOpenOption.CREATE,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.APPEND
+        ).use { channel ->
+            val buf = ByteBuffer.wrap(data)
+            while (buf.hasRemaining()) {
+                channel.write(buf)
+            }
+            channel.force(true)
+        }
+    }
+
+    override fun truncateFile(file: File, toLength: Long) {
+        FileChannel.open(file.toPath(), StandardOpenOption.WRITE).use { channel ->
+            channel.truncate(toLength)
+            channel.force(true)
+        }
+    }
+
+    override fun readData(from: File): ByteArray {
+        return Files.readAllBytes(from.toPath())
+    }
+
+    override fun contentsOfDirectory(dir: File): List<File> {
+        val result = ArrayList<File>()
+        Files.newDirectoryStream(dir.toPath()).use { stream ->
+            for (entry in stream) {
+                val file = entry.toFile()
+                if (!file.name.startsWith(".")) {
+                    result.add(file)
+                }
+            }
+        }
+        return result
+    }
+
+    override fun probeFileExistence(file: File): FileExistenceOutcome {
+        return try {
+            Files.readAttributes(file.toPath(), BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            FileExistenceOutcome.Exists
+        } catch (t: Throwable) {
+            if (TripPersistenceError.isFileNotFoundError(t)) {
+                FileExistenceOutcome.NotFound
+            } else {
+                FileExistenceOutcome.IOFailure(TripPersistenceError.classify(t))
+            }
+        }
+    }
+
+    override fun removeItem(file: File) {
+        removeRecursively(file.toPath())
+    }
+
+    private fun removeRecursively(target: Path) {
+        val attrs = Files.readAttributes(target, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+        if (attrs.isDirectory) {
+            Files.newDirectoryStream(target).use { stream ->
+                for (child in stream) {
+                    removeRecursively(child)
+                }
+            }
+        }
+        Files.delete(target)
+    }
+
+    override fun moveItem(from: File, to: File) {
+        Files.move(from.toPath(), to.toPath(), StandardCopyOption.REPLACE_EXISTING)
+    }
+}
+
+/** Diagnostic scan result for formal `trip_*.json` files under `CustomTrips/`. */
+data class FormalTripScanResult(
+    val validBySessionId: Map<String, ValidEntry>,
+    val corruptedFiles: List<CorruptedEntry>,
+    val ioFailures: List<IOFailureEntry> = emptyList()
+) {
+    data class ValidEntry(
+        val trip: RecordedTrip,
+        val file: File
+    )
+
+    data class CorruptedEntry(
+        val file: File,
+        val sessionIdPrefixHint: String?,
+        val reason: String
+    )
+
+    data class IOFailureEntry(
+        val file: File,
+        val sessionIdPrefixHint: String? = null,
+        val error: TripPersistenceError
+    )
+}
+
 /**
  * Per-trip JSON file store for the Riding Blackbox (#6).
  * Pure Kotlin JSON codec (zero `org.json` dependency so JVM unit tests run reliably).
+ * 1:1 port of iOS `TripRecorderStore` (Stage 2A Rev 5 Follow-up).
  */
 class TripRecorderStore(
     val storageDir: File,
-    minimumDistanceKm: Double = DEFAULT_MINIMUM_DISTANCE_KM
+    minimumDistanceKm: Double = DEFAULT_MINIMUM_DISTANCE_KM,
+    val underlyingFileSystem: TripFileSystem = DefaultTripFileSystem()
 ) {
     private val lock = Any()
     private val minDistanceKm: Double = max(0.0, minimumDistanceKm)
+    private val fileSystem: TripFileSystem get() = underlyingFileSystem
+
+    val quarantineDir: File get() = File(storageDir, "Quarantine")
 
     /** Persists a [RecordedTrip] atomically. Returns `null` if shorter than [minDistanceKm]. */
+    @Throws(TripPersistenceError::class)
     fun save(trip: RecordedTrip, bypassMinimumDistance: Boolean = false): File? {
         if (!bypassMinimumDistance && trip.summary.distanceKm < minDistanceKm) {
             return null
         }
         return synchronized(lock) {
-            if (!storageDir.exists()) {
-                storageDir.mkdirs()
+            try {
+                fileSystem.createDirectory(storageDir, fileProtection = true)
+                val target = fileForTripLocked(trip.summary)
+                val json = TripJsonCodec.encodeRecordedTrip(trip)
+                fileSystem.writeAtomic(json.toByteArray(Charsets.UTF_8), target, fileProtection = true)
+                target
+            } catch (t: Throwable) {
+                throw TripPersistenceError.classify(t)
             }
-            val target = fileForTripLocked(trip.summary)
-            val json = TripJsonCodec.encodeRecordedTrip(trip)
-            writeAtomically(target, json)
-            target
+        }
+    }
+
+    /**
+     * Scans all top-level `.json` trip files in [storageDir], strictly separating:
+     * - valid decoded trips,
+     * - corrupted files (bytes read successfully, JSON decode or field validation failed),
+     * - I/O read failures (e.g. `EIO` / `EACCES`, which MUST NOT be quarantined or treated as corrupted).
+     * Does NOT mutate or delete any files.
+     */
+    fun scanFormalTripFiles(): FormalTripScanResult = synchronized(lock) {
+        val files = try {
+            fileSystem.contentsOfDirectory(storageDir)
+        } catch (t: Throwable) {
+            if (TripPersistenceError.isFileNotFoundError(t)) {
+                return@synchronized FormalTripScanResult(emptyMap(), emptyList(), emptyList())
+            }
+            return@synchronized FormalTripScanResult(
+                validBySessionId = emptyMap(),
+                corruptedFiles = emptyList(),
+                ioFailures = listOf(
+                    FormalTripScanResult.IOFailureEntry(
+                        file = storageDir,
+                        error = TripPersistenceError.classify(t)
+                    )
+                )
+            )
+        }
+
+        val validMap = LinkedHashMap<String, FormalTripScanResult.ValidEntry>()
+        val corrupted = mutableListOf<FormalTripScanResult.CorruptedEntry>()
+        val ioFailures = mutableListOf<FormalTripScanResult.IOFailureEntry>()
+
+        for (file in files) {
+            if (!file.extension.equals("json", ignoreCase = true)) continue
+            val data = try {
+                fileSystem.readData(file)
+            } catch (t: Throwable) {
+                if (TripPersistenceError.isFileNotFoundError(t)) continue
+                ioFailures.add(
+                    FormalTripScanResult.IOFailureEntry(
+                        file = file,
+                        sessionIdPrefixHint = extractSessionIdPrefixHint(file),
+                        error = TripPersistenceError.classify(t)
+                    )
+                )
+                continue
+            }
+            val trip = decodeValidTrip(data)
+            if (trip != null) {
+                val existing = validMap[trip.id]
+                if (existing == null ||
+                    trip.trackPoints.size > existing.trip.trackPoints.size ||
+                    (trip.trackPoints.size == existing.trip.trackPoints.size &&
+                        trip.summary.endedAt > existing.trip.summary.endedAt)
+                ) {
+                    validMap[trip.id] = FormalTripScanResult.ValidEntry(trip = trip, file = file)
+                }
+            } else {
+                corrupted.add(
+                    FormalTripScanResult.CorruptedEntry(
+                        file = file,
+                        sessionIdPrefixHint = extractSessionIdPrefixHint(file),
+                        reason = "JSON 解码失败或核心字段校验不通过"
+                    )
+                )
+            }
+        }
+        FormalTripScanResult(
+            validBySessionId = validMap,
+            corruptedFiles = corrupted,
+            ioFailures = ioFailures
+        )
+    }
+
+    /**
+     * Disk-backed full `sessionId` lookup for idempotent archiving & high-priority arbitration.
+     * - Filters standard `trip_<ts>_<prefix8>.json` files by filename first so unrelated historical trips
+     *   are NEVER opened or decoded (and their I/O errors never block new trips).
+     * - Still checks non-standard legacy `.json` filenames via lightweight summary-header decode for compatibility.
+     * - Only performs full [RecordedTrip] decoding when `summary.id == sessionId` matches.
+     */
+    fun findValidFormalTrip(sessionId: String): TripFileReadOutcome<RecordedTrip> = synchronized(lock) {
+        val files = try {
+            fileSystem.contentsOfDirectory(storageDir)
+        } catch (t: Throwable) {
+            if (TripPersistenceError.isFileNotFoundError(t)) {
+                return@synchronized TripFileReadOutcome.NotFound
+            }
+            return@synchronized TripFileReadOutcome.IOFailure(TripPersistenceError.classify(t))
+        }
+
+        val targetPrefix = sessionId.take(8)
+        val directCandidates = mutableListOf<File>()
+        val legacyNonStandardCandidates = mutableListOf<File>()
+
+        for (file in files) {
+            if (!file.extension.equals("json", ignoreCase = true)) continue
+            val prefixHint = extractStandardSessionIdPrefix(file)
+            if (prefixHint != null) {
+                if (prefixHint == targetPrefix || file.name.contains(sessionId)) {
+                    directCandidates.add(file)
+                }
+            } else {
+                legacyNonStandardCandidates.add(file)
+            }
+        }
+
+        var bestMatch: RecordedTrip? = null
+        var candidateIOFailure: TripPersistenceError? = null
+        var directCorruptedReason: String? = null
+
+        val orderedCandidates = directCandidates.map { it to true } +
+            legacyNonStandardCandidates.map { it to false }
+
+        for ((file, isDirectCandidate) in orderedCandidates) {
+            val data = try {
+                fileSystem.readData(file)
+            } catch (t: Throwable) {
+                if (TripPersistenceError.isFileNotFoundError(t)) continue
+                if (candidateIOFailure == null) {
+                    candidateIOFailure = TripPersistenceError.classify(t)
+                }
+                continue
+            }
+
+            val headerSummary = decodeSummaryHeader(data)
+            if (headerSummary != null) {
+                if (headerSummary.id != sessionId) {
+                    continue
+                }
+                val fullTrip = decodeValidTrip(data, expectedSessionId = sessionId)
+                if (fullTrip != null) {
+                    val existing = bestMatch
+                    if (existing == null ||
+                        fullTrip.trackPoints.size > existing.trackPoints.size ||
+                        (fullTrip.trackPoints.size == existing.trackPoints.size &&
+                            fullTrip.summary.endedAt > existing.summary.endedAt)
+                    ) {
+                        bestMatch = fullTrip
+                    }
+                } else if (isDirectCandidate && directCorruptedReason == null) {
+                    directCorruptedReason = "正式行程文件（${file.name}）完整校验失败"
+                }
+            } else if (isDirectCandidate && directCorruptedReason == null) {
+                directCorruptedReason = "正式行程文件（${file.name}）JSON 解码失败"
+            }
+        }
+
+        bestMatch?.let { return@synchronized TripFileReadOutcome.Valid(it) }
+        candidateIOFailure?.let { return@synchronized TripFileReadOutcome.IOFailure(it) }
+        directCorruptedReason?.let { return@synchronized TripFileReadOutcome.Corrupted(it) }
+        TripFileReadOutcome.NotFound
+    }
+
+    /**
+     * Moves a corrupted file (or directory) into `CustomTrips/Quarantine/` with a timestamped suffix,
+     * preserving the original filename and never silently destroying evidence.
+     */
+    fun quarantineItem(file: File, nowSec: Double = System.currentTimeMillis() / 1000.0): File? = synchronized(lock) {
+        if (fileSystem.probeFileExistence(file) != FileExistenceOutcome.Exists) return@synchronized null
+        try {
+            fileSystem.createDirectory(quarantineDir, fileProtection = true)
+            val stamp = nowSec.roundToLong()
+            val suffix = UUID.randomUUID().toString().take(6)
+            val dst = File(quarantineDir, "${file.name}.quarantine_${stamp}_$suffix")
+            fileSystem.moveItem(file, dst)
+            dst
+        } catch (_: Throwable) {
+            null
         }
     }
 
     /**
      * Loads all valid recorded trips sorted newest-first.
      * Gracefully upgrades legacy Stage-1 summary-only JSON files (`trackPoints = emptyList()`)
-     * and skips corrupted files.
+     * and skips corrupted files without rewriting legacy files.
      */
-    fun loadAll(): List<RecordedTrip> = synchronized(lock) {
-        val files = storageDir.listFiles { f -> f.isFile && f.extension.equals("json", ignoreCase = true) }
-            ?: return@synchronized emptyList()
-        val trips = mutableListOf<RecordedTrip>()
-        for (file in files) {
-            val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: continue
-            val parsed = TripJsonCodec.decodeRecordedTripOrLegacy(text) ?: continue
-            trips.add(parsed)
-        }
-        trips.sortByDescending { it.summary.startedAt }
-        trips
+    fun loadAll(): List<RecordedTrip> {
+        val scan = scanFormalTripFiles()
+        return scan.validBySessionId.values
+            .map { it.trip }
+            .sortedByDescending { it.summary.startedAt }
     }
 
-    /** Deletes the trip matching [tripId] from disk. */
+    /**
+     * Deletes the trip matching [tripId] from disk. Throws [TripPersistenceError] on failure.
+     * Reuses prefix-filtered lookup and strict I/O error classification so unreadable target files
+     * (`EIO` / `EACCES`) NEVER silently succeed.
+     */
+    @Throws(TripPersistenceError::class)
     fun delete(tripId: String) {
         synchronized(lock) {
-            val files = storageDir.listFiles { f -> f.isFile && f.extension.equals("json", ignoreCase = true) }
-                ?: return@synchronized
+            val files = try {
+                fileSystem.contentsOfDirectory(storageDir)
+            } catch (t: Throwable) {
+                if (TripPersistenceError.isFileNotFoundError(t)) return@synchronized
+                throw TripPersistenceError.classify(t)
+            }
+
+            val targetPrefix = tripId.take(8)
+            val directCandidates = mutableListOf<File>()
+            val legacyNonStandardCandidates = mutableListOf<File>()
+
             for (file in files) {
-                val text = runCatching { file.readText(Charsets.UTF_8) }.getOrNull() ?: continue
-                val parsed = TripJsonCodec.decodeRecordedTripOrLegacy(text) ?: continue
-                if (parsed.id == tripId) {
-                    file.delete()
-                    return@synchronized
+                if (!file.extension.equals("json", ignoreCase = true)) continue
+                val prefixHint = extractStandardSessionIdPrefix(file)
+                if (prefixHint != null) {
+                    if (prefixHint == targetPrefix || file.name.contains(tripId)) {
+                        directCandidates.add(file)
+                    }
+                } else {
+                    legacyNonStandardCandidates.add(file)
+                }
+            }
+
+            val orderedCandidates = directCandidates + legacyNonStandardCandidates
+            var candidateIOFailure: TripPersistenceError? = null
+
+            for (file in orderedCandidates) {
+                val data = try {
+                    fileSystem.readData(file)
+                } catch (t: Throwable) {
+                    if (TripPersistenceError.isFileNotFoundError(t)) continue
+                    if (candidateIOFailure == null) {
+                        candidateIOFailure = TripPersistenceError.classify(t)
+                    }
+                    continue
+                }
+
+                val matchesTarget = decodeSummaryHeader(data)?.let { it.id == tripId }
+                    ?: decodeValidTrip(data)?.let { it.id == tripId }
+                    ?: false
+
+                if (matchesTarget) {
+                    try {
+                        fileSystem.removeItem(file)
+                    } catch (t: Throwable) {
+                        if (!TripPersistenceError.isFileNotFoundError(t)) {
+                            throw TripPersistenceError.classify(t)
+                        }
+                    }
+                }
+            }
+
+            if (candidateIOFailure != null) {
+                throw candidateIOFailure
+            }
+        }
+    }
+
+    /** Deletes all stored trips. Throws [TripPersistenceError] on failure. */
+    @Throws(TripPersistenceError::class)
+    fun deleteAll() {
+        synchronized(lock) {
+            val files = try {
+                fileSystem.contentsOfDirectory(storageDir)
+            } catch (t: Throwable) {
+                if (TripPersistenceError.isFileNotFoundError(t)) return@synchronized
+                throw TripPersistenceError.classify(t)
+            }
+            try {
+                for (file in files) {
+                    if (file.extension.equals("json", ignoreCase = true)) {
+                        fileSystem.removeItem(file)
+                    }
+                }
+            } catch (t: Throwable) {
+                if (!TripPersistenceError.isFileNotFoundError(t)) {
+                    throw TripPersistenceError.classify(t)
                 }
             }
         }
     }
 
-    /** Deletes all stored trips. */
-    fun deleteAll() {
-        synchronized(lock) {
-            val files = storageDir.listFiles { f -> f.isFile && f.extension.equals("json", ignoreCase = true) }
-                ?: return@synchronized
-            for (file in files) {
-                file.delete()
-            }
-        }
-    }
-
     /** Writes a GPX 1.1 file to [exportDir] and returns the file for FileProvider sharing. */
+    @Throws(TripPersistenceError::class)
     fun exportGPXFile(trip: RecordedTrip, exportDir: File): File {
-        if (!exportDir.exists()) {
-            exportDir.mkdirs()
+        return try {
+            fileSystem.createDirectory(exportDir, fileProtection = false)
+            val target = File(exportDir, TripExportFormatter.suggestedFileName(trip, "gpx"))
+            val content = TripExportFormatter.makeGPX(trip)
+            fileSystem.writeAtomic(content.toByteArray(Charsets.UTF_8), target, fileProtection = false)
+            target
+        } catch (t: Throwable) {
+            throw TripPersistenceError.classify(t)
         }
-        val target = File(exportDir, TripExportFormatter.suggestedFileName(trip, "gpx"))
-        writeAtomically(target, TripExportFormatter.makeGPX(trip))
-        return target
     }
 
     /** Writes a CSV file to [exportDir] and returns the file for FileProvider sharing. */
+    @Throws(TripPersistenceError::class)
     fun exportCSVFile(trip: RecordedTrip, exportDir: File): File {
-        if (!exportDir.exists()) {
-            exportDir.mkdirs()
+        return try {
+            fileSystem.createDirectory(exportDir, fileProtection = false)
+            val target = File(exportDir, TripExportFormatter.suggestedFileName(trip, "csv"))
+            val content = TripExportFormatter.makeCSV(trip)
+            fileSystem.writeAtomic(content.toByteArray(Charsets.UTF_8), target, fileProtection = false)
+            target
+        } catch (t: Throwable) {
+            throw TripPersistenceError.classify(t)
         }
-        val target = File(exportDir, TripExportFormatter.suggestedFileName(trip, "csv"))
-        writeAtomically(target, TripExportFormatter.makeCSV(trip))
-        return target
+    }
+
+    fun fileForTrip(summary: CustomTripArchiveSummary): File = synchronized(lock) {
+        fileForTripLocked(summary)
     }
 
     private fun fileForTripLocked(summary: CustomTripArchiveSummary): File {
@@ -283,54 +926,213 @@ class TripRecorderStore(
         return File(storageDir, "trip_${summary.startedAt.toLong()}_$prefix.json")
     }
 
-    private fun writeAtomically(target: File, content: String) {
-        val tmp = File(target.parentFile ?: storageDir, "${target.name}.tmp")
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
-            tmp.delete()
-        }
-    }
-
     companion object {
         const val DEFAULT_MINIMUM_DISTANCE_KM: Double = 0.10
+
+        /** Strict validation of a trip summary's identity, timestamps, and numeric integrity. */
+        fun isValidSummary(summary: CustomTripArchiveSummary): Boolean {
+            if (summary.id.trim().isEmpty()) return false
+            if (!summary.startedAt.isFinite() || summary.startedAt <= 0.0) return false
+            if (!summary.endedAt.isFinite() || summary.endedAt < summary.startedAt) return false
+            if (!summary.distanceKm.isFinite() || summary.distanceKm < 0.0) return false
+            if (!summary.durationSec.isFinite() || summary.durationSec < 0.0) return false
+            if (!summary.maxSpeedKmh.isFinite() || summary.maxSpeedKmh < 0.0) return false
+            if (!summary.avgSpeedKmh.isFinite() || summary.avgSpeedKmh < 0.0) return false
+            if (!summary.peakPowerWatts.isFinite() || summary.peakPowerWatts < 0.0) return false
+            if (!summary.peakRegenWatts.isFinite() || summary.peakRegenWatts < 0.0) return false
+            if (!summary.consumedWh.isFinite() || summary.consumedWh < 0.0) return false
+            if (!summary.regenWh.isFinite() || summary.regenWh < 0.0) return false
+            summary.avgWhPerKm?.let { if (!it.isFinite() || it < 0.0) return false }
+            summary.maxCellTempC?.let { if (!it.isFinite()) return false }
+            summary.maxMosTempC?.let { if (!it.isFinite()) return false }
+            return true
+        }
+
+        /** Strict validation of a decoded [RecordedTrip] (optionally enforcing `summary.id == expectedSessionId`). */
+        fun isValidRecordedTrip(trip: RecordedTrip, expectedSessionId: String? = null): Boolean {
+            if (trip.schemaVersion < 1) return false
+            if (!isValidSummary(trip.summary)) return false
+            if (expectedSessionId != null && trip.summary.id != expectedSessionId) return false
+            for (pt in trip.trackPoints) {
+                if (!pt.timestamp.isFinite() ||
+                    !pt.latitude.isFinite() ||
+                    !pt.longitude.isFinite() ||
+                    !pt.altitudeMeters.isFinite() ||
+                    !pt.speedKmh.isFinite()
+                ) {
+                    return false
+                }
+                pt.powerWatts?.let { if (!it.isFinite()) return false }
+            }
+            return true
+        }
+
+        /** Decodes either a Stage 2 [RecordedTrip] JSON or a legacy Stage 1 summary-only JSON without mutating files. */
+        fun decodeValidTrip(data: ByteArray, expectedSessionId: String? = null): RecordedTrip? {
+            val raw = runCatching { String(data, Charsets.UTF_8) }.getOrNull() ?: return null
+            val decoded = TripJsonCodec.decodeRecordedTripOrLegacy(raw) ?: return null
+            return if (isValidRecordedTrip(decoded, expectedSessionId = expectedSessionId)) decoded else null
+        }
+
+        private fun decodeSummaryHeader(data: ByteArray): CustomTripArchiveSummary? {
+            val raw = runCatching { String(data, Charsets.UTF_8) }.getOrNull() ?: return null
+            return TripJsonCodec.decodeSummaryHeaderOnly(raw)
+        }
+
+        internal fun extractSessionIdPrefixHint(file: File): String? = extractStandardSessionIdPrefix(file)
+
+        /**
+         * Returns the `<prefix>` component only when the filename strictly matches standard
+         * `trip_<digits>_<prefix>.json` naming. Returns `null` for legacy/non-standard `.json` files.
+         */
+        internal fun extractStandardSessionIdPrefix(file: File): String? {
+            val base = file.nameWithoutExtension
+            val parts = base.split('_')
+            if (parts.size != 3 ||
+                parts[0] != "trip" ||
+                parts[1].isEmpty() ||
+                !parts[1].all { it.isDigit() } ||
+                parts[2].isEmpty()
+            ) {
+                return null
+            }
+            return parts[2]
+        }
     }
 }
 
 /**
- * Lightweight, zero-dependency JSON codec for [RecordedTrip] and legacy [CustomTripArchiveSummary].
+ * Lightweight, zero-dependency JSON codec for [RecordedTrip], legacy [CustomTripArchiveSummary],
+ * [SequencedTripTrackPoint], [TripDraftMeta], [FrozenTripArchivePacket], and [PendingRetryTripRecord].
  * Avoids Android `org.json` runtime stubs in JVM unit tests.
  */
 internal object TripJsonCodec {
 
     fun encodeRecordedTrip(trip: RecordedTrip): String {
         val sb = StringBuilder(trip.trackPoints.size * 128 + 512)
+        appendRecordedTrip(sb, trip, indent = "")
+        sb.append('\n')
+        return sb.toString()
+    }
+
+    fun encodeSequencedTrackPoint(item: SequencedTripTrackPoint): String {
+        val sb = StringBuilder(160)
+        appendSequencedTrackPoint(sb, item)
+        return sb.toString()
+    }
+
+    fun encodeTripDraftMeta(meta: TripDraftMeta): String {
+        val sb = StringBuilder(512)
         sb.append("{\n")
-        sb.append("  \"schemaVersion\": ").append(trip.schemaVersion).append(",\n")
-        sb.append("  \"summary\": ")
-        appendSummary(sb, trip.summary, indent = "  ")
+        sb.append("  \"accumulatedActiveDurationSec\": ").append(fmtNum(meta.accumulatedActiveDurationSec, 4)).append(",\n")
+        sb.append("  \"checkpointSequence\": ").append(meta.checkpointSequence).append(",\n")
+        sb.append("  \"consumedWh\": ").append(fmtNum(meta.consumedWh, 4)).append(",\n")
+        sb.append("  \"deviceId\": ").append(optStr(meta.deviceId)).append(",\n")
+        sb.append("  \"distanceKm\": ").append(fmtNum(meta.distanceKm, 4)).append(",\n")
+        sb.append("  \"lastActiveWallTimestamp\": ").append(fmtNum(meta.lastActiveWallTimestamp, 4)).append(",\n")
+        sb.append("  \"maxCellDeltaMv\": ").append(meta.maxCellDeltaMv?.toString() ?: "null").append(",\n")
+        sb.append("  \"maxCellTempC\": ").append(optNum(meta.maxCellTempC, 4)).append(",\n")
+        sb.append("  \"maxMosTempC\": ").append(optNum(meta.maxMosTempC, 4)).append(",\n")
+        sb.append("  \"maxSpeedKmh\": ").append(fmtNum(meta.maxSpeedKmh, 4)).append(",\n")
+        sb.append("  \"peakChargeCurrentA\": ").append(fmtNum(meta.peakChargeCurrentA, 4)).append(",\n")
+        sb.append("  \"peakDischargeCurrentA\": ").append(fmtNum(meta.peakDischargeCurrentA, 4)).append(",\n")
+        sb.append("  \"peakPowerWatts\": ").append(fmtNum(meta.peakPowerWatts, 4)).append(",\n")
+        sb.append("  \"peakRegenWatts\": ").append(fmtNum(meta.peakRegenWatts, 4)).append(",\n")
+        sb.append("  \"regenWh\": ").append(fmtNum(meta.regenWh, 4)).append(",\n")
+        sb.append("  \"schemaVersion\": ").append(meta.schemaVersion).append(",\n")
+        sb.append("  \"sessionId\": ").append(escStr(meta.sessionId)).append(",\n")
+        sb.append("  \"startedAt\": ").append(fmtNum(meta.startedAt, 4)).append(",\n")
+        sb.append("  \"vehicleOdometerCheckDeltaKm\": ").append(fmtNum(meta.vehicleOdometerCheckDeltaKm, 4)).append("\n")
+        sb.append("}\n")
+        return sb.toString()
+    }
+
+    fun encodePendingRetryRecord(record: PendingRetryTripRecord): String {
+        val sb = StringBuilder(record.trip.trackPoints.size * 128 + 1024)
+        sb.append("{\n")
+        sb.append("  \"createdAt\": ").append(fmtNum(record.createdAt, 4)).append(",\n")
+        sb.append("  \"frozenPacket\": ")
+        if (record.frozenPacket != null) {
+            appendFrozenPacket(sb, record.frozenPacket, indent = "  ")
+        } else {
+            sb.append("null")
+        }
         sb.append(",\n")
-        sb.append("  \"trackPoints\": [")
+        sb.append("  \"lastAttemptAt\": ").append(fmtNum(record.lastAttemptAt, 4)).append(",\n")
+        sb.append("  \"lastErrorMessage\": ").append(escStr(record.lastErrorMessage)).append(",\n")
+        sb.append("  \"retryCount\": ").append(record.retryCount).append(",\n")
+        sb.append("  \"trip\": ")
+        appendRecordedTrip(sb, record.trip, indent = "  ")
+        sb.append("\n}\n")
+        return sb.toString()
+    }
+
+    private fun appendRecordedTrip(sb: StringBuilder, trip: RecordedTrip, indent: String) {
+        val inner = "$indent  "
+        sb.append("{\n")
+        sb.append(inner).append("\"schemaVersion\": ").append(trip.schemaVersion).append(",\n")
+        sb.append(inner).append("\"summary\": ")
+        appendSummary(sb, trip.summary, indent = inner)
+        sb.append(",\n")
+        sb.append(inner).append("\"trackPoints\": [")
         if (trip.trackPoints.isNotEmpty()) {
             sb.append('\n')
+            val ptIndent = "$inner  "
             trip.trackPoints.forEachIndexed { idx, pt ->
-                sb.append("    {")
-                sb.append("\"timestamp\":").append(fmtNum(pt.timestamp, 3)).append(',')
-                sb.append("\"latitude\":").append(fmtNum(pt.latitude, 6)).append(',')
-                sb.append("\"longitude\":").append(fmtNum(pt.longitude, 6)).append(',')
-                sb.append("\"altitudeMeters\":").append(fmtNum(pt.altitudeMeters, 2)).append(',')
-                sb.append("\"speedKmh\":").append(fmtNum(pt.speedKmh, 2)).append(',')
-                sb.append("\"powerWatts\":").append(optNum(pt.powerWatts, 1)).append(',')
-                sb.append("\"cellDeltaMv\":").append(pt.cellDeltaMv?.toString() ?: "null")
-                sb.append('}')
+                sb.append(ptIndent)
+                appendTrackPoint(sb, pt)
                 if (idx < trip.trackPoints.lastIndex) sb.append(',')
                 sb.append('\n')
             }
-            sb.append("  ")
+            sb.append(inner)
         }
         sb.append("]\n")
-        sb.append("}\n")
-        return sb.toString()
+        sb.append(indent).append('}')
+    }
+
+    private fun appendFrozenPacket(sb: StringBuilder, packet: FrozenTripArchivePacket, indent: String) {
+        val inner = "$indent  "
+        sb.append("{\n")
+        sb.append(inner).append("\"frozenAt\": ").append(fmtNum(packet.frozenAt, 4)).append(",\n")
+        sb.append(inner).append("\"lastFlushedSequence\": ").append(packet.lastFlushedSequence).append(",\n")
+        sb.append(inner).append("\"reason\": ").append(escStr(packet.reason)).append(",\n")
+        sb.append(inner).append("\"sessionId\": ").append(escStr(packet.sessionId)).append(",\n")
+        sb.append(inner).append("\"summary\": ")
+        appendSummary(sb, packet.summary, indent = inner)
+        sb.append(",\n")
+        sb.append(inner).append("\"tailTrackPoints\": [")
+        if (packet.tailTrackPoints.isNotEmpty()) {
+            sb.append('\n')
+            val itemIndent = "$inner  "
+            packet.tailTrackPoints.forEachIndexed { idx, item ->
+                sb.append(itemIndent)
+                appendSequencedTrackPoint(sb, item)
+                if (idx < packet.tailTrackPoints.lastIndex) sb.append(',')
+                sb.append('\n')
+            }
+            sb.append(inner)
+        }
+        sb.append("],\n")
+        sb.append(inner).append("\"totalTrackPointCount\": ").append(packet.totalTrackPointCount).append("\n")
+        sb.append(indent).append('}')
+    }
+
+    private fun appendSequencedTrackPoint(sb: StringBuilder, item: SequencedTripTrackPoint) {
+        sb.append("{\"point\":")
+        appendTrackPoint(sb, item.point)
+        sb.append(",\"seq\":").append(item.seq).append('}')
+    }
+
+    private fun appendTrackPoint(sb: StringBuilder, pt: TripTrackPoint) {
+        sb.append('{')
+        sb.append("\"altitudeMeters\":").append(fmtNum(pt.altitudeMeters, 2)).append(',')
+        sb.append("\"cellDeltaMv\":").append(pt.cellDeltaMv?.toString() ?: "null").append(',')
+        sb.append("\"latitude\":").append(fmtNum(pt.latitude, 6)).append(',')
+        sb.append("\"longitude\":").append(fmtNum(pt.longitude, 6)).append(',')
+        sb.append("\"powerWatts\":").append(optNum(pt.powerWatts, 1)).append(',')
+        sb.append("\"speedKmh\":").append(fmtNum(pt.speedKmh, 2)).append(',')
+        sb.append("\"timestamp\":").append(fmtNum(pt.timestamp, 3))
+        sb.append('}')
     }
 
     private fun appendSummary(sb: StringBuilder, s: CustomTripArchiveSummary, indent: String) {
@@ -370,6 +1172,8 @@ internal object TripJsonCodec {
         append('"')
     }
 
+    private fun optStr(s: String?): String = if (s != null) escStr(s) else "null"
+
     private fun fmtNum(v: Double, digits: Int): String =
         if (v.isFinite()) String.format(Locale.US, "%.${digits}f", v) else "0.0"
 
@@ -377,21 +1181,24 @@ internal object TripJsonCodec {
         if (v != null && v.isFinite()) fmtNum(v, digits) else "null"
 
     @Suppress("UNCHECKED_CAST")
-    fun decodeRecordedTripOrLegacy(raw: String): RecordedTrip? {
-        val root = runCatching { MiniJsonParser(raw).parseValue() }.getOrNull() as? Map<String, Any?>
-            ?: return null
-
+    fun decodeSummaryHeaderOnly(raw: String): CustomTripArchiveSummary? {
+        val root = parseJsonObject(raw) ?: return null
         val summaryObj = root["summary"] as? Map<String, Any?>
         if (summaryObj != null) {
-            val summary = mapToSummary(summaryObj) ?: return null
-            val schema = (root["schemaVersion"] as? Number)?.toInt() ?: RecordedTrip.CURRENT_SCHEMA_VERSION
-            val rawPoints = root["trackPoints"] as? List<Any?> ?: emptyList()
-            val points = rawPoints.mapNotNull { item ->
-                (item as? Map<String, Any?>)?.let { mapToTrackPoint(it) }
-            }
-            return RecordedTrip(schemaVersion = schema, summary = summary, trackPoints = points)
+            val schema = (root["schemaVersion"] as? Number)?.toInt()
+            if (schema != null && schema < 1) return null
+            return mapToSummary(summaryObj)
         }
+        return mapToSummary(root)
+    }
 
+    @Suppress("UNCHECKED_CAST")
+    fun decodeRecordedTripOrLegacy(raw: String): RecordedTrip? {
+        val root = parseJsonObject(raw) ?: return null
+        val summaryObj = root["summary"] as? Map<String, Any?>
+        if (summaryObj != null) {
+            return mapToRecordedTrip(root)
+        }
         // Legacy Stage-1 summary-only JSON fallback
         val legacySummary = mapToSummary(root) ?: return null
         return RecordedTrip(
@@ -399,6 +1206,131 @@ internal object TripJsonCodec {
             summary = legacySummary,
             trackPoints = emptyList()
         )
+    }
+
+    fun decodeSequencedTrackPoint(raw: String): SequencedTripTrackPoint? {
+        val root = parseJsonObject(raw) ?: return null
+        return mapToSequencedTrackPoint(root)
+    }
+
+    fun decodeTripDraftMeta(raw: String): TripDraftMeta? {
+        val m = parseJsonObject(raw) ?: return null
+        val schemaVersion = (m["schemaVersion"] as? Number)?.toInt() ?: return null
+        val sessionId = m["sessionId"] as? String ?: return null
+        val startedAt = (m["startedAt"] as? Number)?.toDouble() ?: return null
+        val lastActiveWallTimestamp = (m["lastActiveWallTimestamp"] as? Number)?.toDouble() ?: return null
+        val accumulatedActiveDurationSec = (m["accumulatedActiveDurationSec"] as? Number)?.toDouble() ?: return null
+        val distanceKm = (m["distanceKm"] as? Number)?.toDouble() ?: return null
+        val consumedWh = (m["consumedWh"] as? Number)?.toDouble() ?: return null
+        val regenWh = (m["regenWh"] as? Number)?.toDouble() ?: return null
+        val maxSpeedKmh = (m["maxSpeedKmh"] as? Number)?.toDouble() ?: return null
+        val peakPowerWatts = (m["peakPowerWatts"] as? Number)?.toDouble() ?: return null
+        val peakRegenWatts = (m["peakRegenWatts"] as? Number)?.toDouble() ?: return null
+        val checkpointSequence = (m["checkpointSequence"] as? Number)?.toInt() ?: return null
+        return TripDraftMeta(
+            schemaVersion = schemaVersion,
+            sessionId = sessionId,
+            startedAt = startedAt,
+            lastActiveWallTimestamp = lastActiveWallTimestamp,
+            accumulatedActiveDurationSec = accumulatedActiveDurationSec,
+            distanceKm = distanceKm,
+            consumedWh = consumedWh,
+            regenWh = regenWh,
+            maxSpeedKmh = maxSpeedKmh,
+            peakPowerWatts = peakPowerWatts,
+            peakRegenWatts = peakRegenWatts,
+            peakDischargeCurrentA = (m["peakDischargeCurrentA"] as? Number)?.toDouble() ?: 0.0,
+            peakChargeCurrentA = (m["peakChargeCurrentA"] as? Number)?.toDouble() ?: 0.0,
+            maxCellDeltaMv = (m["maxCellDeltaMv"] as? Number)?.toInt(),
+            maxCellTempC = (m["maxCellTempC"] as? Number)?.toDouble(),
+            maxMosTempC = (m["maxMosTempC"] as? Number)?.toDouble(),
+            vehicleOdometerCheckDeltaKm = (m["vehicleOdometerCheckDeltaKm"] as? Number)?.toDouble() ?: 0.0,
+            deviceId = m["deviceId"] as? String,
+            checkpointSequence = checkpointSequence
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    fun decodePendingRetryRecord(raw: String): PendingRetryTripRecord? {
+        val m = parseJsonObject(raw) ?: return null
+        val tripObj = m["trip"] as? Map<String, Any?> ?: return null
+        val trip = mapToRecordedTrip(tripObj) ?: return null
+        val retryCount = (m["retryCount"] as? Number)?.toInt() ?: return null
+        val lastErrorMessage = m["lastErrorMessage"] as? String ?: return null
+        val createdAt = (m["createdAt"] as? Number)?.toDouble() ?: return null
+        val lastAttemptAt = (m["lastAttemptAt"] as? Number)?.toDouble() ?: return null
+        val frozenRaw = m["frozenPacket"]
+        val frozenPacket = if (frozenRaw == null) {
+            null
+        } else {
+            val fpMap = frozenRaw as? Map<String, Any?> ?: return null
+            mapToFrozenPacket(fpMap) ?: return null
+        }
+        return PendingRetryTripRecord(
+            trip = trip,
+            frozenPacket = frozenPacket,
+            retryCount = retryCount,
+            lastErrorMessage = lastErrorMessage,
+            createdAt = createdAt,
+            lastAttemptAt = lastAttemptAt
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun parseJsonObject(raw: String): Map<String, Any?>? {
+        val parser = MiniJsonParser(raw)
+        val parsed = runCatching { parser.parseFullValue() }.getOrNull() ?: return null
+        return parsed as? Map<String, Any?>
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun mapToRecordedTrip(root: Map<String, Any?>): RecordedTrip? {
+        val summaryObj = root["summary"] as? Map<String, Any?> ?: return null
+        val summary = mapToSummary(summaryObj) ?: return null
+        val schema = (root["schemaVersion"] as? Number)?.toInt() ?: RecordedTrip.CURRENT_SCHEMA_VERSION
+        val rawPoints = root["trackPoints"] as? List<Any?> ?: return null
+        val points = ArrayList<TripTrackPoint>(rawPoints.size)
+        for (item in rawPoints) {
+            val ptMap = item as? Map<String, Any?> ?: return null
+            val pt = mapToTrackPoint(ptMap) ?: return null
+            points.add(pt)
+        }
+        return RecordedTrip(schemaVersion = schema, summary = summary, trackPoints = points)
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun mapToFrozenPacket(m: Map<String, Any?>): FrozenTripArchivePacket? {
+        val sessionId = m["sessionId"] as? String ?: return null
+        val summaryObj = m["summary"] as? Map<String, Any?> ?: return null
+        val summary = mapToSummary(summaryObj) ?: return null
+        val rawTail = m["tailTrackPoints"] as? List<Any?> ?: return null
+        val tail = ArrayList<SequencedTripTrackPoint>(rawTail.size)
+        for (item in rawTail) {
+            val itemMap = item as? Map<String, Any?> ?: return null
+            val seqPt = mapToSequencedTrackPoint(itemMap) ?: return null
+            tail.add(seqPt)
+        }
+        val lastFlushedSequence = (m["lastFlushedSequence"] as? Number)?.toInt() ?: return null
+        val totalTrackPointCount = (m["totalTrackPointCount"] as? Number)?.toInt() ?: return null
+        val reason = m["reason"] as? String ?: return null
+        val frozenAt = (m["frozenAt"] as? Number)?.toDouble() ?: return null
+        return FrozenTripArchivePacket(
+            sessionId = sessionId,
+            summary = summary,
+            tailTrackPoints = tail,
+            lastFlushedSequence = lastFlushedSequence,
+            totalTrackPointCount = totalTrackPointCount,
+            reason = reason,
+            frozenAt = frozenAt
+        )
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun mapToSequencedTrackPoint(m: Map<String, Any?>): SequencedTripTrackPoint? {
+        val seq = (m["seq"] as? Number)?.toInt() ?: return null
+        val ptMap = m["point"] as? Map<String, Any?> ?: return null
+        val pt = mapToTrackPoint(ptMap) ?: return null
+        return SequencedTripTrackPoint(seq = seq, point = pt)
     }
 
     private fun mapToSummary(m: Map<String, Any?>): CustomTripArchiveSummary? {
@@ -431,12 +1363,13 @@ internal object TripJsonCodec {
         val ts = (m["timestamp"] as? Number)?.toDouble() ?: return null
         val lat = (m["latitude"] as? Number)?.toDouble() ?: return null
         val lon = (m["longitude"] as? Number)?.toDouble() ?: return null
+        val spd = (m["speedKmh"] as? Number)?.toDouble() ?: return null
         return TripTrackPoint(
             timestamp = ts,
             latitude = lat,
             longitude = lon,
             altitudeMeters = (m["altitudeMeters"] as? Number)?.toDouble() ?: 0.0,
-            speedKmh = (m["speedKmh"] as? Number)?.toDouble() ?: 0.0,
+            speedKmh = spd,
             powerWatts = (m["powerWatts"] as? Number)?.toDouble(),
             cellDeltaMv = (m["cellDeltaMv"] as? Number)?.toInt()
         )
@@ -444,6 +1377,13 @@ internal object TripJsonCodec {
 
     private class MiniJsonParser(private val s: String) {
         private var pos = 0
+
+        fun parseFullValue(): Any? {
+            val value = parseValue()
+            skipWs()
+            if (pos != s.length) error("Trailing garbage at $pos")
+            return value
+        }
 
         fun parseValue(): Any? {
             skipWs()

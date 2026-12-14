@@ -60,6 +60,9 @@ data class CustomFeatureUiState(
     val autoStopOnPowerOffEnabled: Boolean = true,
     val lastAutoArchivedTrip: CustomTripArchiveSummary? = null,
     val recordedTrips: List<RecordedTrip> = emptyList(),
+    val recoverableTripDrafts: List<RecoverableTripDraft> = emptyList(),
+    val pendingFailedTrips: List<PendingRetryTripRecord> = emptyList(),
+    val tripPersistenceErrorMessage: String? = null,
     val pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion? = null,
     val batteryConfigChemistry: BatteryChemistry? = null,
     val batteryConfigCellCount: Int = 0,
@@ -88,6 +91,10 @@ class CustomFeatureStore private constructor(context: Context) {
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     val tripRecorderStore: TripRecorderStore = TripRecorderStore(File(appContext.filesDir, "CustomTrips"))
+    val tripDraftCoordinator: TripDraftCoordinator = TripDraftCoordinator(
+        sessionHub = CustomRideSessionHub.shared,
+        recorderStore = tripRecorderStore
+    )
     private val lock = Any()
     private val calibrator = HallGPSSpeedCalibrator()
     private val amapHDFetcher = AmapHDTileFetcher(appContext)
@@ -190,6 +197,23 @@ class CustomFeatureStore private constructor(context: Context) {
         uiState = _uiState.asStateFlow()
         syncSafetyGuardianConfig()
         syncRideSessionConfig()
+        tripDraftCoordinator.setOnStateChanged { coordinatorState ->
+            _uiState.update {
+                it.copy(
+                    recoverableTripDrafts = coordinatorState.recoverableDrafts,
+                    pendingFailedTrips = coordinatorState.pendingFailedTrips,
+                    tripPersistenceErrorMessage = coordinatorState.lastErrorMessage
+                )
+            }
+        }
+        tripDraftCoordinator.setOnTripSaved { savedTrip ->
+            _uiState.update { it.copy(lastAutoArchivedTrip = savedTrip.summary) }
+            reloadRecordedTrips()
+        }
+        tripDraftCoordinator.startMonitoring()
+        tripDraftCoordinator.performStartupRecoveryAsync {
+            reloadRecordedTrips()
+        }
         reloadRecordedTrips()
     }
 
@@ -531,9 +555,13 @@ class CustomFeatureStore private constructor(context: Context) {
             )
         }
 
+        val frozenPacket = action.frozenPacket
         val recorded = action.recordedTrip
         val archived = action.archivedTrip
-        if (recorded != null) {
+        if (frozenPacket != null) {
+            _uiState.update { it.copy(lastAutoArchivedTrip = frozenPacket.summary) }
+            tripDraftCoordinator.archiveFrozenPacketAsync(frozenPacket)
+        } else if (recorded != null) {
             _uiState.update { it.copy(lastAutoArchivedTrip = recorded.summary) }
             persistRecordedTripAsync(recorded)
         } else if (archived != null) {
@@ -541,6 +569,20 @@ class CustomFeatureStore private constructor(context: Context) {
             persistRecordedTripAsync(RecordedTrip(summary = archived, trackPoints = emptyList()))
         }
     }
+
+    /** Non-blocking lifecycle hook: flushes active ride draft on background/pause. */
+    fun flushActiveTripDraftAsync() {
+        tripDraftCoordinator.flushActiveDraftAsync()
+    }
+
+    /**
+     * Best-effort bounded-timeout lifecycle flush for Foreground Service teardown
+     * (`onTaskRemoved` / `onDestroy`). Deduplicates rapid repeated triggers and
+     * bounds main-thread wait so service teardown never ANRs.
+     */
+    fun flushActiveTripDraftForLifecycleExit(
+        timeoutMs: Long = TripDraftCoordinator.DEFAULT_LIFECYCLE_FLUSH_TIMEOUT_MS
+    ): LifecycleFlushResult = tripDraftCoordinator.flushActiveDraftBestEffort(timeoutMs = timeoutMs)
 
     /** Reloads all persisted trips from `filesDir/CustomTrips/` on an IO thread. */
     fun reloadRecordedTrips() {
@@ -550,24 +592,58 @@ class CustomFeatureStore private constructor(context: Context) {
         }
     }
 
-    /** Manually archives the active ride session (if >= 0.10 km) and refreshes [recordedTrips]. */
-    fun archiveCurrentRideNow(reason: String = "manual"): RecordedTrip? {
-        val recorded = CustomRideSessionHub.shared.finalizeAndArchiveRecordedTrip(reason = reason) ?: return null
-        _uiState.update { it.copy(lastAutoArchivedTrip = recorded.summary) }
-        persistRecordedTripAsync(recorded)
-        return recorded
+    /** Manually archives the active ride session (if >= 0.10 km) via [tripDraftCoordinator]. */
+    fun archiveCurrentRideNow(reason: String = "manual"): FrozenTripArchivePacket? {
+        val packet = CustomRideSessionHub.shared.freezeAndDetachActiveSessionForArchive(reason = reason)
+            ?: return null
+        _uiState.update { it.copy(lastAutoArchivedTrip = packet.summary) }
+        tripDraftCoordinator.archiveFrozenPacketAsync(packet)
+        return packet
     }
 
-    /** Deletes a persisted trip by id and refreshes [recordedTrips]. */
+    /** Deletes a persisted trip by id through unified Tombstone-first coordinator transaction. */
     fun deleteRecordedTrip(tripId: String) {
-        _uiState.update { cur ->
-            cur.copy(recordedTrips = cur.recordedTrips.filterNot { it.id == tripId })
+        tripDraftCoordinator.deleteFormalTripAsync(tripId) { result ->
+            reloadRecordedTrips()
+            result.onSuccess { outcome ->
+                val auxErr = outcome.auxiliaryCleanupError
+                if (auxErr != null) {
+                    val banner = if (outcome.tombstonePersisted) {
+                        "行程已从列表删除，但残余草稿/重试文件清理失败（已标记防恢复，重启或权限恢复后将自动清理）：${TripDraftCoordinator.deletionErrorDetail(auxErr)}"
+                    } else {
+                        "行程已从列表删除，但残余草稿/重试文件清理失败且删除标记未能写入，请清理空间或检查权限后重试：${TripDraftCoordinator.deletionErrorDetail(auxErr)}"
+                    }
+                    _uiState.update { it.copy(tripPersistenceErrorMessage = banner) }
+                }
+            }.onFailure { err ->
+                val pErr = TripPersistenceError.classify(err)
+                _uiState.update {
+                    it.copy(tripPersistenceErrorMessage = "删除行程失败：${TripDraftCoordinator.deletionErrorDetail(pErr)}")
+                }
+            }
         }
-        storeScope.launch(Dispatchers.IO) {
-            runCatching { tripRecorderStore.delete(tripId) }
-            val loaded = runCatching { tripRecorderStore.loadAll() }.getOrDefault(emptyList())
-            _uiState.update { it.copy(recordedTrips = loaded) }
+    }
+
+    fun recoverTripDraft(sessionId: String) {
+        tripDraftCoordinator.recoverDraftAsync(sessionId) {
+            reloadRecordedTrips()
         }
+    }
+
+    fun discardTripDraft(sessionId: String, forceDiscardWholeTrip: Boolean = false) {
+        tripDraftCoordinator.discardDraftAsync(sessionId, forceDiscardWholeTrip = forceDiscardWholeTrip) {
+            reloadRecordedTrips()
+        }
+    }
+
+    fun retryFailedTrip(sessionId: String) {
+        tripDraftCoordinator.retryFailedTripAsync(sessionId) {
+            reloadRecordedTrips()
+        }
+    }
+
+    fun dismissTripPersistenceError() {
+        tripDraftCoordinator.dismissErrorBanner()
     }
 
     /** Exports a trip to `cacheDir/exports/` (covered by `file_paths.xml`) for FileProvider sharing. */

@@ -232,7 +232,28 @@ class DashboardForegroundService : Service() {
         }
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Best-effort bounded & deduplicated draft flush when the user swipes the task from Recents.
+        // Android platform limitation: SIGKILL, system Settings "Force Stop", LMK process kill,
+        // or sudden power loss will NOT invoke onTaskRemoved() or onDestroy(); those scenarios are
+        // covered by periodic incremental draft flushes, Activity onPause/onStop flushes, and
+        // cold-start crash recovery.
+        runCatching {
+            com.zyfzsi.ninebotdash.custom.CustomFeatureStore.get(applicationContext)
+                .flushActiveTripDraftForLifecycleExit()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
+        // Best-effort bounded & deduplicated draft flush during graceful service teardown.
+        // Coalesces with onPause/onStop/onTaskRemoved so rapid lifecycle callbacks do not stack waits.
+        // Note: SIGKILL / Force Stop / LMK kill / power loss bypass onDestroy() and rely on
+        // periodic draft flush + cold-start crash recovery.
+        runCatching {
+            com.zyfzsi.ninebotdash.custom.CustomFeatureStore.get(applicationContext)
+                .flushActiveTripDraftForLifecycleExit()
+        }
         // Never wipe companion pendingStartTokens here: an older dying service instance must not
         // clear tokens belonging to a newly scheduled startForegroundService() call.
         lastStartedWithLocation = false

@@ -2623,7 +2623,26 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
     fun zeroLeanAngle() = sensorProvider.zeroLeanAngle()
 
+    private val tripResetGateway = com.zyfzsi.ninebotdash.custom.UnifiedTripResetGateway(
+        archiveBeforeReset = { reason ->
+            com.zyfzsi.ninebotdash.custom.CustomFeatureStore.get(appContext)
+                .archiveCurrentRideNow(reason = reason)
+        },
+        performCounterReset = {
+            resetTripCountersOnly()
+        }
+    )
+
+    /**
+     * Unified `reset_trip` entry point shared by UI (`CustomRootScreen`, `MainScreen`)
+     * and LAN HTTP `/api/action?name=reset_trip`. Archives the active ride once with
+     * `reason = "reset_trip"` before resetting trip counters.
+     */
     fun resetTrip() {
+        tripResetGateway.resetTrip()
+    }
+
+    private fun resetTripCountersOnly() {
         sensorProvider.resetTrip()
         bleClient.resetTripPeaks()
         externalControllerClient.resetTripAndPeaks()

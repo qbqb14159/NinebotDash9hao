@@ -249,12 +249,51 @@ data class CustomSessionBMSExtremes(
     val peakChargeCurrentA: Double = 0.0
 )
 
+/** Immutable snapshot of an active ride session exported for background draft persistence. */
+data class ActiveTripDraftSnapshot(
+    val sessionId: String,
+    val startedAt: Double,
+    val lastActiveWallTimestamp: Double,
+    val accumulatedActiveDurationSec: Double,
+    val distanceKm: Double,
+    val consumedWh: Double,
+    val regenWh: Double,
+    val maxSpeedKmh: Double,
+    val peakPowerWatts: Double,
+    val peakRegenWatts: Double,
+    val peakDischargeCurrentA: Double,
+    val peakChargeCurrentA: Double,
+    val maxCellDeltaMv: Int?,
+    val maxCellTempC: Double?,
+    val maxMosTempC: Double?,
+    val vehicleOdometerCheckDeltaKm: Double,
+    val deviceId: String?,
+    val totalRecordedTrackPointCount: Int,
+    val unflushedTrackPoints: List<SequencedTripTrackPoint>,
+    val lastFlushedSequence: Int
+)
+
+/**
+ * Immutable, detached session packet produced atomically on archive trigger so new telemetry
+ * can immediately begin a fresh session without touching the frozen session.
+ */
+data class FrozenTripArchivePacket(
+    val sessionId: String,
+    val summary: CustomTripArchiveSummary,
+    val tailTrackPoints: List<SequencedTripTrackPoint>,
+    val lastFlushedSequence: Int,
+    val totalTrackPointCount: Int,
+    val reason: String,
+    val frozenAt: Double
+)
+
 /** Result emitted once when 5-second power-off / BLE-disconnect debounce confirms. */
 data class PowerOffAutoStopAction(
     val shouldStopStreaming: Boolean,
     val reason: PowerOffAutoStopReason,
     val archivedTrip: CustomTripArchiveSummary?,
-    val recordedTrip: RecordedTrip? = null
+    val recordedTrip: RecordedTrip? = null,
+    val frozenPacket: FrozenTripArchivePacket? = null
 )
 
 /** Configuration for [CustomRideSessionHub]. */
@@ -290,7 +329,7 @@ data class CachedBMSState(
 
 /**
  * Unified, renderer-decoupled ride telemetry & session hub.
- * Exact 1:1 port of iOS `CustomRideSessionHub` (Rev 1 – Rev 4.1).
+ * Exact 1:1 port of iOS `CustomRideSessionHub` (Stage 2A Rev 5 Follow-up).
  */
 class CustomRideSessionHub(
     config: CustomRideSessionConfig = CustomRideSessionConfig(),
@@ -340,8 +379,12 @@ class CustomRideSessionHub(
 
     // Session summary & extremes tracking
     private var sessionActive: Boolean = false
+    private var sessionId: String? = null
     private var sessionStartedAt: Double? = null
+    private var sessionLastActiveWallTimestamp: Double? = null
     private var sessionStartedMonotonicUptime: Double? = null
+    private var accumulatedActiveDurationSec: Double = 0.0
+    private var sessionDeviceId: String? = null
     private var sessionMaxSpeedKmh: Double = 0.0
     private var sessionPeakPowerW: Double = 0.0
     private var sessionPeakRegenW: Double = 0.0
@@ -351,12 +394,17 @@ class CustomRideSessionHub(
     private var sessionMaxCellTempC: Double? = null
     private var sessionMaxMosTempC: Double? = null
     private val archivedTripsHistory = mutableListOf<CustomTripArchiveSummary>()
+    private val frozenOrArchivedSessionIds = HashSet<String>()
+    private val frozenOrArchivedSessionIdOrder = ArrayDeque<String>()
 
-    // Stage 2 Blackbox live coordinate & downsampled trajectory
+    // Stage 2 Blackbox live coordinate & sequenced trajectory (no 20,000 hard cap; supports bounded memory flushing)
     private var latestCoordinate: LiveTrackCoordinateSample? = null
     private var lastRecordedCoordFixUptime: Double? = null
     private var lastRecordedCoordSampleTimestamp: Double? = null
-    private val sessionTrackPoints = mutableListOf<TripTrackPoint>()
+    private val bufferedTrackPoints = mutableListOf<SequencedTripTrackPoint>()
+    private var nextTrackSequence: Int = 1
+    private var lastFlushedTrackSequence: Int = 0
+    private var lastAppendedTrackPoint: TripTrackPoint? = null
 
     // #10 Power-off / BLE-disconnect 5s debounce state
     private var hasSeenActiveVehicle: Boolean = false
@@ -364,9 +412,11 @@ class CustomRideSessionHub(
     private var pendingPowerOffReason: PowerOffAutoStopReason? = null
     private var hasTriggeredForCurrentOff: Boolean = false
 
-    // Optional archive listeners (Stage 2 TripRecorderStore / CustomFeatureStore)
+    // Optional archive & draft listeners (Stage 2 TripRecorderStore / TripDraftCoordinator / CustomFeatureStore)
     private var _onTripArchived: ((CustomTripArchiveSummary) -> Unit)? = null
     private var _onRecordedTripArchived: ((RecordedTrip) -> Unit)? = null
+    private var _onSessionDirty: ((String, Int) -> Unit)? = null
+    private var _onShortSessionDiscarded: ((String) -> Unit)? = null
 
     var config: CustomRideSessionConfig
         get() = synchronized(lock) { _config }
@@ -380,6 +430,19 @@ class CustomRideSessionHub(
 
     fun setOnRecordedTripArchived(handler: ((RecordedTrip) -> Unit)?) {
         synchronized(lock) { _onRecordedTripArchived = handler }
+    }
+
+    /**
+     * Notified outside the lock whenever an active session records new telemetry or track points.
+     * Arguments: `(sessionId, unflushedTrackPointCount)`.
+     */
+    fun setOnSessionDirty(handler: ((String, Int) -> Unit)?) {
+        synchronized(lock) { _onSessionDirty = handler }
+    }
+
+    /** Notified outside the lock when an active session is discarded for being shorter than `minimumArchiveDistanceKm`. */
+    fun setOnShortSessionDiscarded(handler: ((String) -> Unit)?) {
+        synchronized(lock) { _onShortSessionDiscarded = handler }
     }
 
     fun setOnDeviceNominalVoltageLearned(handler: ((String, Double) -> Unit)?) {
@@ -490,8 +553,20 @@ class CustomRideSessionHub(
     val isPowerOffCountdownActive: Boolean
         get() = synchronized(lock) { pendingPowerOffSince != null }
 
+    val currentSessionId: String?
+        get() = synchronized(lock) { sessionId }
+
+    val totalRecordedTrackPointCount: Int
+        get() = synchronized(lock) { max(0, nextTrackSequence - 1) }
+
     val currentSessionTrackPointCount: Int
-        get() = synchronized(lock) { sessionTrackPoints.size }
+        get() = synchronized(lock) { max(0, nextTrackSequence - 1) }
+
+    val inMemoryTrackPointCount: Int
+        get() = synchronized(lock) { bufferedTrackPoints.size }
+
+    val currentSessionDurationSec: Double
+        get() = synchronized(lock) { accumulatedActiveDurationSec }
 
     val currentSessionDistanceKm: Double
         get() = synchronized(lock) { sessionDistanceKm }
@@ -504,6 +579,55 @@ class CustomRideSessionHub(
 
     val vehicleOdometerCheckDeltaKm: Double
         get() = synchronized(lock) { observedVehicleOdoDeltaKm }
+
+    /**
+     * Exports a consistent read-only draft snapshot of the active session for background disk flushing.
+     * Never performs any disk I/O.
+     */
+    fun captureActiveDraftSnapshot(): ActiveTripDraftSnapshot? = synchronized(lock) {
+        val sid = sessionId
+        if (!sessionActive || sid == null) return@synchronized null
+        val started = sessionStartedAt ?: sessionLastActiveWallTimestamp ?: (System.currentTimeMillis() / 1000.0)
+        val lastWall = max(started, sessionLastActiveWallTimestamp ?: started)
+        val unflushed = bufferedTrackPoints.filter { it.seq > lastFlushedTrackSequence }
+        ActiveTripDraftSnapshot(
+            sessionId = sid,
+            startedAt = started,
+            lastActiveWallTimestamp = lastWall,
+            accumulatedActiveDurationSec = accumulatedActiveDurationSec,
+            distanceKm = sessionDistanceKm,
+            consumedWh = consumedWh,
+            regenWh = regenWh,
+            maxSpeedKmh = sessionMaxSpeedKmh,
+            peakPowerWatts = sessionPeakPowerW,
+            peakRegenWatts = sessionPeakRegenW,
+            peakDischargeCurrentA = sessionPeakDischargeCurrentA,
+            peakChargeCurrentA = sessionPeakChargeCurrentA,
+            maxCellDeltaMv = sessionMaxCellDeltaMv,
+            maxCellTempC = sessionMaxCellTempC,
+            maxMosTempC = sessionMaxMosTempC,
+            vehicleOdometerCheckDeltaKm = observedVehicleOdoDeltaKm,
+            deviceId = sessionDeviceId ?: _bmsDeviceId,
+            totalRecordedTrackPointCount = max(0, nextTrackSequence - 1),
+            unflushedTrackPoints = unflushed,
+            lastFlushedSequence = lastFlushedTrackSequence
+        )
+    }
+
+    /**
+     * Releases already-persisted track points from memory for the specified [targetSessionId].
+     * Strictly guarded by [targetSessionId] so an async flush of a previous session can NEVER affect a newer active session.
+     */
+    fun markTrackPointsFlushed(targetSessionId: String, upToSequence: Int) {
+        if (upToSequence <= 0) return
+        synchronized(lock) {
+            if (!sessionActive || sessionId != targetSessionId) return@synchronized
+            if (upToSequence > lastFlushedTrackSequence) {
+                lastFlushedTrackSequence = upToSequence
+            }
+            bufferedTrackPoints.removeAll { it.seq <= lastFlushedTrackSequence }
+        }
+    }
 
     /** Returns session-scoped BMS & power extremes for the YYBMS Health Detail page (#5). */
     fun currentSessionBMSExtremes(): CustomSessionBMSExtremes = synchronized(lock) {
@@ -632,7 +756,11 @@ class CustomRideSessionHub(
         val mono = input.monotonicUptimeSec
         val wallTs = input.wallTimestampSec
 
-        return synchronized(lock) {
+        var dirtyCallback: ((String, Int) -> Unit)? = null
+        var dirtySessionId: String? = null
+        var dirtyUnflushedCount = 0
+
+        val metrics: CustomEnergyMetrics = synchronized(lock) {
             // Strict isolation: simulated / demo / non-live frames NEVER touch real session state.
             if (!input.isLiveSession ||
                 snapshot.isSimulated ||
@@ -667,8 +795,12 @@ class CustomRideSessionHub(
                 }
                 sessionActive = true
                 sessionJustStarted = true
+                sessionId = UUID.randomUUID().toString()
                 sessionStartedAt = wallTs
+                sessionLastActiveWallTimestamp = wallTs
                 sessionStartedMonotonicUptime = mono
+                accumulatedActiveDurationSec = 0.0
+                sessionDeviceId = input.deviceId ?: _bmsDeviceId
                 lastMonotonicUptimeSec = mono
                 lastVehicleOdoKm = null
                 val bms = _bmsTelemetry
@@ -678,6 +810,13 @@ class CustomRideSessionHub(
                         includePowerExtremes = isBMSPowerEligibleForCurrentSessionLocked(mono)
                     )
                 }
+            }
+
+            if (!input.deviceId.isNullOrEmpty()) {
+                sessionDeviceId = input.deviceId
+            }
+            if (wallTs.isFinite() && wallTs > 0.0) {
+                sessionLastActiveWallTimestamp = max(sessionLastActiveWallTimestamp ?: wallTs, wallTs)
             }
 
             val bleJustReconnected = snapshot.bleConnected && !lastBleConnected
@@ -694,6 +833,7 @@ class CustomRideSessionHub(
                     return@synchronized latestMetrics
                 }
                 if (dt > 0.0 && dt <= MAX_INTEGRATION_DT_SEC) {
+                    accumulatedActiveDurationSec += dt
                     // 1. Power integration with ±15W deadband and NaN/Inf rejection
                     if (effectivePower != null && effectivePower.isFinite()) {
                         if (effectivePower > POWER_DEADBAND_WATTS) {
@@ -784,6 +924,14 @@ class CustomRideSessionHub(
                 } else if (!snapshot.hasGPSFix) {
                     latestCoordinate = null
                 }
+
+                val sid = sessionId
+                val cb = _onSessionDirty
+                if (sid != null && cb != null) {
+                    dirtyCallback = cb
+                    dirtySessionId = sid
+                    dirtyUnflushedCount = bufferedTrackPoints.size
+                }
             }
 
             latestMetrics = computeEnergyMetricsLocked(
@@ -794,6 +942,13 @@ class CustomRideSessionHub(
             )
             latestMetrics
         }
+
+        val sid = dirtySessionId
+        val cb = dirtyCallback
+        if (sid != null && cb != null) {
+            cb(sid, dirtyUnflushedCount)
+        }
+        return metrics
     }
 
     /**
@@ -833,6 +988,8 @@ class CustomRideSessionHub(
         var archivedToNotify: CustomTripArchiveSummary? = null
         var recordedCallback: ((RecordedTrip) -> Unit)? = null
         var recordedToNotify: RecordedTrip? = null
+        var discardedCallback: ((String) -> Unit)? = null
+        var discardedSessionId: String? = null
 
         val action: PowerOffAutoStopAction? = synchronized(lock) {
             if (isSimulated) {
@@ -879,30 +1036,33 @@ class CustomRideSessionHub(
                     pendingPowerOffSince = null
                     pendingPowerOffReason = null
 
-                    val archived = archiveCurrentSessionLocked(atTimestampSec, finalReason.rawValue)
+                    val (packet, discardedId) = freezeAndDetachActiveSessionLocked(
+                        atTimestampSec = atTimestampSec,
+                        reason = finalReason.rawValue,
+                        bypassMinimumDistance = false
+                    )
+                    discardedSessionId = discardedId
+                    discardedCallback = _onShortSessionDiscarded
+
                     var recorded: RecordedTrip? = null
-                    if (archived != null) {
-                        archivedTripsHistory.add(0, archived)
-                        if (archivedTripsHistory.size > 50) {
-                            archivedTripsHistory.subList(50, archivedTripsHistory.size).clear()
-                        }
+                    if (packet != null) {
                         archivedCallback = _onTripArchived
-                        archivedToNotify = archived
+                        archivedToNotify = packet.summary
                         val fullTrip = RecordedTrip(
-                            summary = archived,
-                            trackPoints = sessionTrackPoints.toList()
+                            summary = packet.summary,
+                            trackPoints = packet.tailTrackPoints.map { it.point }
                         )
                         recorded = fullTrip
                         recordedCallback = _onRecordedTripArchived
                         recordedToNotify = fullTrip
                     }
-                    resetSessionLocked()
 
                     return@synchronized PowerOffAutoStopAction(
                         shouldStopStreaming = isStreaming,
                         reason = finalReason,
-                        archivedTrip = archived,
-                        recordedTrip = recorded
+                        archivedTrip = packet?.summary,
+                        recordedTrip = recorded,
+                        frozenPacket = packet
                     )
                 }
                 return@synchronized null
@@ -913,6 +1073,11 @@ class CustomRideSessionHub(
             }
         }
 
+        val sid = discardedSessionId
+        val dcb = discardedCallback
+        if (sid != null && dcb != null) {
+            dcb(sid)
+        }
         val trip = archivedToNotify
         val cb = archivedCallback
         if (trip != null && cb != null) {
@@ -926,6 +1091,49 @@ class CustomRideSessionHub(
         return action
     }
 
+    /**
+     * Atomically freezes and detaches the active session into an immutable [FrozenTripArchivePacket]
+     * while immediately resetting the active session to idle.
+     *
+     * Guarantees:
+     * - Strictly idempotent per `sessionId`: repeated manual / stop_streaming / power-off calls never produce duplicates.
+     * - New telemetry immediately starts a brand-new session with a fresh `sessionId` and never touches the frozen packet.
+     * - Zero disk I/O occurs inside the lock.
+     */
+    fun freezeAndDetachActiveSessionForArchive(
+        atTimestampSec: Double = System.currentTimeMillis() / 1000.0,
+        reason: String = "manual",
+        bypassMinimumDistance: Boolean = false
+    ): FrozenTripArchivePacket? {
+        var summaryCallback: ((CustomTripArchiveSummary) -> Unit)? = null
+        var discardedCallback: ((String) -> Unit)? = null
+        var discardedSessionId: String? = null
+
+        val packet: FrozenTripArchivePacket? = synchronized(lock) {
+            val (frozen, discardedId) = freezeAndDetachActiveSessionLocked(
+                atTimestampSec = atTimestampSec,
+                reason = reason,
+                bypassMinimumDistance = bypassMinimumDistance
+            )
+            discardedSessionId = discardedId
+            discardedCallback = _onShortSessionDiscarded
+            if (frozen != null) {
+                summaryCallback = _onTripArchived
+            }
+            frozen
+        }
+
+        val sid = discardedSessionId
+        val dcb = discardedCallback
+        if (sid != null && dcb != null) {
+            dcb(sid)
+        }
+        if (packet != null) {
+            summaryCallback?.invoke(packet.summary)
+        }
+        return packet
+    }
+
     /** Manually archives the current session (if >= minimum distance) and resets accumulators. */
     fun finalizeAndArchiveCurrentSession(
         atTimestampSec: Double = System.currentTimeMillis() / 1000.0,
@@ -935,7 +1143,7 @@ class CustomRideSessionHub(
 
     /**
      * Manually archives the current session with its full downsampled track (if >= minimum distance)
-     * and resets accumulators.
+     * and resets accumulators. Preserved for backward compatibility with existing tests.
      */
     fun finalizeAndArchiveRecordedTrip(
         atTimestampSec: Double = System.currentTimeMillis() / 1000.0,
@@ -943,24 +1151,30 @@ class CustomRideSessionHub(
     ): RecordedTrip? {
         var summaryCallback: ((CustomTripArchiveSummary) -> Unit)? = null
         var recordedCallback: ((RecordedTrip) -> Unit)? = null
+        var discardedCallback: ((String) -> Unit)? = null
+        var discardedSessionId: String? = null
+
         val recorded: RecordedTrip? = synchronized(lock) {
-            val archived = archiveCurrentSessionLocked(atTimestampSec, reason)
-            var result: RecordedTrip? = null
-            if (archived != null) {
-                archivedTripsHistory.add(0, archived)
-                if (archivedTripsHistory.size > 50) {
-                    archivedTripsHistory.subList(50, archivedTripsHistory.size).clear()
-                }
-                val fullTrip = RecordedTrip(
-                    summary = archived,
-                    trackPoints = sessionTrackPoints.toList()
-                )
-                result = fullTrip
-                summaryCallback = _onTripArchived
-                recordedCallback = _onRecordedTripArchived
-            }
-            resetSessionLocked()
-            result
+            val (packet, discardedId) = freezeAndDetachActiveSessionLocked(
+                atTimestampSec = atTimestampSec,
+                reason = reason,
+                bypassMinimumDistance = false
+            )
+            discardedSessionId = discardedId
+            discardedCallback = _onShortSessionDiscarded
+            if (packet == null) return@synchronized null
+            val fullTrip = RecordedTrip(
+                summary = packet.summary,
+                trackPoints = packet.tailTrackPoints.map { it.point }
+            )
+            summaryCallback = _onTripArchived
+            recordedCallback = _onRecordedTripArchived
+            fullTrip
+        }
+        val sid = discardedSessionId
+        val dcb = discardedCallback
+        if (sid != null && dcb != null) {
+            dcb(sid)
         }
         if (recorded != null) {
             summaryCallback?.invoke(recorded.summary)
@@ -983,8 +1197,12 @@ class CustomRideSessionHub(
         energyWindow.addLast(EnergyWindowSample(0.0, 0.0, 0.0))
         latestMetrics = CustomEnergyMetrics()
         sessionActive = false
+        sessionId = null
         sessionStartedAt = null
+        sessionLastActiveWallTimestamp = null
         sessionStartedMonotonicUptime = null
+        accumulatedActiveDurationSec = 0.0
+        sessionDeviceId = null
         sessionMaxSpeedKmh = 0.0
         sessionPeakPowerW = 0.0
         sessionPeakRegenW = 0.0
@@ -993,13 +1211,72 @@ class CustomRideSessionHub(
         sessionMaxCellDeltaMv = null
         sessionMaxCellTempC = null
         sessionMaxMosTempC = null
-        sessionTrackPoints.clear()
+        bufferedTrackPoints.clear()
+        nextTrackSequence = 1
+        lastFlushedTrackSequence = 0
+        lastAppendedTrackPoint = null
         lastRecordedCoordFixUptime = null
         lastRecordedCoordSampleTimestamp = null
         sessionLockedTransientNominalV = null
         // Seal any pre-reset BMS power cache so it cannot participate in the next session's
         // energy integration or peak tracking, while keeping `_bmsTelemetry` intact for live UI display.
         lastResetBMSPowerMonotonicUptime = _bmsPowerUpdatedMonotonicUptime
+    }
+
+    private fun markSessionFrozenOrArchivedLocked(sid: String) {
+        if (frozenOrArchivedSessionIds.add(sid)) {
+            frozenOrArchivedSessionIdOrder.addLast(sid)
+            if (frozenOrArchivedSessionIdOrder.size > 200) {
+                val evicted = frozenOrArchivedSessionIdOrder.removeFirst()
+                frozenOrArchivedSessionIds.remove(evicted)
+            }
+        }
+    }
+
+    private fun freezeAndDetachActiveSessionLocked(
+        atTimestampSec: Double,
+        reason: String,
+        bypassMinimumDistance: Boolean
+    ): Pair<FrozenTripArchivePacket?, String?> {
+        val sid = sessionId
+        if (!sessionActive || sid == null) {
+            return Pair(null, null)
+        }
+        if (frozenOrArchivedSessionIds.contains(sid)) {
+            resetSessionLocked()
+            return Pair(null, null)
+        }
+        markSessionFrozenOrArchivedLocked(sid)
+
+        val summary = archiveCurrentSessionLocked(
+            sessionId = sid,
+            endTs = atTimestampSec,
+            reason = reason,
+            bypassMinimumDistance = bypassMinimumDistance
+        )
+        val packet: FrozenTripArchivePacket?
+        val discardedId: String?
+        if (summary != null) {
+            archivedTripsHistory.add(0, summary)
+            if (archivedTripsHistory.size > 50) {
+                archivedTripsHistory.subList(50, archivedTripsHistory.size).clear()
+            }
+            packet = FrozenTripArchivePacket(
+                sessionId = sid,
+                summary = summary,
+                tailTrackPoints = bufferedTrackPoints.toList(),
+                lastFlushedSequence = lastFlushedTrackSequence,
+                totalTrackPointCount = max(0, nextTrackSequence - 1),
+                reason = reason,
+                frozenAt = atTimestampSec
+            )
+            discardedId = null
+        } else {
+            packet = null
+            discardedId = sid
+        }
+        resetSessionLocked()
+        return Pair(packet, discardedId)
     }
 
     private fun isBMSFreshLocked(atMonotonicUptimeSec: Double): Boolean {
@@ -1086,10 +1363,9 @@ class CustomRideSessionHub(
         powerWatts: Double?,
         cellDeltaMv: Int?
     ): Boolean {
-        if (sessionTrackPoints.size >= MAX_TRACK_POINTS_PER_SESSION) return false
         if (!TripGeoMath.isValidCoordinate(latitude, longitude)) return false
 
-        val last = sessionTrackPoints.lastOrNull()
+        val last = lastAppendedTrackPoint
         if (last != null) {
             val dt = timestamp - last.timestamp
             if (dt < 0.0) return false
@@ -1105,17 +1381,19 @@ class CustomRideSessionHub(
         }
 
         val cleanPower = powerWatts?.takeIf { it.isFinite() }
-        sessionTrackPoints.add(
-            TripTrackPoint(
-                timestamp = timestamp,
-                latitude = latitude,
-                longitude = longitude,
-                altitudeMeters = if (altitudeMeters.isFinite()) altitudeMeters else 0.0,
-                speedKmh = if (speedKmh.isFinite()) max(0.0, speedKmh) else 0.0,
-                powerWatts = cleanPower,
-                cellDeltaMv = cellDeltaMv
-            )
+        val point = TripTrackPoint(
+            timestamp = timestamp,
+            latitude = latitude,
+            longitude = longitude,
+            altitudeMeters = if (altitudeMeters.isFinite()) altitudeMeters else 0.0,
+            speedKmh = if (speedKmh.isFinite()) max(0.0, speedKmh) else 0.0,
+            powerWatts = cleanPower,
+            cellDeltaMv = cellDeltaMv
         )
+        val seq = nextTrackSequence
+        nextTrackSequence += 1
+        bufferedTrackPoints.add(SequencedTripTrackPoint(seq = seq, point = point))
+        lastAppendedTrackPoint = point
         return true
     }
 
@@ -1239,8 +1517,6 @@ class CustomRideSessionHub(
         }
 
         // 2. Fallback to SOC% * packWh (prefer fresh BMS designCapacityAh, then user-confirmed capacityAh).
-        //    When a known stable device ID is active without BMS or per-device confirmed capacity,
-        //    NEVER fall back to `_config.fallbackNominalPackWh` (return null so dynamic range displays `--`).
         val soc = (if (bmsFresh) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
         if (soc == null || soc < 0 || soc > 100) return null
 
@@ -1384,17 +1660,23 @@ class CustomRideSessionHub(
         }
     }
 
-    private fun archiveCurrentSessionLocked(endTs: Double, reason: String): CustomTripArchiveSummary? {
-        if (!sessionActive || sessionDistanceKm < _config.minimumArchiveDistanceKm) {
+    private fun archiveCurrentSessionLocked(
+        sessionId: String,
+        endTs: Double,
+        reason: String,
+        bypassMinimumDistance: Boolean = false
+    ): CustomTripArchiveSummary? {
+        if (!sessionActive || (!bypassMinimumDistance && sessionDistanceKm < _config.minimumArchiveDistanceKm)) {
             return null
         }
         val startTs = sessionStartedAt ?: endTs
+        val effectiveEndTs = max(startTs, max(sessionLastActiveWallTimestamp ?: endTs, endTs))
         val startMono = sessionStartedMonotonicUptime
         val endMono = lastMonotonicUptimeSec
-        val duration = if (startMono != null && endMono != null && endMono >= startMono) {
-            max(1.0, endMono - startMono)
-        } else {
-            max(1.0, endTs - startTs)
+        val duration = when {
+            accumulatedActiveDurationSec > 0.0 -> max(1.0, accumulatedActiveDurationSec)
+            startMono != null && endMono != null && endMono >= startMono -> max(1.0, endMono - startMono)
+            else -> max(1.0, effectiveEndTs - startTs)
         }
         val avgSpeed = (sessionDistanceKm / duration) * 3600.0
         val netWh = max(0.0, consumedWh - regenWh)
@@ -1409,8 +1691,9 @@ class CustomRideSessionHub(
         }
 
         return CustomTripArchiveSummary(
+            id = sessionId,
             startedAt = startTs,
-            endedAt = endTs,
+            endedAt = effectiveEndTs,
             distanceKm = sessionDistanceKm,
             durationSec = duration,
             maxSpeedKmh = sessionMaxSpeedKmh,
@@ -1443,7 +1726,6 @@ class CustomRideSessionHub(
         const val RIDE_START_SPEED_THRESHOLD_KMH: Double = 3.0
         const val TRACK_SAMPLE_INTERVAL_SEC: Double = 1.0
         const val TRACK_SAMPLE_MIN_DISPLACEMENT_METERS: Double = 5.0
-        const val MAX_TRACK_POINTS_PER_SESSION: Int = 20_000
 
         private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
         private val UUID_REGEX = Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")

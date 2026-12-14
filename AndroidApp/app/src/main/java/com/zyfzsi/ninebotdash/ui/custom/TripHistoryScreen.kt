@@ -3,6 +3,7 @@
 
 package com.zyfzsi.ninebotdash.ui.custom
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -22,7 +23,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -33,6 +37,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -56,7 +61,9 @@ import androidx.compose.ui.unit.sp
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomFeatureUiState
 import com.zyfzsi.ninebotdash.custom.CustomRideSessionHub
+import com.zyfzsi.ninebotdash.custom.PendingRetryTripRecord
 import com.zyfzsi.ninebotdash.custom.RecordedTrip
+import com.zyfzsi.ninebotdash.custom.RecoverableTripDraft
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -64,6 +71,9 @@ import kotlin.math.roundToInt
 
 /**
  * 功能 #6：骑行黑匣子历史行程列表页
+ * - 持久化错误横幅（带关闭按钮）
+ * - 待重试保存队列卡片（支持手动立即重试）
+ * - 崩溃未归档草稿恢复卡片（支持恢复归档 / 放弃确认）
  * - 累计里程 / 趟数 / 总时长汇总卡
  * - 进行中行程「保存归档」横幅
  * - 历史行程卡片列表（点击进入热力轨迹复盘，支持删除确认）
@@ -77,7 +87,12 @@ fun TripHistoryScreen(
     onSelectTrip: (RecordedTrip) -> Unit
 ) {
     val trips = customState.recordedTrips
+    val pendingRetries = customState.pendingFailedTrips
+    val recoverableDrafts = customState.recoverableTripDrafts
+    val persistenceError = customState.tripPersistenceErrorMessage
+
     var pendingDeleteTrip by remember { mutableStateOf<RecordedTrip?>(null) }
+    var pendingDiscardDraft by remember { mutableStateOf<RecoverableTripDraft?>(null) }
     var activeDistanceKm by remember { mutableStateOf(CustomRideSessionHub.shared.currentSessionDistanceKm) }
     var activeTrackCount by remember { mutableStateOf(CustomRideSessionHub.shared.currentSessionTrackPointCount) }
 
@@ -113,6 +128,40 @@ fun TripHistoryScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 0. 持久化/删除异常横幅
+            if (!persistenceError.isNullOrBlank()) {
+                item(key = "persistence_error_banner") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.7f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.Warning,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = persistenceError,
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { customStore.dismissTripPersistenceError() }) {
+                                Text("关闭", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                }
+            }
+
             // 1. 累计统计卡
             item(key = "stats") {
                 Card(
@@ -139,6 +188,27 @@ fun TripHistoryScreen(
                             value = TripFormatUtils.formatDuration(totalDurationSec)
                         )
                     }
+                }
+            }
+
+            // 1.5 待重试保存行程卡片
+            if (pendingRetries.isNotEmpty()) {
+                items(pendingRetries, key = { "retry_${it.id}" }) { record ->
+                    PendingRetryCard(
+                        record = record,
+                        onRetry = { customStore.retryFailedTrip(record.id) }
+                    )
+                }
+            }
+
+            // 1.6 崩溃未归档草稿恢复卡片
+            if (recoverableDrafts.isNotEmpty()) {
+                items(recoverableDrafts, key = { "draft_${it.sessionId}" }) { draft ->
+                    RecoverableDraftCard(
+                        draft = draft,
+                        onRecover = { customStore.recoverTripDraft(draft.sessionId) },
+                        onDiscard = { pendingDiscardDraft = draft }
+                    )
                 }
             }
 
@@ -263,6 +333,161 @@ fun TripHistoryScreen(
                 }
             }
         )
+    }
+
+    val toDiscard = pendingDiscardDraft
+    if (toDiscard != null) {
+        AlertDialog(
+            onDismissRequest = { pendingDiscardDraft = null },
+            title = { Text("放弃未归档草稿？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    String.format(
+                        Locale.US,
+                        "%s · %.2f km · %d 个轨迹点（放弃后草稿将被永久清理，无法恢复）",
+                        TripFormatUtils.formatDateHeader(toDiscard.startedAt),
+                        toDiscard.distanceKm,
+                        toDiscard.trackPointCount
+                    )
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        customStore.discardTripDraft(toDiscard.sessionId, forceDiscardWholeTrip = false)
+                        pendingDiscardDraft = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+                ) {
+                    Text("确认放弃")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingDiscardDraft = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun PendingRetryCard(
+    record: PendingRetryTripRecord,
+    onRetry: () -> Unit
+) {
+    val summary = record.frozenPacket?.summary ?: record.trip.summary
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = Color(0xFFFF9500).copy(alpha = 0.14f),
+        border = BorderStroke(1.dp, Color(0xFFFF9500).copy(alpha = 0.45f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFFF9500), modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "待重试保存的行程",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "已重试 ${record.retryCount} 次",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "%s · %.2f km · %s",
+                    TripFormatUtils.formatDateHeader(summary.startedAt),
+                    summary.distanceKm,
+                    TripFormatUtils.formatDuration(summary.durationSec)
+                ),
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                text = record.lastErrorMessage,
+                fontSize = 11.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                FilledTonalButton(onClick = onRetry) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("立即重试保存", fontSize = 12.sp)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecoverableDraftCard(
+    draft: RecoverableTripDraft,
+    onRecover: () -> Unit,
+    onDiscard: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f),
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Restore, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "发现未归档骑行草稿",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 14.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                if (draft.hadCorruptedTrackTail) {
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = Color(0xFFFF9500).copy(alpha = 0.2f)
+                    ) {
+                        Text(
+                            text = "尾部已修复",
+                            fontSize = 10.sp,
+                            color = Color(0xFFFF9500),
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = String.format(
+                    Locale.US,
+                    "%s · %.2f km · %s · %d 个轨迹点",
+                    TripFormatUtils.formatDateHeader(draft.startedAt),
+                    draft.distanceKm,
+                    TripFormatUtils.formatDuration(draft.durationSec),
+                    draft.trackPointCount
+                ),
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+            ) {
+                OutlinedButton(onClick = onDiscard) {
+                    Text("放弃", fontSize = 12.sp)
+                }
+                Button(onClick = onRecover) {
+                    Icon(Icons.Default.Restore, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("恢复归档", fontSize = 12.sp)
+                }
+            }
+        }
     }
 }
 
@@ -412,6 +637,7 @@ internal object TripFormatUtils {
         "ble_disconnected" -> "断连自动归档"
         "stop_streaming" -> "停流自动归档"
         "reset_trip" -> "清零前归档"
+        "crash_recovery" -> "崩溃恢复归档"
         "manual" -> "手动归档"
         else -> reason
     }
