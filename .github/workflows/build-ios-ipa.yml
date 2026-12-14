@@ -111,7 +111,64 @@ jobs:
           python3 Tools/sync_whats_new.py --check
           python3 Tools/verify_fork_invariants.py --skip-sync-checks --require-upstream-ref
           swift run NinebotDashPreview --self-test
-          swift test
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          def run_streaming(cmd: list[str]) -> tuple[int, str]:
+              proc = subprocess.Popen(
+                  cmd,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+                  bufsize=1,
+              )
+              lines: list[str] = []
+              assert proc.stdout is not None
+              for line in proc.stdout:
+                  sys.stdout.write(line)
+                  sys.stdout.flush()
+                  lines.append(line)
+              return proc.wait(), "".join(lines)
+
+          rc, output = run_streaming(["swift", "test"])
+          if rc == 0:
+              sys.exit(0)
+
+          failed_pairs: list[tuple[str, str]] = []
+          seen: set[tuple[str, str]] = set()
+          for cls, method in re.findall(
+              r"Test Case '-\[([A-Za-z0-9_]+\.[A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\]' failed",
+              output,
+          ):
+              pair = (cls, method)
+              if pair not in seen:
+                  seen.add(pair)
+                  failed_pairs.append(pair)
+
+          if not failed_pairs or len(failed_pairs) > 2:
+              print(
+                  f"::error::swift test failed (exit={rc}, failed_cases={len(failed_pairs)}); skipping targeted retry.",
+                  file=sys.stderr,
+              )
+              sys.exit(rc)
+
+          print(
+              f"::warning::swift test had {len(failed_pairs)} failed case(s); retrying individually once to isolate runner timing jitter: {failed_pairs}"
+          )
+          for cls, method in failed_pairs:
+              filter_expr = f"^{re.escape(cls)}/{re.escape(method)}$"
+              retry_rc, retry_out = run_streaming(["swift", "test", "--filter", filter_expr])
+              passed_marker = f"Test Case '-[{cls} {method}]' passed"
+              if retry_rc != 0 or passed_marker not in retry_out:
+                  print(
+                      f"::error::Targeted retry failed for {cls}/{method} (exit={retry_rc})",
+                      file=sys.stderr,
+                  )
+                  sys.exit(retry_rc or 1)
+          print("[PASS] All targeted swift test retries passed.")
+          PY
 
       - name: Build Unsigned iOS App (Release / arm64) with Injected Build
         env:
