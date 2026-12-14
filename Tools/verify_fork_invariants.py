@@ -19,6 +19,7 @@ from __future__ import annotations
 import argparse
 import os
 import plistlib
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -312,6 +313,59 @@ class InvariantChecker:
             "Android DashboardForegroundService 生命周期刷盘挂钩",
         )
 
+    def check_custom_version_invariants(self) -> None:
+        cfg_path = ROOT / "Custom/release_version.json"
+        if not cfg_path.is_file():
+            self.fail("独立定制版本配置缺失: Custom/release_version.json")
+            return
+        proc = subprocess.run(
+            [sys.executable, str(ROOT / "Tools/custom_version.py"), "show", "--verify-source", "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            self.ok("Custom/release_version.json 方案 A 版本配置与双端上游基线一致")
+        else:
+            detail = (proc.stderr or proc.stdout or "").strip()
+            self.fail(f"Custom/release_version.json 校验失败: {detail}")
+
+        self.require_contains(
+            "iOSApp/CustomUI/CustomRootView.swift",
+            ["CustomReleaseTag", "customAboutVersionLabel"],
+            "iOS 关于页定制版本展示挂钩",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/ui/custom/CustomRootScreen.kt",
+            ["custom_release_meta.json", "CUSTOM_RELEASE_TAG", "aboutVersionLabel"],
+            "Android 关于页定制版本展示挂钩",
+        )
+        self.require_contains(
+            "AndroidApp/app/build.gradle.kts",
+            [
+                "androidComponents",
+                "onVariants",
+                "output.versionCode",
+                "customVersionCode",
+                "customReleaseTag",
+                "CUSTOM_RELEASE_TAG",
+                "custom_release_meta.json",
+            ],
+            "Android build.gradle.kts 底部 androidComponents 定制版本构建注入钩子",
+        )
+        gradle_text = (ROOT / "AndroidApp/app/build.gradle.kts").read_text(encoding="utf-8")
+        default_cfg_match = re.search(r"defaultConfig\s*\{([^}]*)\}", gradle_text, re.DOTALL)
+        if (
+            default_cfg_match
+            and re.search(r"^\s*versionCode\s*=\s*34\s*$", default_cfg_match.group(1), re.MULTILINE)
+            and "CUSTOM_RELEASE_TAG" not in default_cfg_match.group(1)
+            and "resolvedCustomVersionCode" not in default_cfg_match.group(1)
+        ):
+            self.ok("Android build.gradle.kts defaultConfig 保持上游原始 versionCode = 34（零冲突隔离）")
+        else:
+            self.fail("Android build.gradle.kts defaultConfig 被定制注入污染或缺少上游原始 versionCode = 34")
+
     def run_all(self) -> int:
         print(f"=== NinebotDash9hao Fork 不变量验收 ({ROOT}) ===")
         self.check_app_names()
@@ -320,6 +374,7 @@ class InvariantChecker:
         self.check_upstream_themes_untouched_and_synced()
         self.check_preinstalled_ndthemes()
         self.check_stage1_stage2_custom_invariants()
+        self.check_custom_version_invariants()
         print(f"=== 结果: {len(self.passes)} 项通过, {len(self.failures)} 项失败 ===")
         return 0 if not self.failures else 1
 

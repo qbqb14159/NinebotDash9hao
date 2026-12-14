@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "upstream_tag": "v1.7.1",
+  "upstream_version": "1.7.1",
+  "upstream_build": 34,
+  "release_tag": "v1.7.1-custom.1",
+  "custom_revision": 1,
+  "effective_build": 35,
+  "highest_effective_build": 35,
+  "history": [
+    {
+      "upstream_tag": "v1.7.1",
+      "release_tag": "v1.7.1-custom.1",
+      "custom_revision": 1,
+      "upstream_build": 34,
+      "effective_build": 35,
+      "kind": "baseline"
+    }
+  ]
+}

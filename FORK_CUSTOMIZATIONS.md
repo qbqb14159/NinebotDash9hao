@@ -8,7 +8,7 @@
 - **上游仓库**：`https://github.com/zyfzsi/NinebotDash`（`upstream`，GPL-3.0）
 - **自用 Fork**：`https://github.com/qbqb14159/NinebotDash9hao`（`origin`，日常开发与发版分支为 `custom`）
 - **应用展示名**：双端统一显示为 **`九号仪表投屏`**（iOS `iOSApp/Info.plist` 的 `CFBundleDisplayName`；Android `AndroidApp/app/src/main/res/values/strings.xml` 的 `app_name`）
-- **版本号策略**：严格跟随上游版本号与 Build 号（当前同步基线 `v1.7.1` / Build `34`），不另起独立版本号
+- **版本号策略（方案 A：独立定制版本源 + CI 构建注入）**：双端源码保持上游短版本号与默认 Build 原样（当前上游基线 `v1.7.1` / Build `34`），由 `Custom/release_version.json` 与 `Tools/custom_version.py` 统一管理定制发布号（`v<上游版本>-custom.<N>`）及全局严格递增的 `effective_build = max(上游Build, 历史最高Build) + 1`，在 CI 构建时注入双端产物并在关于页展示。
 - **开源合规红线**：完整保留上游 `LICENSE`（GPL-3.0）与 `NOTICE` 署名，不删除上游版权声明
 
 ---

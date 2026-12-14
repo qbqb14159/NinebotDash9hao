@@ -1140,6 +1140,9 @@ struct CustomSettingsTabView: View {
                         Text("仪表核心与主题引擎遵循上游单一真源，保留原项目 LICENSE 与 NOTICE 署名。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        Text("版本：\(customAboutVersionLabel)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 2)
                 }
@@ -1166,6 +1169,16 @@ struct CustomSettingsTabView: View {
                 CustomActivityShareSheet(items: [item.url])
             }
         }
+    }
+
+    private var customAboutVersionLabel: String {
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0.0"
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "1"
+        if let customTag = Bundle.main.object(forInfoDictionaryKey: "CustomReleaseTag") as? String,
+           !customTag.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return "\(customTag.trimmingCharacters(in: .whitespacesAndNewlines)) (Build \(build))"
+        }
+        return "v\(shortVersion) (Build \(build))"
     }
 
     private var resolvedBatteryProfileTarget: CustomBatteryProfileTarget {

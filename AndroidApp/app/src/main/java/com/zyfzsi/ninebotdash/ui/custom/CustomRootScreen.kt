@@ -2133,12 +2133,26 @@ private fun SettingsTabContent(
 
         // 6. 关于与开源声明
         CustomSectionCard {
+            val aboutContext = androidx.compose.ui.platform.LocalContext.current
+            val customReleaseTag = androidx.compose.runtime.remember(aboutContext) {
+                runCatching {
+                    aboutContext.assets.open("custom_release_meta.json").bufferedReader().use { reader ->
+                        org.json.JSONObject(reader.readText()).optString("custom_release_tag", "").trim()
+                    }
+                }.getOrNull()?.takeIf { it.isNotEmpty() }
+                    ?: com.zyfzsi.ninebotdash.BuildConfig.CUSTOM_RELEASE_TAG.trim()
+            }
+            val aboutVersionLabel = if (customReleaseTag.isNotEmpty()) {
+                "$customReleaseTag (Build ${com.zyfzsi.ninebotdash.BuildConfig.VERSION_CODE})"
+            } else {
+                state.appVersionLabel
+            }
             Text("关于与开源声明", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
             Spacer(Modifier.height(6.dp))
             Text("基于 zyfzsi/NinebotDash (GPL-3.0) 二次定制", fontWeight = FontWeight.Medium, fontSize = 13.sp)
             Spacer(Modifier.height(2.dp))
             Text(
-                text = "仪表核心与主题引擎遵循上游单一真源，保留原项目 LICENSE 与 NOTICE 署名。版本：${state.appVersionLabel}",
+                text = "仪表核心与主题引擎遵循上游单一真源，保留原项目 LICENSE 与 NOTICE 署名。版本：$aboutVersionLabel",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

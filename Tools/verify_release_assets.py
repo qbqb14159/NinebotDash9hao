@@ -243,6 +243,7 @@ def match_paired_release_assets(
     *,
     ipa_name: str | None = None,
     apk_name: str | None = None,
+    effective_build: int | None = None,
 ) -> tuple[str, str, dict[str, int]]:
     """Validate and return (ipa_name, apk_name, {name: size}) for the 4 paired release assets.
 
@@ -259,13 +260,21 @@ def match_paired_release_assets(
 
     version = tag[1:] if tag.startswith("v") else tag
     ver_pat = re.escape(version)
+    build_pat = re.escape(str(int(effective_build))) if effective_build is not None else r"\d+"
 
     if ipa_name:
         matched_ipa = ipa_name
         if matched_ipa not in asset_sizes:
             raise RuntimeError(f"Missing expected IPA asset: {matched_ipa}")
+    elif effective_build is not None:
+        matched_ipa = f"NinebotDash9hao-{version}-build{int(effective_build)}-unsigned.ipa"
+        if matched_ipa not in asset_sizes:
+            raise RuntimeError(
+                f"Missing expected canonical IPA asset for {tag} (build {effective_build}): {matched_ipa} "
+                f"(all assets: {sorted(asset_sizes)})"
+            )
     else:
-        ipa_re = re.compile(rf"^NinebotDash9hao-(?:v?{ver_pat})(?:-build\d+)?-unsigned\.ipa$")
+        ipa_re = re.compile(rf"^NinebotDash9hao-(?:v?{ver_pat})(?:-build{build_pat})?-unsigned\.ipa$")
         ipa_cands = sorted(n for n in asset_sizes if ipa_re.match(n))
         if len(ipa_cands) != 1:
             raise RuntimeError(
@@ -278,8 +287,15 @@ def match_paired_release_assets(
         matched_apk = apk_name
         if matched_apk not in asset_sizes:
             raise RuntimeError(f"Missing expected APK asset: {matched_apk}")
+    elif effective_build is not None:
+        matched_apk = f"NinebotDash9hao-Android-{version}-build{int(effective_build)}-release.apk"
+        if matched_apk not in asset_sizes:
+            raise RuntimeError(
+                f"Missing expected canonical APK asset for {tag} (build {effective_build}): {matched_apk} "
+                f"(all assets: {sorted(asset_sizes)})"
+            )
     else:
-        apk_re = re.compile(rf"^NinebotDash9hao-(?:Android-)?(?:v?{ver_pat})(?:-build\d+)?-release\.apk$")
+        apk_re = re.compile(rf"^NinebotDash9hao-(?:Android-)?(?:v?{ver_pat})(?:-build{build_pat})?-release\.apk$")
         apk_cands = sorted(n for n in asset_sizes if apk_re.match(n))
         if len(apk_cands) != 1:
             raise RuntimeError(
@@ -357,6 +373,7 @@ def verify_release(
     expected_sha: str | None = None,
     ipa_name: str | None = None,
     apk_name: str | None = None,
+    effective_build: int | None = None,
     local_assets_dir: Path | None = None,
     allow_draft: bool = False,
     require_tag_ref: bool = True,
@@ -423,6 +440,7 @@ def verify_release(
         tag,
         ipa_name=ipa_name,
         apk_name=apk_name,
+        effective_build=effective_build,
     )
     expected_four = [
         matched_ipa,
@@ -497,10 +515,11 @@ def verify_release(
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Unified strict GitHub Release asset & SHA-256 verifier")
     parser.add_argument("--repo", required=True, help="GitHub repo (owner/name)")
-    parser.add_argument("--tag", required=True, help="Release tag (e.g. v1.7.0)")
+    parser.add_argument("--tag", required=True, help="Release tag (e.g. v1.7.1-custom.1)")
     parser.add_argument("--expected-sha", default=None, help="Expected 40-hex commit SHA for refs/tags/<tag>")
     parser.add_argument("--ipa-name", default=None, help="Exact expected IPA asset filename")
     parser.add_argument("--apk-name", default=None, help="Exact expected APK asset filename")
+    parser.add_argument("--effective-build", type=int, default=None, help="Expected effective build number")
     parser.add_argument("--local-assets-dir", default=None, help="Local assets dir to compare exact SHA-256 against")
     parser.add_argument("--allow-draft", action="store_true", help="Allow verifying a Draft release before publish")
     parser.add_argument("--skip-tag-ref-check", action="store_true", help="Allow missing tag ref (only for pre-publish Draft)")
@@ -533,6 +552,7 @@ def main(argv: list[str] | None = None) -> int:
             expected_sha=args.expected_sha,
             ipa_name=args.ipa_name,
             apk_name=args.apk_name,
+            effective_build=args.effective_build,
             local_assets_dir=Path(args.local_assets_dir) if args.local_assets_dir else None,
             allow_draft=args.allow_draft,
             require_tag_ref=(not args.skip_tag_ref_check),

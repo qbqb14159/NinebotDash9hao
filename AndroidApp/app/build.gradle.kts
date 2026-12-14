@@ -154,3 +154,71 @@ dependencies {
     testImplementation(kotlin("test"))
     testImplementation("junit:junit:4.13.2")
 }
+
+// --- NinebotDash9hao custom release metadata & versionCode injection (isolated at EOF for zero upstream conflict) ---
+abstract class SyncCustomVersionAssetsTask : DefaultTask() {
+    @get:org.gradle.api.tasks.Input
+    abstract val customReleaseTag: org.gradle.api.provider.Property<String>
+
+    @get:OutputDirectory
+    abstract val outputDir: DirectoryProperty
+
+    @TaskAction
+    fun writeMetadata() {
+        val out = outputDir.get().asFile
+        out.mkdirs()
+        val escaped = customReleaseTag.get()
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+            .replace("\t", "\\t")
+        out.resolve("custom_release_meta.json")
+            .writeText("{\"custom_release_tag\": \"$escaped\"}\n", Charsets.UTF_8)
+    }
+}
+
+val resolvedCustomVersionCode: Int? = (
+    (project.findProperty("customVersionCode") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("NINEBOTDASH_CUSTOM_VERSION_CODE")?.trim()?.takeIf { it.isNotEmpty() }
+)?.let { raw ->
+    raw.toIntOrNull()?.takeIf { it > 0 }
+        ?: throw org.gradle.api.GradleException("Invalid customVersionCode: '$raw' (must be positive integer)")
+}
+
+val resolvedCustomReleaseTag: String =
+    (project.findProperty("customReleaseTag") as String?)?.trim()?.takeIf { it.isNotEmpty() }
+        ?: System.getenv("NINEBOTDASH_CUSTOM_RELEASE_TAG")?.trim()?.takeIf { it.isNotEmpty() }
+        ?: ""
+
+val escapedCustomReleaseTag: String = resolvedCustomReleaseTag
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
+
+androidComponents {
+    onVariants { variant ->
+        resolvedCustomVersionCode?.let { overrideCode ->
+            variant.outputs.forEach { output ->
+                output.versionCode.set(overrideCode)
+            }
+        }
+        variant.buildConfigFields.put(
+            "CUSTOM_RELEASE_TAG",
+            com.android.build.api.variant.BuildConfigField(
+                "String",
+                "\"$escapedCustomReleaseTag\"",
+                "Custom release tag injected at build time",
+            ),
+        )
+        val metaTaskName = "sync${variant.name.replaceFirstChar { it.uppercase() }}CustomVersionAssets"
+        val metaTask = tasks.register<SyncCustomVersionAssetsTask>(metaTaskName) {
+            group = "ninebotdash"
+            description = "Generate assets/custom_release_meta.json for ${variant.name} APK"
+            customReleaseTag.set(resolvedCustomReleaseTag)
+        }
+        variant.sources.assets?.addGeneratedSourceDirectory(
+            metaTask,
+            SyncCustomVersionAssetsTask::outputDir,
+        )
+    }
+}

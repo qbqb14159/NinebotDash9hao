@@ -2,13 +2,18 @@
 # Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
 # SPDX-License-Identifier: GPL-3.0-only
 #
-# Phase 3 Rev 5 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
+# Phase 3 Rev 6 + 方案 A 版本解耦加固版：
+# 0-Token 自动合并、独立定制版本规划（Custom/release_version.json）、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
 #
 # 用法:
 #   Tools/auto_release.sh <upstream_tag> [--dry-run] [--push-only] [--release-mode full|push-only] \
+#     [--release-tag <tag>] [--effective-build <build>] \
 #     [--dispatch-id <id>] [--resume-from-pushed <commit_sha>] [--resume-from-dispatching <commit_sha>]
+#   Tools/auto_release.sh --local-bump [--dry-run] [--push-only] [--release-mode full|push-only] \
+#     [--release-tag <tag>] [--effective-build <build>] [--dispatch-id <id>]
 #
 # 模式区分:
+#   --local-bump               本地定制独立发版模式：不合并上游，基于 origin/custom 递增 custom_revision 与全局单调 Build。
 #   --push-only                Watcher 交接模式：仅合并、验收、推送 origin/custom 并输出 STAGE=pushed，
 #                              严禁在 Bash 内触发 workflow（由 Python Watcher 同步落盘 dispatching 后统一调度）。
 #   --release-mode push-only   手动/显式仅推送不发版模式：仅合并、验收、推送 origin/custom，不触发远端 workflow。
@@ -18,7 +23,7 @@
 #   0  成功（--dry-run 演练通过且 0 远端写入 / 正式模式 CI 绿灯且三端统一 Release 资产+SHA256 校验通过 / 幂等短路）
 #   1  前置检查失败（参数错误、并发锁冲突、custom 领先 origin/custom 或未知远端落后、无法获取上游 tag）
 #   2  git merge 存在非白名单冲突（在临时 worktree 中发生，日常工作区零改动）
-#   3  自动解冲突 / 同步脚本 / 不变量校验 / 缺失 Release 签名配置 / 双端单测 / CHANGELOG 提交失败（日常工作区零改动）
+#   3  自动解冲突 / 版本规划 / 同步脚本 / 不变量校验 / 缺失 Release 签名配置 / 双端单测 / CHANGELOG 提交失败（日常工作区零改动）
 #   4  push 失败、远端 SHA 漂移、CI 触发失败、同一 dispatch_id 重复 Run、CI 失败或 Release 资产不完整
 #   5  已推送/已触发 CI，但轮询超时仍在运行（已实时输出 COMMIT_SHA / DISPATCH_ID / WORKFLOW_RUN_ID 供 watcher 续查）
 
@@ -40,6 +45,10 @@ CI_MAX_PAGES="${NINEBOTDASH_CI_MAX_PAGES:-5}"
 REQUIRE_RELEASE_SIGNING="${NINEBOTDASH_REQUIRE_RELEASE_SIGNING:-1}"
 
 UPSTREAM_TAG=""
+LOCAL_BUMP=0
+RELEASE_TAG="${NINEBOTDASH_RELEASE_TAG:-}"
+CUSTOM_REVISION=""
+EFFECTIVE_BUILD="${NINEBOTDASH_EFFECTIVE_BUILD:-}"
 DRY_RUN=0
 PUSH_ONLY=0
 RELEASE_MODE="${NINEBOTDASH_RELEASE_MODE:-full}"
@@ -50,6 +59,18 @@ RESUME_COMMIT_SHA=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --local-bump)
+      LOCAL_BUMP=1
+      shift
+      ;;
+    --release-tag)
+      RELEASE_TAG="${2:-}"
+      shift 2
+      ;;
+    --effective-build)
+      EFFECTIVE_BUILD="${2:-}"
+      shift 2
+      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -79,9 +100,12 @@ while [[ $# -gt 0 ]]; do
       ;;
     -h|--help)
       cat <<EOF
-Usage: $0 <upstream_tag> [--dry-run] [--push-only] [--release-mode full|push-only] [--dispatch-id <id>] [--resume-from-pushed <sha>] [--resume-from-dispatching <sha>]
+Usage:
+  $0 <upstream_tag> [--dry-run] [--push-only] [--release-mode full|push-only] [--release-tag <tag>] [--effective-build <build>] [--dispatch-id <id>] [--resume-from-pushed <sha>] [--resume-from-dispatching <sha>]
+  $0 --local-bump [--dry-run] [--push-only] [--release-mode full|push-only] [--release-tag <tag>] [--effective-build <build>] [--dispatch-id <id>]
 
 Modes:
+  --local-bump               Local custom release bump (no upstream merge; bumps Custom/release_version.json revision & monotonic build).
   --push-only                Watcher handoff mode: merge/verify/push and emit STAGE=pushed (never dispatches workflow in Bash).
   --release-mode push-only   Manual push-only mode: merge/verify/push without triggering remote workflow.
   Note: Both --push-only and --release-mode push-only are mutually exclusive with --resume-from-pushed / --resume-from-dispatching.
@@ -100,8 +124,13 @@ EOF
   esac
 done
 
-if [[ -z "$UPSTREAM_TAG" ]]; then
-  echo "[ERROR] 缺少必填参数 <upstream_tag>，例如: $0 v1.7.1 --dry-run" >&2
+if [[ "$LOCAL_BUMP" -eq 0 && -z "$UPSTREAM_TAG" ]]; then
+  echo "[ERROR] 缺少必填参数 <upstream_tag>（或使用 --local-bump），例如: $0 v1.7.1 --dry-run" >&2
+  exit 1
+fi
+
+if [[ "$LOCAL_BUMP" -eq 1 && -n "$RESUME_MODE" ]]; then
+  echo "[ERROR] 参数冲突: --local-bump 与 --resume-from-${RESUME_MODE} 互斥" >&2
   exit 1
 fi
 
@@ -265,6 +294,7 @@ GH_BIN="${GH_BIN:-${NINEBOTDASH_GH_BIN:-$(command -v gh || echo /opt/homebrew/bi
 verify_release_complete() {
   local tag="$1"
   local expected_sha="${2:-}"
+  local eff_build="${3:-}"
   [[ -x "$GH_BIN" ]] || return 1
   local verifier="$SCRIPT_DIR/verify_release_assets.py"
   [[ -f "$verifier" ]] || return 1
@@ -272,6 +302,9 @@ verify_release_complete() {
   local cmd=(python3 "$verifier" --repo "$FORK_REPO" --tag "$tag" --gh-bin "$GH_BIN" --json)
   if [[ -n "$expected_sha" ]]; then
     cmd+=(--expected-sha "$expected_sha")
+  fi
+  if [[ -n "$eff_build" ]]; then
+    cmd+=(--effective-build "$eff_build")
   fi
 
   local out=""
@@ -285,6 +318,81 @@ if not data.get("ok"):
     sys.exit(1)
 print(data.get("release_url") or "")
 PY
+}
+
+# 方案 A：在临时 worktree 内调用 Tools/custom_version.py 规划并写入 Custom/release_version.json
+resolve_custom_version_in_worktree() {
+  local wt_dir="$1"
+  local version_tool="$SCRIPT_DIR/custom_version.py"
+  local cfg_path="$wt_dir/Custom/release_version.json"
+
+  if [[ ! -f "$cfg_path" || ! -f "$version_tool" ]]; then
+    if [[ "$LOCAL_BUMP" -eq 1 ]]; then
+      echo "[ERROR] --local-bump 模式要求仓库包含 Custom/release_version.json 与 Tools/custom_version.py" >&2
+      return 1
+    fi
+    if [[ -z "$RELEASE_TAG" ]]; then
+      RELEASE_TAG="$UPSTREAM_TAG"
+    fi
+    emit_marker "UPSTREAM_TAG=${UPSTREAM_TAG}"
+    emit_marker "RELEASE_TAG=${RELEASE_TAG}"
+    if [[ -n "$EFFECTIVE_BUILD" ]]; then
+      emit_marker "EFFECTIVE_BUILD=${EFFECTIVE_BUILD}"
+    fi
+    return 0
+  fi
+
+  local cmd=(python3 "$version_tool" --repo-root "$wt_dir")
+  if [[ "$LOCAL_BUMP" -eq 1 ]]; then
+    cmd+=(bump-local)
+  else
+    cmd+=(prepare-upstream --upstream-tag "$UPSTREAM_TAG")
+  fi
+  if [[ -n "$RELEASE_TAG" ]]; then
+    cmd+=(--reuse-release-tag "$RELEASE_TAG")
+  fi
+  if [[ -n "$EFFECTIVE_BUILD" ]]; then
+    cmd+=(--reuse-effective-build "$EFFECTIVE_BUILD")
+  fi
+  cmd+=(--write --json)
+
+  local plan_json=""
+  if ! plan_json="$("${cmd[@]}" 2>>"$LOG_FILE")"; then
+    echo "[ERROR] Tools/custom_version.py 版本规划失败" >&2
+    tail -n 30 "$LOG_FILE" >&2
+    return 1
+  fi
+
+  local parsed=""
+  if ! parsed="$(python3 - "$plan_json" <<'PY'
+import json, sys
+data = json.loads(sys.argv[1])
+print(data["upstream_tag"])
+print(data["release_tag"])
+print(data["custom_revision"])
+print(data["effective_build"])
+PY
+)"; then
+    echo "[ERROR] 解析 Tools/custom_version.py JSON 输出失败" >&2
+    return 1
+  fi
+
+  local lines=()
+  while IFS= read -r line; do
+    lines+=("$line")
+  done <<< "$parsed"
+
+  UPSTREAM_TAG="${lines[0]}"
+  RELEASE_TAG="${lines[1]}"
+  CUSTOM_REVISION="${lines[2]}"
+  EFFECTIVE_BUILD="${lines[3]}"
+
+  emit_marker "UPSTREAM_TAG=${UPSTREAM_TAG}"
+  emit_marker "RELEASE_TAG=${RELEASE_TAG}"
+  emit_marker "CUSTOM_REVISION=${CUSTOM_REVISION}"
+  emit_marker "EFFECTIVE_BUILD=${EFFECTIVE_BUILD}"
+  log "[OK] 方案 A 版本规划完成: upstream=${UPSTREAM_TAG} release_tag=${RELEASE_TAG} rev=${CUSTOM_REVISION} build=${EFFECTIVE_BUILD}"
+  return 0
 }
 
 # P0-2 + P0-3: 有界分页查询 Workflow Runs（per_page=100, max_pages=5），严格三项联合匹配，多匹配立即阻断
@@ -473,10 +581,13 @@ BUILT_LOCAL_RELEASE_APK=0
 if [[ -n "$RESUME_MODE" ]]; then
   # P0-2 恢复入口：跳过合并与推送，严格区分 pushed vs dispatching 与 --dry-run 只读模式
   TARGET_SHA="$RESUME_COMMIT_SHA"
-  if [[ -z "$DISPATCH_ID" ]]; then
-    DISPATCH_ID="$(generate_dispatch_id "$UPSTREAM_TAG")"
+  if [[ -z "$RELEASE_TAG" ]]; then
+    RELEASE_TAG="$UPSTREAM_TAG"
   fi
-  log "[RESUME] 从阶段 ${RESUME_MODE} 恢复: tag=${UPSTREAM_TAG} target_sha=${TARGET_SHA} dispatch_id=${DISPATCH_ID} dry_run=${DRY_RUN}"
+  if [[ -z "$DISPATCH_ID" ]]; then
+    DISPATCH_ID="$(generate_dispatch_id "$RELEASE_TAG")"
+  fi
+  log "[RESUME] 从阶段 ${RESUME_MODE} 恢复: upstream_tag=${UPSTREAM_TAG} release_tag=${RELEASE_TAG} effective_build=${EFFECTIVE_BUILD:-auto} target_sha=${TARGET_SHA} dispatch_id=${DISPATCH_ID} dry_run=${DRY_RUN}"
 
   if [[ "$RESUME_MODE" == "pushed" ]]; then
     # P0-2: pushed 恢复前必须核验远端 origin/custom SHA == TARGET_SHA
@@ -548,34 +659,63 @@ else
   fi
 
   BASE_SHA="$ORIGIN_SHA"
-  log "开始 0-Token 自动同步流程: tag=$UPSTREAM_TAG mode=$RELEASE_MODE dry_run=$DRY_RUN base=$BASE_SHA"
+  if [[ "$LOCAL_BUMP" -eq 1 ]]; then
+    log "开始本地定制独立发版流程 (--local-bump): mode=$RELEASE_MODE dry_run=$DRY_RUN base=$BASE_SHA"
+  else
+    log "开始 0-Token 自动同步流程: upstream_tag=$UPSTREAM_TAG mode=$RELEASE_MODE dry_run=$DRY_RUN base=$BASE_SHA"
 
-  # 2. 隔离 fetch 上游 tag（绝不污染本地 refs/tags/<tag>）
-  UPSTREAM_REF="refs/remotes/upstream/tags/${UPSTREAM_TAG}"
-  log "[STEP] 隔离 fetch 上游 tag: $UPSTREAM_TAG"
-  if ! git -C "$REPO_ROOT" fetch upstream --no-tags \
-    "+refs/heads/main:refs/remotes/upstream/main" \
-    "+refs/tags/${UPSTREAM_TAG}:${UPSTREAM_REF}" >>"$LOG_FILE" 2>&1; then
-    echo "[ERROR] 无法从 upstream 获取 tag ${UPSTREAM_TAG}" >&2
-    tail -n 30 "$LOG_FILE" >&2
-    exit 1
-  fi
+    # 2. 隔离 fetch 上游 tag（绝不污染本地 refs/tags/<tag>）
+    UPSTREAM_REF="refs/remotes/upstream/tags/${UPSTREAM_TAG}"
+    log "[STEP] 隔离 fetch 上游 tag: $UPSTREAM_TAG"
+    if ! git -C "$REPO_ROOT" fetch upstream --no-tags \
+      "+refs/heads/main:refs/remotes/upstream/main" \
+      "+refs/tags/${UPSTREAM_TAG}:${UPSTREAM_REF}" >>"$LOG_FILE" 2>&1; then
+      echo "[ERROR] 无法从 upstream 获取 tag ${UPSTREAM_TAG}" >&2
+      tail -n 30 "$LOG_FILE" >&2
+      exit 1
+    fi
 
-  if ! git -C "$REPO_ROOT" rev-parse --verify "$UPSTREAM_REF" >/dev/null 2>&1; then
-    echo "[ERROR] 上游目标引用不存在: ${UPSTREAM_REF}" >&2
-    exit 1
-  fi
+    if ! git -C "$REPO_ROOT" rev-parse --verify "$UPSTREAM_REF" >/dev/null 2>&1; then
+      echo "[ERROR] 上游目标引用不存在: ${UPSTREAM_REF}" >&2
+      exit 1
+    fi
 
-  # 2.5 幂等短路：若 UPSTREAM_REF 已是核验过的 origin/custom 祖先且目标 Release 资产与摘要已完整，直接退出 0
-  # 注意：--push-only 模式下严禁查询/校验远端 Release
-  if git -C "$REPO_ROOT" merge-base --is-ancestor "$UPSTREAM_REF" "$BASE_REF"; then
-    if [[ "$DRY_RUN" -eq 0 && "$PUSH_ONLY" -eq 0 ]]; then
-      if EXISTING_URL="$(verify_release_complete "$UPSTREAM_TAG" "$BASE_SHA")"; then
-        log "[IDEMPOTENT] ${UPSTREAM_TAG} 已合并到 origin/custom 且 GitHub Release 资产与摘要完整，跳过重复发版"
-        emit_marker "COMMIT_SHA=${BASE_SHA}"
-        emit_marker "STAGE=released"
-        emit_marker "RELEASE_URL=${EXISTING_URL:-https://github.com/${FORK_REPO}/releases/tag/${UPSTREAM_TAG}}"
-        exit 0
+    # 2.5 幂等短路：若 UPSTREAM_REF 已是核验过的 origin/custom 祖先且目标 Release 资产与摘要已完整，直接退出 0
+    # 注意：--push-only 模式下严禁查询/校验远端 Release
+    if git -C "$REPO_ROOT" merge-base --is-ancestor "$UPSTREAM_REF" "$BASE_REF"; then
+      if [[ "$DRY_RUN" -eq 0 && "$PUSH_ONLY" -eq 0 ]]; then
+        IDEMP_RELEASE_TAG="${RELEASE_TAG:-}"
+        IDEMP_EFF_BUILD="${EFFECTIVE_BUILD:-}"
+        if [[ -z "$IDEMP_RELEASE_TAG" ]]; then
+          if BASE_VER_JSON="$(git -C "$REPO_ROOT" show "${BASE_REF}:Custom/release_version.json" 2>/dev/null || true)" && [[ -n "$BASE_VER_JSON" ]]; then
+            read -r IDEMP_RELEASE_TAG IDEMP_EFF_BUILD < <(python3 - "$BASE_VER_JSON" "$UPSTREAM_TAG" <<'PY'
+import json, sys
+try:
+    d = json.loads(sys.argv[1])
+    if d.get("upstream_tag") == sys.argv[2]:
+        print(d.get("release_tag") or sys.argv[2], d.get("effective_build") or "")
+    else:
+        print(sys.argv[2], "")
+except Exception:
+    print(sys.argv[2], "")
+PY
+)
+          else
+            IDEMP_RELEASE_TAG="$UPSTREAM_TAG"
+          fi
+        fi
+        if EXISTING_URL="$(verify_release_complete "$IDEMP_RELEASE_TAG" "$BASE_SHA" "$IDEMP_EFF_BUILD")"; then
+          log "[IDEMPOTENT] ${IDEMP_RELEASE_TAG} (upstream=${UPSTREAM_TAG}) 已合并到 origin/custom 且 GitHub Release 资产与摘要完整，跳过重复发版"
+          emit_marker "UPSTREAM_TAG=${UPSTREAM_TAG}"
+          emit_marker "RELEASE_TAG=${IDEMP_RELEASE_TAG}"
+          if [[ -n "$IDEMP_EFF_BUILD" ]]; then
+            emit_marker "EFFECTIVE_BUILD=${IDEMP_EFF_BUILD}"
+          fi
+          emit_marker "COMMIT_SHA=${BASE_SHA}"
+          emit_marker "STAGE=released"
+          emit_marker "RELEASE_URL=${EXISTING_URL:-https://github.com/${FORK_REPO}/releases/tag/${IDEMP_RELEASE_TAG}}"
+          exit 0
+        fi
       fi
     fi
   fi
@@ -602,44 +742,46 @@ else
     log "[OK] $desc"
   }
 
-  # 4. 在临时 worktree 内执行合并与白名单解冲突
+  # 4. 在临时 worktree 内执行上游合并（或 --local-bump 跳过合并）与方案 A 版本规划
   emit_marker "BASE_SHA=${BASE_SHA}"
   emit_marker "STAGE=merging"
-  log "[STEP] git merge --no-edit ${UPSTREAM_REF}"
-  if ! git -C "$TMP_WORKTREE" merge --no-edit "$UPSTREAM_REF" >>"$LOG_FILE" 2>&1; then
-    CONFLICTS="$(git -C "$TMP_WORKTREE" diff --name-only --diff-filter=U || true)"
-    BLOCKING_CONFLICTS=""
-    while IFS= read -r f; do
-      [[ -z "$f" ]] && continue
-      case "$f" in
-        NinebotDash.xcodeproj/project.pbxproj|RELEASE_NOTES.md)
-          ;;
-        *)
-          BLOCKING_CONFLICTS+="${f}"$'\n'
-          ;;
-      esac
-    done <<< "$CONFLICTS"
 
-    if [[ -z "$CONFLICTS" || -n "$BLOCKING_CONFLICTS" ]]; then
-      git -C "$TMP_WORKTREE" merge --abort >/dev/null 2>&1 || true
-      echo "[CONFLICT] 合并上游 ${UPSTREAM_TAG} 存在代码/配置冲突（日常工作区保持干净）：" >&2
-      if [[ -n "$BLOCKING_CONFLICTS" ]]; then
-        printf '%s' "$BLOCKING_CONFLICTS" >&2
-      elif [[ -n "$CONFLICTS" ]]; then
-        echo "$CONFLICTS" >&2
-      fi
-      exit 2
-    fi
+  if [[ "$LOCAL_BUMP" -eq 0 ]]; then
+    log "[STEP] git merge --no-edit ${UPSTREAM_REF}"
+    if ! git -C "$TMP_WORKTREE" merge --no-edit "$UPSTREAM_REF" >>"$LOG_FILE" 2>&1; then
+      CONFLICTS="$(git -C "$TMP_WORKTREE" diff --name-only --diff-filter=U || true)"
+      BLOCKING_CONFLICTS=""
+      while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        case "$f" in
+          NinebotDash.xcodeproj/project.pbxproj|RELEASE_NOTES.md)
+            ;;
+          *)
+            BLOCKING_CONFLICTS+="${f}"$'\n'
+            ;;
+        esac
+      done <<< "$CONFLICTS"
 
-    log "[AUTO-RESOLVE] 仅检测到白名单生成物/说明文件冲突，正在自动解决"
-    while IFS= read -r f; do
-      [[ -z "$f" ]] && continue
-      if ! git -C "$TMP_WORKTREE" checkout --theirs -- "$f" >>"$LOG_FILE" 2>&1; then
-        echo "[ERROR] 自动解冲突 checkout --theirs 失败: $f" >&2
-        exit 3
+      if [[ -z "$CONFLICTS" || -n "$BLOCKING_CONFLICTS" ]]; then
+        git -C "$TMP_WORKTREE" merge --abort >/dev/null 2>&1 || true
+        echo "[CONFLICT] 合并上游 ${UPSTREAM_TAG} 存在代码/配置冲突（日常工作区保持干净）：" >&2
+        if [[ -n "$BLOCKING_CONFLICTS" ]]; then
+          printf '%s' "$BLOCKING_CONFLICTS" >&2
+        elif [[ -n "$CONFLICTS" ]]; then
+          echo "$CONFLICTS" >&2
+        fi
+        exit 2
       fi
-      if [[ "$f" == "RELEASE_NOTES.md" ]]; then
-        if ! python3 - "$TMP_WORKTREE/RELEASE_NOTES.md" <<'PY' >>"$LOG_FILE" 2>&1
+
+      log "[AUTO-RESOLVE] 仅检测到白名单生成物/说明文件冲突，正在自动解决"
+      while IFS= read -r f; do
+        [[ -z "$f" ]] && continue
+        if ! git -C "$TMP_WORKTREE" checkout --theirs -- "$f" >>"$LOG_FILE" 2>&1; then
+          echo "[ERROR] 自动解冲突 checkout --theirs 失败: $f" >&2
+          exit 3
+        fi
+        if [[ "$f" == "RELEASE_NOTES.md" ]]; then
+          if ! python3 - "$TMP_WORKTREE/RELEASE_NOTES.md" <<'PY' >>"$LOG_FILE" 2>&1
 import sys
 from pathlib import Path
 p = Path(sys.argv[1])
@@ -647,23 +789,29 @@ text = p.read_text(encoding="utf-8")
 text = text.replace("NinebotDash-", "NinebotDash9hao-")
 p.write_text(text, encoding="utf-8")
 PY
-        then
-          echo "[ERROR] 替换 RELEASE_NOTES.md 包名前缀失败" >&2
+          then
+            echo "[ERROR] 替换 RELEASE_NOTES.md 包名前缀失败" >&2
+            exit 3
+          fi
+        fi
+        if ! git -C "$TMP_WORKTREE" add -- "$f" >>"$LOG_FILE" 2>&1; then
+          echo "[ERROR] 自动解冲突 git add 失败: $f" >&2
           exit 3
         fi
-      fi
-      if ! git -C "$TMP_WORKTREE" add -- "$f" >>"$LOG_FILE" 2>&1; then
-        echo "[ERROR] 自动解冲突 git add 失败: $f" >&2
+      done <<< "$CONFLICTS"
+
+      if ! git -C "$TMP_WORKTREE" commit --no-edit >>"$LOG_FILE" 2>&1; then
+        echo "[ERROR] 自动解决白名单冲突后提交失败" >&2
+        tail -n 40 "$LOG_FILE" >&2
         exit 3
       fi
-    done <<< "$CONFLICTS"
-
-    if ! git -C "$TMP_WORKTREE" commit --no-edit >>"$LOG_FILE" 2>&1; then
-      echo "[ERROR] 自动解决白名单冲突后提交失败" >&2
-      tail -n 40 "$LOG_FILE" >&2
-      exit 3
+      log "[OK] 已自动解决白名单冲突并完成合并"
     fi
-    log "[OK] 已自动解决白名单冲突并完成合并"
+  fi
+
+  # 4.5 方案 A：规划定制版本号与全局单调递增 Build（重试复用原值，不漂移）
+  if ! resolve_custom_version_in_worktree "$TMP_WORKTREE"; then
+    exit 3
   fi
 
   # 5. 同步主题与更新日志、重新生成 Xcode 工程、执行机器硬核不变量验收与双端单测/构建预检
@@ -671,8 +819,12 @@ PY
     run_wt_step "python3 Tools/sync_themes.py" python3 Tools/sync_themes.py
     run_wt_step "python3 Tools/sync_whats_new.py" python3 Tools/sync_whats_new.py
     run_wt_step "python3 Tools/generate_xcodeproj.py" python3 Tools/generate_xcodeproj.py
-    run_wt_step "python3 Tools/verify_fork_invariants.py --require-upstream-ref" \
-      python3 Tools/verify_fork_invariants.py --require-upstream-ref
+    if [[ "$LOCAL_BUMP" -eq 1 ]]; then
+      run_wt_step "python3 Tools/verify_fork_invariants.py" python3 Tools/verify_fork_invariants.py
+    else
+      run_wt_step "python3 Tools/verify_fork_invariants.py --require-upstream-ref" \
+        python3 Tools/verify_fork_invariants.py --require-upstream-ref
+    fi
     run_wt_step "swift run NinebotDashPreview --self-test" swift run NinebotDashPreview --self-test
     run_wt_step "swift test" swift test
     run_wt_step "Android :core:test :app:testDebugUnitTest" \
@@ -686,19 +838,31 @@ PY
       fi
 
       if [[ "${NINEBOTDASH_SKIP_XCODEBUILD:-0}" != "1" ]]; then
+        XCODE_EXTRA_ARGS=()
+        if [[ -n "$EFFECTIVE_BUILD" ]]; then
+          XCODE_EXTRA_ARGS+=("CURRENT_PROJECT_VERSION=${EFFECTIVE_BUILD}")
+        fi
         run_wt_step "xcodebuild Release iphoneos (unsigned compile check)" \
           xcodebuild -project NinebotDash.xcodeproj -scheme NinebotDash -configuration Release \
           -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath "$TMP_WORKTREE/.derived-data" \
-          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" "${XCODE_EXTRA_ARGS[@]}" build
+      fi
+
+      GRADLE_VERSION_ARGS=()
+      if [[ -n "$EFFECTIVE_BUILD" ]]; then
+        GRADLE_VERSION_ARGS+=("-PcustomVersionCode=${EFFECTIVE_BUILD}")
+      fi
+      if [[ -n "$RELEASE_TAG" ]]; then
+        GRADLE_VERSION_ARGS+=("-PcustomReleaseTag=${RELEASE_TAG}")
       fi
 
       if [[ "$KS_RC" -eq 0 ]]; then
         run_wt_step "Android :app:assembleRelease (pre-push gate)" \
-          "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleRelease --no-daemon
+          "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleRelease "${GRADLE_VERSION_ARGS[@]}" --no-daemon
         BUILT_LOCAL_RELEASE_APK=1
       else
         run_wt_step "Android :app:assembleDebug (non-release signing opt-out)" \
-          "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleDebug --no-daemon
+          "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleDebug "${GRADLE_VERSION_ARGS[@]}" --no-daemon
       fi
     else
       log "[INFO] NINEBOTDASH_SKIP_HEAVY_BUILDS=1（跳过本机 xcodebuild 与 Android APK 预构建）"
@@ -712,26 +876,35 @@ PY
     DRY_SHA="$(git -C "$TMP_WORKTREE" rev-parse HEAD)"
     emit_marker "COMMIT_SHA=${DRY_SHA}"
     emit_marker "STAGE=merged"
-    log "[DRY-RUN OK] 临时 worktree 全链路演练通过 (tag=${UPSTREAM_TAG}, 0 次远端写操作)"
+    log "[DRY-RUN OK] 临时 worktree 全链路演练通过 (upstream=${UPSTREAM_TAG}, release=${RELEASE_TAG}, build=${EFFECTIVE_BUILD:-N/A}, 0 次远端写操作)"
     exit 0
   fi
 
   # 6. 在临时 worktree 内更新 CHANGELOG.md，并严格按文件白名单路径暂存提交（严禁 git add -A）
   TODAY_STR="$(date '+%Y-%m-%d')"
-  python3 - "$TMP_WORKTREE/CHANGELOG.md" "$UPSTREAM_TAG" "$TODAY_STR" <<'PY'
+  python3 - "$TMP_WORKTREE/CHANGELOG.md" "$RELEASE_TAG" "$UPSTREAM_TAG" "$EFFECTIVE_BUILD" "$LOCAL_BUMP" "$TODAY_STR" <<'PY'
 import sys
 from pathlib import Path
 
 changelog_path = Path(sys.argv[1])
-tag = sys.argv[2]
-today = sys.argv[3]
+release_tag = sys.argv[2]
+upstream_tag = sys.argv[3]
+eff_build = sys.argv[4]
+local_bump = sys.argv[5] == "1"
+today = sys.argv[6]
 
 text = changelog_path.read_text(encoding="utf-8") if changelog_path.exists() else "# Changelog\n\n"
-header = f"## [{tag}] - {today} (0-Token 自动同步)"
-if f"## [{tag}]" not in text:
+mode_label = "本地定制发版" if local_bump else "0-Token 自动同步"
+build_suffix = f" (Build {eff_build})" if eff_build else ""
+header = f"## [{release_tag}] - {today} ({mode_label})"
+if f"## [{release_tag}]" not in text:
+    if local_bump:
+        detail_line = f"- 基于上游 `{upstream_tag}` 递增定制发版 `{release_tag}`{build_suffix}。\n"
+    else:
+        detail_line = f"- 0-Token 自动合并上游 `zyfzsi/NinebotDash` `{upstream_tag}` 到 `custom` 分支，规划定制版本 `{release_tag}`{build_suffix}。\n"
     entry = (
         f"{header}\n\n"
-        f"- 0-Token 自动合并上游 `zyfzsi/NinebotDash` `{tag}` 到 `custom` 分支。\n"
+        f"{detail_line}"
         f"- 自动通过 `sync_themes.py`、`generate_xcodeproj.py`、`verify_fork_invariants.py` 与双端单测验收。\n\n"
     )
     lines = text.splitlines(keepends=True)
@@ -748,6 +921,7 @@ PY
   WHITELIST_PATHS=(
     "CHANGELOG.md"
     "RELEASE_NOTES.md"
+    "Custom/release_version.json"
     "NinebotDash.xcodeproj/project.pbxproj"
     "AndroidApp/app/src/main/assets/themes"
     "AndroidApp/app/src/main/assets/whats_new.json"
@@ -762,7 +936,14 @@ PY
   done
 
   if [[ "$STAGED_ANY" -eq 1 ]] && ! git -C "$TMP_WORKTREE" diff --cached --quiet; then
-    if ! git -C "$TMP_WORKTREE" commit -m "chore(release): 0-token sync upstream ${UPSTREAM_TAG}" >>"$LOG_FILE" 2>&1; then
+    if [[ "$LOCAL_BUMP" -eq 1 ]]; then
+      COMMIT_MSG="chore(release): local custom bump ${RELEASE_TAG} (build ${EFFECTIVE_BUILD})"
+    elif [[ -n "$EFFECTIVE_BUILD" ]]; then
+      COMMIT_MSG="chore(release): 0-token sync upstream ${UPSTREAM_TAG} (${RELEASE_TAG}, build ${EFFECTIVE_BUILD})"
+    else
+      COMMIT_MSG="chore(release): 0-token sync upstream ${UPSTREAM_TAG}"
+    fi
+    if ! git -C "$TMP_WORKTREE" commit -m "$COMMIT_MSG" >>"$LOG_FILE" 2>&1; then
       echo "[ERROR] 自动提交同步记录失败" >&2
       tail -n 40 "$LOG_FILE" >&2
       exit 3
@@ -790,8 +971,13 @@ PY
     APK_PATH="$(find "$TMP_WORKTREE/AndroidApp/app/build/outputs/apk/release" -name '*.apk' | head -n 1 || true)"
     if [[ -n "$APK_PATH" ]]; then
       mkdir -p "$WATCHER_ARTIFACTS_DIR"
-      cp "$APK_PATH" "$WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
-      log "[OK] 本地 Android Release APK 已归档至仓库外: $WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
+      if [[ -n "$EFFECTIVE_BUILD" ]]; then
+        LOCAL_APK_NAME="NinebotDash9hao-Android-${RELEASE_TAG#v}-build${EFFECTIVE_BUILD}-release.apk"
+      else
+        LOCAL_APK_NAME="NinebotDash9hao-${RELEASE_TAG}-release.apk"
+      fi
+      cp "$APK_PATH" "$WATCHER_ARTIFACTS_DIR/${LOCAL_APK_NAME}"
+      log "[OK] 本地 Android Release APK 已归档至仓库外: $WATCHER_ARTIFACTS_DIR/${LOCAL_APK_NAME}"
     fi
   fi
 
@@ -811,8 +997,12 @@ if [[ ! -x "$GH_BIN" ]]; then
   exit 4
 fi
 
+if [[ -z "$RELEASE_TAG" ]]; then
+  RELEASE_TAG="$UPSTREAM_TAG"
+fi
+
 if [[ -z "$DISPATCH_ID" ]]; then
-  DISPATCH_ID="$(generate_dispatch_id "$UPSTREAM_TAG")"
+  DISPATCH_ID="$(generate_dispatch_id "$RELEASE_TAG")"
 fi
 
 PUBLISH_RELEASE_FLAG="false"
@@ -864,7 +1054,7 @@ fi
 
 if [[ "$NEED_DISPATCH" -eq 1 ]]; then
   GUARD_RC=0
-  guard_workflow_dispatch "gh workflow run ${WORKFLOW_FILE} (tag=${UPSTREAM_TAG}, expected_sha=${TARGET_SHA})" || GUARD_RC=$?
+  guard_workflow_dispatch "gh workflow run ${WORKFLOW_FILE} (release_tag=${RELEASE_TAG}, expected_sha=${TARGET_SHA})" || GUARD_RC=$?
   if [[ "$GUARD_RC" -eq 1 ]]; then
     exit 0
   elif [[ "$GUARD_RC" -ne 0 ]]; then
@@ -872,14 +1062,20 @@ if [[ "$NEED_DISPATCH" -eq 1 ]]; then
   fi
   emit_marker "DISPATCH_ID=${DISPATCH_ID}"
   emit_marker "STAGE=dispatching"
-  log "[STEP] 触发 GitHub Workflow ${WORKFLOW_FILE} (release_tag=${UPSTREAM_TAG}, publish_release=${PUBLISH_RELEASE_FLAG}, expected_sha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})"
-  if ! "$GH_BIN" workflow run "$WORKFLOW_FILE" \
-    --repo "$FORK_REPO" \
-    --ref custom \
-    -f "release_tag=${UPSTREAM_TAG}" \
-    -f "publish_release=${PUBLISH_RELEASE_FLAG}" \
-    -f "dispatch_id=${DISPATCH_ID}" \
-    -f "expected_sha=${TARGET_SHA}" >>"$LOG_FILE" 2>&1; then
+  log "[STEP] 触发 GitHub Workflow ${WORKFLOW_FILE} (release_tag=${RELEASE_TAG}, effective_build=${EFFECTIVE_BUILD:-auto}, publish_release=${PUBLISH_RELEASE_FLAG}, expected_sha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})"
+  GH_DISPATCH_CMD=(
+    "$GH_BIN" workflow run "$WORKFLOW_FILE"
+    --repo "$FORK_REPO"
+    --ref custom
+    -f "release_tag=${RELEASE_TAG}"
+    -f "publish_release=${PUBLISH_RELEASE_FLAG}"
+    -f "dispatch_id=${DISPATCH_ID}"
+    -f "expected_sha=${TARGET_SHA}"
+  )
+  if [[ -n "$EFFECTIVE_BUILD" ]]; then
+    GH_DISPATCH_CMD+=(-f "effective_build=${EFFECTIVE_BUILD}")
+  fi
+  if ! "${GH_DISPATCH_CMD[@]}" >>"$LOG_FILE" 2>&1; then
     echo "[ERROR] 触发 GitHub Workflow 失败" >&2
     tail -n 40 "$LOG_FILE" >&2
     exit 4
@@ -946,17 +1142,17 @@ PY
         emit_marker "STAGE=ci_passed"
         log "[OK] CI run ${WORKFLOW_RUN_ID} 已绿灯通过"
         if [[ "$RELEASE_MODE" == "full" ]]; then
-          if RELEASE_URL="$(verify_release_complete "$UPSTREAM_TAG" "$TARGET_SHA")"; then
+          if RELEASE_URL="$(verify_release_complete "$RELEASE_TAG" "$TARGET_SHA" "$EFFECTIVE_BUILD")"; then
             emit_marker "STAGE=released"
-            emit_marker "RELEASE_URL=${RELEASE_URL:-https://github.com/${FORK_REPO}/releases/tag/${UPSTREAM_TAG}}"
-            log "[SUCCESS] Release ${UPSTREAM_TAG} 三端统一资产与 SHA-256 摘要校验完整"
+            emit_marker "RELEASE_URL=${RELEASE_URL:-https://github.com/${FORK_REPO}/releases/tag/${RELEASE_TAG}}"
+            log "[SUCCESS] Release ${RELEASE_TAG} 三端统一资产与 SHA-256 摘要校验完整"
             exit 0
           else
-            echo "[ERROR] CI 通过但 Release ${UPSTREAM_TAG} 资产、Tag SHA 或 SHA-256 摘要校验失败" >&2
+            echo "[ERROR] CI 通过但 Release ${RELEASE_TAG} 资产、Tag SHA 或 SHA-256 摘要校验失败" >&2
             exit 4
           fi
         else
-          emit_marker "RELEASE_URL=https://github.com/${FORK_REPO}/releases/tag/${UPSTREAM_TAG}"
+          emit_marker "RELEASE_URL=https://github.com/${FORK_REPO}/releases/tag/${RELEASE_TAG}"
           exit 0
         fi
         ;;

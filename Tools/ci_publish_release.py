@@ -1,27 +1,20 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
 # SPDX-License-Identifier: GPL-3.0-only
-"""Strict, fail-closed GitHub Release publisher for NinebotDash9hao CI.
+"""Strict, fail-closed GitHub Release publisher for NinebotDash9hao CI (Scheme A).
 
-Phase 3 Rev 3 (P0-4 + P1-3 + P1-2):
-- Pre-verifies repository accessibility via `gh api -i repos/<repo>` (HTTP 200 + valid JSON + full_name match).
+- Strictly validates custom release_tag (`^v(\\d+\\.\\d+\\.\\d+)-custom\\.([1-9]\\d*)$`),
+  baseline short version parity (`base_version == ios_version == android_version`),
+  `effective_build` parity across config/iOS/Android, and canonical artifact filenames.
+- `allow_version_mismatch` bypass is permanently removed (fail-closed).
+- Pre-verifies repository accessibility via `gh api -i repos/<repo>` (HTTP 200 + full_name match).
 - Queries tag ref via `gh api -i repos/<repo>/git/ref/tags/<tag>` with explicit timeout:
   * ONLY HTTP 404 (after confirmed repo 200) means tag does not exist.
-  * HTTP 403/429/5xx, timeout, malformed JSON, missing object.sha, or annotated-tag deref failure -> exit 1.
   * HTTP 200: dereferences annotated tags to final commit SHA and fails closed if commit SHA != --target-sha.
-- Enforces three-way version consistency (v<ios_version> == <tag> == v<android_version>) unless overridden.
-- Queries release via `gh api -i repos/<repo>/releases/tags/<tag>` (strictly distinguishing 404 vs errors):
-  * Published release (`draft == false`): FORBIDS `gh release upload --clobber`; delegates to
-    `verify_release_assets.verify_release` (verifying Tag SHA == --target-sha, exact 4 paired filenames,
-    real SHA-256 of downloaded IPA/APK vs .sha256 files, AND byte-exact SHA-256 equality vs local build
-    to reject same-size-different-content) -> idempotent exit 0; else exit 1.
-  * Confirmed 404: creates Draft Release (`--draft --target <sha>`), uploads 4 assets, verifies all 4 assets
-    via `verify_release_assets.verify_release(..., expected_sha=target_sha, allow_draft=True, require_tag_ref=False)`,
-    runs a final zero-delay pre-publish tag/Draft identity gate immediately before `gh release edit --draft=false`,
-    and performs post-publish closed-loop verification (noting a minimal cross-API concurrency window remains
-    between the final gate and `release edit`, which post-publish verification detects and circuit-breaks).
-  * Existing Draft Release (`draft == true`): uploads/verifies 4 assets, runs final gate, publishes via `--draft=false`,
-    and runs post-publish verification.
+- Published release (`draft == false`): FORBIDS `gh release upload --clobber`; verifies full integrity
+  (idempotent exit 0; else exit 1).
+- Draft release creation/upload: verifies 4 assets + SHA-256 + final pre-publish tag/Draft identity gate
+  before `gh release edit --draft=false`, followed by post-publish closed-loop verification.
 """
 
 from __future__ import annotations
@@ -33,11 +26,14 @@ import subprocess
 import sys
 from pathlib import Path
 
-# Import unified verifier from sibling module in Tools/
 TOOLS_DIR = Path(__file__).resolve().parent
 if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
+from custom_version import (  # noqa: E402
+    load_release_version,
+    validate_release_consistency,
+)
 from verify_release_assets import (  # noqa: E402
     fetch_release_record,
     resolve_remote_tag_commit_sha,
@@ -83,29 +79,51 @@ def publish_release(
     target_sha: str,
     ios_version: str,
     android_version: str,
-    allow_version_mismatch: bool,
     build: str,
     ipa_name: str,
     apk_name: str,
     assets_dir: Path,
     notes_file: Path,
+    ios_build: str | None = None,
+    android_build: str | None = None,
+    version_config: Path | None = None,
     api_timeout: float = 30.0,
 ) -> int:
-    # 0. Three-way version consistency check
-    if not allow_version_mismatch:
-        if f"v{ios_version}" != release_tag or f"v{android_version}" != release_tag:
-            raise RuntimeError(
-                f"Version mismatch! release_tag={release_tag}, iOS=v{ios_version}, "
-                f"Android=v{android_version} (set allow_version_mismatch=true to override)."
-            )
-        print(
-            f"[PASS] Three-way version consistency verified: "
-            f"{release_tag} == iOS v{ios_version} == Android v{android_version}"
+    # Fail closed if legacy ALLOW_VERSION_MISMATCH env var attempts a bypass
+    if os.environ.get("ALLOW_VERSION_MISMATCH", "").strip().lower() in ("1", "true", "yes"):
+        raise RuntimeError(
+            "ALLOW_VERSION_MISMATCH bypass is permanently disabled (fail-closed security policy)."
         )
-    else:
-        print(
-            "::warning::Skipping three-way version consistency check because allow_version_mismatch=true"
-        )
+
+    build_str = str(build).strip()
+    if not build_str.isdigit() or int(build_str) <= 0:
+        raise RuntimeError(f"Invalid --build (must be positive integer): {build!r}")
+    effective_build = int(build_str)
+
+    ios_build_int = int(ios_build) if ios_build is not None and str(ios_build).strip() else None
+    android_build_int = int(android_build) if android_build is not None and str(android_build).strip() else None
+
+    cfg = None
+    if version_config is not None:
+        cfg = load_release_version(version_config)
+
+    # 0. Strict Scheme A version consistency check (no bypass allowed)
+    validated = validate_release_consistency(
+        release_tag=release_tag,
+        effective_build=effective_build,
+        ios_version=ios_version,
+        android_version=android_version,
+        ios_build=ios_build_int,
+        android_build=android_build_int,
+        ipa_name=ipa_name,
+        apk_name=apk_name,
+        config=cfg,
+    )
+    print(
+        f"[PASS] Custom release version consistency verified: "
+        f"{validated['release_tag']} (base={validated['upstream_version']}, "
+        f"rev={validated['custom_revision']}, build={effective_build})"
+    )
 
     if not SHA40_RE.match(target_sha.strip()):
         raise RuntimeError(f"Invalid --target-sha (must be 40-hex): {target_sha!r}")
@@ -136,10 +154,10 @@ def publish_release(
             f"!= target_sha ({target_sha}). Refusing to overwrite or clobber!"
         )
 
-    ensure_notes_file(notes_file, release_tag, build)
-    release_title = f"九号仪表投屏 {release_tag} (Build {build})"
+    ensure_notes_file(notes_file, release_tag, str(effective_build))
+    release_title = f"九号仪表投屏 {release_tag} (Build {effective_build})"
 
-    # 4. Strict release query & P1-3 immutability guard (forbid --clobber on published Release)
+    # 4. Strict release query & immutability guard (forbid --clobber on published Release)
     rel_record = fetch_release_record(
         gh_bin, repo, release_tag, allow_draft=True, timeout=api_timeout
     )
@@ -148,8 +166,6 @@ def publish_release(
     if rel_record is not None:
         is_draft = bool(rel_record.get("draft"))
         if not is_draft:
-            # Published release: NEVER call `gh release upload --clobber`!
-            # Delegate to unified verify_release_assets (Tag SHA + exact 4 paired names + real SHA-256 + local byte-exact match)
             try:
                 verify_release(
                     gh_bin=gh_bin,
@@ -158,6 +174,7 @@ def publish_release(
                     expected_sha=target_sha,
                     ipa_name=ipa_name,
                     apk_name=apk_name,
+                    effective_build=effective_build,
                     local_assets_dir=assets_dir,
                     allow_draft=False,
                     require_tag_ref=True,
@@ -173,7 +190,6 @@ def publish_release(
             )
             return 0
 
-        # Existing Draft release: record identity and verify target_commitish
         tracked_release_id = rel_record.get("id")
         draft_target = str(rel_record.get("target_commitish") or "").strip()
         if SHA40_RE.match(draft_target) and draft_target.lower() != target_sha.lower():
@@ -224,7 +240,6 @@ def publish_release(
         )
 
     # 5. Draft asset download & byte-exact SHA-256 verification BEFORE final identity/tag gate
-    #    (passes expected_sha=target_sha with require_tag_ref=False so any existing tag drift is blocked immediately)
     verify_release(
         gh_bin=gh_bin,
         repo=repo,
@@ -232,6 +247,7 @@ def publish_release(
         expected_sha=target_sha,
         ipa_name=ipa_name,
         apk_name=apk_name,
+        effective_build=effective_build,
         local_assets_dir=assets_dir,
         allow_draft=True,
         require_tag_ref=False,
@@ -241,7 +257,7 @@ def publish_release(
         f"[PASS] Draft assets & byte-exact SHA-256 verified (id={tracked_release_id}): {sorted(expected_names)}"
     )
 
-    # 6. Final pre-publish tag & Draft identity gate (immediately before `gh release edit --draft=false`, zero heavy work in between)
+    # 6. Final pre-publish tag & Draft identity gate
     pre_tag_sha = resolve_remote_tag_commit_sha(gh_bin, repo, release_tag, timeout=api_timeout)
     if pre_tag_sha is not None and pre_tag_sha.lower() != target_sha.lower():
         raise RuntimeError(
@@ -282,8 +298,6 @@ def publish_release(
     )
 
     # 7. Publish Draft Release immediately after final gate
-    #    Note: GitHub API does not provide cross-request atomicity between step 6 and `release edit`;
-    #    a minimal concurrency window remains, mitigated by step 8 post-publish verification & circuit-break.
     run_gh_cmd(
         gh_bin,
         [
@@ -302,7 +316,7 @@ def publish_release(
     )
     print(f"[INFO] Published Draft Release {release_tag} on {repo}; running post-publish verification...")
 
-    # 7. Post-publish closed-loop verification (P0-2): NEVER delete/overwrite/rollback on failure
+    # 8. Post-publish closed-loop verification: NEVER delete/overwrite/rollback on failure
     try:
         post_rel = fetch_release_record(
             gh_bin, repo, release_tag, allow_draft=False, timeout=api_timeout
@@ -326,6 +340,7 @@ def publish_release(
             expected_sha=target_sha,
             ipa_name=ipa_name,
             apk_name=apk_name,
+            effective_build=effective_build,
             local_assets_dir=assets_dir,
             allow_draft=False,
             require_tag_ref=True,
@@ -342,7 +357,10 @@ def publish_release(
             f"[POST-PUBLISH-ALERT] [CIRCUIT-OPEN] Post-publish verification failed for {release_tag}: {exc}"
         ) from exc
 
-    print(f"[PASS] Published & post-publish verified Release {release_tag} (id={tracked_release_id}) at {target_sha} on {repo}")
+    print(
+        f"[PASS] Published & post-publish verified Release {release_tag} "
+        f"(id={tracked_release_id}, build={effective_build}) at {target_sha} on {repo}"
+    )
     return 0
 
 
@@ -353,12 +371,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-sha", default=os.environ.get("GITHUB_SHA") or "")
     parser.add_argument("--ios-version", default=os.environ.get("IOS_VERSION") or "")
     parser.add_argument("--android-version", default=os.environ.get("ANDROID_VERSION") or "")
-    parser.add_argument(
-        "--allow-version-mismatch",
-        action="store_true",
-        default=(os.environ.get("ALLOW_VERSION_MISMATCH", "").lower() == "true"),
-    )
-    parser.add_argument("--build", default=os.environ.get("BUILD") or "")
+    parser.add_argument("--build", "--effective-build", dest="build", default=os.environ.get("BUILD") or "")
+    parser.add_argument("--ios-build", default=os.environ.get("IOS_BUILD") or None)
+    parser.add_argument("--android-build", default=os.environ.get("ANDROID_BUILD") or None)
+    parser.add_argument("--version-config", default=os.environ.get("VERSION_CONFIG") or None)
     parser.add_argument("--ipa-name", default=os.environ.get("IPA_NAME") or "")
     parser.add_argument("--apk-name", default=os.environ.get("APK_NAME") or "")
     parser.add_argument("--assets-dir", default="release-assets")
@@ -405,8 +421,10 @@ def main(argv: list[str] | None = None) -> int:
             target_sha=args.target_sha,
             ios_version=args.ios_version,
             android_version=args.android_version,
-            allow_version_mismatch=args.allow_version_mismatch,
             build=args.build,
+            ios_build=args.ios_build,
+            android_build=args.android_build,
+            version_config=Path(args.version_config) if args.version_config else None,
             ipa_name=args.ipa_name,
             apk_name=args.apk_name,
             assets_dir=Path(args.assets_dir),
