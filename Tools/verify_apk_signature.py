@@ -62,8 +62,16 @@ def find_keytool(explicit: str | None = None) -> str | None:
 
 def parse_apksigner_output(output: str) -> tuple[str, str]:
     """Return (subject_dn, normalized_sha256) from `apksigner verify --print-certs` output."""
-    dn_match = re.search(r"Signer #1 certificate DN:\s*(.+)", output)
-    sha_match = re.search(r"Signer #1 certificate SHA-256 digest:\s*([0-9a-fA-F: ]+)", output)
+    dn_match = re.search(
+        r"^\s*(?:Signer #1|V\d+(?:\.\d+)? Signer(?:\s*\([^)]*\))?:)\s+certificate DN:\s*(.+)$",
+        output,
+        re.MULTILINE,
+    )
+    sha_match = re.search(
+        r"^\s*(?:Signer #1|V\d+(?:\.\d+)? Signer(?:\s*\([^)]*\))?:)\s+certificate SHA-256 digest:\s*([0-9a-fA-F: ]+)\s*$",
+        output,
+        re.MULTILINE,
+    )
     if not sha_match:
         raise RuntimeError(f"Unable to parse SHA-256 digest from apksigner output:\n{output}")
     dn = dn_match.group(1).strip() if dn_match else ""
