@@ -69,8 +69,8 @@
   - Android：`core/custom/PowerWaveformOverlay.kt`（仅在 `AndroidDashboardRenderer.kt` 末尾加 1 行挂钩）
 
 ### 3.7 零 Token 上游更新哨兵（本机自动化）
-- **位置**：`~/.gemini/config/watchers/ninebotdash/watch_ninebotdash.py` + `~/Library/LaunchAgents/com.qbqb14159.ninebotdash-watcher.plist`
-- **机制**：每 30 分钟用 GitHub ETag 条件请求检测 `zyfzsi/NinebotDash` 新 Release（无更新返回 304，0 Token、0 API 限额）；发现新版本自动执行只读 `git merge-tree` 冲突预检，推送 Telegram（`@qbxopencode_bot`）+ macOS 通知，用户确认后再启动同步。
+- **源码真源与部署脚本**：独立仓库 `ninebotdash-update-watcher/`（`watch_ninebotdash.py` + `com.qbqb14159.ninebotdash-watcher.plist` + `install_watcher.sh`），主仓库不再保留冗余副本；运行副本与 LaunchAgent 配置统一通过 `ninebotdash-update-watcher/install_watcher.sh` 原子部署并校验 SHA256。
+- **机制**：每 30 分钟用 GitHub ETag 条件请求检测 `zyfzsi/NinebotDash` 新 Release（无更新返回 304，0 Token、0 API 限额），内置并发文件锁、严格 `state.json` v2 状态机与熔断退避、GitHub API 指数退避重试；发现新版本自动执行只读 `git merge-tree` 冲突预检，推送 Telegram（`@qbxopencode_bot`）+ macOS 通知，当前默认保持 `--no-auto-release` 人工确认模式。
 
 ### 3.8 第一阶段：双端实车数据完整性改造（已冻结基线）
 - **目标**：彻底消除实车骑行数据中的渲染耦合、双计里程、过期 BMS/GPS 污染、跨会话极值/缓存串扰与多设备电池规格串写问题。

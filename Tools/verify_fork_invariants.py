@@ -33,8 +33,9 @@ PREINSTALLED_THEMES = (
 
 
 class InvariantChecker:
-    def __init__(self, skip_sync_checks: bool = False) -> None:
+    def __init__(self, skip_sync_checks: bool = False, require_upstream_ref: bool = False) -> None:
         self.skip_sync_checks = skip_sync_checks
+        self.require_upstream_ref = require_upstream_ref
         self.failures: list[str] = []
         self.passes: list[str] = []
 
@@ -184,7 +185,10 @@ class InvariantChecker:
                 else:
                     self.ok("上游 Sources/NinebotDashCore/Themes/ 相对共同祖先 0 改动")
         else:
-            self.ok("未检测到 refs/remotes/upstream/main，跳过上游 Themes/ diff 对比")
+            if self.require_upstream_ref:
+                self.fail("缺少 refs/remotes/upstream/main，且已启用 --require-upstream-ref，拒绝跳过上游 Themes/ 对比")
+            else:
+                self.ok("未检测到 refs/remotes/upstream/main，跳过上游 Themes/ diff 对比")
 
         if self.skip_sync_checks:
             self.ok("已按参数跳过 sync_themes.py / sync_whats_new.py 检查")
@@ -231,6 +235,71 @@ class InvariantChecker:
             else:
                 self.fail(f"预装 .ndtheme 校验失败 ({fname}): {(proc.stderr or proc.stdout).strip()}")
 
+    def check_stage1_stage2_custom_invariants(self) -> None:
+        # Stage 1: Independent telemetry scheduler & CustomRideSessionHub hooks
+        self.require_contains(
+            "Sources/NinebotDashCore/Custom/LiveTelemetryScheduler.swift",
+            ["class LiveTelemetryScheduler"],
+            "iOS LiveTelemetryScheduler 核心调度器",
+        )
+        self.require_contains(
+            "iOSApp/DashboardController.swift",
+            ["LiveTelemetryScheduler"],
+            "iOS DashboardController 遥测调度挂钩",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/custom/LiveTelemetryScheduler.kt",
+            ["class LiveTelemetryScheduler"],
+            "Android LiveTelemetryScheduler 核心调度器",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/service/DashboardRuntime.kt",
+            ["LiveTelemetryScheduler"],
+            "Android DashboardRuntime 遥测调度挂钩",
+        )
+        self.require_contains(
+            "Sources/NinebotDashCore/Custom/CustomRideSessionHub.swift",
+            ["class CustomRideSessionHub"],
+            "iOS CustomRideSessionHub 会话中枢",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/custom/CustomRideSessionHub.kt",
+            ["class CustomRideSessionHub"],
+            "Android CustomRideSessionHub 会话中枢",
+        )
+
+        # Stage 2: Trip persistence transaction, Tombstone deletion, reset gateway & FGS flush
+        self.require_contains(
+            "Sources/NinebotDashCore/Custom/TripDraftCoordinator.swift",
+            ["class TripDraftCoordinator", "deleteFormalTripSync", "deleteFormalTripAsync"],
+            "iOS TripDraftCoordinator 原子草稿与删除事务",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/custom/TripDraftCoordinator.kt",
+            [
+                "class TripDraftCoordinator",
+                "class UnifiedTripResetGateway",
+                "deleteFormalTripSync",
+                "deleteFormalTripAsync",
+            ],
+            "Android TripDraftCoordinator 与 UnifiedTripResetGateway",
+        )
+        self.require_contains(
+            "Sources/NinebotDashCore/Custom/TripRecorderStore.swift",
+            ["class TripRecorderStore", "findValidFormalTrip", "quarantineItem"],
+            "iOS TripRecorderStore 持久化与隔离校验",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/custom/TripRecorderStore.kt",
+            ["class TripRecorderStore", "findValidFormalTrip", "probeFileExistence", "quarantineItem"],
+            "Android TripRecorderStore 持久化、三态探测与隔离校验",
+        )
+        self.require_contains(
+            "AndroidApp/app/src/main/java/com/zyfzsi/ninebotdash/service/DashboardForegroundService.kt",
+            ["onTaskRemoved", "flushActiveTripDraftForLifecycleExit"],
+            "Android DashboardForegroundService 生命周期刷盘挂钩",
+        )
+
     def run_all(self) -> int:
         print(f"=== NinebotDash9hao Fork 不变量验收 ({ROOT}) ===")
         self.check_app_names()
@@ -238,6 +307,7 @@ class InvariantChecker:
         self.check_renderer_hooks()
         self.check_upstream_themes_untouched_and_synced()
         self.check_preinstalled_ndthemes()
+        self.check_stage1_stage2_custom_invariants()
         print(f"=== 结果: {len(self.passes)} 项通过, {len(self.failures)} 项失败 ===")
         return 0 if not self.failures else 1
 
@@ -249,8 +319,16 @@ def main() -> int:
         action="store_true",
         help="Skip sync_themes.py --check and sync_whats_new.py --check",
     )
+    parser.add_argument(
+        "--require-upstream-ref",
+        action="store_true",
+        help="Fail instead of skipping when refs/remotes/upstream/main is missing",
+    )
     args = parser.parse_args()
-    return InvariantChecker(skip_sync_checks=args.skip_sync_checks).run_all()
+    return InvariantChecker(
+        skip_sync_checks=args.skip_sync_checks,
+        require_upstream_ref=args.require_upstream_ref,
+    ).run_all()
 
 
 if __name__ == "__main__":

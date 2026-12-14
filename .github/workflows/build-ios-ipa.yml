@@ -13,6 +13,15 @@ on:
         type: boolean
         required: false
         default: false
+      allow_version_mismatch:
+        description: "是否允许 release_tag 与双端版本号不一致（默认 false 严格阻断）"
+        type: boolean
+        required: false
+        default: false
+
+concurrency:
+  group: release-${{ inputs.release_tag || github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -29,10 +38,11 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Verify Cross-Platform Theme & What's New Sync, Self-Test & XCTest
+      - name: Verify Cross-Platform Theme & What's New Sync, Fork Invariants, Self-Test & XCTest
         run: |
           python3 Tools/sync_themes.py --check
           python3 Tools/sync_whats_new.py --check
+          python3 Tools/verify_fork_invariants.py --skip-sync-checks
           swift run NinebotDashPreview --self-test
           swift test
 
@@ -95,6 +105,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       apk_name: ${{ steps.package_apk.outputs.apk_name }}
+      apk_version: ${{ steps.package_apk.outputs.apk_version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -188,6 +199,7 @@ jobs:
           ls -lh dist-apk/
           cat "dist-apk/${APK_NAME}.sha256"
           echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "apk_version=${VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
@@ -213,16 +225,30 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Publish Release IPA & APK (Tag SHA Guard + Draft Atomic Publish)
+      - name: Publish Release IPA & APK (Version Consistency + Tag SHA Guard + Draft Atomic Publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build-ipa.outputs.release_tag }}
+          IOS_VERSION: ${{ needs.build-ipa.outputs.version }}
+          ANDROID_VERSION: ${{ needs.build-apk.outputs.apk_version }}
+          ALLOW_VERSION_MISMATCH: ${{ inputs.allow_version_mismatch }}
           BUILD: ${{ needs.build-ipa.outputs.build }}
           IPA_NAME: ${{ needs.build-ipa.outputs.ipa_name }}
           APK_NAME: ${{ needs.build-apk.outputs.apk_name }}
         run: |
           set -euo pipefail
           ls -lh release-assets/
+
+          # 0. Three-way version consistency check (release_tag vs iOS Info.plist vs Android build.gradle.kts)
+          if [[ "${ALLOW_VERSION_MISMATCH}" != "true" ]]; then
+            if [[ "v${IOS_VERSION}" != "${RELEASE_TAG}" || "v${ANDROID_VERSION}" != "${RELEASE_TAG}" ]]; then
+              echo "::error::Version mismatch! release_tag=${RELEASE_TAG}, iOS=v${IOS_VERSION}, Android=v${ANDROID_VERSION} (set allow_version_mismatch=true to override)."
+              exit 1
+            fi
+            echo "[PASS] Three-way version consistency verified: ${RELEASE_TAG} == iOS v${IOS_VERSION} == Android v${ANDROID_VERSION}"
+          else
+            echo "::warning::Skipping three-way version consistency check because allow_version_mismatch=true"
+          fi
 
           # 1. Existing tag SHA guard: if remote tag already exists and points to a different commit SHA,
           #    immediately fail and refuse to overwrite or clobber.

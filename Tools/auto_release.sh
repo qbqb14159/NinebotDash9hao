@@ -69,11 +69,12 @@ if [[ "$RELEASE_MODE" != "full" && "$RELEASE_MODE" != "push-only" ]]; then
   exit 1
 fi
 
-LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/ninebotdash-auto-release.XXXXXX.log")"
+LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/ninebotdash-auto-release.log.XXXXXX")"
 TMP_WORKTREE=""
 LOCK_ACQUIRED=0
 
 cleanup_all() {
+  local exit_code=$?
   if [[ -n "$TMP_WORKTREE" && -d "$TMP_WORKTREE" ]]; then
     git -C "$REPO_ROOT" worktree remove --force "$TMP_WORKTREE" >/dev/null 2>&1 || true
     rm -rf "$TMP_WORKTREE" >/dev/null 2>&1 || true
@@ -81,7 +82,11 @@ cleanup_all() {
   if [[ "$LOCK_ACQUIRED" -eq 1 ]]; then
     rm -rf "$LOCK_DIR" >/dev/null 2>&1 || true
   fi
-  rm -f "$LOG_FILE" >/dev/null 2>&1 || true
+  if [[ "$exit_code" -eq 0 ]]; then
+    rm -f "$LOG_FILE" >/dev/null 2>&1 || true
+  else
+    echo "[LOG] 失败完整日志已保留: ${LOG_FILE}" >&2
+  fi
 }
 trap cleanup_all EXIT
 
@@ -146,12 +151,15 @@ if [[ -z "${JAVA_HOME:-}" ]] || ! is_java21 "$JAVA_HOME"; then
 fi
 
 if [[ -z "${ANDROID_HOME:-}" ]]; then
-  for sdk_dir in "$HOME/Library/Android/sdk" "$HOME/android-sdk"; do
-    if [[ -d "$sdk_dir" ]]; then
+  for sdk_dir in "${ANDROID_SDK_ROOT:-}" "$HOME/Library/Android/sdk" "$HOME/android-sdk"; do
+    if [[ -n "$sdk_dir" && -d "$sdk_dir" ]]; then
       export ANDROID_HOME="$sdk_dir"
       break
     fi
   done
+fi
+if [[ -n "${ANDROID_HOME:-}" && -z "${ANDROID_SDK_ROOT:-}" ]]; then
+  export ANDROID_SDK_ROOT="$ANDROID_HOME"
 fi
 
 GH_BIN="${GH_BIN:-${NINEBOTDASH_GH_BIN:-$(command -v gh || echo /opt/homebrew/bin/gh)}}"
@@ -259,7 +267,7 @@ run_wt_step() {
   shift
   log "[STEP] $desc"
   if ! (cd "$TMP_WORKTREE" && "$@") >>"$LOG_FILE" 2>&1; then
-    echo "[ERROR] 步骤失败: $desc（已在临时 worktree 中终止，日常工作区未受影响）" >&2
+    echo "[ERROR] 步骤失败: ${desc}（已在临时 worktree 中终止，日常工作区未受影响）" >&2
     echo "----- 最后 40 行错误日志 -----" >&2
     tail -n 40 "$LOG_FILE" >&2
     exit 3
@@ -330,14 +338,36 @@ PY
   log "[OK] 已自动解决白名单冲突并完成合并"
 fi
 
-# 5. 同步主题、重新生成 Xcode 工程、执行机器硬核不变量验收与双端单测
+# 5. 同步主题与更新日志、重新生成 Xcode 工程、执行机器硬核不变量验收与双端单测/构建预检
+BUILT_LOCAL_RELEASE_APK=0
 if [[ "${NINEBOTDASH_SKIP_LOCAL_TESTS:-0}" != "1" ]]; then
   run_wt_step "python3 Tools/sync_themes.py" python3 Tools/sync_themes.py
+  run_wt_step "python3 Tools/sync_whats_new.py" python3 Tools/sync_whats_new.py
   run_wt_step "python3 Tools/generate_xcodeproj.py" python3 Tools/generate_xcodeproj.py
-  run_wt_step "python3 Tools/verify_fork_invariants.py" python3 Tools/verify_fork_invariants.py
+  run_wt_step "python3 Tools/verify_fork_invariants.py --require-upstream-ref" \
+    python3 Tools/verify_fork_invariants.py --require-upstream-ref
+  run_wt_step "swift run NinebotDashPreview --self-test" swift run NinebotDashPreview --self-test
   run_wt_step "swift test" swift test
   run_wt_step "Android :core:test :app:testDebugUnitTest" \
     "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :core:test :app:testDebugUnitTest --no-daemon
+
+  if [[ "${NINEBOTDASH_SKIP_HEAVY_BUILDS:-0}" != "1" ]]; then
+    run_wt_step "xcodebuild Release iphoneos (unsigned compile check)" \
+      xcodebuild -project NinebotDash.xcodeproj -scheme NinebotDash -configuration Release \
+      -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath "$TMP_WORKTREE/.derived-data" \
+      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+    if [[ -f "$TMP_WORKTREE/AndroidApp/keystore.properties" ]]; then
+      run_wt_step "Android :app:assembleRelease (pre-push gate)" \
+        "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleRelease --no-daemon
+      BUILT_LOCAL_RELEASE_APK=1
+    else
+      run_wt_step "Android :app:assembleDebug (pre-push gate)" \
+        "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleDebug --no-daemon
+    fi
+  else
+    log "[INFO] NINEBOTDASH_SKIP_HEAVY_BUILDS=1（跳过本机 xcodebuild 与 Android APK 预构建）"
+  fi
 else
   log "[INFO] NINEBOTDASH_SKIP_LOCAL_TESTS=1（测试模式跳过本地构建与单测）"
 fi
@@ -419,18 +449,13 @@ fi
 emit_marker "STAGE=pushed"
 emit_marker "COMMIT_SHA=${TARGET_SHA}"
 
-# 可选本地 Release APK 构建输出到仓库外目录（严禁写入仓库内 dist/）
-if [[ "${NINEBOTDASH_SKIP_LOCAL_APK:-0}" != "1" ]]; then
-  log "[STEP] 本地构建 Android Release APK（输出至仓库外 $WATCHER_ARTIFACTS_DIR）"
-  if "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleRelease --no-daemon >>"$LOG_FILE" 2>&1; then
-    APK_PATH="$(find "$TMP_WORKTREE/AndroidApp/app/build/outputs/apk/release" -name '*.apk' | head -n 1 || true)"
-    if [[ -n "$APK_PATH" ]]; then
-      mkdir -p "$WATCHER_ARTIFACTS_DIR"
-      cp "$APK_PATH" "$WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
-      log "[OK] 本地 Android Release APK 已输出至仓库外: $WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
-    fi
-  else
-    log "[WARN] 本地 Android Release APK 构建失败（依赖云端 GitHub Actions 构建）"
+# 若推送前已构建本地 Release APK，则归档副本到仓库外目录（严禁写入仓库内 dist/）
+if [[ "$BUILT_LOCAL_RELEASE_APK" -eq 1 && "${NINEBOTDASH_SKIP_LOCAL_APK:-0}" != "1" ]]; then
+  APK_PATH="$(find "$TMP_WORKTREE/AndroidApp/app/build/outputs/apk/release" -name '*.apk' | head -n 1 || true)"
+  if [[ -n "$APK_PATH" ]]; then
+    mkdir -p "$WATCHER_ARTIFACTS_DIR"
+    cp "$APK_PATH" "$WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
+    log "[OK] 本地 Android Release APK 已归档至仓库外: $WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
   fi
 fi
 
