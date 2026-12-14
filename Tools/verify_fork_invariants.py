@@ -17,6 +17,7 @@ redline documented in FORK_CUSTOMIZATIONS.md is violated:
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import plistlib
 import re
@@ -31,10 +32,85 @@ PREINSTALLED_THEMES = (
     "classic_twin_dial-v1.0.0.ndtheme",
     "scuderia_yellow-v1.0.0.ndtheme",
 )
+FORBIDDEN_DEFAULT_CONFIG_TOKENS = (
+    "CUSTOM_RELEASE_TAG",
+    "resolvedCustomVersionCode",
+    "customVersionCode",
+    "customReleaseTag",
+    "findProperty",
+    "gradleProperty",
+    "System.getenv",
+    "buildConfigField",
+)
+
+
+def extract_brace_block(text: str, block_name: str) -> str | None:
+    """Extract the inner content of `<block_name> { ... }` using brace-depth matching."""
+    m = re.search(rf"\b{re.escape(block_name)}\s*\{{", text)
+    if not m:
+        return None
+    start_idx = m.end()
+    depth = 1
+    i = start_idx
+    n = len(text)
+    in_str = False
+    in_line_comment = False
+    in_block_comment = False
+
+    while i < n:
+        ch = text[i]
+        nxt = text[i + 1] if i + 1 < n else ""
+        if in_line_comment:
+            if ch == "\n":
+                in_line_comment = False
+            i += 1
+            continue
+        if in_block_comment:
+            if ch == "*" and nxt == "/":
+                in_block_comment = False
+                i += 2
+                continue
+            i += 1
+            continue
+        if in_str:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+
+        if ch == "/" and nxt == "/":
+            in_line_comment = True
+            i += 2
+            continue
+        if ch == "/" and nxt == "*":
+            in_block_comment = True
+            i += 2
+            continue
+        if ch == '"':
+            in_str = True
+            i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start_idx:i]
+        i += 1
+    return None
 
 
 class InvariantChecker:
-    def __init__(self, skip_sync_checks: bool = False, require_upstream_ref: bool = False) -> None:
+    def __init__(
+        self,
+        skip_sync_checks: bool = False,
+        require_upstream_ref: bool = False,
+        root: Path = ROOT,
+    ) -> None:
+        self.root = Path(root).resolve()
         self.skip_sync_checks = skip_sync_checks
         self.require_upstream_ref = require_upstream_ref
         self.failures: list[str] = []
@@ -49,7 +125,7 @@ class InvariantChecker:
         print(f"  [FAIL] {msg}", file=sys.stderr)
 
     def require_contains(self, rel_path: str, needles: list[str], label: str) -> None:
-        p = ROOT / rel_path
+        p = self.root / rel_path
         if not p.is_file():
             self.fail(f"{label}: 文件不存在 -> {rel_path}")
             return
@@ -62,7 +138,7 @@ class InvariantChecker:
 
     def check_app_names(self) -> None:
         # iOS Info.plist
-        plist_path = ROOT / "iOSApp/Info.plist"
+        plist_path = self.root / "iOSApp/Info.plist"
         if not plist_path.is_file():
             self.fail("iOS Info.plist 不存在")
         else:
@@ -77,7 +153,7 @@ class InvariantChecker:
                 self.fail(f"解析 iOS Info.plist 失败: {exc}")
 
         # Android strings.xml
-        strings_path = ROOT / "AndroidApp/app/src/main/res/values/strings.xml"
+        strings_path = self.root / "AndroidApp/app/src/main/res/values/strings.xml"
         if not strings_path.is_file():
             self.fail("Android strings.xml 不存在")
         else:
@@ -150,14 +226,14 @@ class InvariantChecker:
     def check_upstream_themes_untouched_and_synced(self) -> None:
         # Check upstream/main diff on Sources/NinebotDashCore/Themes if upstream/main exists
         verify_ref = subprocess.run(
-            ["git", "-C", str(ROOT), "rev-parse", "--verify", "refs/remotes/upstream/main"],
+            ["git", "-C", str(self.root), "rev-parse", "--verify", "refs/remotes/upstream/main"],
             capture_output=True,
             text=True,
             check=False,
         )
         if verify_ref.returncode == 0:
             merge_base = subprocess.run(
-                ["git", "-C", str(ROOT), "merge-base", "HEAD", "refs/remotes/upstream/main"],
+                ["git", "-C", str(self.root), "merge-base", "HEAD", "refs/remotes/upstream/main"],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -174,7 +250,7 @@ class InvariantChecker:
                     [
                         "git",
                         "-C",
-                        str(ROOT),
+                        str(self.root),
                         "diff",
                         "--name-only",
                         base_sha,
@@ -209,8 +285,8 @@ class InvariantChecker:
 
         for script in ("Tools/sync_themes.py", "Tools/sync_whats_new.py"):
             proc = subprocess.run(
-                [sys.executable, str(ROOT / script), "--check"],
-                cwd=str(ROOT),
+                [sys.executable, str(self.root / script), "--check"],
+                cwd=str(self.root),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -222,23 +298,23 @@ class InvariantChecker:
                 self.fail(f"{script} --check 失败: {' | '.join(detail)}")
 
     def check_preinstalled_ndthemes(self) -> None:
-        ios_dir = ROOT / "Sources/NinebotDashCore/Resources/CustomThemes"
-        android_dir = ROOT / "AndroidApp/app/src/main/assets/custom_themes"
+        ios_dir = self.root / "Sources/NinebotDashCore/Resources/CustomThemes"
+        android_dir = self.root / "AndroidApp/app/src/main/assets/custom_themes"
         for fname in PREINSTALLED_THEMES:
             ios_file = ios_dir / fname
             android_file = android_dir / fname
             if not ios_file.is_file():
-                self.fail(f"iOS 预装主题缺失: {ios_file.relative_to(ROOT)}")
+                self.fail(f"iOS 预装主题缺失: {ios_file.relative_to(self.root)}")
                 continue
             if not android_file.is_file():
-                self.fail(f"Android 预装主题缺失: {android_file.relative_to(ROOT)}")
+                self.fail(f"Android 预装主题缺失: {android_file.relative_to(self.root)}")
                 continue
             if ios_file.read_bytes() != android_file.read_bytes():
                 self.fail(f"双端预装主题包字节不一致: {fname}")
                 continue
             proc = subprocess.run(
-                [sys.executable, str(ROOT / "Tools/theme_pkg.py"), "validate", str(ios_file)],
-                cwd=str(ROOT),
+                [sys.executable, str(self.root / "Tools/theme_pkg.py"), "validate", str(ios_file)],
+                cwd=str(self.root),
                 capture_output=True,
                 text=True,
                 check=False,
@@ -314,19 +390,40 @@ class InvariantChecker:
         )
 
     def check_custom_version_invariants(self) -> None:
-        cfg_path = ROOT / "Custom/release_version.json"
+        cfg_path = self.root / "Custom/release_version.json"
         if not cfg_path.is_file():
             self.fail("独立定制版本配置缺失: Custom/release_version.json")
             return
+        custom_ver_script = self.root / "Tools/custom_version.py"
+        if not custom_ver_script.is_file():
+            custom_ver_script = ROOT / "Tools/custom_version.py"
         proc = subprocess.run(
-            [sys.executable, str(ROOT / "Tools/custom_version.py"), "show", "--verify-source", "--json"],
-            cwd=str(ROOT),
+            [
+                sys.executable,
+                str(custom_ver_script),
+                "--repo-root",
+                str(self.root),
+                "show",
+                "--verify-source",
+                "--json",
+            ],
+            cwd=str(self.root),
             capture_output=True,
             text=True,
             check=False,
         )
+        upstream_build: int | None = None
         if proc.returncode == 0:
-            self.ok("Custom/release_version.json 方案 A 版本配置与双端上游基线一致")
+            try:
+                ver_payload = json.loads(proc.stdout)
+                raw_build = ver_payload.get("upstream_build")
+                if isinstance(raw_build, int) and not isinstance(raw_build, bool) and raw_build > 0:
+                    upstream_build = raw_build
+                    self.ok("Custom/release_version.json 方案 A 版本配置与双端上游基线一致")
+                else:
+                    self.fail(f"custom_version.py 输出缺少有效正整数 upstream_build: {raw_build!r}")
+            except Exception as exc:
+                self.fail(f"解析 custom_version.py JSON 输出失败: {exc}")
         else:
             detail = (proc.stderr or proc.stdout or "").strip()
             self.fail(f"Custom/release_version.json 校验失败: {detail}")
@@ -354,20 +451,74 @@ class InvariantChecker:
             ],
             "Android build.gradle.kts 底部 androidComponents 定制版本构建注入钩子",
         )
-        gradle_text = (ROOT / "AndroidApp/app/build.gradle.kts").read_text(encoding="utf-8")
-        default_cfg_match = re.search(r"defaultConfig\s*\{([^}]*)\}", gradle_text, re.DOTALL)
-        if (
-            default_cfg_match
-            and re.search(r"^\s*versionCode\s*=\s*34\s*$", default_cfg_match.group(1), re.MULTILINE)
-            and "CUSTOM_RELEASE_TAG" not in default_cfg_match.group(1)
-            and "resolvedCustomVersionCode" not in default_cfg_match.group(1)
-        ):
-            self.ok("Android build.gradle.kts defaultConfig 保持上游原始 versionCode = 34（零冲突隔离）")
+
+        gradle_path = self.root / "AndroidApp/app/build.gradle.kts"
+        if not gradle_path.is_file():
+            self.fail("Android build.gradle.kts 不存在，无法校验 defaultConfig 零冲突隔离")
+            return
+        gradle_text = gradle_path.read_text(encoding="utf-8")
+        default_cfg_body = extract_brace_block(gradle_text, "defaultConfig")
+        if default_cfg_body is None:
+            self.fail("Android build.gradle.kts 缺少可解析的 defaultConfig { ... } 块")
+            return
+
+        polluted_tokens = [tok for tok in FORBIDDEN_DEFAULT_CONFIG_TOKENS if tok in default_cfg_body]
+        if polluted_tokens:
+            self.fail(
+                f"Android build.gradle.kts defaultConfig 存在禁止的定制注入符号（违反零冲突隔离）: {polluted_tokens}"
+            )
+            return
+
+        vc_lines = [
+            ln
+            for ln in default_cfg_body.splitlines()
+            if re.search(r"\bversionCode\b", ln) and not ln.lstrip().startswith("//")
+        ]
+        if len(vc_lines) != 1:
+            self.fail(
+                f"Android build.gradle.kts defaultConfig 应有且仅有 1 行 versionCode 定义，实际匹配 {len(vc_lines)} 行"
+            )
+            return
+
+        vc_match = re.match(r"^\s*versionCode\s*=\s*([1-9]\d*)\s*$", vc_lines[0])
+        if not vc_match:
+            self.fail(
+                f"Android build.gradle.kts defaultConfig.versionCode 必须是纯正整数字面量，实际为: {vc_lines[0].strip()!r}"
+            )
+            return
+
+        default_version_code = int(vc_match.group(1))
+        plist_path = self.root / "iOSApp/Info.plist"
+        ios_build: int | None = None
+        if plist_path.is_file():
+            try:
+                plist_data = plistlib.loads(plist_path.read_bytes())
+                raw_ios_build = str(plist_data.get("CFBundleVersion") or "").strip()
+                if raw_ios_build.isdigit() and int(raw_ios_build) > 0:
+                    ios_build = int(raw_ios_build)
+            except Exception as exc:
+                self.fail(f"解析 iOS Info.plist CFBundleVersion 失败: {exc}")
+                return
+
+        if upstream_build is None:
+            self.fail(
+                f"Android build.gradle.kts defaultConfig.versionCode={default_version_code} 无法与动态上游基线核验（upstream_build 缺失）"
+            )
+        elif default_version_code != upstream_build:
+            self.fail(
+                f"Android build.gradle.kts defaultConfig.versionCode ({default_version_code}) != 当前上游基线 upstream_build ({upstream_build})"
+            )
+        elif ios_build is not None and ios_build != upstream_build:
+            self.fail(
+                f"iOS Info.plist CFBundleVersion ({ios_build}) != 当前上游基线 upstream_build ({upstream_build})"
+            )
         else:
-            self.fail("Android build.gradle.kts defaultConfig 被定制注入污染或缺少上游原始 versionCode = 34")
+            self.ok(
+                f"Android build.gradle.kts defaultConfig 保持纯上游整数字面量 versionCode = {default_version_code} 且与上游基线一致（零冲突隔离）"
+            )
 
     def run_all(self) -> int:
-        print(f"=== NinebotDash9hao Fork 不变量验收 ({ROOT}) ===")
+        print(f"=== NinebotDash9hao Fork 不变量验收 ({self.root}) ===")
         self.check_app_names()
         self.check_ble_offline_key_hooks()
         self.check_renderer_hooks()

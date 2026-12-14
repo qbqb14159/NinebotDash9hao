@@ -28,6 +28,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 import custom_version  # noqa: E402
 import verify_artifact_version  # noqa: E402
+import verify_fork_invariants  # noqa: E402
 
 CUSTOM_VERSION_SCRIPT = TOOLS_DIR / "custom_version.py"
 VERIFY_ARTIFACT_SCRIPT = TOOLS_DIR / "verify_artifact_version.py"
@@ -826,6 +827,235 @@ class CustomVersionSchemeATests(unittest.TestCase):
         )
         self.assertEqual(p_empty_vs_custom.returncode, 1)
         self.assertIn("custom_release_tag", p_empty_vs_custom.stderr)
+
+    @staticmethod
+    def _write_invariant_repo(
+        repo: Path,
+        *,
+        upstream_version: str,
+        upstream_build: int,
+        version_code_line: str | None = None,
+        ios_build: int | None = None,
+    ) -> None:
+        (repo / "iOSApp" / "CustomUI").mkdir(parents=True, exist_ok=True)
+        (repo / "iOSApp" / "Info.plist").write_bytes(
+            plistlib.dumps(
+                {
+                    "CFBundleShortVersionString": upstream_version,
+                    "CFBundleVersion": str(upstream_build if ios_build is None else ios_build),
+                },
+                fmt=plistlib.FMT_XML,
+            )
+        )
+        (repo / "iOSApp" / "CustomUI" / "CustomRootView.swift").write_text(
+            'let tagKey = "CustomReleaseTag"\nfunc customAboutVersionLabel() -> String { "" }\n',
+            encoding="utf-8",
+        )
+        kt_dir = repo / "AndroidApp" / "app" / "src" / "main" / "java" / "com" / "zyfzsi" / "ninebotdash" / "ui" / "custom"
+        kt_dir.mkdir(parents=True, exist_ok=True)
+        (kt_dir / "CustomRootScreen.kt").write_text(
+            'const val META = "custom_release_meta.json"\n'
+            'const val TAG = "CUSTOM_RELEASE_TAG"\n'
+            'fun aboutVersionLabel(): String = ""\n',
+            encoding="utf-8",
+        )
+        vc_line = version_code_line if version_code_line is not None else f"versionCode = {upstream_build}"
+        gradle_text = (
+            "android {\n"
+            "    defaultConfig {\n"
+            '        applicationId = "com.zyfzsi.ninebotdash"\n'
+            "        minSdk = 26\n"
+            "        targetSdk = 35\n"
+            "        vectorDrawables {\n"
+            "            useSupportLibrary = true\n"
+            "        }\n"
+            f"        {vc_line}\n"
+            f'        versionName = "{upstream_version}"\n'
+            "    }\n"
+            "}\n"
+            "androidComponents {\n"
+            "    onVariants { variant ->\n"
+            '        val customVersionCode = providers.gradleProperty("customVersionCode").orNull\n'
+            '        val customReleaseTag = providers.gradleProperty("customReleaseTag").orNull\n'
+            "        // output.versionCode + CUSTOM_RELEASE_TAG + custom_release_meta.json\n"
+            "    }\n"
+            "}\n"
+        )
+        (repo / "AndroidApp" / "app" / "build.gradle.kts").write_text(gradle_text, encoding="utf-8")
+
+    # 9. Upstream Build 34 -> 35 -> 40 dynamic invariant regression (no hardcoded 34)
+    def test_09_verify_fork_invariants_upstream_build_34_35_40_positive(self) -> None:
+        repo = self.tmp_dir / "inv-pos-repo"
+        (repo / "Custom").mkdir(parents=True, exist_ok=True)
+
+        # Step 1: v1.7.1 / Build 34
+        self._write_invariant_repo(repo, upstream_version="1.7.1", upstream_build=34)
+        custom_version.save_release_version(repo / "Custom" / "release_version.json", _seed_config())
+        checker_34 = verify_fork_invariants.InvariantChecker(skip_sync_checks=True, root=repo)
+        checker_34.check_custom_version_invariants()
+        self.assertEqual(checker_34.failures, [], f"Build 34 invariant failures: {checker_34.failures}")
+        effective_builds = [35]
+
+        # Step 2: v1.7.2 / Build 35 -> Step 3: v1.8.0 / Build 40
+        for upstream_tag, upstream_ver, upstream_build in (
+            ("v1.7.2", "1.7.2", 35),
+            ("v1.8.0", "1.8.0", 40),
+        ):
+            self._write_invariant_repo(repo, upstream_version=upstream_ver, upstream_build=upstream_build)
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(CUSTOM_VERSION_SCRIPT),
+                    "--repo-root",
+                    str(repo),
+                    "prepare-upstream",
+                    "--upstream-tag",
+                    upstream_tag,
+                    "--write",
+                    "--json",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["upstream_build"], upstream_build)
+            self.assertGreater(payload["effective_build"], effective_builds[-1])
+            self.assertGreater(payload["effective_build"], upstream_build)
+            effective_builds.append(payload["effective_build"])
+
+            checker = verify_fork_invariants.InvariantChecker(skip_sync_checks=True, root=repo)
+            checker.check_custom_version_invariants()
+            self.assertEqual(
+                checker.failures,
+                [],
+                f"{upstream_tag} (Build {upstream_build}) invariant failures: {checker.failures}",
+            )
+
+        self.assertEqual(effective_builds, [35, 36, 41])
+
+    # 10. Negative invariants: polluted defaultConfig expression & baseline build mismatch
+    def test_10_verify_fork_invariants_default_config_negative_cases(self) -> None:
+        # Negative A1: defaultConfig uses custom variable expression
+        repo_a1 = self.tmp_dir / "inv-neg-a1"
+        (repo_a1 / "Custom").mkdir(parents=True, exist_ok=True)
+        self._write_invariant_repo(
+            repo_a1,
+            upstream_version="1.7.2",
+            upstream_build=35,
+            version_code_line="versionCode = resolvedCustomVersionCode",
+        )
+        custom_version.save_release_version(
+            repo_a1 / "Custom" / "release_version.json",
+            _seed_config(
+                upstream_tag="v1.7.2",
+                upstream_version="1.7.2",
+                upstream_build=35,
+                release_tag="v1.7.2-custom.1",
+                effective_build=36,
+                highest_effective_build=36,
+            ),
+        )
+        c_a1 = verify_fork_invariants.InvariantChecker(skip_sync_checks=True, root=repo_a1)
+        c_a1.check_custom_version_invariants()
+        self.assertTrue(c_a1.failures, "Expected failure when defaultConfig uses resolvedCustomVersionCode")
+
+        # Negative A2: defaultConfig uses findProperty expression
+        repo_a2 = self.tmp_dir / "inv-neg-a2"
+        (repo_a2 / "Custom").mkdir(parents=True, exist_ok=True)
+        self._write_invariant_repo(
+            repo_a2,
+            upstream_version="1.7.2",
+            upstream_build=35,
+            version_code_line='versionCode = (findProperty("customVersionCode") as String?)?.toInt() ?: 35',
+        )
+        custom_version.save_release_version(
+            repo_a2 / "Custom" / "release_version.json",
+            _seed_config(
+                upstream_tag="v1.7.2",
+                upstream_version="1.7.2",
+                upstream_build=35,
+                release_tag="v1.7.2-custom.1",
+                effective_build=36,
+                highest_effective_build=36,
+            ),
+        )
+        c_a2 = verify_fork_invariants.InvariantChecker(skip_sync_checks=True, root=repo_a2)
+        c_a2.check_custom_version_invariants()
+        self.assertTrue(c_a2.failures, "Expected failure when defaultConfig uses findProperty")
+
+        # Negative A3: defaultConfig uses non-positive integer literal (0)
+        repo_a3 = self.tmp_dir / "inv-neg-a3"
+        (repo_a3 / "Custom").mkdir(parents=True, exist_ok=True)
+        self._write_invariant_repo(
+            repo_a3,
+            upstream_version="1.7.2",
+            upstream_build=35,
+            version_code_line="versionCode = 0",
+        )
+        custom_version.save_release_version(
+            repo_a3 / "Custom" / "release_version.json",
+            _seed_config(
+                upstream_tag="v1.7.2",
+                upstream_version="1.7.2",
+                upstream_build=35,
+                release_tag="v1.7.2-custom.1",
+                effective_build=36,
+                highest_effective_build=36,
+            ),
+        )
+        c_a3 = verify_fork_invariants.InvariantChecker(skip_sync_checks=True, root=repo_a3)
+        c_a3.check_custom_version_invariants()
+        self.assertTrue(c_a3.failures, "Expected failure when defaultConfig.versionCode is 0")
+
+        # Negative B1: defaultConfig has pure int 34 while upstream baseline is 35
+        repo_b1 = self.tmp_dir / "inv-neg-b1"
+        (repo_b1 / "Custom").mkdir(parents=True, exist_ok=True)
+        self._write_invariant_repo(
+            repo_b1,
+            upstream_version="1.7.2",
+            upstream_build=35,
+            version_code_line="versionCode = 34",
+        )
+        custom_version.save_release_version(
+            repo_b1 / "Custom" / "release_version.json",
+            _seed_config(
+                upstream_tag="v1.7.2",
+                upstream_version="1.7.2",
+                upstream_build=35,
+                release_tag="v1.7.2-custom.1",
+                effective_build=36,
+                highest_effective_build=36,
+            ),
+        )
+        c_b1 = verify_fork_invariants.InvariantChecker(skip_sync_checks=True, root=repo_b1)
+        c_b1.check_custom_version_invariants()
+        self.assertTrue(c_b1.failures, "Expected failure when defaultConfig.versionCode (34) != upstream_build (35)")
+
+        # Negative B2: iOS Info.plist CFBundleVersion (36) conflicts with defaultConfig (35) & release_version.json (35)
+        repo_b2 = self.tmp_dir / "inv-neg-b2"
+        (repo_b2 / "Custom").mkdir(parents=True, exist_ok=True)
+        self._write_invariant_repo(
+            repo_b2,
+            upstream_version="1.7.2",
+            upstream_build=35,
+            ios_build=36,
+        )
+        custom_version.save_release_version(
+            repo_b2 / "Custom" / "release_version.json",
+            _seed_config(
+                upstream_tag="v1.7.2",
+                upstream_version="1.7.2",
+                upstream_build=35,
+                release_tag="v1.7.2-custom.1",
+                effective_build=36,
+                highest_effective_build=36,
+            ),
+        )
+        c_b2 = verify_fork_invariants.InvariantChecker(skip_sync_checks=True, root=repo_b2)
+        c_b2.check_custom_version_invariants()
+        self.assertTrue(c_b2.failures, "Expected failure when iOS Info.plist CFBundleVersion conflicts with baseline")
 
 
 if __name__ == "__main__":
