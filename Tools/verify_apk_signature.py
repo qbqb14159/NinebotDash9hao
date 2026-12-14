@@ -3,12 +3,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Verify Android APK signing certificate identity and SHA-256 fingerprint.
 
-Phase 3A P0-4 + Supplementary Requirement 7:
+Phase 3 Rev 2 (P1-4):
 - Extracts actual signing certificate DN/Subject and SHA-256 fingerprint from the built APK
   using `apksigner verify --print-certs` (falling back to `keytool -printcert -jarfile`).
 - Rejects Android Debug signing certificates (`CN=Android Debug`) unless `--allow-debug` is passed.
-- Optionally cross-checks the actual APK SHA-256 fingerprint against `--expected-sha256`
-  (or env `ANDROID_RELEASE_CERT_SHA256`) and/or a keystore (`--keystore` + `--alias` + `--storepass`).
+- Supports `--require-expected-sha256` to fail closed if `--expected-sha256` / `ANDROID_RELEASE_CERT_SHA256`
+  is missing, empty, or not a valid 64-hex SHA-256 fingerprint.
+- Dual-verifies: (1) APK cert != Android Debug, (2) APK cert SHA-256 == expected SHA-256,
+  (3) Keystore cert SHA-256 == expected SHA-256 and == APK cert SHA-256.
 """
 
 from __future__ import annotations
@@ -167,6 +169,7 @@ def verify_apk_signature(
     apk_path: Path,
     *,
     expected_sha256: str | None = None,
+    require_expected_sha256: bool = False,
     keystore_path: Path | None = None,
     alias: str | None = None,
     storepass: str | None = None,
@@ -176,6 +179,19 @@ def verify_apk_signature(
 ) -> dict[str, str]:
     if not apk_path.is_file():
         raise FileNotFoundError(f"APK file not found: {apk_path}")
+
+    if require_expected_sha256 and allow_debug:
+        raise ValueError("--require-expected-sha256 cannot be combined with --allow-debug")
+
+    normalized_expected: str | None = None
+    if require_expected_sha256:
+        if not expected_sha256 or not str(expected_sha256).strip():
+            raise ValueError(
+                "ANDROID_RELEASE_CERT_SHA256 / --expected-sha256 is required when --require-expected-sha256 is set"
+            )
+        normalized_expected = normalize_sha256(str(expected_sha256))
+    elif expected_sha256 and str(expected_sha256).strip():
+        normalized_expected = normalize_sha256(str(expected_sha256))
 
     tool_used, subject_dn, actual_sha256 = extract_apk_cert(
         apk_path,
@@ -188,10 +204,13 @@ def verify_apk_signature(
             f"Refusing Android Debug signed APK! subject={subject_dn!r}, sha256={actual_sha256}"
         )
 
-    expected_checks: list[tuple[str, str]] = []
-    if expected_sha256:
-        expected_checks.append(("expected-sha256", normalize_sha256(expected_sha256)))
+    if normalized_expected is not None and actual_sha256 != normalized_expected:
+        raise ValueError(
+            f"APK signing certificate SHA-256 mismatch against expected-sha256: "
+            f"actual={actual_sha256} != expected={normalized_expected}"
+        )
 
+    ks_sha256: str | None = None
     if keystore_path is not None:
         if not keystore_path.is_file():
             raise FileNotFoundError(f"Keystore file not found: {keystore_path}")
@@ -203,19 +222,22 @@ def verify_apk_signature(
             storepass=storepass,
             keytool_bin=keytool_bin,
         )
-        expected_checks.append(("keystore", ks_sha256))
-
-    for source, exp_sha in expected_checks:
-        if actual_sha256 != exp_sha:
+        if normalized_expected is not None and ks_sha256 != normalized_expected:
             raise ValueError(
-                f"APK signing certificate SHA-256 mismatch against {source}: "
-                f"actual={actual_sha256} != expected={exp_sha}"
+                f"Keystore certificate SHA-256 mismatch against expected-sha256: "
+                f"keystore={ks_sha256} != expected={normalized_expected}"
+            )
+        if actual_sha256 != ks_sha256:
+            raise ValueError(
+                f"APK signing certificate SHA-256 mismatch against keystore: "
+                f"actual={actual_sha256} != keystore={ks_sha256}"
             )
 
     return {
         "tool": tool_used,
         "subject": subject_dn,
         "sha256": actual_sha256,
+        "keystore_sha256": ks_sha256 or "",
     }
 
 
@@ -226,6 +248,11 @@ def main(argv: list[str] | None = None) -> int:
         "--expected-sha256",
         default=os.environ.get("ANDROID_RELEASE_CERT_SHA256") or None,
         help="Expected certificate SHA-256 fingerprint (or env ANDROID_RELEASE_CERT_SHA256)",
+    )
+    parser.add_argument(
+        "--require-expected-sha256",
+        action="store_true",
+        help="Fail closed if --expected-sha256 / ANDROID_RELEASE_CERT_SHA256 is missing, empty, or invalid",
     )
     parser.add_argument("--keystore", default=None, help="Path to release keystore for cross-checking SHA-256")
     parser.add_argument(
@@ -247,6 +274,7 @@ def main(argv: list[str] | None = None) -> int:
         info = verify_apk_signature(
             Path(args.apk),
             expected_sha256=args.expected_sha256,
+            require_expected_sha256=args.require_expected_sha256,
             keystore_path=Path(args.keystore) if args.keystore else None,
             alias=args.alias,
             storepass=args.storepass,

@@ -2,18 +2,19 @@
 # Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
 # SPDX-License-Identifier: GPL-3.0-only
 #
-# Phase 3A 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
+# Phase 3 Rev 2 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
 #
 # 用法:
-#   Tools/auto_release.sh <upstream_tag> [--dry-run] [--release-mode full|push-only]
+#   Tools/auto_release.sh <upstream_tag> [--dry-run] [--release-mode full|push-only] \
+#     [--dispatch-id <id>] [--resume-from-pushed <commit_sha>] [--resume-from-dispatching <commit_sha>]
 #
 # 退出码:
 #   0  成功（--dry-run 演练通过并清理临时 worktree / 正式模式 CI 绿灯且 Release 资产校验通过 / 幂等短路）
-#   1  前置检查失败（参数错误、并发锁冲突、custom 领先/落后 origin/custom、无法获取上游 tag）
+#   1  前置检查失败（参数错误、并发锁冲突、custom 领先 origin/custom 或未知远端落后、无法获取上游 tag）
 #   2  git merge 存在非白名单冲突（在临时 worktree 中发生，日常工作区零改动）
-#   3  自动解冲突 / 同步脚本 / 不变量校验 / 双端单测 / CHANGELOG 提交失败（日常工作区零改动）
+#   3  自动解冲突 / 同步脚本 / 不变量校验 / 缺失 Release 签名配置 / 双端单测 / CHANGELOG 提交失败（日常工作区零改动）
 #   4  push 失败、CI 触发失败、CI 失败（conclusion != success）或 Release 资产不完整
-#   5  已推送并触发 CI，但轮询超时仍在运行（已输出 COMMIT_SHA 与 WORKFLOW_RUN_ID 供 watcher 续查）
+#   5  已推送并触发 CI，但轮询超时仍在运行（已实时输出 COMMIT_SHA / DISPATCH_ID / WORKFLOW_RUN_ID 供 watcher 续查）
 
 set -euo pipefail
 
@@ -28,10 +29,14 @@ WATCHER_ARTIFACTS_DIR="${WATCHER_ARTIFACTS_DIR:-$HOME/Library/Application Suppor
 LOCK_DIR="${NINEBOTDASH_AUTO_RELEASE_LOCK_DIR:-${TMPDIR:-/tmp}/ninebotdash-auto-release.lock.d}"
 CI_POLL_TIMEOUT_SEC="${NINEBOTDASH_CI_POLL_TIMEOUT_SEC:-1200}"
 CI_POLL_INTERVAL_SEC="${NINEBOTDASH_CI_POLL_INTERVAL_SEC:-30}"
+REQUIRE_RELEASE_SIGNING="${NINEBOTDASH_REQUIRE_RELEASE_SIGNING:-1}"
 
 UPSTREAM_TAG=""
 DRY_RUN=0
 RELEASE_MODE="${NINEBOTDASH_RELEASE_MODE:-full}"
+DISPATCH_ID="${NINEBOTDASH_DISPATCH_ID:-}"
+RESUME_MODE=""
+RESUME_COMMIT_SHA=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -43,8 +48,22 @@ while [[ $# -gt 0 ]]; do
       RELEASE_MODE="${2:-full}"
       shift 2
       ;;
+    --dispatch-id)
+      DISPATCH_ID="${2:-}"
+      shift 2
+      ;;
+    --resume-from-pushed)
+      RESUME_MODE="pushed"
+      RESUME_COMMIT_SHA="${2:-}"
+      shift 2
+      ;;
+    --resume-from-dispatching)
+      RESUME_MODE="dispatching"
+      RESUME_COMMIT_SHA="${2:-}"
+      shift 2
+      ;;
     -h|--help)
-      echo "Usage: $0 <upstream_tag> [--dry-run] [--release-mode full|push-only]"
+      echo "Usage: $0 <upstream_tag> [--dry-run] [--release-mode full|push-only] [--dispatch-id <id>] [--resume-from-pushed <sha>] [--resume-from-dispatching <sha>]"
       exit 0
       ;;
     *)
@@ -69,6 +88,11 @@ if [[ "$RELEASE_MODE" != "full" && "$RELEASE_MODE" != "push-only" ]]; then
   exit 1
 fi
 
+if [[ -n "$RESUME_MODE" && -z "$RESUME_COMMIT_SHA" ]]; then
+  echo "[ERROR] --resume-from-${RESUME_MODE} 需要提供 <commit_sha>" >&2
+  exit 1
+fi
+
 LOG_FILE="$(mktemp "${TMPDIR:-/tmp}/ninebotdash-auto-release.log.XXXXXX")"
 TMP_WORKTREE=""
 LOCK_ACQUIRED=0
@@ -90,12 +114,25 @@ cleanup_all() {
 }
 trap cleanup_all EXIT
 
+# 使用 bash 内建 printf 直写 stdout（无 tee 管道块缓冲），保证 watcher Popen 逐行实时消费
 log() {
-  echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$LOG_FILE"
+  local line="[$(date '+%Y-%m-%d %H:%M:%S')] $*"
+  printf '%s\n' "$line"
+  printf '%s\n' "$line" >> "$LOG_FILE"
 }
 
 emit_marker() {
-  echo "$1" | tee -a "$LOG_FILE"
+  printf '%s\n' "$1"
+  printf '%s\n' "$1" >> "$LOG_FILE"
+}
+
+generate_dispatch_id() {
+  local tag="$1"
+  local ts
+  ts="$(date -u '+%Y%m%dT%H%M%SZ')"
+  local rand8
+  rand8="$(python3 -c 'import uuid; print(uuid.uuid4().hex[:8])')"
+  printf 'nbd-%s-%s-%s' "$tag" "$ts" "$rand8"
 }
 
 # 0. 原子并发锁（mkdir + stale PID 检测）
@@ -190,128 +227,281 @@ print(data.get("url") or "")
 PY
 }
 
-# 1. 严格 Git 同步前置护栏（全程不修改主工作区）
-if ! git -C "$REPO_ROOT" rev-parse --verify refs/heads/custom >/dev/null 2>&1; then
-  echo "[ERROR] 仓库缺少 refs/heads/custom 分支: $REPO_ROOT" >&2
-  exit 1
-fi
-
-log "[STEP] 拉取 origin/custom 检查本地与远端同步状态"
-if ! git -C "$REPO_ROOT" fetch origin "+refs/heads/custom:refs/remotes/origin/custom" >>"$LOG_FILE" 2>&1; then
-  echo "[ERROR] git fetch origin custom 失败，无法确认分支同步状态" >&2
-  tail -n 30 "$LOG_FILE" >&2
-  exit 1
-fi
-
-if ! git -C "$REPO_ROOT" rev-parse --verify refs/remotes/origin/custom >/dev/null 2>&1; then
-  echo "[ERROR] 远端 refs/remotes/origin/custom 不存在" >&2
-  exit 1
-fi
-
-AHEAD="$(git -C "$REPO_ROOT" rev-list --count refs/remotes/origin/custom..refs/heads/custom)"
-BEHIND="$(git -C "$REPO_ROOT" rev-list --count refs/heads/custom..refs/remotes/origin/custom)"
-
-if [[ "$AHEAD" -gt 0 ]]; then
-  echo "[ERROR] refs/heads/custom 领先 origin/custom ${AHEAD} 个未推送提交，严禁夹带未公开提交自动发版！" >&2
-  exit 1
-fi
-
-if [[ "$BEHIND" -gt 0 ]]; then
-  echo "[ERROR] refs/heads/custom 落后 origin/custom ${BEHIND} 个提交，请先拉齐后再执行自动发版！" >&2
-  exit 1
-fi
-
-BASE_SHA="$(git -C "$REPO_ROOT" rev-parse refs/heads/custom)"
-log "开始 0-Token 自动同步流程: tag=$UPSTREAM_TAG mode=$RELEASE_MODE dry_run=$DRY_RUN base=$BASE_SHA"
-
-# 2. 隔离 fetch 上游 tag（绝不污染本地 refs/tags/<tag>）
-UPSTREAM_REF="refs/remotes/upstream/tags/${UPSTREAM_TAG}"
-log "[STEP] 隔离 fetch 上游 tag: $UPSTREAM_TAG"
-if ! git -C "$REPO_ROOT" fetch upstream --no-tags \
-  "+refs/heads/main:refs/remotes/upstream/main" \
-  "+refs/tags/${UPSTREAM_TAG}:${UPSTREAM_REF}" >>"$LOG_FILE" 2>&1; then
-  echo "[ERROR] 无法从 upstream 获取 tag ${UPSTREAM_TAG}" >&2
-  tail -n 30 "$LOG_FILE" >&2
-  exit 1
-fi
-
-if ! git -C "$REPO_ROOT" rev-parse --verify "$UPSTREAM_REF" >/dev/null 2>&1; then
-  echo "[ERROR] 上游目标引用不存在: ${UPSTREAM_REF}" >&2
-  exit 1
-fi
-
-# 2.5 幂等短路：若 UPSTREAM_REF 已是 refs/heads/custom 祖先且目标 Release 资产已完整，直接退出 0
-if git -C "$REPO_ROOT" merge-base --is-ancestor "$UPSTREAM_REF" refs/heads/custom; then
-  if [[ "$DRY_RUN" -eq 0 ]]; then
-    if EXISTING_URL="$(verify_release_complete "$UPSTREAM_TAG")"; then
-      log "[IDEMPOTENT] ${UPSTREAM_TAG} 已合并到 custom 且 GitHub Release 资产完整，跳过重复发版"
-      emit_marker "STAGE=released"
-      emit_marker "COMMIT_SHA=${BASE_SHA}"
-      emit_marker "RELEASE_URL=${EXISTING_URL:-https://github.com/${FORK_REPO}/releases/tag/${UPSTREAM_TAG}}"
-      exit 0
-    fi
+# P0-3: 三项联合精确匹配 Run（workflow=build-ios-ipa.yml + headSha==TARGET_SHA + [dispatch:<DISPATCH_ID>]）
+# 退出码: 0=找到并打印 run_id, 1=API 正常但未找到匹配 Run, 2=API 查询失败/异常
+find_correlated_run_id() {
+  local target_sha="$1"
+  local dispatch_id="$2"
+  local runs_json=""
+  if ! runs_json="$("$GH_BIN" run list \
+    --repo "$FORK_REPO" \
+    --workflow "$WORKFLOW_FILE" \
+    --limit 30 \
+    --json databaseId,headSha,createdAt,status,conclusion,displayTitle,name,workflowName 2>/dev/null)"; then
+    return 2
   fi
-fi
-
-# 3. 创建独立临时 Git worktree（全程零触碰日常开发工作区）
-TMP_WORKTREE="$(mktemp -d "${TMPDIR:-/tmp}/ninebotdash-release-wt.XXXXXX")"
-log "[STEP] 创建独立临时 worktree: $TMP_WORKTREE (base=$BASE_SHA)"
-if ! git -C "$REPO_ROOT" worktree add --detach "$TMP_WORKTREE" refs/heads/custom >>"$LOG_FILE" 2>&1; then
-  echo "[ERROR] 创建临时 worktree 失败" >&2
-  tail -n 30 "$LOG_FILE" >&2
-  exit 1
-fi
-
-run_wt_step() {
-  local desc="$1"
-  shift
-  log "[STEP] $desc"
-  if ! (cd "$TMP_WORKTREE" && "$@") >>"$LOG_FILE" 2>&1; then
-    echo "[ERROR] 步骤失败: ${desc}（已在临时 worktree 中终止，日常工作区未受影响）" >&2
-    echo "----- 最后 40 行错误日志 -----" >&2
-    tail -n 40 "$LOG_FILE" >&2
-    exit 3
-  fi
-  log "[OK] $desc"
+  python3 - "$runs_json" "$target_sha" "$dispatch_id" <<'PY'
+import json, sys
+try:
+    runs = json.loads(sys.argv[1])
+except Exception:
+    sys.exit(2)
+if not isinstance(runs, list):
+    sys.exit(2)
+target_sha = sys.argv[2]
+dispatch_id = sys.argv[3]
+marker = f"[dispatch:{dispatch_id}]"
+matches = []
+for r in runs:
+    if not isinstance(r, dict):
+        continue
+    if r.get("headSha") != target_sha:
+        continue
+    title = str(r.get("displayTitle") or "")
+    name = str(r.get("name") or "")
+    if marker not in title and marker not in name:
+        continue
+    matches.append((str(r.get("createdAt") or ""), str(r.get("databaseId") or "")))
+if not matches:
+    sys.exit(1)
+matches.sort(key=lambda x: x[0], reverse=True)
+if not matches[0][1]:
+    sys.exit(1)
+print(matches[0][1])
+PY
 }
 
-# 4. 在临时 worktree 内执行合并与白名单解冲突
-emit_marker "STAGE=merging"
-log "[STEP] git merge --no-edit ${UPSTREAM_REF}"
-if ! git -C "$TMP_WORKTREE" merge --no-edit "$UPSTREAM_REF" >>"$LOG_FILE" 2>&1; then
-  CONFLICTS="$(git -C "$TMP_WORKTREE" diff --name-only --diff-filter=U || true)"
-  BLOCKING_CONFLICTS=""
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
-    case "$f" in
-      NinebotDash.xcodeproj/project.pbxproj|RELEASE_NOTES.md)
-        ;;
-      *)
-        BLOCKING_CONFLICTS+="${f}"$'\n'
-        ;;
-    esac
-  done <<< "$CONFLICTS"
+# P0-1: 检查 origin/custom SHA 是否在已记录的自动推送 SHA 集合中
+is_known_auto_pushed_sha() {
+  local candidate="$1"
+  python3 - "$candidate" "${NINEBOTDASH_LAST_AUTO_PUSHED_SHA:-}" "${NINEBOTDASH_AUTO_PUSHED_SHAS:-}" <<'PY'
+import re, sys
+cand = (sys.argv[1] or "").strip().lower()
+known = set()
+if sys.argv[2].strip():
+    known.add(sys.argv[2].strip().lower())
+for tok in re.split(r"[\s,;]+", sys.argv[3] or ""):
+    if tok.strip():
+        known.add(tok.strip().lower())
+sys.exit(0 if (cand and cand in known) else 1)
+PY
+}
 
-  if [[ -z "$CONFLICTS" || -n "$BLOCKING_CONFLICTS" ]]; then
-    git -C "$TMP_WORKTREE" merge --abort >/dev/null 2>&1 || true
-    echo "[CONFLICT] 合并上游 ${UPSTREAM_TAG} 存在代码/配置冲突（日常工作区保持干净）：" >&2
-    if [[ -n "$BLOCKING_CONFLICTS" ]]; then
-      printf '%s' "$BLOCKING_CONFLICTS" >&2
-    elif [[ -n "$CONFLICTS" ]]; then
-      echo "$CONFLICTS" >&2
+# P1-1: 为临时 worktree 准备签名配置（不 git add、退出随临时 worktree 自动销毁）
+prepare_worktree_keystore() {
+  local wt_dir="$1"
+  local src_props=""
+  for cand in \
+    "${NINEBOTDASH_ANDROID_KEYSTORE_PROPERTIES:-}" \
+    "$REPO_ROOT/AndroidApp/keystore.properties" \
+    "$HOME/Library/Application Support/NinebotDashWatcher/keystore.properties"; do
+    if [[ -n "$cand" && -f "$cand" ]]; then
+      src_props="$cand"
+      break
     fi
-    exit 2
+  done
+
+  if [[ -z "$src_props" ]]; then
+    if [[ "$REQUIRE_RELEASE_SIGNING" == "1" ]]; then
+      echo "[ERROR] 临时 worktree 缺失 Android Release 签名配置 keystore.properties，且 NINEBOTDASH_REQUIRE_RELEASE_SIGNING=1，严禁降级为 assembleDebug！" >&2
+      return 1
+    fi
+    return 2
   fi
 
-  log "[AUTO-RESOLVE] 仅检测到白名单生成物/说明文件冲突，正在自动解决"
-  while IFS= read -r f; do
-    [[ -z "$f" ]] && continue
-    if ! git -C "$TMP_WORKTREE" checkout --theirs -- "$f" >>"$LOG_FILE" 2>&1; then
-      echo "[ERROR] 自动解冲突 checkout --theirs 失败: $f" >&2
+  local dst_props="$wt_dir/AndroidApp/keystore.properties"
+  if ! python3 - "$src_props" "$dst_props" <<'PY' >>"$LOG_FILE" 2>&1
+import sys
+from pathlib import Path
+
+src = Path(sys.argv[1]).resolve()
+dst = Path(sys.argv[2])
+lines = src.read_text(encoding="utf-8").splitlines()
+out_lines = []
+store_file_resolved = None
+
+for line in lines:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "=" not in line:
+        out_lines.append(line)
+        continue
+    k, v = line.split("=", 1)
+    if k.strip() == "storeFile":
+        raw_val = v.strip()
+        p = Path(raw_val).expanduser()
+        if not p.is_absolute():
+            cand1 = (src.parent / p).resolve()
+            cand2 = (src.parent.parent / p).resolve()
+            if cand1.is_file():
+                p = cand1
+            elif cand2.is_file():
+                p = cand2
+            else:
+                p = cand1
+        store_file_resolved = p
+        out_lines.append(f"storeFile={p}")
+    else:
+        out_lines.append(line)
+
+if store_file_resolved is None:
+    print(f"[ERROR] keystore.properties 缺少 storeFile 配置: {src}", file=sys.stderr)
+    sys.exit(1)
+if not store_file_resolved.is_file():
+    print(f"[ERROR] keystore.properties 指向的 keystore 文件不存在: {store_file_resolved}", file=sys.stderr)
+    sys.exit(1)
+
+dst.parent.mkdir(parents=True, exist_ok=True)
+dst.write_text("\n".join(out_lines) + "\n", encoding="utf-8")
+print(f"[OK] 已复制临时 keystore.properties (storeFile={store_file_resolved})")
+PY
+  then
+    echo "[ERROR] Android Release keystore.properties 校验或复制失败（src=${src_props}）" >&2
+    tail -n 20 "$LOG_FILE" >&2
+    return 1
+  fi
+  return 0
+}
+
+TARGET_SHA=""
+BUILT_LOCAL_RELEASE_APK=0
+
+if [[ -n "$RESUME_MODE" ]]; then
+  # P0-2 恢复入口：跳过合并与推送，直接进入精确 dispatch / CI 轮询
+  TARGET_SHA="$RESUME_COMMIT_SHA"
+  if [[ -z "$DISPATCH_ID" ]]; then
+    DISPATCH_ID="$(generate_dispatch_id "$UPSTREAM_TAG")"
+  fi
+  log "[RESUME] 从阶段 ${RESUME_MODE} 恢复: tag=${UPSTREAM_TAG} target_sha=${TARGET_SHA} dispatch_id=${DISPATCH_ID}"
+else
+  # 1. 严格 Git 同步前置护栏（P0-1：全程不修改主工作区）
+  if ! git -C "$REPO_ROOT" rev-parse --verify refs/heads/custom >/dev/null 2>&1; then
+    echo "[ERROR] 仓库缺少 refs/heads/custom 分支: $REPO_ROOT" >&2
+    exit 1
+  fi
+
+  log "[STEP] 拉取 origin/custom 检查本地与远端同步状态"
+  if ! git -C "$REPO_ROOT" fetch origin "+refs/heads/custom:refs/remotes/origin/custom" >>"$LOG_FILE" 2>&1; then
+    echo "[ERROR] git fetch origin custom 失败，无法确认分支同步状态" >&2
+    tail -n 30 "$LOG_FILE" >&2
+    exit 1
+  fi
+
+  if ! git -C "$REPO_ROOT" rev-parse --verify refs/remotes/origin/custom >/dev/null 2>&1; then
+    echo "[ERROR] 远端 refs/remotes/origin/custom 不存在" >&2
+    exit 1
+  fi
+
+  AHEAD="$(git -C "$REPO_ROOT" rev-list --count refs/remotes/origin/custom..refs/heads/custom)"
+  BEHIND="$(git -C "$REPO_ROOT" rev-list --count refs/heads/custom..refs/remotes/origin/custom)"
+  ORIGIN_SHA="$(git -C "$REPO_ROOT" rev-parse refs/remotes/origin/custom)"
+
+  if [[ "$AHEAD" -gt 0 ]]; then
+    echo "[ERROR] refs/heads/custom 领先 origin/custom ${AHEAD} 个未推送提交，严禁夹带未公开提交自动发版！" >&2
+    exit 1
+  fi
+
+  BASE_REF="refs/remotes/origin/custom"
+  if [[ "$BEHIND" -gt 0 ]]; then
+    if is_known_auto_pushed_sha "$ORIGIN_SHA" && git -C "$REPO_ROOT" merge-base --is-ancestor refs/heads/custom refs/remotes/origin/custom; then
+      log "[INFO] 判定为正常自动发布落后 (behind=${BEHIND}, origin/custom=${ORIGIN_SHA} 匹配已记录的自动推送 SHA)，以 refs/remotes/origin/custom 为基线继续"
+    else
+      echo "[ERROR] refs/heads/custom 落后 origin/custom ${BEHIND} 个提交，且 origin/custom (${ORIGIN_SHA}) 属于未知远端提交，严禁自动发版！" >&2
+      exit 1
+    fi
+  fi
+
+  BASE_SHA="$ORIGIN_SHA"
+  log "开始 0-Token 自动同步流程: tag=$UPSTREAM_TAG mode=$RELEASE_MODE dry_run=$DRY_RUN base=$BASE_SHA"
+
+  # 2. 隔离 fetch 上游 tag（绝不污染本地 refs/tags/<tag>）
+  UPSTREAM_REF="refs/remotes/upstream/tags/${UPSTREAM_TAG}"
+  log "[STEP] 隔离 fetch 上游 tag: $UPSTREAM_TAG"
+  if ! git -C "$REPO_ROOT" fetch upstream --no-tags \
+    "+refs/heads/main:refs/remotes/upstream/main" \
+    "+refs/tags/${UPSTREAM_TAG}:${UPSTREAM_REF}" >>"$LOG_FILE" 2>&1; then
+    echo "[ERROR] 无法从 upstream 获取 tag ${UPSTREAM_TAG}" >&2
+    tail -n 30 "$LOG_FILE" >&2
+    exit 1
+  fi
+
+  if ! git -C "$REPO_ROOT" rev-parse --verify "$UPSTREAM_REF" >/dev/null 2>&1; then
+    echo "[ERROR] 上游目标引用不存在: ${UPSTREAM_REF}" >&2
+    exit 1
+  fi
+
+  # 2.5 幂等短路：若 UPSTREAM_REF 已是核验过的 origin/custom 祖先且目标 Release 资产已完整，直接退出 0
+  if git -C "$REPO_ROOT" merge-base --is-ancestor "$UPSTREAM_REF" "$BASE_REF"; then
+    if [[ "$DRY_RUN" -eq 0 ]]; then
+      if EXISTING_URL="$(verify_release_complete "$UPSTREAM_TAG")"; then
+        log "[IDEMPOTENT] ${UPSTREAM_TAG} 已合并到 origin/custom 且 GitHub Release 资产完整，跳过重复发版"
+        emit_marker "COMMIT_SHA=${BASE_SHA}"
+        emit_marker "STAGE=released"
+        emit_marker "RELEASE_URL=${EXISTING_URL:-https://github.com/${FORK_REPO}/releases/tag/${UPSTREAM_TAG}}"
+        exit 0
+      fi
+    fi
+  fi
+
+  # 3. 创建独立临时 Git worktree（以核验过的 refs/remotes/origin/custom 为基线，全程零触碰日常开发工作区）
+  TMP_WORKTREE="$(mktemp -d "${TMPDIR:-/tmp}/ninebotdash-release-wt.XXXXXX")"
+  log "[STEP] 创建独立临时 worktree: $TMP_WORKTREE (base=$BASE_SHA)"
+  if ! git -C "$REPO_ROOT" worktree add --detach "$TMP_WORKTREE" "$BASE_REF" >>"$LOG_FILE" 2>&1; then
+    echo "[ERROR] 创建临时 worktree 失败" >&2
+    tail -n 30 "$LOG_FILE" >&2
+    exit 1
+  fi
+
+  run_wt_step() {
+    local desc="$1"
+    shift
+    log "[STEP] $desc"
+    if ! (cd "$TMP_WORKTREE" && "$@") >>"$LOG_FILE" 2>&1; then
+      echo "[ERROR] 步骤失败: ${desc}（已在临时 worktree 中终止，日常工作区未受影响）" >&2
+      echo "----- 最后 40 行错误日志 -----" >&2
+      tail -n 40 "$LOG_FILE" >&2
       exit 3
     fi
-    if [[ "$f" == "RELEASE_NOTES.md" ]]; then
-      if ! python3 - "$TMP_WORKTREE/RELEASE_NOTES.md" <<'PY' >>"$LOG_FILE" 2>&1
+    log "[OK] $desc"
+  }
+
+  # 4. 在临时 worktree 内执行合并与白名单解冲突
+  emit_marker "BASE_SHA=${BASE_SHA}"
+  emit_marker "STAGE=merging"
+  log "[STEP] git merge --no-edit ${UPSTREAM_REF}"
+  if ! git -C "$TMP_WORKTREE" merge --no-edit "$UPSTREAM_REF" >>"$LOG_FILE" 2>&1; then
+    CONFLICTS="$(git -C "$TMP_WORKTREE" diff --name-only --diff-filter=U || true)"
+    BLOCKING_CONFLICTS=""
+    while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      case "$f" in
+        NinebotDash.xcodeproj/project.pbxproj|RELEASE_NOTES.md)
+          ;;
+        *)
+          BLOCKING_CONFLICTS+="${f}"$'\n'
+          ;;
+      esac
+    done <<< "$CONFLICTS"
+
+    if [[ -z "$CONFLICTS" || -n "$BLOCKING_CONFLICTS" ]]; then
+      git -C "$TMP_WORKTREE" merge --abort >/dev/null 2>&1 || true
+      echo "[CONFLICT] 合并上游 ${UPSTREAM_TAG} 存在代码/配置冲突（日常工作区保持干净）：" >&2
+      if [[ -n "$BLOCKING_CONFLICTS" ]]; then
+        printf '%s' "$BLOCKING_CONFLICTS" >&2
+      elif [[ -n "$CONFLICTS" ]]; then
+        echo "$CONFLICTS" >&2
+      fi
+      exit 2
+    fi
+
+    log "[AUTO-RESOLVE] 仅检测到白名单生成物/说明文件冲突，正在自动解决"
+    while IFS= read -r f; do
+      [[ -z "$f" ]] && continue
+      if ! git -C "$TMP_WORKTREE" checkout --theirs -- "$f" >>"$LOG_FILE" 2>&1; then
+        echo "[ERROR] 自动解冲突 checkout --theirs 失败: $f" >&2
+        exit 3
+      fi
+      if [[ "$f" == "RELEASE_NOTES.md" ]]; then
+        if ! python3 - "$TMP_WORKTREE/RELEASE_NOTES.md" <<'PY' >>"$LOG_FILE" 2>&1
 import sys
 from pathlib import Path
 p = Path(sys.argv[1])
@@ -319,71 +509,79 @@ text = p.read_text(encoding="utf-8")
 text = text.replace("NinebotDash-", "NinebotDash9hao-")
 p.write_text(text, encoding="utf-8")
 PY
-      then
-        echo "[ERROR] 替换 RELEASE_NOTES.md 包名前缀失败" >&2
+        then
+          echo "[ERROR] 替换 RELEASE_NOTES.md 包名前缀失败" >&2
+          exit 3
+        fi
+      fi
+      if ! git -C "$TMP_WORKTREE" add -- "$f" >>"$LOG_FILE" 2>&1; then
+        echo "[ERROR] 自动解冲突 git add 失败: $f" >&2
         exit 3
       fi
-    fi
-    if ! git -C "$TMP_WORKTREE" add -- "$f" >>"$LOG_FILE" 2>&1; then
-      echo "[ERROR] 自动解冲突 git add 失败: $f" >&2
+    done <<< "$CONFLICTS"
+
+    if ! git -C "$TMP_WORKTREE" commit --no-edit >>"$LOG_FILE" 2>&1; then
+      echo "[ERROR] 自动解决白名单冲突后提交失败" >&2
+      tail -n 40 "$LOG_FILE" >&2
       exit 3
     fi
-  done <<< "$CONFLICTS"
-
-  if ! git -C "$TMP_WORKTREE" commit --no-edit >>"$LOG_FILE" 2>&1; then
-    echo "[ERROR] 自动解决白名单冲突后提交失败" >&2
-    tail -n 40 "$LOG_FILE" >&2
-    exit 3
+    log "[OK] 已自动解决白名单冲突并完成合并"
   fi
-  log "[OK] 已自动解决白名单冲突并完成合并"
-fi
 
-# 5. 同步主题与更新日志、重新生成 Xcode 工程、执行机器硬核不变量验收与双端单测/构建预检
-BUILT_LOCAL_RELEASE_APK=0
-if [[ "${NINEBOTDASH_SKIP_LOCAL_TESTS:-0}" != "1" ]]; then
-  run_wt_step "python3 Tools/sync_themes.py" python3 Tools/sync_themes.py
-  run_wt_step "python3 Tools/sync_whats_new.py" python3 Tools/sync_whats_new.py
-  run_wt_step "python3 Tools/generate_xcodeproj.py" python3 Tools/generate_xcodeproj.py
-  run_wt_step "python3 Tools/verify_fork_invariants.py --require-upstream-ref" \
-    python3 Tools/verify_fork_invariants.py --require-upstream-ref
-  run_wt_step "swift run NinebotDashPreview --self-test" swift run NinebotDashPreview --self-test
-  run_wt_step "swift test" swift test
-  run_wt_step "Android :core:test :app:testDebugUnitTest" \
-    "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :core:test :app:testDebugUnitTest --no-daemon
+  # 5. 同步主题与更新日志、重新生成 Xcode 工程、执行机器硬核不变量验收与双端单测/构建预检
+  if [[ "${NINEBOTDASH_SKIP_LOCAL_TESTS:-0}" != "1" ]]; then
+    run_wt_step "python3 Tools/sync_themes.py" python3 Tools/sync_themes.py
+    run_wt_step "python3 Tools/sync_whats_new.py" python3 Tools/sync_whats_new.py
+    run_wt_step "python3 Tools/generate_xcodeproj.py" python3 Tools/generate_xcodeproj.py
+    run_wt_step "python3 Tools/verify_fork_invariants.py --require-upstream-ref" \
+      python3 Tools/verify_fork_invariants.py --require-upstream-ref
+    run_wt_step "swift run NinebotDashPreview --self-test" swift run NinebotDashPreview --self-test
+    run_wt_step "swift test" swift test
+    run_wt_step "Android :core:test :app:testDebugUnitTest" \
+      "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :core:test :app:testDebugUnitTest --no-daemon
 
-  if [[ "${NINEBOTDASH_SKIP_HEAVY_BUILDS:-0}" != "1" ]]; then
-    run_wt_step "xcodebuild Release iphoneos (unsigned compile check)" \
-      xcodebuild -project NinebotDash.xcodeproj -scheme NinebotDash -configuration Release \
-      -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath "$TMP_WORKTREE/.derived-data" \
-      CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+    if [[ "${NINEBOTDASH_SKIP_HEAVY_BUILDS:-0}" != "1" ]]; then
+      # P1-1: 先校验并准备临时 keystore.properties（严禁缺失时静默降级 assembleDebug）
+      KS_RC=0
+      prepare_worktree_keystore "$TMP_WORKTREE" || KS_RC=$?
+      if [[ "$KS_RC" -eq 1 ]]; then
+        exit 3
+      fi
 
-    if [[ -f "$TMP_WORKTREE/AndroidApp/keystore.properties" ]]; then
-      run_wt_step "Android :app:assembleRelease (pre-push gate)" \
-        "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleRelease --no-daemon
-      BUILT_LOCAL_RELEASE_APK=1
+      if [[ "${NINEBOTDASH_SKIP_XCODEBUILD:-0}" != "1" ]]; then
+        run_wt_step "xcodebuild Release iphoneos (unsigned compile check)" \
+          xcodebuild -project NinebotDash.xcodeproj -scheme NinebotDash -configuration Release \
+          -sdk iphoneos -destination "generic/platform=iOS" -derivedDataPath "$TMP_WORKTREE/.derived-data" \
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+      fi
+
+      if [[ "$KS_RC" -eq 0 ]]; then
+        run_wt_step "Android :app:assembleRelease (pre-push gate)" \
+          "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleRelease --no-daemon
+        BUILT_LOCAL_RELEASE_APK=1
+      else
+        run_wt_step "Android :app:assembleDebug (non-release signing opt-out)" \
+          "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleDebug --no-daemon
+      fi
     else
-      run_wt_step "Android :app:assembleDebug (pre-push gate)" \
-        "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :app:assembleDebug --no-daemon
+      log "[INFO] NINEBOTDASH_SKIP_HEAVY_BUILDS=1（跳过本机 xcodebuild 与 Android APK 预构建）"
     fi
   else
-    log "[INFO] NINEBOTDASH_SKIP_HEAVY_BUILDS=1（跳过本机 xcodebuild 与 Android APK 预构建）"
+    log "[INFO] NINEBOTDASH_SKIP_LOCAL_TESTS=1（测试模式跳过本地构建与单测）"
   fi
-else
-  log "[INFO] NINEBOTDASH_SKIP_LOCAL_TESTS=1（测试模式跳过本地构建与单测）"
-fi
 
-# Dry-run 模式到此结束（trap 自动销毁临时 worktree，日常工作区与 refs/heads/custom 零改动）
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  DRY_SHA="$(git -C "$TMP_WORKTREE" rev-parse HEAD)"
-  emit_marker "STAGE=merged"
-  emit_marker "COMMIT_SHA=${DRY_SHA}"
-  log "[DRY-RUN OK] 临时 worktree 全链路演练通过 (tag=${UPSTREAM_TAG})"
-  exit 0
-fi
+  # Dry-run 模式到此结束（trap 自动销毁临时 worktree，日常工作区与 refs/heads/custom 零改动）
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    DRY_SHA="$(git -C "$TMP_WORKTREE" rev-parse HEAD)"
+    emit_marker "COMMIT_SHA=${DRY_SHA}"
+    emit_marker "STAGE=merged"
+    log "[DRY-RUN OK] 临时 worktree 全链路演练通过 (tag=${UPSTREAM_TAG})"
+    exit 0
+  fi
 
-# 6. 在临时 worktree 内更新 CHANGELOG.md，并严格按文件白名单路径暂存提交（严禁 git add -A）
-TODAY_STR="$(date '+%Y-%m-%d')"
-python3 - "$TMP_WORKTREE/CHANGELOG.md" "$UPSTREAM_TAG" "$TODAY_STR" <<'PY'
+  # 6. 在临时 worktree 内更新 CHANGELOG.md，并严格按文件白名单路径暂存提交（严禁 git add -A）
+  TODAY_STR="$(date '+%Y-%m-%d')"
+  python3 - "$TMP_WORKTREE/CHANGELOG.md" "$UPSTREAM_TAG" "$TODAY_STR" <<'PY'
 import sys
 from pathlib import Path
 
@@ -410,59 +608,63 @@ if f"## [{tag}]" not in text:
     changelog_path.write_text(new_text, encoding="utf-8")
 PY
 
-WHITELIST_PATHS=(
-  "CHANGELOG.md"
-  "RELEASE_NOTES.md"
-  "NinebotDash.xcodeproj/project.pbxproj"
-  "AndroidApp/app/src/main/assets/themes"
-  "AndroidApp/app/src/main/assets/whats_new.json"
-  "Sources/NinebotDashCore/Resources/whats_new.json"
-)
-STAGED_ANY=0
-for rel_path in "${WHITELIST_PATHS[@]}"; do
-  if [[ -e "$TMP_WORKTREE/$rel_path" ]] && [[ -n "$(git -C "$TMP_WORKTREE" status --porcelain -- "$rel_path")" ]]; then
-    git -C "$TMP_WORKTREE" add -- "$rel_path" >>"$LOG_FILE" 2>&1
-    STAGED_ANY=1
-  fi
-done
+  WHITELIST_PATHS=(
+    "CHANGELOG.md"
+    "RELEASE_NOTES.md"
+    "NinebotDash.xcodeproj/project.pbxproj"
+    "AndroidApp/app/src/main/assets/themes"
+    "AndroidApp/app/src/main/assets/whats_new.json"
+    "Sources/NinebotDashCore/Resources/whats_new.json"
+  )
+  STAGED_ANY=0
+  for rel_path in "${WHITELIST_PATHS[@]}"; do
+    if [[ -e "$TMP_WORKTREE/$rel_path" ]] && [[ -n "$(git -C "$TMP_WORKTREE" status --porcelain -- "$rel_path")" ]]; then
+      git -C "$TMP_WORKTREE" add -- "$rel_path" >>"$LOG_FILE" 2>&1
+      STAGED_ANY=1
+    fi
+  done
 
-if [[ "$STAGED_ANY" -eq 1 ]] && ! git -C "$TMP_WORKTREE" diff --cached --quiet; then
-  if ! git -C "$TMP_WORKTREE" commit -m "chore(release): 0-token sync upstream ${UPSTREAM_TAG}" >>"$LOG_FILE" 2>&1; then
-    echo "[ERROR] 自动提交同步记录失败" >&2
+  if [[ "$STAGED_ANY" -eq 1 ]] && ! git -C "$TMP_WORKTREE" diff --cached --quiet; then
+    if ! git -C "$TMP_WORKTREE" commit -m "chore(release): 0-token sync upstream ${UPSTREAM_TAG}" >>"$LOG_FILE" 2>&1; then
+      echo "[ERROR] 自动提交同步记录失败" >&2
+      tail -n 40 "$LOG_FILE" >&2
+      exit 3
+    fi
+  fi
+
+  TARGET_SHA="$(git -C "$TMP_WORKTREE" rev-parse HEAD)"
+
+  # 7. 推送临时 worktree 的 HEAD 到 origin/custom（绝不触碰日常开发工作区）
+  emit_marker "COMMIT_SHA=${TARGET_SHA}"
+  emit_marker "STAGE=pushing"
+  log "[STEP] git -C $TMP_WORKTREE push origin HEAD:refs/heads/custom"
+  if ! git -C "$TMP_WORKTREE" push origin "HEAD:refs/heads/custom" >>"$LOG_FILE" 2>&1; then
+    echo "[ERROR] git push origin HEAD:refs/heads/custom 失败" >&2
     tail -n 40 "$LOG_FILE" >&2
-    exit 3
+    exit 4
+  fi
+  emit_marker "LAST_AUTO_PUSHED_SHA=${TARGET_SHA}"
+  emit_marker "STAGE=pushed"
+
+  # 若推送前已构建本地 Release APK，则归档副本到仓库外目录（严禁写入仓库内 dist/）
+  if [[ "$BUILT_LOCAL_RELEASE_APK" -eq 1 && "${NINEBOTDASH_SKIP_LOCAL_APK:-0}" != "1" ]]; then
+    APK_PATH="$(find "$TMP_WORKTREE/AndroidApp/app/build/outputs/apk/release" -name '*.apk' | head -n 1 || true)"
+    if [[ -n "$APK_PATH" ]]; then
+      mkdir -p "$WATCHER_ARTIFACTS_DIR"
+      cp "$APK_PATH" "$WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
+      log "[OK] 本地 Android Release APK 已归档至仓库外: $WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
+    fi
   fi
 fi
 
-TARGET_SHA="$(git -C "$TMP_WORKTREE" rev-parse HEAD)"
-emit_marker "STAGE=merged"
-emit_marker "COMMIT_SHA=${TARGET_SHA}"
-
-# 7. 推送临时 worktree 的 HEAD 到 origin/custom（绝不触碰日常开发工作区）
-emit_marker "STAGE=pushing"
-log "[STEP] git -C $TMP_WORKTREE push origin HEAD:refs/heads/custom"
-if ! git -C "$TMP_WORKTREE" push origin "HEAD:refs/heads/custom" >>"$LOG_FILE" 2>&1; then
-  echo "[ERROR] git push origin HEAD:refs/heads/custom 失败" >&2
-  tail -n 40 "$LOG_FILE" >&2
-  exit 4
-fi
-emit_marker "STAGE=pushed"
-emit_marker "COMMIT_SHA=${TARGET_SHA}"
-
-# 若推送前已构建本地 Release APK，则归档副本到仓库外目录（严禁写入仓库内 dist/）
-if [[ "$BUILT_LOCAL_RELEASE_APK" -eq 1 && "${NINEBOTDASH_SKIP_LOCAL_APK:-0}" != "1" ]]; then
-  APK_PATH="$(find "$TMP_WORKTREE/AndroidApp/app/build/outputs/apk/release" -name '*.apk' | head -n 1 || true)"
-  if [[ -n "$APK_PATH" ]]; then
-    mkdir -p "$WATCHER_ARTIFACTS_DIR"
-    cp "$APK_PATH" "$WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
-    log "[OK] 本地 Android Release APK 已归档至仓库外: $WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
-  fi
-fi
-
-# 8. 触发 GitHub Actions 并按 headSha == TARGET_SHA 精确关联轮询 CI
+# 8. 触发 GitHub Actions 并按 (workflow, headSha == TARGET_SHA, [dispatch:<DISPATCH_ID>]) 三项联合精确关联轮询 CI
 if [[ ! -x "$GH_BIN" ]]; then
   echo "[ERROR] 未找到可执行 gh CLI: $GH_BIN" >&2
   exit 4
+fi
+
+if [[ -z "$DISPATCH_ID" ]]; then
+  DISPATCH_ID="$(generate_dispatch_id "$UPSTREAM_TAG")"
 fi
 
 PUBLISH_RELEASE_FLAG="false"
@@ -470,59 +672,54 @@ if [[ "$RELEASE_MODE" == "full" ]]; then
   PUBLISH_RELEASE_FLAG="true"
 fi
 
-DISPATCH_EPOCH="$(date -u +%s)"
-log "[STEP] 触发 GitHub Workflow ${WORKFLOW_FILE} (release_tag=${UPSTREAM_TAG}, publish_release=${PUBLISH_RELEASE_FLAG}, target_sha=${TARGET_SHA})"
-if ! "$GH_BIN" workflow run "$WORKFLOW_FILE" \
-  --repo "$FORK_REPO" \
-  --ref custom \
-  -f "release_tag=${UPSTREAM_TAG}" \
-  -f "publish_release=${PUBLISH_RELEASE_FLAG}" >>"$LOG_FILE" 2>&1; then
-  echo "[ERROR] 触发 GitHub Workflow 失败" >&2
-  tail -n 40 "$LOG_FILE" >&2
-  exit 4
+WORKFLOW_RUN_ID=""
+NEED_DISPATCH=1
+
+if [[ "$RESUME_MODE" == "dispatching" || "$RESUME_MODE" == "pushed" ]]; then
+  # 恢复前先核对远端是否已存在该 (workflow, TARGET_SHA, DISPATCH_ID) 对应的 Run，防止重复触发
+  FIND_RC=0
+  EXISTING_RUN_ID="$(find_correlated_run_id "$TARGET_SHA" "$DISPATCH_ID")" || FIND_RC=$?
+  if [[ "$FIND_RC" -eq 0 && -n "$EXISTING_RUN_ID" ]]; then
+    WORKFLOW_RUN_ID="$EXISTING_RUN_ID"
+    NEED_DISPATCH=0
+    emit_marker "DISPATCH_ID=${DISPATCH_ID}"
+    emit_marker "WORKFLOW_RUN_ID=${WORKFLOW_RUN_ID}"
+    emit_marker "STAGE=awaiting_ci"
+    log "[RESUME] 远端已存在精确匹配 Run: id=${WORKFLOW_RUN_ID} (headSha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})，跳过重复触发"
+  elif [[ "$FIND_RC" -eq 2 ]]; then
+    echo "[ERROR] 恢复阶段查询 GitHub Actions Run 失败，禁止盲目重复触发 workflow！" >&2
+    exit 4
+  fi
 fi
 
-find_correlated_run_id() {
-  local runs_json=""
-  runs_json="$("$GH_BIN" run list \
+if [[ "$NEED_DISPATCH" -eq 1 ]]; then
+  emit_marker "DISPATCH_ID=${DISPATCH_ID}"
+  emit_marker "STAGE=dispatching"
+  log "[STEP] 触发 GitHub Workflow ${WORKFLOW_FILE} (release_tag=${UPSTREAM_TAG}, publish_release=${PUBLISH_RELEASE_FLAG}, target_sha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})"
+  if ! "$GH_BIN" workflow run "$WORKFLOW_FILE" \
     --repo "$FORK_REPO" \
-    --workflow "$WORKFLOW_FILE" \
-    --limit 30 \
-    --json databaseId,headSha,createdAt,status,conclusion 2>/dev/null)" || return 1
-  python3 - "$runs_json" "$TARGET_SHA" "$DISPATCH_EPOCH" <<'PY'
-import datetime as dt, json, sys
-runs = json.loads(sys.argv[1])
-target_sha = sys.argv[2]
-dispatch_epoch = int(sys.argv[3])
-matches = []
-for r in runs:
-    if not isinstance(r, dict):
-        continue
-    if r.get("headSha") != target_sha:
-        continue
-    created_raw = r.get("createdAt") or ""
-    try:
-        created_ts = dt.datetime.fromisoformat(created_raw.replace("Z", "+00:00")).timestamp()
-    except Exception:
-        created_ts = dispatch_epoch
-    if created_ts >= dispatch_epoch - 60:
-        matches.append((created_ts, str(r.get("databaseId") or "")))
-if not matches:
-    sys.exit(1)
-matches.sort(key=lambda x: x[0], reverse=True)
-print(matches[0][1])
-PY
-}
+    --ref custom \
+    -f "release_tag=${UPSTREAM_TAG}" \
+    -f "publish_release=${PUBLISH_RELEASE_FLAG}" \
+    -f "dispatch_id=${DISPATCH_ID}" >>"$LOG_FILE" 2>&1; then
+    echo "[ERROR] 触发 GitHub Workflow 失败" >&2
+    tail -n 40 "$LOG_FILE" >&2
+    exit 4
+  fi
+fi
 
-WORKFLOW_RUN_ID=""
 DEADLINE=$(( $(date -u +%s) + CI_POLL_TIMEOUT_SEC ))
 
-log "[STEP] 按 headSha=${TARGET_SHA} 精确关联并轮询 CI（timeout=${CI_POLL_TIMEOUT_SEC}s, interval=${CI_POLL_INTERVAL_SEC}s）"
+log "[STEP] 按 (workflow=${WORKFLOW_FILE}, headSha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID}) 三项联合精确轮询 CI（timeout=${CI_POLL_TIMEOUT_SEC}s, interval=${CI_POLL_INTERVAL_SEC}s）"
 while [[ $(date -u +%s) -le "$DEADLINE" ]]; do
   if [[ -z "$WORKFLOW_RUN_ID" ]]; then
-    if WORKFLOW_RUN_ID="$(find_correlated_run_id)"; then
+    FIND_RC=0
+    FOUND_ID="$(find_correlated_run_id "$TARGET_SHA" "$DISPATCH_ID")" || FIND_RC=$?
+    if [[ "$FIND_RC" -eq 0 && -n "$FOUND_ID" ]]; then
+      WORKFLOW_RUN_ID="$FOUND_ID"
       emit_marker "WORKFLOW_RUN_ID=${WORKFLOW_RUN_ID}"
-      log "[OK] 精确匹配到 CI run: id=${WORKFLOW_RUN_ID} (headSha=${TARGET_SHA})"
+      emit_marker "STAGE=awaiting_ci"
+      log "[OK] 精确匹配到 CI run: id=${WORKFLOW_RUN_ID} (headSha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})"
     else
       sleep "$CI_POLL_INTERVAL_SEC"
       continue
@@ -531,15 +728,22 @@ while [[ $(date -u +%s) -le "$DEADLINE" ]]; do
 
   RUN_JSON="$("$GH_BIN" run view "$WORKFLOW_RUN_ID" \
     --repo "$FORK_REPO" \
-    --json databaseId,status,conclusion,headSha,url,jobs 2>/dev/null || true)"
+    --json databaseId,status,conclusion,headSha,displayTitle,name,url,jobs 2>/dev/null || true)"
 
   if [[ -n "$RUN_JSON" ]]; then
-    POLL_STATE="$(python3 - "$RUN_JSON" "$TARGET_SHA" <<'PY'
+    POLL_STATE="$(python3 - "$RUN_JSON" "$TARGET_SHA" "$DISPATCH_ID" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
 expected_sha = sys.argv[2]
+dispatch_id = sys.argv[3]
+marker = f"[dispatch:{dispatch_id}]"
 if data.get("headSha") and data.get("headSha") != expected_sha:
     print("SHA_MISMATCH")
+    sys.exit(0)
+title = str(data.get("displayTitle") or "")
+name = str(data.get("name") or "")
+if (title or name) and (marker not in title and marker not in name):
+    print("DISPATCH_MISMATCH")
     sys.exit(0)
 status = str(data.get("status") or "").lower()
 conclusion = str(data.get("conclusion") or "").lower()
@@ -558,6 +762,7 @@ PY
 )"
     case "$POLL_STATE" in
       SUCCESS)
+        emit_marker "STAGE=ci_passed"
         log "[OK] CI run ${WORKFLOW_RUN_ID} 已绿灯通过"
         if [[ "$RELEASE_MODE" == "full" ]]; then
           if RELEASE_URL="$(verify_release_complete "$UPSTREAM_TAG")"; then
@@ -570,7 +775,6 @@ PY
             exit 4
           fi
         else
-          emit_marker "STAGE=ci_passed"
           emit_marker "RELEASE_URL=https://github.com/${FORK_REPO}/releases/tag/${UPSTREAM_TAG}"
           exit 0
         fi
@@ -583,6 +787,10 @@ PY
         echo "[ERROR] CI run ${WORKFLOW_RUN_ID} headSha 与 ${TARGET_SHA} 不匹配" >&2
         exit 4
         ;;
+      DISPATCH_MISMATCH)
+        echo "[ERROR] CI run ${WORKFLOW_RUN_ID} displayTitle/name 缺少 [dispatch:${DISPATCH_ID}]" >&2
+        exit 4
+        ;;
       RUNNING)
         log "[WAIT] CI run ${WORKFLOW_RUN_ID} 仍在执行中..."
         ;;
@@ -593,9 +801,12 @@ PY
 done
 
 log "[TIMEOUT] CI 轮询超过 ${CI_POLL_TIMEOUT_SEC}s 仍在运行，交由 watcher 下轮续查"
-emit_marker "STAGE=pushed"
 emit_marker "COMMIT_SHA=${TARGET_SHA}"
+emit_marker "DISPATCH_ID=${DISPATCH_ID}"
 if [[ -n "$WORKFLOW_RUN_ID" ]]; then
   emit_marker "WORKFLOW_RUN_ID=${WORKFLOW_RUN_ID}"
+  emit_marker "STAGE=awaiting_ci"
+else
+  emit_marker "STAGE=dispatching"
 fi
 exit 5
