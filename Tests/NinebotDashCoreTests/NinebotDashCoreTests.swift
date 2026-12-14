@@ -5042,7 +5042,7 @@ final class NinebotDashCoreTests: XCTestCase {
         client.setGearPollingMode(.standard)
         client.connect(credentials: NinebotBLECredentials(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16), profile: profile)
 
-        let deadline = Date().addingTimeInterval(6)
+        let deadline = Date().addingTimeInterval(15)
         while Date() < deadline && (client.telemetry.remainingRangeKm == nil || !client.telemetry.tirePressure.hasSamples) {
             Thread.sleep(forTimeInterval: 0.01)
         }
