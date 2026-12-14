@@ -118,13 +118,26 @@ jobs:
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
           IS_RELEASE_RUN: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
         run: |
-          if [[ -n "${ANDROID_KEYSTORE_BASE64}" ]]; then
+          HAS_ALL_SECRETS=1
+          for var in ANDROID_KEYSTORE_BASE64 ANDROID_KEYSTORE_PASSWORD ANDROID_KEY_ALIAS ANDROID_KEY_PASSWORD; do
+            if [[ -z "${!var}" ]]; then
+              HAS_ALL_SECRETS=0
+              echo "::warning::Missing Android Release Keystore secret: ${var}"
+            fi
+          done
+
+          if [[ "${IS_RELEASE_RUN}" == "true" && "${HAS_ALL_SECRETS}" -ne 1 ]]; then
+            echo "::error::IS_RELEASE_RUN=true requires all 4 Android Release Keystore secrets; refusing to fall back to debug signing."
+            exit 1
+          fi
+
+          if [[ "${HAS_ALL_SECRETS}" -eq 1 ]]; then
             mkdir -p AndroidApp/keystore
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > AndroidApp/keystore/ninebotdash-release.jks
             printf 'storeFile=keystore/ninebotdash-release.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' \
               "${ANDROID_KEYSTORE_PASSWORD}" "${ANDROID_KEY_ALIAS}" "${ANDROID_KEY_PASSWORD}" > AndroidApp/keystore.properties
           else
-            echo "No ANDROID_KEYSTORE_BASE64 secret set; building APK with fallback debug signing."
+            echo "Non-release run without full keystore secrets; building APK with fallback debug signing."
           fi
 
       - name: Run Android Unit Tests & Build Release APK
@@ -134,8 +147,13 @@ jobs:
           ./gradlew :core:test :app:testDebugUnitTest --no-daemon
           ./gradlew :app:assembleRelease --no-daemon
 
-      - name: Package Android APK & SHA-256
+      - name: Package Android APK, Verify Signing Certificate & SHA-256
         id: package_apk
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_RELEASE_CERT_SHA256: ${{ secrets.ANDROID_RELEASE_CERT_SHA256 }}
+          IS_RELEASE_RUN: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != '' }}
         run: |
           VERSION=$(sed -n 's/.*versionName = "\([^"]*\)".*/\1/p' AndroidApp/app/build.gradle.kts | head -n 1)
           BUILD=$(sed -n 's/.*versionCode = \([0-9]*\).*/\1/p' AndroidApp/app/build.gradle.kts | head -n 1)
@@ -151,6 +169,21 @@ jobs:
                   if required not in names or zf.getinfo(required).file_size == 0:
                       raise SystemExit(f"::error::Missing bundled {required} inside {apk}")
           PY
+
+          if [[ "${IS_RELEASE_RUN}" == "true" ]]; then
+            python3 Tools/verify_apk_signature.py "dist-apk/${APK_NAME}" \
+              --keystore AndroidApp/keystore/ninebotdash-release.jks \
+              --alias "${ANDROID_KEY_ALIAS}" \
+              --storepass "${ANDROID_KEYSTORE_PASSWORD}"
+          elif [[ -f AndroidApp/keystore/ninebotdash-release.jks ]]; then
+            python3 Tools/verify_apk_signature.py "dist-apk/${APK_NAME}" \
+              --keystore AndroidApp/keystore/ninebotdash-release.jks \
+              --alias "${ANDROID_KEY_ALIAS}" \
+              --storepass "${ANDROID_KEYSTORE_PASSWORD}"
+          else
+            python3 Tools/verify_apk_signature.py "dist-apk/${APK_NAME}" --allow-debug
+          fi
+
           (cd dist-apk && sha256sum "${APK_NAME}" > "${APK_NAME}.sha256")
           ls -lh dist-apk/
           cat "dist-apk/${APK_NAME}.sha256"
@@ -180,7 +213,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Publish Release IPA & APK
+      - name: Publish Release IPA & APK (Tag SHA Guard + Draft Atomic Publish)
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.build-ipa.outputs.release_tag }}
@@ -188,7 +221,42 @@ jobs:
           IPA_NAME: ${{ needs.build-ipa.outputs.ipa_name }}
           APK_NAME: ${{ needs.build-apk.outputs.apk_name }}
         run: |
+          set -euo pipefail
           ls -lh release-assets/
+
+          # 1. Existing tag SHA guard: if remote tag already exists and points to a different commit SHA,
+          #    immediately fail and refuse to overwrite or clobber.
+          TAG_COMMIT_SHA="$(python3 - "${GITHUB_REPOSITORY}" "${RELEASE_TAG}" <<'PY'
+          import json, subprocess, sys
+          repo, tag = sys.argv[1], sys.argv[2]
+          proc = subprocess.run(
+              ["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"],
+              capture_output=True, text=True, check=False,
+          )
+          if proc.returncode != 0:
+              sys.exit(0)
+          ref = json.loads(proc.stdout)
+          obj = ref.get("object") or {}
+          sha = obj.get("sha") or ""
+          obj_type = obj.get("type") or ""
+          # Dereference annotated tag objects to their underlying commit SHA
+          while obj_type == "tag" and sha:
+              tag_proc = subprocess.run(
+                  ["gh", "api", f"repos/{repo}/git/tags/{sha}"],
+                  capture_output=True, text=True, check=True,
+              )
+              tag_obj = json.loads(tag_proc.stdout).get("object") or {}
+              sha = tag_obj.get("sha") or ""
+              obj_type = tag_obj.get("type") or ""
+          print(sha)
+          PY
+          )"
+
+          if [[ -n "${TAG_COMMIT_SHA}" && "${TAG_COMMIT_SHA}" != "${GITHUB_SHA}" ]]; then
+            echo "::error::Remote tag ${RELEASE_TAG} already exists and points to ${TAG_COMMIT_SHA} != GITHUB_SHA (${GITHUB_SHA}). Refusing to overwrite or clobber!"
+            exit 1
+          fi
+
           NOTES_FILE="RELEASE_NOTES.md"
           if [[ ! -f "${NOTES_FILE}" ]]; then
             printf '## 九号仪表投屏 %s (Build %s)\n\n适用于九号全彩 TFT 仪表的自定义运动仪表投屏工具（iOS 16.0+ 未签名 IPA & Android 8.0+ APK）。\n' "${RELEASE_TAG}" "${BUILD}" > "${NOTES_FILE}"
@@ -201,17 +269,51 @@ jobs:
             "release-assets/${APK_NAME}.sha256"
           )
 
+          for asset in "${ASSETS[@]}"; do
+            if [[ ! -s "${asset}" ]]; then
+              echo "::error::Required release asset missing or empty: ${asset}"
+              exit 1
+            fi
+          done
+
           if gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            echo "Release ${RELEASE_TAG} already exists on ${GITHUB_REPOSITORY}, updating assets & notes..."
+            echo "Release ${RELEASE_TAG} already exists at matching SHA ${GITHUB_SHA}, updating assets & notes..."
             gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
-            gh release edit "${RELEASE_TAG}" \
-              --repo "${GITHUB_REPOSITORY}" \
-              --title "九号仪表投屏 ${RELEASE_TAG} (Build ${BUILD})" \
-              --notes-file "${NOTES_FILE}"
           else
-            echo "Creating Release ${RELEASE_TAG} on ${GITHUB_REPOSITORY}..."
-            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+            echo "Creating Draft Release ${RELEASE_TAG} targeting ${GITHUB_SHA} on ${GITHUB_REPOSITORY}..."
+            gh release create "${RELEASE_TAG}" \
+              --draft \
+              --target "${GITHUB_SHA}" \
               --repo "${GITHUB_REPOSITORY}" \
               --title "九号仪表投屏 ${RELEASE_TAG} (Build ${BUILD})" \
               --notes-file "${NOTES_FILE}"
+            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --repo "${GITHUB_REPOSITORY}" --clobber
           fi
+
+          # Verify all 4 assets exist and are non-empty on the release before publishing atomically
+          REL_JSON="$(gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" --json assets)"
+          python3 - "${REL_JSON}" "${IPA_NAME}" "${APK_NAME}" <<'PY'
+          import json, sys
+          data = json.loads(sys.argv[1])
+          expected = {
+              sys.argv[2],
+              f"{sys.argv[2]}.sha256",
+              sys.argv[3],
+              f"{sys.argv[3]}.sha256",
+          }
+          actual = {
+              a["name"]: int(a.get("size") or 0)
+              for a in (data.get("assets") or [])
+              if isinstance(a, dict) and a.get("name")
+          }
+          missing = [name for name in sorted(expected) if actual.get(name, 0) <= 0]
+          if missing:
+              raise SystemExit(f"::error::Release asset verification failed, missing/empty: {missing}")
+          print(f"[PASS] Verified all {len(expected)} non-empty release assets: {sorted(expected)}")
+          PY
+
+          gh release edit "${RELEASE_TAG}" \
+            --draft=false \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "九号仪表投屏 ${RELEASE_TAG} (Build ${BUILD})" \
+            --notes-file "${NOTES_FILE}"
