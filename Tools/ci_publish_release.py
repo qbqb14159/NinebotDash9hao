@@ -36,11 +36,13 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 from verify_release_assets import (  # noqa: E402
-    gh_api_get,
+    fetch_release_record,
     resolve_remote_tag_commit_sha,
     verify_release,
     verify_repo_accessible,
 )
+
+SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
 
 def run_gh_cmd(gh_bin: str, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
@@ -102,6 +104,9 @@ def publish_release(
             "::warning::Skipping three-way version consistency check because allow_version_mismatch=true"
         )
 
+    if not SHA40_RE.match(target_sha.strip()):
+        raise RuntimeError(f"Invalid --target-sha (must be 40-hex): {target_sha!r}")
+
     # 1. Verify all 4 local release assets exist and are non-empty
     expected_names = [
         ipa_name,
@@ -132,12 +137,13 @@ def publish_release(
     release_title = f"九号仪表投屏 {release_tag} (Build {build})"
 
     # 4. Strict release query & P1-3 immutability guard (forbid --clobber on published Release)
-    rel_status, rel_data, rel_err = gh_api_get(
-        gh_bin, f"repos/{repo}/releases/tags/{release_tag}", timeout=api_timeout
+    rel_record = fetch_release_record(
+        gh_bin, repo, release_tag, allow_draft=True, timeout=api_timeout
     )
+    tracked_release_id = None
 
-    if rel_status == 200 and isinstance(rel_data, dict):
-        is_draft = bool(rel_data.get("draft"))
+    if rel_record is not None:
+        is_draft = bool(rel_record.get("draft"))
         if not is_draft:
             # Published release: NEVER call `gh release upload --clobber`!
             # Delegate to unified verify_release_assets (Tag SHA + exact 4 paired names + real SHA-256 + local byte-exact match)
@@ -164,19 +170,23 @@ def publish_release(
             )
             return 0
 
-        # Existing Draft release: verify target_commitish if it is a full commit SHA
-        draft_target = str(rel_data.get("target_commitish") or "").strip()
-        if re.fullmatch(r"[0-9a-fA-F]{40}", draft_target) and draft_target.lower() != target_sha.lower():
+        # Existing Draft release: record identity and verify target_commitish
+        tracked_release_id = rel_record.get("id")
+        draft_target = str(rel_record.get("target_commitish") or "").strip()
+        if SHA40_RE.match(draft_target) and draft_target.lower() != target_sha.lower():
             raise RuntimeError(
                 f"Existing draft release {release_tag} targets {draft_target} != {target_sha}; refusing to overwrite!"
             )
-        print(f"[INFO] Draft release {release_tag} exists; uploading/verifying 4 assets and publishing...")
+        print(
+            f"[INFO] Draft release {release_tag} (id={tracked_release_id}) exists; "
+            f"uploading/verifying 4 assets and publishing..."
+        )
         run_gh_cmd(
             gh_bin,
             ["release", "upload", release_tag, *[str(p) for p in asset_paths], "--repo", repo, "--clobber"],
             timeout=180.0,
         )
-    elif rel_status == 404:
+    else:
         print(f"[INFO] Creating Draft Release {release_tag} targeting {target_sha} on {repo}...")
         run_gh_cmd(
             gh_bin,
@@ -196,17 +206,56 @@ def publish_release(
             ],
             timeout=60.0,
         )
+        created_rel = fetch_release_record(
+            gh_bin, repo, release_tag, allow_draft=True, timeout=api_timeout
+        )
+        if created_rel is None or not created_rel.get("draft"):
+            raise RuntimeError(
+                f"Draft release {release_tag} could not be confirmed immediately after creation: {created_rel}"
+            )
+        tracked_release_id = created_rel.get("id")
         run_gh_cmd(
             gh_bin,
             ["release", "upload", release_tag, *[str(p) for p in asset_paths], "--repo", repo],
             timeout=180.0,
         )
-    else:
+
+    # 5. Pre-publish closed-loop gate (P0-2): strictly BEFORE `gh release edit --draft=false`
+    pre_tag_sha = resolve_remote_tag_commit_sha(gh_bin, repo, release_tag, timeout=api_timeout)
+    if pre_tag_sha is not None and pre_tag_sha.lower() != target_sha.lower():
         raise RuntimeError(
-            f"Release query failed closed for {release_tag}: HTTP {rel_status} ({rel_err or rel_data})"
+            f"Pre-publish gate blocked: remote tag {release_tag} drifted to {pre_tag_sha} "
+            f"!= target_sha ({target_sha}). Refusing to publish Draft!"
         )
 
-    # 5. Unified pre-publish Draft verification (exact 4 paired names + real SHA-256 + local byte-exact match)
+    pre_rel = fetch_release_record(
+        gh_bin, repo, release_tag, allow_draft=True, timeout=api_timeout
+    )
+    if pre_rel is None:
+        raise RuntimeError(
+            f"Pre-publish gate blocked: Draft release {release_tag} disappeared before publish!"
+        )
+    if not pre_rel.get("draft"):
+        raise RuntimeError(
+            f"Pre-publish gate blocked: release {release_tag} is no longer a Draft (concurrent publish detected)!"
+        )
+    if str(pre_rel.get("tag_name") or "") != release_tag:
+        raise RuntimeError(
+            f"Pre-publish gate blocked: Draft tag_name {pre_rel.get('tag_name')!r} != {release_tag!r}"
+        )
+    if tracked_release_id is not None and pre_rel.get("id") != tracked_release_id:
+        raise RuntimeError(
+            f"Pre-publish gate blocked: Draft release id changed "
+            f"(expected={tracked_release_id}, actual={pre_rel.get('id')})"
+        )
+    if pre_tag_sha is None:
+        pre_target = str(pre_rel.get("target_commitish") or "").strip()
+        if not SHA40_RE.match(pre_target) or pre_target.lower() != target_sha.lower():
+            raise RuntimeError(
+                f"Pre-publish gate blocked: Draft target_commitish ({pre_target!r}) "
+                f"does not match exact 40-hex target_sha ({target_sha})"
+            )
+
     verify_release(
         gh_bin=gh_bin,
         repo=repo,
@@ -219,7 +268,10 @@ def publish_release(
         require_tag_ref=False,
         api_timeout=api_timeout,
     )
-    print(f"[PASS] Verified all 4 paired draft release assets & SHA-256 digests: {sorted(expected_names)}")
+    print(
+        f"[PASS] Pre-publish gate verified (id={tracked_release_id}, pre_tag_sha={pre_tag_sha or 'absent(target_commitish matched)'}, "
+        f"4 paired assets & SHA-256 digests): {sorted(expected_names)}"
+    )
 
     # 6. Atomically publish Draft Release
     run_gh_cmd(
@@ -238,7 +290,49 @@ def publish_release(
         ],
         timeout=60.0,
     )
-    print(f"[PASS] Published Release {release_tag} atomically on {repo}")
+    print(f"[INFO] Executed atomic publish for Release {release_tag} on {repo}; running post-publish verification...")
+
+    # 7. Post-publish closed-loop verification (P0-2): NEVER delete/overwrite/rollback on failure
+    try:
+        post_rel = fetch_release_record(
+            gh_bin, repo, release_tag, allow_draft=False, timeout=api_timeout
+        )
+        if post_rel is None:
+            raise RuntimeError(f"Published release {release_tag} not found after --draft=false")
+        if post_rel.get("draft"):
+            raise RuntimeError(f"Release {release_tag} is still marked draft=true after --draft=false")
+        if str(post_rel.get("tag_name") or "") != release_tag:
+            raise RuntimeError(
+                f"Published release tag_name mismatch: {post_rel.get('tag_name')!r} != {release_tag!r}"
+            )
+        if tracked_release_id is not None and post_rel.get("id") != tracked_release_id:
+            raise RuntimeError(
+                f"Published release id mismatch: expected={tracked_release_id}, actual={post_rel.get('id')}"
+            )
+        verify_release(
+            gh_bin=gh_bin,
+            repo=repo,
+            tag=release_tag,
+            expected_sha=target_sha,
+            ipa_name=ipa_name,
+            apk_name=apk_name,
+            local_assets_dir=assets_dir,
+            allow_draft=False,
+            require_tag_ref=True,
+            api_timeout=api_timeout,
+        )
+    except Exception as exc:
+        print(
+            f"[POST-PUBLISH-ALERT] [CIRCUIT-OPEN] Release {release_tag} (id={tracked_release_id}) "
+            f"failed post-publish verification against target_sha={target_sha}: {exc}. "
+            f"Refusing automatic overwrite/delete/rollback; manual inspection required.",
+            file=sys.stderr,
+        )
+        raise RuntimeError(
+            f"[POST-PUBLISH-ALERT] [CIRCUIT-OPEN] Post-publish verification failed for {release_tag}: {exc}"
+        ) from exc
+
+    print(f"[PASS] Published & post-publish verified Release {release_tag} (id={tracked_release_id}) at {target_sha} on {repo}")
     return 0
 
 

@@ -2,10 +2,10 @@
 # Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
 # SPDX-License-Identifier: GPL-3.0-only
 #
-# Phase 3 Rev 3 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
+# Phase 3 Rev 4 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
 #
 # 用法:
-#   Tools/auto_release.sh <upstream_tag> [--dry-run] [--release-mode full|push-only] \
+#   Tools/auto_release.sh <upstream_tag> [--dry-run] [--push-only] [--release-mode full|push-only] \
 #     [--dispatch-id <id>] [--resume-from-pushed <commit_sha>] [--resume-from-dispatching <commit_sha>]
 #
 # 退出码:
@@ -35,6 +35,7 @@ REQUIRE_RELEASE_SIGNING="${NINEBOTDASH_REQUIRE_RELEASE_SIGNING:-1}"
 
 UPSTREAM_TAG=""
 DRY_RUN=0
+PUSH_ONLY=0
 RELEASE_MODE="${NINEBOTDASH_RELEASE_MODE:-full}"
 DISPATCH_ID="${NINEBOTDASH_DISPATCH_ID:-}"
 RESUME_MODE=""
@@ -44,6 +45,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    --push-only)
+      PUSH_ONLY=1
       shift
       ;;
     --release-mode)
@@ -65,7 +70,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 <upstream_tag> [--dry-run] [--release-mode full|push-only] [--dispatch-id <id>] [--resume-from-pushed <sha>] [--resume-from-dispatching <sha>]"
+      echo "Usage: $0 <upstream_tag> [--dry-run] [--push-only] [--release-mode full|push-only] [--dispatch-id <id>] [--resume-from-pushed <sha>] [--resume-from-dispatching <sha>]"
       exit 0
       ;;
     *)
@@ -519,8 +524,9 @@ else
   fi
 
   # 2.5 幂等短路：若 UPSTREAM_REF 已是核验过的 origin/custom 祖先且目标 Release 资产与摘要已完整，直接退出 0
+  # 注意：--push-only 模式下严禁查询/校验远端 Release
   if git -C "$REPO_ROOT" merge-base --is-ancestor "$UPSTREAM_REF" "$BASE_REF"; then
-    if [[ "$DRY_RUN" -eq 0 ]]; then
+    if [[ "$DRY_RUN" -eq 0 && "$PUSH_ONLY" -eq 0 ]]; then
       if EXISTING_URL="$(verify_release_complete "$UPSTREAM_TAG" "$BASE_SHA")"; then
         log "[IDEMPOTENT] ${UPSTREAM_TAG} 已合并到 origin/custom 且 GitHub Release 资产与摘要完整，跳过重复发版"
         emit_marker "COMMIT_SHA=${BASE_SHA}"
@@ -744,6 +750,11 @@ PY
       cp "$APK_PATH" "$WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
       log "[OK] 本地 Android Release APK 已归档至仓库外: $WATCHER_ARTIFACTS_DIR/NinebotDash9hao-${UPSTREAM_TAG}-release.apk"
     fi
+  fi
+
+  if [[ "$PUSH_ONLY" -eq 1 ]]; then
+    log "[PUSH-ONLY OK] 已推送 ${TARGET_SHA} 到 origin/custom（由 Watcher 统一同步持久化并调度 CI）"
+    exit 0
   fi
 fi
 

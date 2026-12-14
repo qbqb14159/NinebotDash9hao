@@ -158,6 +158,85 @@ def resolve_remote_tag_commit_sha(
     return sha
 
 
+def _normalize_release_record(raw: dict[str, Any], repo: str, fallback_tag: str) -> dict[str, Any]:
+    rel_id = raw.get("id") if raw.get("id") is not None else raw.get("databaseId")
+    tag_name = str(raw.get("tag_name") or raw.get("tagName") or "").strip()
+    if "draft" in raw:
+        is_draft = bool(raw.get("draft"))
+    else:
+        is_draft = bool(raw.get("isDraft", False))
+    target_commitish = str(raw.get("target_commitish") or "").strip()
+    html_url = str(
+        raw.get("html_url")
+        or raw.get("url")
+        or f"https://github.com/{repo}/releases/tag/{tag_name or fallback_tag}"
+    )
+    assets = raw.get("assets") if isinstance(raw.get("assets"), list) else []
+    return {
+        "id": rel_id,
+        "tag_name": tag_name,
+        "draft": is_draft,
+        "target_commitish": target_commitish,
+        "html_url": html_url,
+        "assets": assets,
+    }
+
+
+def fetch_release_record(
+    gh_bin: str,
+    repo: str,
+    tag: str,
+    *,
+    allow_draft: bool = False,
+    timeout: float = 30.0,
+    max_pages: int = 5,
+) -> dict[str, Any] | None:
+    """Fetch release metadata fail-closed, supporting both published releases and Drafts.
+
+    1) Queries `repos/{repo}/releases/tags/{tag}` via `gh api -i`.
+       - HTTP 200 + valid dict -> returns normalized record.
+       - Any non-404 status / timeout / invalid JSON -> raises RuntimeError (fail-closed).
+    2) On confirmed HTTP 404:
+       - If `allow_draft` is False -> returns None.
+       - If `allow_draft` is True -> paginates `repos/{repo}/releases?per_page=100&page=N`
+         to locate Drafts matching `tag_name == tag`; fails closed on API errors or duplicate matches.
+    """
+    status, data, err = gh_api_get(gh_bin, f"repos/{repo}/releases/tags/{tag}", timeout=timeout)
+    if status == 200 and isinstance(data, dict):
+        return _normalize_release_record(data, repo, tag)
+    if status != 404:
+        raise RuntimeError(f"Release query failed closed for {tag}: HTTP {status} ({err or data})")
+    if not allow_draft:
+        return None
+
+    matches: list[dict[str, Any]] = []
+    for page in range(1, max(1, int(max_pages)) + 1):
+        endpoint = f"repos/{repo}/releases?per_page=100&page={page}"
+        l_status, l_data, l_err = gh_api_get(gh_bin, endpoint, timeout=timeout)
+        if l_status != 200 or not isinstance(l_data, list):
+            raise RuntimeError(
+                f"Draft release list query failed closed for {tag} ({endpoint}): "
+                f"HTTP {l_status} ({l_err or l_data})"
+            )
+        for item in l_data:
+            if not isinstance(item, dict):
+                continue
+            item_tag = str(item.get("tag_name") or item.get("tagName") or "").strip()
+            if item_tag == tag:
+                matches.append(_normalize_release_record(item, repo, tag))
+        if len(l_data) < 100:
+            break
+
+    if len(matches) > 1:
+        ids = [m.get("id") for m in matches]
+        raise RuntimeError(
+            f"Multiple releases/drafts found for tag {tag} (ids={ids}); refusing ambiguous operation!"
+        )
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
 def match_paired_release_assets(
     assets_list: Any,
     tag: str,
