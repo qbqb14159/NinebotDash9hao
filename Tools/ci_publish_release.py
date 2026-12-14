@@ -16,9 +16,12 @@ Phase 3 Rev 3 (P0-4 + P1-3 + P1-2):
     real SHA-256 of downloaded IPA/APK vs .sha256 files, AND byte-exact SHA-256 equality vs local build
     to reject same-size-different-content) -> idempotent exit 0; else exit 1.
   * Confirmed 404: creates Draft Release (`--draft --target <sha>`), uploads 4 assets, verifies all 4 assets
-    via `verify_release_assets.verify_release(..., allow_draft=True)`, then atomically publishes via
-    `gh release edit --draft=false`.
-  * Existing Draft Release (`draft == true`): uploads/verifies 4 assets and publishes via `--draft=false`.
+    via `verify_release_assets.verify_release(..., expected_sha=target_sha, allow_draft=True, require_tag_ref=False)`,
+    runs a final zero-delay pre-publish tag/Draft identity gate immediately before `gh release edit --draft=false`,
+    and performs post-publish closed-loop verification (noting a minimal cross-API concurrency window remains
+    between the final gate and `release edit`, which post-publish verification detects and circuit-breaks).
+  * Existing Draft Release (`draft == true`): uploads/verifies 4 assets, runs final gate, publishes via `--draft=false`,
+    and runs post-publish verification.
 """
 
 from __future__ import annotations
@@ -220,7 +223,25 @@ def publish_release(
             timeout=180.0,
         )
 
-    # 5. Pre-publish closed-loop gate (P0-2): strictly BEFORE `gh release edit --draft=false`
+    # 5. Draft asset download & byte-exact SHA-256 verification BEFORE final identity/tag gate
+    #    (passes expected_sha=target_sha with require_tag_ref=False so any existing tag drift is blocked immediately)
+    verify_release(
+        gh_bin=gh_bin,
+        repo=repo,
+        tag=release_tag,
+        expected_sha=target_sha,
+        ipa_name=ipa_name,
+        apk_name=apk_name,
+        local_assets_dir=assets_dir,
+        allow_draft=True,
+        require_tag_ref=False,
+        api_timeout=api_timeout,
+    )
+    print(
+        f"[PASS] Draft assets & byte-exact SHA-256 verified (id={tracked_release_id}): {sorted(expected_names)}"
+    )
+
+    # 6. Final pre-publish tag & Draft identity gate (immediately before `gh release edit --draft=false`, zero heavy work in between)
     pre_tag_sha = resolve_remote_tag_commit_sha(gh_bin, repo, release_tag, timeout=api_timeout)
     if pre_tag_sha is not None and pre_tag_sha.lower() != target_sha.lower():
         raise RuntimeError(
@@ -255,25 +276,14 @@ def publish_release(
                 f"Pre-publish gate blocked: Draft target_commitish ({pre_target!r}) "
                 f"does not match exact 40-hex target_sha ({target_sha})"
             )
-
-    verify_release(
-        gh_bin=gh_bin,
-        repo=repo,
-        tag=release_tag,
-        expected_sha=None,
-        ipa_name=ipa_name,
-        apk_name=apk_name,
-        local_assets_dir=assets_dir,
-        allow_draft=True,
-        require_tag_ref=False,
-        api_timeout=api_timeout,
-    )
     print(
-        f"[PASS] Pre-publish gate verified (id={tracked_release_id}, pre_tag_sha={pre_tag_sha or 'absent(target_commitish matched)'}, "
-        f"4 paired assets & SHA-256 digests): {sorted(expected_names)}"
+        f"[PASS] Final pre-publish gate verified (id={tracked_release_id}, "
+        f"pre_tag_sha={pre_tag_sha or 'absent(target_commitish matched)'})"
     )
 
-    # 6. Atomically publish Draft Release
+    # 7. Publish Draft Release immediately after final gate
+    #    Note: GitHub API does not provide cross-request atomicity between step 6 and `release edit`;
+    #    a minimal concurrency window remains, mitigated by step 8 post-publish verification & circuit-break.
     run_gh_cmd(
         gh_bin,
         [
@@ -290,7 +300,7 @@ def publish_release(
         ],
         timeout=60.0,
     )
-    print(f"[INFO] Executed atomic publish for Release {release_tag} on {repo}; running post-publish verification...")
+    print(f"[INFO] Published Draft Release {release_tag} on {repo}; running post-publish verification...")
 
     # 7. Post-publish closed-loop verification (P0-2): NEVER delete/overwrite/rollback on failure
     try:

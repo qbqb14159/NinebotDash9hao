@@ -376,8 +376,9 @@ def verify_release(
         raise RuntimeError(f"Remote git tag ref refs/tags/{tag} does not exist (HTTP 404)")
     if exp_sha_norm is not None:
         if tag_commit_sha is None:
-            raise RuntimeError(f"Expected tag {tag} at {exp_sha_norm}, but remote tag ref is absent")
-        if tag_commit_sha.lower() != exp_sha_norm:
+            if require_tag_ref:
+                raise RuntimeError(f"Expected tag {tag} at {exp_sha_norm}, but remote tag ref is absent")
+        elif tag_commit_sha.lower() != exp_sha_norm:
             raise RuntimeError(
                 f"Remote tag {tag} commit SHA ({tag_commit_sha}) != expected SHA ({exp_sha_norm})"
             )

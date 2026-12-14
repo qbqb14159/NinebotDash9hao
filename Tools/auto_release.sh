@@ -2,11 +2,17 @@
 # Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
 # SPDX-License-Identifier: GPL-3.0-only
 #
-# Phase 3 Rev 4 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
+# Phase 3 Rev 5 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
 #
 # 用法:
 #   Tools/auto_release.sh <upstream_tag> [--dry-run] [--push-only] [--release-mode full|push-only] \
 #     [--dispatch-id <id>] [--resume-from-pushed <commit_sha>] [--resume-from-dispatching <commit_sha>]
+#
+# 模式区分:
+#   --push-only                Watcher 交接模式：仅合并、验收、推送 origin/custom 并输出 STAGE=pushed，
+#                              严禁在 Bash 内触发 workflow（由 Python Watcher 同步落盘 dispatching 后统一调度）。
+#   --release-mode push-only   手动/显式仅推送不发版模式：仅合并、验收、推送 origin/custom，不触发远端 workflow。
+#   上述两种 push-only 模式均与 --resume-from-pushed / --resume-from-dispatching 互斥。
 #
 # 退出码:
 #   0  成功（--dry-run 演练通过且 0 远端写入 / 正式模式 CI 绿灯且三端统一 Release 资产+SHA256 校验通过 / 幂等短路）
@@ -37,6 +43,7 @@ UPSTREAM_TAG=""
 DRY_RUN=0
 PUSH_ONLY=0
 RELEASE_MODE="${NINEBOTDASH_RELEASE_MODE:-full}"
+RELEASE_MODE_EXPLICIT=0
 DISPATCH_ID="${NINEBOTDASH_DISPATCH_ID:-}"
 RESUME_MODE=""
 RESUME_COMMIT_SHA=""
@@ -53,6 +60,7 @@ while [[ $# -gt 0 ]]; do
       ;;
     --release-mode)
       RELEASE_MODE="${2:-full}"
+      RELEASE_MODE_EXPLICIT=1
       shift 2
       ;;
     --dispatch-id)
@@ -70,7 +78,14 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 <upstream_tag> [--dry-run] [--push-only] [--release-mode full|push-only] [--dispatch-id <id>] [--resume-from-pushed <sha>] [--resume-from-dispatching <sha>]"
+      cat <<EOF
+Usage: $0 <upstream_tag> [--dry-run] [--push-only] [--release-mode full|push-only] [--dispatch-id <id>] [--resume-from-pushed <sha>] [--resume-from-dispatching <sha>]
+
+Modes:
+  --push-only                Watcher handoff mode: merge/verify/push and emit STAGE=pushed (never dispatches workflow in Bash).
+  --release-mode push-only   Manual push-only mode: merge/verify/push without triggering remote workflow.
+  Note: Both --push-only and --release-mode push-only are mutually exclusive with --resume-from-pushed / --resume-from-dispatching.
+EOF
       exit 0
       ;;
     *)
@@ -97,6 +112,21 @@ fi
 
 if [[ -n "$RESUME_MODE" && -z "$RESUME_COMMIT_SHA" ]]; then
   echo "[ERROR] --resume-from-${RESUME_MODE} 需要提供 <commit_sha>" >&2
+  exit 1
+fi
+
+if [[ "$PUSH_ONLY" -eq 1 && -n "$RESUME_MODE" ]]; then
+  echo "[ERROR] 参数冲突: --push-only 与 --resume-from-${RESUME_MODE} 互斥（push-only 模式禁止触发或恢复远端 workflow）" >&2
+  exit 1
+fi
+
+if [[ "$RELEASE_MODE" == "push-only" && -n "$RESUME_MODE" ]]; then
+  echo "[ERROR] 参数冲突: --release-mode push-only 与 --resume-from-${RESUME_MODE} 互斥（push-only 模式禁止触发或恢复远端 workflow）" >&2
+  exit 1
+fi
+
+if [[ "$PUSH_ONLY" -eq 1 && "$RELEASE_MODE_EXPLICIT" -eq 1 && "$RELEASE_MODE" != "push-only" ]]; then
+  echo "[ERROR] 参数冲突: --push-only 与显式 --release-mode ${RELEASE_MODE} 冲突" >&2
   exit 1
 fi
 
@@ -139,6 +169,19 @@ guard_remote_write() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "[DRY-RUN] 写操作守卫已拦截远端写入: ${action}"
     return 1
+  fi
+  return 0
+}
+
+# P1-2: 集中式 workflow 调度守卫（dry-run / --push-only / --release-mode push-only 一律拦截 gh workflow run）
+guard_workflow_dispatch() {
+  local action="$1"
+  if ! guard_remote_write "$action"; then
+    return 1
+  fi
+  if [[ "$PUSH_ONLY" -eq 1 || "$RELEASE_MODE" == "push-only" ]]; then
+    echo "[ERROR] 调度守卫拦截: push-only 模式禁止在 Bash 内触发 ${action}" >&2
+    return 2
   fi
   return 0
 }
@@ -756,6 +799,10 @@ PY
     log "[PUSH-ONLY OK] 已推送 ${TARGET_SHA} 到 origin/custom（由 Watcher 统一同步持久化并调度 CI）"
     exit 0
   fi
+  if [[ "$RELEASE_MODE" == "push-only" ]]; then
+    log "[RELEASE-MODE=push-only OK] 已推送 ${TARGET_SHA} 到 origin/custom（手动仅推送模式，未触发远端 workflow）"
+    exit 0
+  fi
 fi
 
 # 8. 触发 GitHub Actions 并按 (workflow, headSha == TARGET_SHA, [dispatch:<DISPATCH_ID>]) 三项联合分页精确轮询 CI
@@ -816,8 +863,12 @@ elif [[ "$RESUME_MODE" == "pushed" ]]; then
 fi
 
 if [[ "$NEED_DISPATCH" -eq 1 ]]; then
-  if ! guard_remote_write "gh workflow run ${WORKFLOW_FILE} (tag=${UPSTREAM_TAG}, expected_sha=${TARGET_SHA})"; then
+  GUARD_RC=0
+  guard_workflow_dispatch "gh workflow run ${WORKFLOW_FILE} (tag=${UPSTREAM_TAG}, expected_sha=${TARGET_SHA})" || GUARD_RC=$?
+  if [[ "$GUARD_RC" -eq 1 ]]; then
     exit 0
+  elif [[ "$GUARD_RC" -ne 0 ]]; then
+    exit 1
   fi
   emit_marker "DISPATCH_ID=${DISPATCH_ID}"
   emit_marker "STAGE=dispatching"
