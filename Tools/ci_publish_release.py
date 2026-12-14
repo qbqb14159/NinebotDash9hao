@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Strict, fail-closed GitHub Release publisher for NinebotDash9hao CI.
 
-Phase 3 Rev 2 (P0-4 + P1-3):
+Phase 3 Rev 3 (P0-4 + P1-3 + P1-2):
 - Pre-verifies repository accessibility via `gh api -i repos/<repo>` (HTTP 200 + valid JSON + full_name match).
 - Queries tag ref via `gh api -i repos/<repo>/git/ref/tags/<tag>` with explicit timeout:
   * ONLY HTTP 404 (after confirmed repo 200) means tag does not exist.
@@ -11,104 +11,36 @@ Phase 3 Rev 2 (P0-4 + P1-3):
   * HTTP 200: dereferences annotated tags to final commit SHA and fails closed if commit SHA != --target-sha.
 - Enforces three-way version consistency (v<ios_version> == <tag> == v<android_version>) unless overridden.
 - Queries release via `gh api -i repos/<repo>/releases/tags/<tag>` (strictly distinguishing 404 vs errors):
-  * Published release (`draft == false`): FORBIDS `gh release upload --clobber`; verifies tag SHA == --target-sha
-    and all 4 expected assets exist, are non-empty, and match local build sizes -> idempotent exit 0; else exit 1.
+  * Published release (`draft == false`): FORBIDS `gh release upload --clobber`; delegates to
+    `verify_release_assets.verify_release` (verifying Tag SHA == --target-sha, exact 4 paired filenames,
+    real SHA-256 of downloaded IPA/APK vs .sha256 files, AND byte-exact SHA-256 equality vs local build
+    to reject same-size-different-content) -> idempotent exit 0; else exit 1.
   * Confirmed 404: creates Draft Release (`--draft --target <sha>`), uploads 4 assets, verifies all 4 assets
-    are present and non-empty, then atomically publishes via `gh release edit --draft=false`.
+    via `verify_release_assets.verify_release(..., allow_draft=True)`, then atomically publishes via
+    `gh release edit --draft=false`.
   * Existing Draft Release (`draft == true`): uploads/verifies 4 assets and publishes via `--draft=false`.
 """
 
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
-from typing import Any
 
+# Import unified verifier from sibling module in Tools/
+TOOLS_DIR = Path(__file__).resolve().parent
+if str(TOOLS_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_DIR))
 
-HTTP_STATUS_RE = re.compile(r"^HTTP/\S+\s+(\d{3})\b")
-
-
-def parse_http_response(raw_stdout: str) -> tuple[int | None, str]:
-    """Parse HTTP status code and response body from `gh api -i` output.
-
-    Handles possible proxy/redirect multi-header blocks by selecting the final HTTP response block.
-    """
-    if not raw_stdout:
-        return None, ""
-
-    # Normalize CRLF to LF for uniform splitting
-    text = raw_stdout.replace("\r\n", "\n")
-    status_code: int | None = None
-    body = text
-
-    # Peel off one or more leading HTTP header blocks (e.g., 100 Continue or redirects)
-    while text.startswith("HTTP/"):
-        sep_idx = text.find("\n\n")
-        if sep_idx == -1:
-            header_block = text
-            rest = ""
-        else:
-            header_block = text[:sep_idx]
-            rest = text[sep_idx + 2 :]
-        first_line = header_block.splitlines()[0].strip() if header_block else ""
-        m = HTTP_STATUS_RE.match(first_line)
-        if not m:
-            return None, ""
-        status_code = int(m.group(1))
-        body = rest
-        if rest.startswith("HTTP/"):
-            text = rest
-        else:
-            break
-
-    return status_code, body
-
-
-def gh_api_get(
-    gh_bin: str,
-    endpoint: str,
-    *,
-    timeout: float = 30.0,
-) -> tuple[int | None, Any, str]:
-    """Execute `gh api -i <endpoint>` and return (http_status, parsed_json_or_none, error_msg).
-
-    Never treats non-404 errors, timeouts, missing HTTP headers, or malformed JSON as 404.
-    """
-    try:
-        proc = subprocess.run(
-            [gh_bin, "api", "-i", endpoint],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return None, None, f"gh api -i {endpoint} timed out after {timeout}s"
-    except OSError as exc:
-        return None, None, f"gh api -i {endpoint} execution failed: {exc}"
-
-    status_code, body = parse_http_response(proc.stdout)
-    if status_code is None:
-        err_detail = (proc.stderr or proc.stdout or "").strip() or f"exit={proc.returncode}"
-        return None, None, f"gh api -i {endpoint} returned no valid HTTP status ({err_detail})"
-
-    body_stripped = body.strip()
-    if not body_stripped:
-        if status_code == 404:
-            return 404, None, ""
-        return status_code, None, f"gh api -i {endpoint} returned HTTP {status_code} with empty body"
-
-    try:
-        parsed = json.loads(body_stripped)
-    except json.JSONDecodeError as exc:
-        return status_code, None, f"gh api -i {endpoint} returned invalid JSON (HTTP {status_code}): {exc}"
-
-    return status_code, parsed, ""
+from verify_release_assets import (  # noqa: E402
+    gh_api_get,
+    resolve_remote_tag_commit_sha,
+    verify_release,
+    verify_repo_accessible,
+)
 
 
 def run_gh_cmd(gh_bin: str, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess[str]:
@@ -126,102 +58,6 @@ def run_gh_cmd(gh_bin: str, args: list[str], *, timeout: float = 120.0) -> subpr
         detail = (proc.stderr or proc.stdout or "").strip() or f"exit={proc.returncode}"
         raise RuntimeError(f"gh {' '.join(args[:3])} failed (exit={proc.returncode}): {detail}")
     return proc
-
-
-def verify_repo_accessible(gh_bin: str, repo: str, *, timeout: float) -> None:
-    status, data, err = gh_api_get(gh_bin, f"repos/{repo}", timeout=timeout)
-    if status != 200 or not isinstance(data, dict):
-        raise RuntimeError(
-            f"Repository pre-check failed for {repo}: status={status}, err={err or data}"
-        )
-    full_name = str(data.get("full_name") or "")
-    if full_name.lower() != repo.lower():
-        raise RuntimeError(
-            f"Repository pre-check full_name mismatch: expected={repo!r}, actual={full_name!r}"
-        )
-    print(f"[PASS] Repository pre-check verified: {full_name} (HTTP 200)")
-
-
-def resolve_remote_tag_commit_sha(
-    gh_bin: str,
-    repo: str,
-    tag: str,
-    *,
-    timeout: float,
-) -> str | None:
-    """Return remote tag's dereferenced commit SHA if HTTP 200, or None ONLY on confirmed HTTP 404.
-
-    All other statuses (403, 429, 5xx), timeouts, malformed JSON, missing fields, or deref failures raise.
-    """
-    status, data, err = gh_api_get(gh_bin, f"repos/{repo}/git/ref/tags/{tag}", timeout=timeout)
-    if status == 404:
-        print(f"[INFO] Remote tag {tag} confirmed absent (HTTP 404)")
-        return None
-    if status != 200 or not isinstance(data, dict):
-        raise RuntimeError(
-            f"Remote tag query failed closed for {tag}: HTTP {status} ({err or data})"
-        )
-
-    obj = data.get("object")
-    if not isinstance(obj, dict):
-        raise RuntimeError(f"Remote tag {tag} response missing 'object' dict: {data}")
-
-    sha = str(obj.get("sha") or "").strip()
-    obj_type = str(obj.get("type") or "").strip()
-    if not sha or not obj_type:
-        raise RuntimeError(f"Remote tag {tag} response missing object.sha or object.type: {obj}")
-
-    # Dereference annotated tag objects (bounded to avoid infinite cycles)
-    depth = 0
-    while obj_type == "tag":
-        depth += 1
-        if depth > 5:
-            raise RuntimeError(f"Annotated tag dereference exceeded max depth for {tag}")
-        t_status, t_data, t_err = gh_api_get(gh_bin, f"repos/{repo}/git/tags/{sha}", timeout=timeout)
-        if t_status != 200 or not isinstance(t_data, dict):
-            raise RuntimeError(
-                f"Annotated tag dereference failed for {tag} ({sha}): HTTP {t_status} ({t_err or t_data})"
-            )
-        t_obj = t_data.get("object")
-        if not isinstance(t_obj, dict):
-            raise RuntimeError(f"Annotated tag object {sha} missing 'object' dict: {t_data}")
-        sha = str(t_obj.get("sha") or "").strip()
-        obj_type = str(t_obj.get("type") or "").strip()
-        if not sha or not obj_type:
-            raise RuntimeError(f"Annotated tag object {tag} missing dereferenced sha/type: {t_obj}")
-
-    if obj_type != "commit":
-        raise RuntimeError(f"Remote tag {tag} resolved to unexpected object type {obj_type!r} (sha={sha})")
-
-    print(f"[INFO] Remote tag {tag} exists and resolves to commit {sha}")
-    return sha
-
-
-def verify_assets_dict(
-    assets_list: Any,
-    expected_sizes: dict[str, int],
-    *,
-    strict_size_match: bool = True,
-) -> list[str]:
-    """Return list of discrepancy messages (empty list means all 4 assets verified)."""
-    if not isinstance(assets_list, list):
-        return ["release assets field is not a list"]
-
-    actual: dict[str, int] = {}
-    for item in assets_list:
-        if isinstance(item, dict) and item.get("name"):
-            actual[str(item["name"])] = int(item.get("size") or 0)
-
-    problems: list[str] = []
-    for name, exp_size in sorted(expected_sizes.items()):
-        act_size = actual.get(name)
-        if act_size is None:
-            problems.append(f"missing asset: {name}")
-        elif act_size <= 0:
-            problems.append(f"empty asset: {name} (size={act_size})")
-        elif strict_size_match and act_size != exp_size:
-            problems.append(f"size mismatch for {name}: remote={act_size} != local={exp_size}")
-    return problems
 
 
 def ensure_notes_file(notes_path: Path, release_tag: str, build: str) -> Path:
@@ -274,20 +110,19 @@ def publish_release(
         f"{apk_name}.sha256",
     ]
     asset_paths: list[Path] = []
-    expected_sizes: dict[str, int] = {}
     for name in expected_names:
         path = assets_dir / name
         if not path.is_file() or path.stat().st_size <= 0:
             raise RuntimeError(f"Required release asset missing or empty: {path}")
         asset_paths.append(path)
-        expected_sizes[name] = path.stat().st_size
 
     # 2. Pre-verify repository accessibility (must be HTTP 200)
     verify_repo_accessible(gh_bin, repo, timeout=api_timeout)
+    print(f"[PASS] Repository pre-check verified: {repo} (HTTP 200)")
 
     # 3. Strict tag ref query & SHA guard (P0-4)
     tag_commit_sha = resolve_remote_tag_commit_sha(gh_bin, repo, release_tag, timeout=api_timeout)
-    if tag_commit_sha is not None and tag_commit_sha != target_sha:
+    if tag_commit_sha is not None and tag_commit_sha.lower() != target_sha.lower():
         raise RuntimeError(
             f"Remote tag {release_tag} already exists and points to {tag_commit_sha} "
             f"!= target_sha ({target_sha}). Refusing to overwrite or clobber!"
@@ -305,27 +140,27 @@ def publish_release(
         is_draft = bool(rel_data.get("draft"))
         if not is_draft:
             # Published release: NEVER call `gh release upload --clobber`!
-            if tag_commit_sha is None:
-                raise RuntimeError(
-                    f"Published release {release_tag} exists but remote git tag ref is missing; "
-                    f"refusing to clobber, manual intervention required."
+            # Delegate to unified verify_release_assets (Tag SHA + exact 4 paired names + real SHA-256 + local byte-exact match)
+            try:
+                verify_release(
+                    gh_bin=gh_bin,
+                    repo=repo,
+                    tag=release_tag,
+                    expected_sha=target_sha,
+                    ipa_name=ipa_name,
+                    apk_name=apk_name,
+                    local_assets_dir=assets_dir,
+                    allow_draft=False,
+                    require_tag_ref=True,
+                    api_timeout=api_timeout,
                 )
-            if tag_commit_sha != target_sha:
+            except Exception as exc:
                 raise RuntimeError(
-                    f"Published release {release_tag} tag SHA ({tag_commit_sha}) != target_sha ({target_sha}); "
-                    f"refusing to clobber!"
-                )
-            problems = verify_assets_dict(
-                rel_data.get("assets"), expected_sizes, strict_size_match=True
-            )
-            if problems:
-                raise RuntimeError(
-                    f"Published release {release_tag} cannot be clobbered and has asset discrepancies: "
-                    f"{'; '.join(problems)}"
-                )
+                    f"Published release {release_tag} failed integrity check and cannot be clobbered: {exc}"
+                ) from exc
             print(
-                f"[PASS] Published release {release_tag} already verified at {target_sha} with all 4 "
-                f"matching non-empty assets (idempotent exit 0, no --clobber performed)."
+                f"[PASS] Published release {release_tag} already verified at {target_sha} with exact 4 "
+                f"paired assets & SHA-256 content match (idempotent exit 0, no --clobber performed)."
             )
             return 0
 
@@ -371,23 +206,20 @@ def publish_release(
             f"Release query failed closed for {release_tag}: HTTP {rel_status} ({rel_err or rel_data})"
         )
 
-    # 5. Re-query release assets before atomically publishing Draft -> Published
-    view_proc = run_gh_cmd(
-        gh_bin,
-        ["release", "view", release_tag, "--repo", repo, "--json", "assets"],
-        timeout=api_timeout,
+    # 5. Unified pre-publish Draft verification (exact 4 paired names + real SHA-256 + local byte-exact match)
+    verify_release(
+        gh_bin=gh_bin,
+        repo=repo,
+        tag=release_tag,
+        expected_sha=None,
+        ipa_name=ipa_name,
+        apk_name=apk_name,
+        local_assets_dir=assets_dir,
+        allow_draft=True,
+        require_tag_ref=False,
+        api_timeout=api_timeout,
     )
-    try:
-        view_data = json.loads(view_proc.stdout)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"gh release view returned invalid JSON: {exc}") from exc
-
-    problems = verify_assets_dict(
-        view_data.get("assets"), expected_sizes, strict_size_match=True
-    )
-    if problems:
-        raise RuntimeError(f"Release asset verification failed before publish: {'; '.join(problems)}")
-    print(f"[PASS] Verified all {len(expected_sizes)} non-empty release assets: {sorted(expected_sizes)}")
+    print(f"[PASS] Verified all 4 paired draft release assets & SHA-256 digests: {sorted(expected_names)}")
 
     # 6. Atomically publish Draft Release
     run_gh_cmd(

@@ -2,19 +2,19 @@
 # Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
 # SPDX-License-Identifier: GPL-3.0-only
 #
-# Phase 3 Rev 2 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
+# Phase 3 Rev 3 加固版：0-Token 自动合并、验收、双端单测与全自动 GitHub Release 发版闭环脚本。
 #
 # 用法:
 #   Tools/auto_release.sh <upstream_tag> [--dry-run] [--release-mode full|push-only] \
 #     [--dispatch-id <id>] [--resume-from-pushed <commit_sha>] [--resume-from-dispatching <commit_sha>]
 #
 # 退出码:
-#   0  成功（--dry-run 演练通过并清理临时 worktree / 正式模式 CI 绿灯且 Release 资产校验通过 / 幂等短路）
+#   0  成功（--dry-run 演练通过且 0 远端写入 / 正式模式 CI 绿灯且三端统一 Release 资产+SHA256 校验通过 / 幂等短路）
 #   1  前置检查失败（参数错误、并发锁冲突、custom 领先 origin/custom 或未知远端落后、无法获取上游 tag）
 #   2  git merge 存在非白名单冲突（在临时 worktree 中发生，日常工作区零改动）
 #   3  自动解冲突 / 同步脚本 / 不变量校验 / 缺失 Release 签名配置 / 双端单测 / CHANGELOG 提交失败（日常工作区零改动）
-#   4  push 失败、CI 触发失败、CI 失败（conclusion != success）或 Release 资产不完整
-#   5  已推送并触发 CI，但轮询超时仍在运行（已实时输出 COMMIT_SHA / DISPATCH_ID / WORKFLOW_RUN_ID 供 watcher 续查）
+#   4  push 失败、远端 SHA 漂移、CI 触发失败、同一 dispatch_id 重复 Run、CI 失败或 Release 资产不完整
+#   5  已推送/已触发 CI，但轮询超时仍在运行（已实时输出 COMMIT_SHA / DISPATCH_ID / WORKFLOW_RUN_ID 供 watcher 续查）
 
 set -euo pipefail
 
@@ -29,6 +29,8 @@ WATCHER_ARTIFACTS_DIR="${WATCHER_ARTIFACTS_DIR:-$HOME/Library/Application Suppor
 LOCK_DIR="${NINEBOTDASH_AUTO_RELEASE_LOCK_DIR:-${TMPDIR:-/tmp}/ninebotdash-auto-release.lock.d}"
 CI_POLL_TIMEOUT_SEC="${NINEBOTDASH_CI_POLL_TIMEOUT_SEC:-1200}"
 CI_POLL_INTERVAL_SEC="${NINEBOTDASH_CI_POLL_INTERVAL_SEC:-30}"
+CI_PER_PAGE="${NINEBOTDASH_CI_PER_PAGE:-100}"
+CI_MAX_PAGES="${NINEBOTDASH_CI_MAX_PAGES:-5}"
 REQUIRE_RELEASE_SIGNING="${NINEBOTDASH_REQUIRE_RELEASE_SIGNING:-1}"
 
 UPSTREAM_TAG=""
@@ -126,6 +128,16 @@ emit_marker() {
   printf '%s\n' "$1" >> "$LOG_FILE"
 }
 
+# P0-1: 集中式远端写操作守卫（dry-run 模式下拦截所有 git push / gh workflow run 等远端写入）
+guard_remote_write() {
+  local action="$1"
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    log "[DRY-RUN] 写操作守卫已拦截远端写入: ${action}"
+    return 1
+  fi
+  return 0
+}
+
 generate_dispatch_id() {
   local tag="$1"
   local ts
@@ -201,73 +213,118 @@ fi
 
 GH_BIN="${GH_BIN:-${NINEBOTDASH_GH_BIN:-$(command -v gh || echo /opt/homebrew/bin/gh)}}"
 
-# 校验 Release 资产完整性（非 draft 且 4 个资产均非空）
+# P1-2: 统一调用 Tools/verify_release_assets.py 核验 Release Tag SHA + 配对文件名 + 真实 SHA-256 摘要
 verify_release_complete() {
   local tag="$1"
+  local expected_sha="${2:-}"
   [[ -x "$GH_BIN" ]] || return 1
-  local rel_json=""
-  rel_json="$("$GH_BIN" release view "$tag" --repo "$FORK_REPO" --json isDraft,url,assets 2>/dev/null)" || return 1
-  python3 - "$rel_json" <<'PY'
+  local verifier="$SCRIPT_DIR/verify_release_assets.py"
+  [[ -f "$verifier" ]] || return 1
+
+  local cmd=(python3 "$verifier" --repo "$FORK_REPO" --tag "$tag" --gh-bin "$GH_BIN" --json)
+  if [[ -n "$expected_sha" ]]; then
+    cmd+=(--expected-sha "$expected_sha")
+  fi
+
+  local out=""
+  if ! out="$("${cmd[@]}" 2>>"$LOG_FILE")"; then
+    return 1
+  fi
+  python3 - "$out" <<'PY'
 import json, sys
 data = json.loads(sys.argv[1])
-if data.get("isDraft"):
+if not data.get("ok"):
     sys.exit(1)
-assets = [a for a in (data.get("assets") or []) if int(a.get("size") or 0) > 0]
-names = [str(a.get("name") or "") for a in assets]
-ok = (
-    len(assets) >= 4
-    and any(n.endswith(".ipa") for n in names)
-    and any(n.endswith(".ipa.sha256") for n in names)
-    and any(n.endswith(".apk") for n in names)
-    and any(n.endswith(".apk.sha256") for n in names)
-)
-if not ok:
-    sys.exit(1)
-print(data.get("url") or "")
+print(data.get("release_url") or "")
 PY
 }
 
-# P0-3: 三项联合精确匹配 Run（workflow=build-ios-ipa.yml + headSha==TARGET_SHA + [dispatch:<DISPATCH_ID>]）
-# 退出码: 0=找到并打印 run_id, 1=API 正常但未找到匹配 Run, 2=API 查询失败/异常
+# P0-2 + P0-3: 有界分页查询 Workflow Runs（per_page=100, max_pages=5），严格三项联合匹配，多匹配立即阻断
+# 退出码:
+#   0 = 恰好找到 1 条精确匹配 Run（stdout 打印 run_id）
+#   1 = API 正常翻页完成，0 条匹配
+#   2 = API 查询失败或 JSON 非法
+#   3 = 同一 dispatch_id 匹配到多条 Run（重复调度冲突，必须阻断）
 find_correlated_run_id() {
   local target_sha="$1"
   local dispatch_id="$2"
-  local runs_json=""
-  if ! runs_json="$("$GH_BIN" run list \
-    --repo "$FORK_REPO" \
-    --workflow "$WORKFLOW_FILE" \
-    --limit 30 \
-    --json databaseId,headSha,createdAt,status,conclusion,displayTitle,name,workflowName 2>/dev/null)"; then
-    return 2
-  fi
-  python3 - "$runs_json" "$target_sha" "$dispatch_id" <<'PY'
-import json, sys
-try:
-    runs = json.loads(sys.argv[1])
-except Exception:
-    sys.exit(2)
-if not isinstance(runs, list):
-    sys.exit(2)
-target_sha = sys.argv[2]
-dispatch_id = sys.argv[3]
+  python3 - "$GH_BIN" "$FORK_REPO" "$WORKFLOW_FILE" "$target_sha" "$dispatch_id" "$CI_PER_PAGE" "$CI_MAX_PAGES" <<'PY'
+import json, subprocess, sys
+
+gh_bin, repo, wf_file, target_sha, dispatch_id = sys.argv[1:6]
+per_page = max(1, int(sys.argv[6]))
+max_pages = max(1, int(sys.argv[7]))
 marker = f"[dispatch:{dispatch_id}]"
-matches = []
-for r in runs:
-    if not isinstance(r, dict):
-        continue
-    if r.get("headSha") != target_sha:
-        continue
-    title = str(r.get("displayTitle") or "")
-    name = str(r.get("name") or "")
-    if marker not in title and marker not in name:
-        continue
-    matches.append((str(r.get("createdAt") or ""), str(r.get("databaseId") or "")))
-if not matches:
+
+matched = {}
+for page in range(1, max_pages + 1):
+    endpoint = f"repos/{repo}/actions/workflows/{wf_file}/runs?per_page={per_page}&page={page}"
+    try:
+        proc = subprocess.run(
+            [gh_bin, "api", endpoint],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except Exception as exc:
+        print(f"[ERROR] gh api {endpoint} failed: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip() or f"exit={proc.returncode}"
+        print(f"[ERROR] gh api {endpoint} failed: {err}", file=sys.stderr)
+        sys.exit(2)
+
+    try:
+        payload = json.loads(proc.stdout)
+    except Exception as exc:
+        print(f"[ERROR] gh api {endpoint} invalid JSON: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    if isinstance(payload, dict):
+        runs = payload.get("workflow_runs")
+    elif isinstance(payload, list):
+        runs = payload
+    else:
+        print(f"[ERROR] gh api {endpoint} unexpected JSON payload type", file=sys.stderr)
+        sys.exit(2)
+
+    if not isinstance(runs, list):
+        print(f"[ERROR] gh api {endpoint} missing workflow_runs list", file=sys.stderr)
+        sys.exit(2)
+
+    for r in runs:
+        if not isinstance(r, dict):
+            continue
+        path = str(r.get("path") or "")
+        if path and not path.endswith(wf_file):
+            continue
+        head_sha = str(r.get("head_sha") or r.get("headSha") or "")
+        if head_sha != target_sha:
+            continue
+        title = str(r.get("display_title") or r.get("displayTitle") or "")
+        name = str(r.get("name") or "")
+        if marker not in title and marker not in name:
+            continue
+        run_id = str(r.get("id") or r.get("databaseId") or "")
+        if run_id:
+            matched[run_id] = str(r.get("created_at") or r.get("createdAt") or "")
+
+    if len(runs) < per_page:
+        break
+
+if len(matched) > 1:
+    print(
+        f"[ERROR] 同一 dispatch_id={dispatch_id} 匹配到多个 Workflow Run: {sorted(matched.keys())}，拒绝模糊关联！",
+        file=sys.stderr,
+    )
+    sys.exit(3)
+
+if len(matched) == 0:
     sys.exit(1)
-matches.sort(key=lambda x: x[0], reverse=True)
-if not matches[0][1]:
-    sys.exit(1)
-print(matches[0][1])
+
+print(next(iter(matched.keys())))
 PY
 }
 
@@ -366,12 +423,44 @@ TARGET_SHA=""
 BUILT_LOCAL_RELEASE_APK=0
 
 if [[ -n "$RESUME_MODE" ]]; then
-  # P0-2 恢复入口：跳过合并与推送，直接进入精确 dispatch / CI 轮询
+  # P0-2 恢复入口：跳过合并与推送，严格区分 pushed vs dispatching 与 --dry-run 只读模式
   TARGET_SHA="$RESUME_COMMIT_SHA"
   if [[ -z "$DISPATCH_ID" ]]; then
     DISPATCH_ID="$(generate_dispatch_id "$UPSTREAM_TAG")"
   fi
-  log "[RESUME] 从阶段 ${RESUME_MODE} 恢复: tag=${UPSTREAM_TAG} target_sha=${TARGET_SHA} dispatch_id=${DISPATCH_ID}"
+  log "[RESUME] 从阶段 ${RESUME_MODE} 恢复: tag=${UPSTREAM_TAG} target_sha=${TARGET_SHA} dispatch_id=${DISPATCH_ID} dry_run=${DRY_RUN}"
+
+  if [[ "$RESUME_MODE" == "pushed" ]]; then
+    # P0-2: pushed 恢复前必须核验远端 origin/custom SHA == TARGET_SHA
+    log "[STEP] 核验远端 origin/custom 是否仍等于 ${TARGET_SHA}"
+    if ! git -C "$REPO_ROOT" fetch origin "+refs/heads/custom:refs/remotes/origin/custom" >>"$LOG_FILE" 2>&1; then
+      echo "[ERROR] pushed 恢复阶段 git fetch origin custom 失败，禁止盲目调度" >&2
+      tail -n 20 "$LOG_FILE" >&2
+      exit 4
+    fi
+    REMOTE_CUSTOM_SHA="$(git -C "$REPO_ROOT" rev-parse --verify refs/remotes/origin/custom 2>/dev/null || true)"
+    if [[ "$REMOTE_CUSTOM_SHA" != "$TARGET_SHA" ]]; then
+      echo "[ERROR] 远端 origin/custom (${REMOTE_CUSTOM_SHA}) != 预期 commit_sha (${TARGET_SHA})，拒绝触发 workflow！" >&2
+      exit 4
+    fi
+  fi
+
+  # P0-1: --resume-from-pushed / --resume-from-dispatching 与 --dry-run 组合：仅只读核验后退出 0，绝不写远端
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    FIND_RC=0
+    EXISTING_RUN_ID=""
+    if [[ -x "$GH_BIN" ]]; then
+      EXISTING_RUN_ID="$(find_correlated_run_id "$TARGET_SHA" "$DISPATCH_ID")" || FIND_RC=$?
+    else
+      FIND_RC=1
+    fi
+    if [[ "$FIND_RC" -eq 3 ]]; then
+      echo "[ERROR] dry-run 只读核验发现同一 dispatch_id 匹配多个 Run，阻断" >&2
+      exit 4
+    fi
+    log "[DRY-RUN OK] 恢复模式 (${RESUME_MODE}) 只读核验完成: target_sha=${TARGET_SHA} dispatch_id=${DISPATCH_ID} existing_run_id=${EXISTING_RUN_ID:-none} (0 次远端写操作)"
+    exit 0
+  fi
 else
   # 1. 严格 Git 同步前置护栏（P0-1：全程不修改主工作区）
   if ! git -C "$REPO_ROOT" rev-parse --verify refs/heads/custom >/dev/null 2>&1; then
@@ -429,11 +518,11 @@ else
     exit 1
   fi
 
-  # 2.5 幂等短路：若 UPSTREAM_REF 已是核验过的 origin/custom 祖先且目标 Release 资产已完整，直接退出 0
+  # 2.5 幂等短路：若 UPSTREAM_REF 已是核验过的 origin/custom 祖先且目标 Release 资产与摘要已完整，直接退出 0
   if git -C "$REPO_ROOT" merge-base --is-ancestor "$UPSTREAM_REF" "$BASE_REF"; then
     if [[ "$DRY_RUN" -eq 0 ]]; then
-      if EXISTING_URL="$(verify_release_complete "$UPSTREAM_TAG")"; then
-        log "[IDEMPOTENT] ${UPSTREAM_TAG} 已合并到 origin/custom 且 GitHub Release 资产完整，跳过重复发版"
+      if EXISTING_URL="$(verify_release_complete "$UPSTREAM_TAG" "$BASE_SHA")"; then
+        log "[IDEMPOTENT] ${UPSTREAM_TAG} 已合并到 origin/custom 且 GitHub Release 资产与摘要完整，跳过重复发版"
         emit_marker "COMMIT_SHA=${BASE_SHA}"
         emit_marker "STAGE=released"
         emit_marker "RELEASE_URL=${EXISTING_URL:-https://github.com/${FORK_REPO}/releases/tag/${UPSTREAM_TAG}}"
@@ -541,7 +630,6 @@ PY
       "$TMP_WORKTREE/AndroidApp/gradlew" -p "$TMP_WORKTREE/AndroidApp" :core:test :app:testDebugUnitTest --no-daemon
 
     if [[ "${NINEBOTDASH_SKIP_HEAVY_BUILDS:-0}" != "1" ]]; then
-      # P1-1: 先校验并准备临时 keystore.properties（严禁缺失时静默降级 assembleDebug）
       KS_RC=0
       prepare_worktree_keystore "$TMP_WORKTREE" || KS_RC=$?
       if [[ "$KS_RC" -eq 1 ]]; then
@@ -570,12 +658,12 @@ PY
     log "[INFO] NINEBOTDASH_SKIP_LOCAL_TESTS=1（测试模式跳过本地构建与单测）"
   fi
 
-  # Dry-run 模式到此结束（trap 自动销毁临时 worktree，日常工作区与 refs/heads/custom 零改动）
+  # Dry-run 模式到此结束（trap 自动销毁临时 worktree，日常工作区与 refs/heads/custom 零改动，0 远端写操作）
   if [[ "$DRY_RUN" -eq 1 ]]; then
     DRY_SHA="$(git -C "$TMP_WORKTREE" rev-parse HEAD)"
     emit_marker "COMMIT_SHA=${DRY_SHA}"
     emit_marker "STAGE=merged"
-    log "[DRY-RUN OK] 临时 worktree 全链路演练通过 (tag=${UPSTREAM_TAG})"
+    log "[DRY-RUN OK] 临时 worktree 全链路演练通过 (tag=${UPSTREAM_TAG}, 0 次远端写操作)"
     exit 0
   fi
 
@@ -634,7 +722,10 @@ PY
 
   TARGET_SHA="$(git -C "$TMP_WORKTREE" rev-parse HEAD)"
 
-  # 7. 推送临时 worktree 的 HEAD 到 origin/custom（绝不触碰日常开发工作区）
+  # 7. 推送临时 worktree 的 HEAD 到 origin/custom（经集中写操作守卫拦截）
+  if ! guard_remote_write "git push origin HEAD:refs/heads/custom"; then
+    exit 0
+  fi
   emit_marker "COMMIT_SHA=${TARGET_SHA}"
   emit_marker "STAGE=pushing"
   log "[STEP] git -C $TMP_WORKTREE push origin HEAD:refs/heads/custom"
@@ -646,7 +737,6 @@ PY
   emit_marker "LAST_AUTO_PUSHED_SHA=${TARGET_SHA}"
   emit_marker "STAGE=pushed"
 
-  # 若推送前已构建本地 Release APK，则归档副本到仓库外目录（严禁写入仓库内 dist/）
   if [[ "$BUILT_LOCAL_RELEASE_APK" -eq 1 && "${NINEBOTDASH_SKIP_LOCAL_APK:-0}" != "1" ]]; then
     APK_PATH="$(find "$TMP_WORKTREE/AndroidApp/app/build/outputs/apk/release" -name '*.apk' | head -n 1 || true)"
     if [[ -n "$APK_PATH" ]]; then
@@ -657,7 +747,7 @@ PY
   fi
 fi
 
-# 8. 触发 GitHub Actions 并按 (workflow, headSha == TARGET_SHA, [dispatch:<DISPATCH_ID>]) 三项联合精确关联轮询 CI
+# 8. 触发 GitHub Actions 并按 (workflow, headSha == TARGET_SHA, [dispatch:<DISPATCH_ID>]) 三项联合分页精确轮询 CI
 if [[ ! -x "$GH_BIN" ]]; then
   echo "[ERROR] 未找到可执行 gh CLI: $GH_BIN" >&2
   exit 4
@@ -675,8 +765,27 @@ fi
 WORKFLOW_RUN_ID=""
 NEED_DISPATCH=1
 
-if [[ "$RESUME_MODE" == "dispatching" || "$RESUME_MODE" == "pushed" ]]; then
-  # 恢复前先核对远端是否已存在该 (workflow, TARGET_SHA, DISPATCH_ID) 对应的 Run，防止重复触发
+if [[ "$RESUME_MODE" == "dispatching" ]]; then
+  # P0-2: dispatching 状态严禁再次调用 gh workflow run，仅允许只读查询
+  NEED_DISPATCH=0
+  FIND_RC=0
+  EXISTING_RUN_ID="$(find_correlated_run_id "$TARGET_SHA" "$DISPATCH_ID")" || FIND_RC=$?
+  if [[ "$FIND_RC" -eq 0 && -n "$EXISTING_RUN_ID" ]]; then
+    WORKFLOW_RUN_ID="$EXISTING_RUN_ID"
+    emit_marker "DISPATCH_ID=${DISPATCH_ID}"
+    emit_marker "WORKFLOW_RUN_ID=${WORKFLOW_RUN_ID}"
+    emit_marker "STAGE=awaiting_ci"
+    log "[RESUME] dispatching 只读查询匹配到唯一 Run: id=${WORKFLOW_RUN_ID}"
+  elif [[ "$FIND_RC" -eq 3 ]]; then
+    echo "[ERROR] dispatching 恢复发现同一 dispatch_id 匹配到多个 Run，阻断！" >&2
+    exit 4
+  elif [[ "$FIND_RC" -eq 2 ]]; then
+    echo "[ERROR] dispatching 恢复查询 GitHub Actions Run 失败，禁止重调度！" >&2
+    exit 4
+  else
+    log "[RESUME] dispatching 恢复暂未在分页结果中发现 Run，仅轮询等待，绝不重复触发 workflow"
+  fi
+elif [[ "$RESUME_MODE" == "pushed" ]]; then
   FIND_RC=0
   EXISTING_RUN_ID="$(find_correlated_run_id "$TARGET_SHA" "$DISPATCH_ID")" || FIND_RC=$?
   if [[ "$FIND_RC" -eq 0 && -n "$EXISTING_RUN_ID" ]]; then
@@ -685,23 +794,30 @@ if [[ "$RESUME_MODE" == "dispatching" || "$RESUME_MODE" == "pushed" ]]; then
     emit_marker "DISPATCH_ID=${DISPATCH_ID}"
     emit_marker "WORKFLOW_RUN_ID=${WORKFLOW_RUN_ID}"
     emit_marker "STAGE=awaiting_ci"
-    log "[RESUME] 远端已存在精确匹配 Run: id=${WORKFLOW_RUN_ID} (headSha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})，跳过重复触发"
+    log "[RESUME] 远端已存在唯一精确匹配 Run: id=${WORKFLOW_RUN_ID}，跳过重复触发"
+  elif [[ "$FIND_RC" -eq 3 ]]; then
+    echo "[ERROR] pushed 恢复发现同一 dispatch_id 匹配到多个 Run，阻断！" >&2
+    exit 4
   elif [[ "$FIND_RC" -eq 2 ]]; then
-    echo "[ERROR] 恢复阶段查询 GitHub Actions Run 失败，禁止盲目重复触发 workflow！" >&2
+    echo "[ERROR] pushed 恢复阶段查询 GitHub Actions Run 失败，禁止盲目触发 workflow！" >&2
     exit 4
   fi
 fi
 
 if [[ "$NEED_DISPATCH" -eq 1 ]]; then
+  if ! guard_remote_write "gh workflow run ${WORKFLOW_FILE} (tag=${UPSTREAM_TAG}, expected_sha=${TARGET_SHA})"; then
+    exit 0
+  fi
   emit_marker "DISPATCH_ID=${DISPATCH_ID}"
   emit_marker "STAGE=dispatching"
-  log "[STEP] 触发 GitHub Workflow ${WORKFLOW_FILE} (release_tag=${UPSTREAM_TAG}, publish_release=${PUBLISH_RELEASE_FLAG}, target_sha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})"
+  log "[STEP] 触发 GitHub Workflow ${WORKFLOW_FILE} (release_tag=${UPSTREAM_TAG}, publish_release=${PUBLISH_RELEASE_FLAG}, expected_sha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})"
   if ! "$GH_BIN" workflow run "$WORKFLOW_FILE" \
     --repo "$FORK_REPO" \
     --ref custom \
     -f "release_tag=${UPSTREAM_TAG}" \
     -f "publish_release=${PUBLISH_RELEASE_FLAG}" \
-    -f "dispatch_id=${DISPATCH_ID}" >>"$LOG_FILE" 2>&1; then
+    -f "dispatch_id=${DISPATCH_ID}" \
+    -f "expected_sha=${TARGET_SHA}" >>"$LOG_FILE" 2>&1; then
     echo "[ERROR] 触发 GitHub Workflow 失败" >&2
     tail -n 40 "$LOG_FILE" >&2
     exit 4
@@ -710,7 +826,7 @@ fi
 
 DEADLINE=$(( $(date -u +%s) + CI_POLL_TIMEOUT_SEC ))
 
-log "[STEP] 按 (workflow=${WORKFLOW_FILE}, headSha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID}) 三项联合精确轮询 CI（timeout=${CI_POLL_TIMEOUT_SEC}s, interval=${CI_POLL_INTERVAL_SEC}s）"
+log "[STEP] 按 (workflow=${WORKFLOW_FILE}, headSha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID}) 有界分页精确轮询 CI（timeout=${CI_POLL_TIMEOUT_SEC}s, interval=${CI_POLL_INTERVAL_SEC}s）"
 while [[ $(date -u +%s) -le "$DEADLINE" ]]; do
   if [[ -z "$WORKFLOW_RUN_ID" ]]; then
     FIND_RC=0
@@ -719,7 +835,10 @@ while [[ $(date -u +%s) -le "$DEADLINE" ]]; do
       WORKFLOW_RUN_ID="$FOUND_ID"
       emit_marker "WORKFLOW_RUN_ID=${WORKFLOW_RUN_ID}"
       emit_marker "STAGE=awaiting_ci"
-      log "[OK] 精确匹配到 CI run: id=${WORKFLOW_RUN_ID} (headSha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})"
+      log "[OK] 精确匹配到唯一 CI run: id=${WORKFLOW_RUN_ID} (headSha=${TARGET_SHA}, dispatch_id=${DISPATCH_ID})"
+    elif [[ "$FIND_RC" -eq 3 ]]; then
+      echo "[ERROR] 轮询发现同一 dispatch_id=${DISPATCH_ID} 匹配到多个 Run，立即阻断！" >&2
+      exit 4
     else
       sleep "$CI_POLL_INTERVAL_SEC"
       continue
@@ -765,13 +884,13 @@ PY
         emit_marker "STAGE=ci_passed"
         log "[OK] CI run ${WORKFLOW_RUN_ID} 已绿灯通过"
         if [[ "$RELEASE_MODE" == "full" ]]; then
-          if RELEASE_URL="$(verify_release_complete "$UPSTREAM_TAG")"; then
+          if RELEASE_URL="$(verify_release_complete "$UPSTREAM_TAG" "$TARGET_SHA")"; then
             emit_marker "STAGE=released"
             emit_marker "RELEASE_URL=${RELEASE_URL:-https://github.com/${FORK_REPO}/releases/tag/${UPSTREAM_TAG}}"
-            log "[SUCCESS] Release ${UPSTREAM_TAG} 资产校验完整"
+            log "[SUCCESS] Release ${UPSTREAM_TAG} 三端统一资产与 SHA-256 摘要校验完整"
             exit 0
           else
-            echo "[ERROR] CI 通过但 Release ${UPSTREAM_TAG} 资产不完整或仍为 Draft" >&2
+            echo "[ERROR] CI 通过但 Release ${UPSTREAM_TAG} 资产、Tag SHA 或 SHA-256 摘要校验失败" >&2
             exit 4
           fi
         else

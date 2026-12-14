@@ -161,7 +161,13 @@ class InvariantChecker:
                 text=True,
                 check=False,
             )
-            if merge_base.returncode == 0 and merge_base.stdout.strip():
+            if merge_base.returncode != 0 or not merge_base.stdout.strip():
+                err_detail = (merge_base.stderr or merge_base.stdout or "").strip() or f"exit={merge_base.returncode}"
+                self.fail(
+                    f"无法计算 HEAD 与 refs/remotes/upstream/main 的共同祖先（可能是浅克隆 fetch-depth=1），"
+                    f"拒绝跳过上游 Themes/ 保护检查: {err_detail}"
+                )
+            else:
                 base_sha = merge_base.stdout.strip()
                 diff = subprocess.run(
                     [
@@ -179,11 +185,17 @@ class InvariantChecker:
                     text=True,
                     check=False,
                 )
-                changed = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
-                if changed:
-                    self.fail(f"上游 Themes/ 被修改（违反零冲突红线）: {changed[:10]}")
+                if diff.returncode != 0:
+                    err_detail = (diff.stderr or diff.stdout or "").strip() or f"exit={diff.returncode}"
+                    self.fail(
+                        f"git diff 检查上游 Themes/ 异常失败（禁止把异常空输出当成 0 改动）: {err_detail}"
+                    )
                 else:
-                    self.ok("上游 Sources/NinebotDashCore/Themes/ 相对共同祖先 0 改动")
+                    changed = [ln.strip() for ln in diff.stdout.splitlines() if ln.strip()]
+                    if changed:
+                        self.fail(f"上游 Themes/ 被修改（违反零冲突红线）: {changed[:10]}")
+                    else:
+                        self.ok("上游 Sources/NinebotDashCore/Themes/ 相对共同祖先 0 改动")
         else:
             if self.require_upstream_ref:
                 self.fail("缺少 refs/remotes/upstream/main，且已启用 --require-upstream-ref，拒绝跳过上游 Themes/ 对比")
