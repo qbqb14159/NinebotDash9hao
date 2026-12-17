@@ -10163,6 +10163,53 @@ final class NinebotDashCoreTests: XCTestCase {
         XCTAssertNil(tel.freshReadings(at: 146.0).packVoltageVolts)
     }
 
+    func testSlowBleAt220msWithNosAndGearFairlyAlternatesWithoutStarvingGear() throws {
+        // Reproduces the Δt >= 0.21s slow-BLE cliff where `.nos` (0x01:0x5E, 0.42s) and `.gear`
+        // (0x01:0x09, 0.42s) both become due every 2 slots (~0.44s) after `.speed` anti-stall:
+        // fair oldest-poll-first arbitration must alternate them so `.gear` is never starved.
+        let transport = MockBLETransport()
+        let vehicle = try MockNinebotV2VehicleResponder(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16)
+        vehicle.setRegister(board: 0x01, register: 0x26, uint16LE: 320) // 32.0 km/h
+        vehicle.setRegister(board: 0x01, register: 0xBD, int16LE: 1150) // 1150 W
+        vehicle.setRegister(board: 0x01, register: 0xB5, uint16LE: 27)  // 27 %
+        vehicle.setRegister(board: 0x01, register: 0x33, uint16LE: 7400) // 74.00 V
+        vehicle.setRegister(board: 0x01, register: 0x5E, uint16LE: 100) // Factory NOS 100%
+        vehicle.setRegister(board: 0x01, register: 0x09, uint16LE: 2)   // Gear D
+        vehicle.attach(to: transport)
+
+        let timing = NinebotBLETelemetryClient.TimingConfig(
+            authTimeoutSec: 1.0, requestTimeoutSec: 0.4, pollIntervalSec: 0.22,
+            registerCooldownSec: 10.0, maxConsecutiveTimeouts: 4, maxConsecutiveMACErrors: 2,
+            reconnectBaseDelaySec: 0.06, reconnectMaxDelaySec: 0.12
+        )
+        let client = NinebotBLETelemetryClient(transport: transport, timing: timing)
+        client.setNitroPollingEnabled(true)
+        client.setGearPollingMode(.standard)
+        client.connect(credentials: NinebotBLECredentials(sn: Self.vecSN, bleKeyHex: Self.vecBLEKeyHex16), profile: .defaultTwoWheeler)
+
+        let deadline = Date().addingTimeInterval(6.0)
+        while Date() < deadline {
+            if client.readStats.ok >= 14 && client.telemetry.gearRaw != nil && client.telemetry.nosPercent != nil {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.03)
+        }
+        let snap = client.telemetry
+        client.disconnect()
+        client.syncBarrier()
+
+        let reqs = vehicle.auditedRequests.filter { !$0.isHandshake }
+        let speedPolls = reqs.filter { $0.board == 0x01 && $0.register == 0x26 }.count
+        let nosPolls = reqs.filter { $0.board == 0x01 && $0.register == 0x5E }.count
+        let gearPolls = reqs.filter { $0.board == 0x01 && $0.register == 0x09 }.count
+
+        XCTAssertGreaterThanOrEqual(speedPolls, 3)
+        XCTAssertGreaterThanOrEqual(nosPolls, 1, "Slow BLE (0.22s) must still poll factory NOS (0x01:0x5E)")
+        XCTAssertGreaterThanOrEqual(gearPolls, 1, "Slow BLE (0.22s) must fairly alternate with NOS without starving 0x01:0x09 gear")
+        XCTAssertEqual(snap.nosPercent, 100)
+        XCTAssertEqual(snap.gearRaw, 2)
+    }
+
     func testRendererPerfCachesDynamicBackdropWallpaperInvalidationAndTiming() throws {
         func makeSolidCGImage(width: Int, height: Int, r: CGFloat, g: CGFloat, b: CGFloat) throws -> CGImage {
             let cs = CGColorSpaceCreateDeviceRGB()

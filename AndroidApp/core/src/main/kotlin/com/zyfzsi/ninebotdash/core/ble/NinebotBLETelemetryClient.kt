@@ -2288,20 +2288,15 @@ class NinebotBLETelemetryClient(
             return NinebotTelemetryField.POWER
         }
 
-        if (nitroPollingEnabled && isReady(NinebotTelemetryField.NOS)) {
-            val nosInterval = if (!loggedFactoryNosDetected && consecutiveZeroNosReads >= 6) 5.0 else 0.42
-            if (lastNosPollUptime == 0.0 || (now - lastNosPollUptime) >= nosInterval) {
-                lastNosPollUptime = now
-                pollsSinceLastLowFreq += 1
-                return NinebotTelemetryField.NOS
-            }
-        }
+        val nosInterval = if (!loggedFactoryNosDetected && consecutiveZeroNosReads >= 6) 5.0 else 0.42
+        val nosDue = nitroPollingEnabled && isReady(NinebotTelemetryField.NOS) &&
+            (lastNosPollUptime == 0.0 || (now - lastNosPollUptime) >= nosInterval)
 
         // Demand-driven adaptive gear polling (`DIS 0x01:0x09`):
         // - OFF (default for non-gear themes): 0 BLE reads!
         // - STANDARD: ~0.42s (~2.3 Hz) + 3.0s post-shift burst (0.15s stationary / 0.20s riding);
         // - FAST (gear-FX themes like `gearshift`): 0.15s stationary / 0.20s riding (~3.5–5.5 Hz).
-        if (gearPollingMode != NinebotGearPollingMode.OFF &&
+        val gearDue = if (gearPollingMode != NinebotGearPollingMode.OFF &&
             isReady(NinebotTelemetryField.GEAR) &&
             (everSucceededFields.contains(NinebotTelemetryField.GEAR) ||
                 everSucceededFields.contains(NinebotTelemetryField.SPEED) ||
@@ -2315,11 +2310,29 @@ class NinebotBLETelemetryClient(
             } else {
                 0.42
             }
-            if (lastGearPollUptime == 0.0 || (now - lastGearPollUptime) >= gearInterval) {
+            lastGearPollUptime == 0.0 || (now - lastGearPollUptime) >= gearInterval
+        } else {
+            false
+        }
+
+        if (nosDue && gearDue) {
+            if (lastGearPollUptime < lastNosPollUptime) {
                 lastGearPollUptime = now
                 pollsSinceLastLowFreq += 1
                 return NinebotTelemetryField.GEAR
+            } else {
+                lastNosPollUptime = now
+                pollsSinceLastLowFreq += 1
+                return NinebotTelemetryField.NOS
             }
+        } else if (nosDue) {
+            lastNosPollUptime = now
+            pollsSinceLastLowFreq += 1
+            return NinebotTelemetryField.NOS
+        } else if (gearDue) {
+            lastGearPollUptime = now
+            pollsSinceLastLowFreq += 1
+            return NinebotTelemetryField.GEAR
         }
 
         // 2:1 speed:power ratio boosts live speed polling (~6.3 Hz vs ~4.6 Hz) without increasing total BLE radio traffic.

@@ -2376,20 +2376,15 @@ public final class NinebotBLETelemetryClient {
         // Smart factory NOS (`DIS 0x01:0x5E`) polling when global Nitro is enabled:
         // - Active NOS vehicles poll every ~0.42s (~2.4 Hz) to catch real-time `nos_value` decay;
         // - Non-NOS vehicles returning `0x0000` >= 6 times automatically demote to a gentle 5.0s check.
-        if nitroPollingEnabled && isReady(.nos) {
-            let nosInterval = (!loggedFactoryNosDetected && consecutiveZeroNosReads >= 6) ? 5.0 : 0.42
-            if lastNosPollUptime == 0 || (now - lastNosPollUptime) >= nosInterval {
-                lastNosPollUptime = now
-                pollsSinceLastLowFreq += 1
-                return .nos
-            }
-        }
+        let nosInterval = (!loggedFactoryNosDetected && consecutiveZeroNosReads >= 6) ? 5.0 : 0.42
+        let nosDue = nitroPollingEnabled && isReady(.nos) && (lastNosPollUptime == 0 || (now - lastNosPollUptime) >= nosInterval)
 
         // Demand-driven adaptive gear polling (`DIS 0x01:0x09`):
         // - `.off` (default for non-gear themes): 0 BLE reads!
         // - `.standard`: ~0.42s (~2.3 Hz) + 3.0s post-shift burst (0.15s stationary / 0.20s riding);
         // - `.fast` (gear-FX themes like `gearshift`): 0.15s stationary / 0.20s riding (~3.5–5.5 Hz).
         // Speed anti-stall priority (>= 0.30s) always runs ahead of `.gear`; unsupported scooters enter exponential cooldown (15s..300s).
+        let gearDue: Bool
         if gearPollingMode != .off,
            isReady(.gear),
            (everSucceededFields.contains(.gear) || everSucceededFields.contains(.speed) || pollsSinceLastLowFreq >= 3) {
@@ -2400,11 +2395,29 @@ public final class NinebotBLETelemetryClient {
             } else {
                 gearInterval = 0.42
             }
-            if lastGearPollUptime == 0 || (now - lastGearPollUptime) >= gearInterval {
+            gearDue = lastGearPollUptime == 0 || (now - lastGearPollUptime) >= gearInterval
+        } else {
+            gearDue = false
+        }
+
+        if nosDue && gearDue {
+            if lastGearPollUptime < lastNosPollUptime {
                 lastGearPollUptime = now
                 pollsSinceLastLowFreq += 1
                 return .gear
+            } else {
+                lastNosPollUptime = now
+                pollsSinceLastLowFreq += 1
+                return .nos
             }
+        } else if nosDue {
+            lastNosPollUptime = now
+            pollsSinceLastLowFreq += 1
+            return .nos
+        } else if gearDue {
+            lastGearPollUptime = now
+            pollsSinceLastLowFreq += 1
+            return .gear
         }
 
         // 2:1 speed:power ratio boosts live speed polling (~6.3 Hz vs ~4.6 Hz) without increasing total BLE radio traffic.
