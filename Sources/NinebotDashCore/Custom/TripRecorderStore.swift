@@ -13,6 +13,10 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
     public let speedKmh: Double
     public let powerWatts: Double?
     public let cellDeltaMv: Int?
+    public let voltageV: Double?
+    public let currentA: Double?
+    public let socPercent: Int?
+    public let gearRaw: Int?
 
     public init(
         timestamp: TimeInterval,
@@ -21,7 +25,11 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
         altitudeMeters: Double = 0,
         speedKmh: Double,
         powerWatts: Double? = nil,
-        cellDeltaMv: Int? = nil
+        cellDeltaMv: Int? = nil,
+        voltageV: Double? = nil,
+        currentA: Double? = nil,
+        socPercent: Int? = nil,
+        gearRaw: Int? = nil
     ) {
         self.timestamp = timestamp
         self.latitude = latitude
@@ -30,12 +38,16 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
         self.speedKmh = speedKmh
         self.powerWatts = powerWatts
         self.cellDeltaMv = cellDeltaMv
+        self.voltageV = voltageV
+        self.currentA = currentA
+        self.socPercent = socPercent
+        self.gearRaw = gearRaw
     }
 }
 
 /// Complete persisted ride record (summary + downsampled trajectory).
 public struct RecordedTrip: Codable, Equatable, Sendable, Identifiable {
-    public static let currentSchemaVersion = 1
+    public static let currentSchemaVersion = 2
 
     public let schemaVersion: Int
     public let summary: CustomTripArchiveSummary
@@ -51,6 +63,19 @@ public struct RecordedTrip: Codable, Equatable, Sendable, Identifiable {
         self.schemaVersion = schemaVersion
         self.summary = summary
         self.trackPoints = trackPoints
+    }
+
+    public func updatingNote(
+        _ note: String?,
+        at updatedAt: TimeInterval = Date().timeIntervalSince1970
+    ) -> RecordedTrip {
+        let trimmed = note?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedNote = (trimmed?.isEmpty == false) ? trimmed : nil
+        return RecordedTrip(
+            schemaVersion: max(schemaVersion, RecordedTrip.currentSchemaVersion),
+            summary: summary.withUpdatedNote(normalizedNote, updatedAt: updatedAt),
+            trackPoints: trackPoints
+        )
     }
 }
 
@@ -133,6 +158,36 @@ public enum TripExportFormatter {
         lines.append("    <name>\(name)</name>")
         lines.append("    <desc>\(desc)</desc>")
         lines.append("    <time>\(iso8601UTC(trip.summary.startedAt))</time>")
+        var metaExt: [String] = []
+        if let moving = trip.summary.movingDurationSec, moving.isFinite {
+            metaExt.append("      <nd:moving_duration_sec>\(fmt(moving, digits: 1))</nd:moving_duration_sec>")
+        }
+        if let movingAvg = trip.summary.movingAvgSpeedKmh, movingAvg.isFinite {
+            metaExt.append("      <nd:moving_avg_speed_kmh>\(fmt(movingAvg, digits: 2))</nd:moving_avg_speed_kmh>")
+        }
+        if let gain = trip.summary.elevationGainMeters, gain.isFinite {
+            metaExt.append("      <nd:elevation_gain_m>\(fmt(gain, digits: 1))</nd:elevation_gain_m>")
+        }
+        if let loss = trip.summary.elevationLossMeters, loss.isFinite {
+            metaExt.append("      <nd:elevation_loss_m>\(fmt(loss, digits: 1))</nd:elevation_loss_m>")
+        }
+        if let sSoc = trip.summary.startSocPercent {
+            metaExt.append("      <nd:start_soc_pct>\(sSoc)</nd:start_soc_pct>")
+        }
+        if let eSoc = trip.summary.endSocPercent {
+            metaExt.append("      <nd:end_soc_pct>\(eSoc)</nd:end_soc_pct>")
+        }
+        if let ah = trip.summary.bmsConsumedAhDelta, ah.isFinite {
+            metaExt.append("      <nd:bms_consumed_ah_delta>\(fmt(ah, digits: 3))</nd:bms_consumed_ah_delta>")
+        }
+        if let note = trip.summary.note, !note.isEmpty {
+            metaExt.append("      <nd:note>\(xmlEscape(note))</nd:note>")
+        }
+        if !metaExt.isEmpty {
+            lines.append("    <extensions>")
+            lines.append(contentsOf: metaExt)
+            lines.append("    </extensions>")
+        }
         lines.append("  </metadata>")
         lines.append("  <trk>")
         lines.append("    <name>\(name)</name>")
@@ -152,6 +207,18 @@ public enum TripExportFormatter {
             if let delta = pt.cellDeltaMv, delta >= 0 {
                 lines.append("          <nd:cell_delta_mv>\(delta)</nd:cell_delta_mv>")
             }
+            if let v = pt.voltageV, v.isFinite {
+                lines.append("          <nd:voltage_v>\(fmt(v, digits: 2))</nd:voltage_v>")
+            }
+            if let a = pt.currentA, a.isFinite {
+                lines.append("          <nd:current_a>\(fmt(a, digits: 2))</nd:current_a>")
+            }
+            if let soc = pt.socPercent {
+                lines.append("          <nd:soc_pct>\(soc)</nd:soc_pct>")
+            }
+            if let gear = pt.gearRaw {
+                lines.append("          <nd:gear_raw>\(gear)</nd:gear_raw>")
+            }
             lines.append("        </extensions>")
             lines.append("      </trkpt>")
         }
@@ -162,10 +229,14 @@ public enum TripExportFormatter {
         return lines.joined(separator: "\n") + "\n"
     }
 
-    public static func makeCSV(for trip: RecordedTrip) -> String {
+    public static func makeCSV(for trip: RecordedTrip, includeExtendedV2Columns: Bool = false) -> String {
         var lines: [String] = []
         lines.reserveCapacity(trip.trackPoints.count + 1)
-        lines.append("timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv")
+        if includeExtendedV2Columns {
+            lines.append("timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv,voltage_v,current_a,soc_pct,gear_raw")
+        } else {
+            lines.append("timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv")
+        }
 
         for pt in trip.trackPoints where TripGeoMath.isValidCoordinate(latitude: pt.latitude, longitude: pt.longitude) {
             let iso = iso8601UTC(pt.timestamp)
@@ -176,10 +247,52 @@ public enum TripExportFormatter {
             let spd = pt.speedKmh.isFinite ? fmt(max(0.0, pt.speedKmh), digits: 2) : "0.00"
             let pwr = pt.powerWatts.flatMap { $0.isFinite ? fmt($0, digits: 1) : nil } ?? ""
             let dmv = pt.cellDeltaMv.map { String(max(0, $0)) } ?? ""
-            lines.append("\(iso),\(unix),\(lat),\(lon),\(alt),\(spd),\(pwr),\(dmv)")
+            if includeExtendedV2Columns {
+                let volt = pt.voltageV.flatMap { $0.isFinite ? fmt($0, digits: 2) : nil } ?? ""
+                let curr = pt.currentA.flatMap { $0.isFinite ? fmt($0, digits: 2) : nil } ?? ""
+                let soc = pt.socPercent.map { String($0) } ?? ""
+                let gear = pt.gearRaw.map { String($0) } ?? ""
+                lines.append("\(iso),\(unix),\(lat),\(lon),\(alt),\(spd),\(pwr),\(dmv),\(volt),\(curr),\(soc),\(gear)")
+            } else {
+                lines.append("\(iso),\(unix),\(lat),\(lon),\(alt),\(spd),\(pwr),\(dmv)")
+            }
         }
 
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    public static func makeSummaryCSV(for trip: RecordedTrip) -> String {
+        let s = trip.summary
+        let header = "session_id,started_iso,ended_iso,distance_km,duration_sec,moving_duration_sec,avg_speed_kmh,moving_avg_speed_kmh,max_speed_kmh,consumed_wh,regen_wh,avg_wh_per_km,elevation_gain_m,elevation_loss_m,start_soc_pct,end_soc_pct,start_voltage_v,end_voltage_v,peak_discharge_a,peak_charge_a,min_front_tire_bar,min_rear_tire_bar,bms_consumed_ah_delta,weather,ambient_temp_c,note"
+        let cols: [String] = [
+            s.id,
+            iso8601UTC(s.startedAt),
+            iso8601UTC(s.endedAt),
+            fmt(s.distanceKm, digits: 3),
+            fmt(s.durationSec, digits: 1),
+            s.movingDurationSec.map { fmt($0, digits: 1) } ?? "",
+            fmt(s.avgSpeedKmh, digits: 2),
+            s.movingAvgSpeedKmh.map { fmt($0, digits: 2) } ?? "",
+            fmt(s.maxSpeedKmh, digits: 2),
+            fmt(s.consumedWh, digits: 2),
+            fmt(s.regenWh, digits: 2),
+            s.avgWhPerKm.map { fmt($0, digits: 2) } ?? "",
+            s.elevationGainMeters.map { fmt($0, digits: 1) } ?? "",
+            s.elevationLossMeters.map { fmt($0, digits: 1) } ?? "",
+            s.startSocPercent.map(String.init) ?? "",
+            s.endSocPercent.map(String.init) ?? "",
+            s.startVoltageV.map { fmt($0, digits: 2) } ?? "",
+            s.endVoltageV.map { fmt($0, digits: 2) } ?? "",
+            s.peakDischargeCurrentA.map { fmt($0, digits: 1) } ?? "",
+            s.peakChargeCurrentA.map { fmt($0, digits: 1) } ?? "",
+            s.minFrontTireBar.map { fmt($0, digits: 2) } ?? "",
+            s.minRearTireBar.map { fmt($0, digits: 2) } ?? "",
+            s.bmsConsumedAhDelta.map { fmt($0, digits: 3) } ?? "",
+            (s.weatherText ?? "").replacingOccurrences(of: ",", with: " "),
+            s.ambientTempC.map { fmt($0, digits: 1) } ?? "",
+            (s.note ?? "").replacingOccurrences(of: ",", with: " ").replacingOccurrences(of: "\n", with: " ")
+        ]
+        return header + "\n" + cols.joined(separator: ",") + "\n"
     }
 }
 
@@ -435,6 +548,15 @@ public struct FormalTripScanResult: Sendable {
     }
 }
 
+/// Outcome of an atomic CAS conditional write from folder sync into `TripRecorderStore`.
+public enum SyncConditionalWriteOutcome: Equatable, Sendable {
+    case written(URL)
+    case skippedConcurrentModification
+    case skippedLocalFresherOrEqual
+    case skippedLocalDeleted
+    case skippedLocalCorrupted(reason: String)
+}
+
 /// Per-trip JSON file store for the Riding Blackbox (#6).
 /// Stores each trip in an isolated file under `Documents/CustomTrips/` to prevent single-file corruption.
 public final class TripRecorderStore: @unchecked Sendable {
@@ -445,6 +567,10 @@ public final class TripRecorderStore: @unchecked Sendable {
     private let storageDirectory: URL
     private let minimumDistanceKm: Double
     private let fileSystem: TripFileSystem
+    private var _mutationRevision: UInt64 = 0
+    private var _sessionMutationRevision: [String: UInt64] = [:]
+    public var onTripSaved: ((RecordedTrip) -> Void)?
+    public var onTripDeleted: ((String) -> Void)?
 
     public init(
         storageDirectory: URL? = nil,
@@ -467,6 +593,16 @@ public final class TripRecorderStore: @unchecked Sendable {
         storageDirectory.appendingPathComponent("Quarantine", isDirectory: true)
     }
     public var underlyingFileSystem: TripFileSystem { fileSystem }
+
+    /// Monotonic global mutation revision incremented atomically on every local save, updateNote, or delete.
+    public var currentMutationRevision: UInt64 {
+        lock.withLock { _mutationRevision }
+    }
+
+    /// Monotonic mutation revision for a specific `sessionId` (0 if never mutated in this store instance).
+    public func sessionMutationRevision(for sessionId: String) -> UInt64 {
+        lock.withLock { _sessionMutationRevision[sessionId] ?? 0 }
+    }
 
     /// Strict validation of a trip summary's identity, timestamps, and numeric integrity.
     public static func isValidSummary(_ summary: CustomTripArchiveSummary) -> Bool {
@@ -527,22 +663,88 @@ public final class TripRecorderStore: @unchecked Sendable {
 
     /// Persists a `RecordedTrip` atomically. Returns `nil` if shorter than `minimumDistanceKm` (short moves discarded).
     @discardableResult
-    public func save(_ trip: RecordedTrip, bypassMinimumDistance: Bool = false) throws -> URL? {
+    public func save(
+        _ trip: RecordedTrip,
+        bypassMinimumDistance: Bool = false,
+        notifySyncHooks: Bool = true
+    ) throws -> URL? {
         guard bypassMinimumDistance || trip.summary.distanceKm >= minimumDistanceKm else {
             return nil
         }
-        return try lock.withLock {
-            do {
-                try fileSystem.createDirectory(at: storageDirectory, fileProtection: true)
-                let fileURL = fileURLForTripLocked(trip.summary)
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                let data = try encoder.encode(trip)
-                try fileSystem.writeAtomic(data, to: fileURL, fileProtection: true)
-                return fileURL
-            } catch {
-                throw TripPersistenceError.classify(error)
+        let savedURL: URL = try lock.withLock {
+            try saveLocked(trip)
+        }
+        if notifySyncHooks {
+            onTripSaved?(trip)
+        }
+        return savedURL
+    }
+
+    private func saveLocked(_ trip: RecordedTrip) throws -> URL {
+        do {
+            try fileSystem.createDirectory(at: storageDirectory, fileProtection: true)
+            let fileURL = fileURLForTripLocked(trip.summary)
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(trip)
+            try fileSystem.writeAtomic(data, to: fileURL, fileProtection: true)
+            _mutationRevision &+= 1
+            _sessionMutationRevision[trip.id] = _mutationRevision
+            return fileURL
+        } catch {
+            throw TripPersistenceError.classify(error)
+        }
+    }
+
+    /// Atomic CAS conditional write used by `TripFolderSyncEngine` when pulling/updating a remote trip locally.
+    /// Executes completely inside `lock` (never holding `lock` across remote I/O), re-verifying:
+    /// 1. `sessionMutationRevision(for: remoteTrip.id)` has not advanced since the scan snapshot;
+    /// 2. No local pending/confirmed deletion was recorded concurrently;
+    /// 3. Current on-disk formal record is neither corrupted, unreadable (`ioFailure`), nor fresher/equal.
+    public func saveFromSyncIfUnchanged(
+        _ remoteTrip: RecordedTrip,
+        expectedSessionRevision: UInt64,
+        shouldRejectForLocalDeletion: ((String) -> Bool)? = nil,
+        isRemoteStrictlyNewer: (_ remote: RecordedTrip, _ local: RecordedTrip) -> Bool
+    ) throws -> SyncConditionalWriteOutcome {
+        try lock.withLock {
+            let currentSessionRev = _sessionMutationRevision[remoteTrip.id] ?? 0
+            if currentSessionRev != expectedSessionRevision {
+                return .skippedConcurrentModification
             }
+            if shouldRejectForLocalDeletion?(remoteTrip.id) == true {
+                return .skippedLocalDeleted
+            }
+            switch findValidFormalTripLocked(sessionId: remoteTrip.id) {
+            case .ioFailure(let err):
+                throw err
+            case .corrupted(let reason):
+                return .skippedLocalCorrupted(reason: reason)
+            case .valid(let currentLocal):
+                if !isRemoteStrictlyNewer(remoteTrip, currentLocal) {
+                    return .skippedLocalFresherOrEqual
+                }
+            case .notFound:
+                break
+            }
+            let url = try saveLocked(remoteTrip)
+            return .written(url)
+        }
+    }
+
+    /// Atomic CAS conditional deletion used by `TripFolderSyncEngine` when enforcing a remote tombstone locally.
+    /// Returns `true` if deleted, `false` if skipped due to concurrent local mutation since scan.
+    public func deleteFromSyncIfUnchanged(
+        tripId: String,
+        expectedSessionRevision: UInt64
+    ) throws -> Bool {
+        try lock.withLock {
+            let currentSessionRev = _sessionMutationRevision[tripId] ?? 0
+            if currentSessionRev != expectedSessionRevision {
+                return false
+            }
+            try deleteLocked(tripId: tripId)
+            return true
         }
     }
 
@@ -551,8 +753,24 @@ public final class TripRecorderStore: @unchecked Sendable {
     /// - corrupted files (bytes read successfully, JSON decode or field validation failed),
     /// - I/O read failures (e.g. `EIO` / `EACCES`, which MUST NOT be quarantined or treated as corrupted).
     /// Does NOT mutate or delete any files.
+    /// Atomically scans all formal `.json` trip files along with the store's global & per-session mutation revisions.
+    public func scanFormalTripFilesWithRevision() -> (
+        scan: FormalTripScanResult,
+        revision: UInt64,
+        sessionRevisions: [String: UInt64]
+    ) {
+        lock.withLock {
+            (scanFormalTripFilesLocked(), _mutationRevision, _sessionMutationRevision)
+        }
+    }
+
     public func scanFormalTripFiles() -> FormalTripScanResult {
         lock.withLock {
+            scanFormalTripFilesLocked()
+        }
+    }
+
+    private func scanFormalTripFilesLocked() -> FormalTripScanResult {
             let urls: [URL]
             do {
                 urls = try fileSystem.contentsOfDirectory(at: storageDirectory)
@@ -616,7 +834,6 @@ public final class TripRecorderStore: @unchecked Sendable {
                 corruptedFiles: corrupted,
                 ioFailures: ioFailures
             )
-        }
     }
 
     /// Lightweight header-only envelope to check `summary.id` without decoding potentially huge `trackPoints`.
@@ -644,6 +861,11 @@ public final class TripRecorderStore: @unchecked Sendable {
     /// - Only performs full `RecordedTrip` decoding when `summary.id == sessionId` matches.
     public func findValidFormalTrip(sessionId: String) -> TripFileReadOutcome<RecordedTrip> {
         lock.withLock {
+            findValidFormalTripLocked(sessionId: sessionId)
+        }
+    }
+
+    private func findValidFormalTripLocked(sessionId: String) -> TripFileReadOutcome<RecordedTrip> {
             let urls: [URL]
             do {
                 urls = try fileSystem.contentsOfDirectory(at: storageDirectory)
@@ -728,7 +950,6 @@ public final class TripRecorderStore: @unchecked Sendable {
                 return .corrupted(reason: directCorruptedReason)
             }
             return .notFound
-        }
     }
 
     /// Moves a corrupted file (or directory) into `CustomTrips/Quarantine/` with a timestamped suffix,
@@ -764,8 +985,16 @@ public final class TripRecorderStore: @unchecked Sendable {
     /// Deletes the trip matching `tripId` from disk. Throws `TripPersistenceError` on failure.
     /// Reuses prefix-filtered lookup and strict I/O error classification so unreadable target files
     /// (`EIO` / `EACCES`) NEVER silently succeed.
-    public func delete(tripId: String) throws {
+    public func delete(tripId: String, notifySyncHooks: Bool = true) throws {
         try lock.withLock {
+            try deleteLocked(tripId: tripId)
+        }
+        if notifySyncHooks {
+            onTripDeleted?(tripId)
+        }
+    }
+
+    private func deleteLocked(tripId: String) throws {
             let urls: [URL]
             do {
                 urls = try fileSystem.contentsOfDirectory(at: storageDirectory)
@@ -835,8 +1064,37 @@ public final class TripRecorderStore: @unchecked Sendable {
             if let candidateIOFailure {
                 throw candidateIOFailure
             }
+            _mutationRevision &+= 1
+            _sessionMutationRevision[tripId] = _mutationRevision
             _ = deletedCount
+    }
+
+    /// Updates a stored trip's user note and `updatedAt` timestamp atomically (read-modify-write under a single lock).
+    @discardableResult
+    public func updateNote(
+        tripId: String,
+        note: String?,
+        updatedAt: TimeInterval = Date().timeIntervalSince1970,
+        notifySyncHooks: Bool = true
+    ) throws -> RecordedTrip? {
+        let updated: RecordedTrip? = try lock.withLock {
+            switch findValidFormalTripLocked(sessionId: tripId) {
+            case .valid(let existing):
+                let next = existing.updatingNote(note, at: updatedAt)
+                _ = try saveLocked(next)
+                return next
+            case .notFound:
+                return nil
+            case .corrupted(let reason):
+                throw TripPersistenceError.corruptedFile(fileName: tripId, reason: reason)
+            case .ioFailure(let err):
+                throw err
+            }
         }
+        if let updated, notifySyncHooks {
+            onTripSaved?(updated)
+        }
+        return updated
     }
 
     /// Deletes all stored trips. Throws `TripPersistenceError` on failure.
@@ -847,6 +1105,10 @@ public final class TripRecorderStore: @unchecked Sendable {
                 let urls = try fileSystem.contentsOfDirectory(at: storageDirectory)
                 for url in urls where url.pathExtension.lowercased() == "json" {
                     try fileSystem.removeItem(at: url)
+                }
+                _mutationRevision &+= 1
+                for key in _sessionMutationRevision.keys {
+                    _sessionMutationRevision[key] = _mutationRevision
                 }
             } catch {
                 throw TripPersistenceError.classify(error)
@@ -899,7 +1161,7 @@ public final class TripRecorderStore: @unchecked Sendable {
 
     /// Returns the `<prefix>` component only when the filename strictly matches standard
     /// `trip_<digits>_<prefix>.json` naming. Returns `nil` for legacy/non-standard `.json` files.
-    private static func extractStandardSessionIdPrefix(from url: URL) -> String? {
+    public static func extractStandardSessionIdPrefix(from url: URL) -> String? {
         let base = url.deletingPathExtension().lastPathComponent
         let parts = base.split(separator: "_", omittingEmptySubsequences: false)
         guard parts.count == 3,

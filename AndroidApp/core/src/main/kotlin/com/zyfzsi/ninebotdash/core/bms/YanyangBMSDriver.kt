@@ -5,6 +5,9 @@
 package com.zyfzsi.ninebotdash.core.bms
 
 import com.zyfzsi.ninebotdash.core.ble.BLEDiscoveredDevice
+import com.zyfzsi.ninebotdash.core.custom.YanyangPollGroup
+import com.zyfzsi.ninebotdash.core.custom.YanyangPollScheduler
+import kotlin.math.abs
 import kotlin.math.min
 
 /**
@@ -160,6 +163,16 @@ class YanyangBMSDriver : BMSDriver {
     private var hwTypeReceived: Boolean = false
     private var splitSocTempCap: Boolean = false
     private var splitStatusFault: Boolean = false
+    private val pollScheduler = YanyangPollScheduler()
+    private var explicitVehicleMoving: Boolean? = null
+    private var lastObservedCurrentAmps: Double = 0.0
+
+    val isPollFallbackDegraded: Boolean
+        get() = pollScheduler.isFallbackDegraded
+
+    fun setVehicleMoving(moving: Boolean?) {
+        explicitVehicleMoving = moving
+    }
 
     override fun reset() {
         frameBuffer.clear()
@@ -173,6 +186,8 @@ class YanyangBMSDriver : BMSDriver {
         hwTypeReceived = false
         splitSocTempCap = false
         splitStatusFault = false
+        pollScheduler.reset()
+        lastObservedCurrentAmps = 0.0
     }
 
     override fun matchConfidence(device: BLEDiscoveredDevice): Int {
@@ -216,6 +231,19 @@ class YanyangBMSDriver : BMSDriver {
         return listOf(PACK_COMMAND)
     }
 
+    private fun pollGroup(query: QueryKind): YanyangPollGroup? = when (query) {
+        QueryKind.Pack -> YanyangPollGroup.PACK
+        QueryKind.SocTempCap,
+        QueryKind.TempsOnly,
+        QueryKind.CapSocOnly -> YanyangPollGroup.SOC_TEMP_CAP
+        is QueryKind.Cells -> YanyangPollGroup.CELLS
+        QueryKind.StatusFault,
+        QueryKind.RunStateOnly,
+        QueryKind.WarningsOnly -> YanyangPollGroup.STATUS_FAULT
+        QueryKind.Balancing -> YanyangPollGroup.BALANCING
+        QueryKind.HwType -> null
+    }
+
     override fun nextPollFrames(
         uptimeSec: Double,
         connectedAtUptimeSec: Double,
@@ -225,13 +253,28 @@ class YanyangBMSDriver : BMSDriver {
     ): List<ByteArray> {
         val lastSent = pendingQuerySentUptimeSec ?: lastPollUptimeSec ?: connectedAtUptimeSec
 
+        if (pendingQuery == QueryKind.Pack && pendingQuerySentUptimeSec == null) {
+            pendingQuerySentUptimeSec = lastSent
+            pollScheduler.recordAttempt(YanyangPollGroup.PACK, lastSent)
+        }
+
         val active = pendingQuery
         if (active != null) {
             if (uptimeSec - lastSent < 1.5) return emptyList()
+            val timedOutGroup = pollGroup(active) ?: YanyangPollGroup.PACK
+            pollScheduler.recordTimeout(uptimeSec)
             if (!hasReceivedValidDataFrame && lastValidFrameUptimeSec == null) {
-                pendingQuery = QueryKind.Pack
-                pendingQuerySentUptimeSec = uptimeSec
-                return listOf(PACK_COMMAND)
+                if (!pollScheduler.isFallbackDegraded) {
+                    pendingQuery = QueryKind.Pack
+                    pendingQuerySentUptimeSec = uptimeSec
+                    pollScheduler.recordAttempt(YanyangPollGroup.PACK, uptimeSec)
+                    return listOf(PACK_COMMAND)
+                }
+                // Degraded mode: record latest attempt timestamp and enforce >= 2.0s backoff via pollScheduler
+                pollScheduler.recordAttempt(timedOutGroup, uptimeSec)
+                pendingQuery = null
+                pendingQuerySentUptimeSec = null
+                return emptyList()
             }
             pendingQuery = null
             pendingQuerySentUptimeSec = null
@@ -240,7 +283,7 @@ class YanyangBMSDriver : BMSDriver {
             }
         }
 
-        if (stepQueue.isNotEmpty()) {
+        if (stepQueue.isNotEmpty() && !pollScheduler.isFallbackDegraded) {
             if (uptimeSec - lastSent < 0.15) return emptyList()
             if (lastCycleStartUptimeSec == null) {
                 lastCycleStartUptimeSec = connectedAtUptimeSec
@@ -248,30 +291,58 @@ class YanyangBMSDriver : BMSDriver {
             val next = stepQueue.removeFirst()
             pendingQuery = next
             pendingQuerySentUptimeSec = uptimeSec
+            pollGroup(next)?.let { pollScheduler.recordAttempt(it, uptimeSec) }
             return listOf(next.commandData())
         }
 
-        val cycleRef = lastCycleStartUptimeSec ?: connectedAtUptimeSec
-        if (uptimeSec - cycleRef < pollIntervalSec) return emptyList()
+        // After initial hydration completes (or while degraded), delegate to tiered fast/slow scheduler
+        // while keeping 9600-bps single-in-flight spacing.
+        if (uptimeSec - lastSent < 0.15) return emptyList()
+        val isMoving = explicitVehicleMoving ?: (lastObservedCurrentAmps >= 1.5)
+        val plan = pollScheduler.nextPollPlan(uptimeSec, isMoving)
+        if (plan.delaySec > 0.001) return emptyList()
 
-        cycleCounter += 1
-        lastCycleStartUptimeSec = uptimeSec
-        enqueueSocTempCapSteps(stepQueue)
-        if (cycleCounter % 2 == 0) {
-            val count = knownCellCount
-            if (count != null && count in 3..32) {
-                stepQueue.addLast(QueryKind.Cells(count))
+        val targetQuery: QueryKind = when (plan.group) {
+            YanyangPollGroup.PACK -> {
+                cycleCounter += 1
+                lastCycleStartUptimeSec = uptimeSec
+                if (!hwTypeReceived && cycleCounter <= 2) {
+                    stepQueue.addLast(QueryKind.HwType)
+                }
+                QueryKind.Pack
             }
-            enqueueStatusFaultSteps(stepQueue)
-            stepQueue.addLast(QueryKind.Balancing)
-        }
-        if (!hwTypeReceived && cycleCounter <= 2) {
-            stepQueue.addLast(QueryKind.HwType)
+            YanyangPollGroup.SOC_TEMP_CAP -> {
+                if (splitSocTempCap) {
+                    stepQueue.addLast(QueryKind.CapSocOnly)
+                    QueryKind.TempsOnly
+                } else {
+                    QueryKind.SocTempCap
+                }
+            }
+            YanyangPollGroup.CELLS -> {
+                val count = knownCellCount
+                if (count != null && count in 3..32) {
+                    QueryKind.Cells(count)
+                } else {
+                    pollScheduler.recordSuccess(YanyangPollGroup.CELLS, uptimeSec)
+                    QueryKind.Pack
+                }
+            }
+            YanyangPollGroup.STATUS_FAULT -> {
+                if (splitStatusFault) {
+                    stepQueue.addLast(QueryKind.WarningsOnly)
+                    QueryKind.RunStateOnly
+                } else {
+                    QueryKind.StatusFault
+                }
+            }
+            YanyangPollGroup.BALANCING -> QueryKind.Balancing
         }
 
-        pendingQuery = QueryKind.Pack
+        pendingQuery = targetQuery
         pendingQuerySentUptimeSec = uptimeSec
-        return listOf(PACK_COMMAND)
+        pollScheduler.recordAttempt(pollGroup(targetQuery) ?: plan.group, uptimeSec)
+        return listOf(targetQuery.commandData())
     }
 
     override fun ingestNotification(
@@ -500,17 +571,63 @@ class YanyangBMSDriver : BMSDriver {
         telemetry: BMSTelemetry,
         nowWallMs: Long,
         uptimeSec: Double
-    ): Pair<BMSTelemetry, BMSDecodeResult>? = when (query) {
-        QueryKind.Pack -> parsePack(payload, telemetry, nowWallMs, uptimeSec)
-        QueryKind.SocTempCap -> parseSocTempCap(payload, telemetry, nowWallMs, uptimeSec)
-        QueryKind.TempsOnly -> parseTempsOnly(payload, telemetry, nowWallMs, uptimeSec)
-        QueryKind.CapSocOnly -> parseCapSocOnly(payload, telemetry, nowWallMs, uptimeSec)
-        is QueryKind.Cells -> parseCells(payload, query.count, telemetry, nowWallMs, uptimeSec)
-        QueryKind.StatusFault -> parseStatusFault(payload, telemetry, nowWallMs, uptimeSec)
-        QueryKind.RunStateOnly -> parseRunStateOnly(payload, telemetry, nowWallMs, uptimeSec)
-        QueryKind.WarningsOnly -> parseWarningsOnly(payload, telemetry, nowWallMs, uptimeSec)
-        QueryKind.Balancing -> parseBalancing(payload, telemetry, nowWallMs, uptimeSec)
-        QueryKind.HwType -> parseHwType(payload, telemetry, nowWallMs, uptimeSec)
+    ): Pair<BMSTelemetry, BMSDecodeResult>? {
+        val group: YanyangPollGroup?
+        val parsed: Pair<BMSTelemetry, BMSDecodeResult>? = when (query) {
+            QueryKind.Pack -> {
+                group = YanyangPollGroup.PACK
+                parsePack(payload, telemetry, nowWallMs, uptimeSec)
+            }
+            QueryKind.SocTempCap -> {
+                group = YanyangPollGroup.SOC_TEMP_CAP
+                parseSocTempCap(payload, telemetry, nowWallMs, uptimeSec)
+            }
+            QueryKind.TempsOnly -> {
+                group = YanyangPollGroup.SOC_TEMP_CAP
+                parseTempsOnly(payload, telemetry, nowWallMs, uptimeSec)
+            }
+            QueryKind.CapSocOnly -> {
+                group = YanyangPollGroup.SOC_TEMP_CAP
+                parseCapSocOnly(payload, telemetry, nowWallMs, uptimeSec)
+            }
+            is QueryKind.Cells -> {
+                group = YanyangPollGroup.CELLS
+                parseCells(payload, query.count, telemetry, nowWallMs, uptimeSec)
+            }
+            QueryKind.StatusFault -> {
+                group = YanyangPollGroup.STATUS_FAULT
+                parseStatusFault(payload, telemetry, nowWallMs, uptimeSec)
+            }
+            QueryKind.RunStateOnly -> {
+                group = YanyangPollGroup.STATUS_FAULT
+                parseRunStateOnly(payload, telemetry, nowWallMs, uptimeSec)
+            }
+            QueryKind.WarningsOnly -> {
+                group = YanyangPollGroup.STATUS_FAULT
+                parseWarningsOnly(payload, telemetry, nowWallMs, uptimeSec)
+            }
+            QueryKind.Balancing -> {
+                group = YanyangPollGroup.BALANCING
+                parseBalancing(payload, telemetry, nowWallMs, uptimeSec)
+            }
+            QueryKind.HwType -> {
+                group = null
+                parseHwType(payload, telemetry, nowWallMs, uptimeSec)
+            }
+        }
+        if (parsed != null) {
+            if (query is QueryKind.Pack) {
+                parsed.first.currentAmps?.let { cur ->
+                    if (cur.isFinite()) {
+                        lastObservedCurrentAmps = abs(cur)
+                    }
+                }
+            }
+            if (group != null) {
+                pollScheduler.recordSuccess(group, uptimeSec)
+            }
+        }
+        return parsed
     }
 
     private fun parsePack(

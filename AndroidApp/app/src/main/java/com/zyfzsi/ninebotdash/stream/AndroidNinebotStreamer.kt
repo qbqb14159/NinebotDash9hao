@@ -14,6 +14,8 @@ import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import com.zyfzsi.ninebotdash.core.custom.FirstConnectRecoveryPolicy
+import com.zyfzsi.ninebotdash.core.custom.FirstConnectWiFiRecoveryState
 import com.zyfzsi.ninebotdash.core.stream.AnnexBHelper
 import com.zyfzsi.ninebotdash.core.stream.NinebotCongestionGovernor
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
@@ -110,6 +112,61 @@ class AndroidNinebotStreamer(private val appContext: Context) {
                 consecutiveNoReplyRecoveries == 3 -> 15.0
                 else -> 30.0
             }
+        }
+
+        sealed class ProactiveNoReplyAction {
+            data object None : ProactiveNoReplyAction()
+            data class HeartbeatLost(val elapsedSec: Int) : ProactiveNoReplyAction()
+            data object PortConflictNoReply : ProactiveNoReplyAction()
+            data class FirstConnectNoHeartbeat(val attemptNumber: Int) : ProactiveNoReplyAction()
+        }
+
+        /**
+         * 纯决策函数：评估无心跳响应时应触发的主动自愈动作。
+         * 与 iOS `NinebotStreamer.evaluateProactiveNoReplyAction` 保持 1:1 优先级一致：
+         * 1. 已收到过心跳且失联 >= 8s -> [ProactiveNoReplyAction.HeartbeatLost]
+         * 2. 首次连接无心跳 >= 8s 且端口冲突 -> [ProactiveNoReplyAction.PortConflictNoReply]
+         * 3. 首次连接无心跳 >= 8s 且无端口冲突 -> [ProactiveNoReplyAction.FirstConnectNoHeartbeat]（按阶梯冷却触发）
+         */
+        fun evaluateProactiveNoReplyAction(
+            startedAt: Double,
+            lastHeartbeatReply: Double?,
+            lastSocketRecoveryTime: Double,
+            consecutiveNoReplyRecoveries: Int,
+            hasPortConflict: Boolean,
+            firstConnectState: FirstConnectWiFiRecoveryState,
+            now: Double,
+            unsupportedDashboardDetected: Boolean = false,
+            awaitingP2pLink: Boolean = false
+        ): ProactiveNoReplyAction {
+            if (unsupportedDashboardDetected || awaitingP2pLink) return ProactiveNoReplyAction.None
+            val disconnectedLong = (lastHeartbeatReply != null && (now - lastHeartbeatReply) >= 8.0) ||
+                (lastHeartbeatReply == null && (now - startedAt) >= FirstConnectRecoveryPolicy.WIFI_FIRST_HEARTBEAT_INITIAL_WAIT_SEC)
+            if (!disconnectedLong) return ProactiveNoReplyAction.None
+
+            val inStartupHandshake = (lastHeartbeatReply == null && (now - startedAt) < 15.0)
+            val cooldown = recoveryCooldownSec(inStartupHandshake, consecutiveNoReplyRecoveries)
+            if ((now - lastSocketRecoveryTime) < cooldown) return ProactiveNoReplyAction.None
+
+            if (lastHeartbeatReply != null && (now - lastHeartbeatReply) >= 8.0) {
+                return ProactiveNoReplyAction.HeartbeatLost((now - lastHeartbeatReply).toInt())
+            }
+            if (lastHeartbeatReply == null &&
+                (now - startedAt) >= FirstConnectRecoveryPolicy.WIFI_FIRST_HEARTBEAT_INITIAL_WAIT_SEC &&
+                hasPortConflict
+            ) {
+                return ProactiveNoReplyAction.PortConflictNoReply
+            }
+            if (firstConnectState.shouldTriggerRecovery(
+                    startedAt = startedAt,
+                    now = now,
+                    hasReceivedHeartbeat = lastHeartbeatReply != null,
+                    hasPortConflict = hasPortConflict
+                )
+            ) {
+                return ProactiveNoReplyAction.FirstConnectNoHeartbeat(firstConnectState.attemptCount + 1)
+            }
+            return ProactiveNoReplyAction.None
         }
 
         /**
@@ -252,6 +309,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
     private var lastP2pWaitProbeTime: Double = Double.NEGATIVE_INFINITY
     private var lastP2pMissingNotifyTime: Double = Double.NEGATIVE_INFINITY
     private var consecutiveNoReplyRecoveries: Int = 0
+    private val firstConnectWiFiRecovery = FirstConnectWiFiRecoveryState()
     private var lastSubnetMismatchLogTime: Double = Double.NEGATIVE_INFINITY
     private var loggedFirstFrame = false
     private var loggedNoReplyHint = false
@@ -493,6 +551,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
                 awaitingP2pLink = false
             }
             consecutiveNoReplyRecoveries = 0
+            firstConnectWiFiRecovery.reset()
             synchronized(lock) {
                 currentStats = currentStats.copy(targetIP = cleaned)
             }
@@ -887,6 +946,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
             lastP2pWaitProbeTime = Double.NEGATIVE_INFINITY
             lastP2pMissingNotifyTime = Double.NEGATIVE_INFINITY
             consecutiveNoReplyRecoveries = 0
+            firstConnectWiFiRecovery.reset()
             lastSubnetMismatchLogTime = Double.NEGATIVE_INFINITY
             loggedFirstFrame = false
             loggedNoReplyHint = false
@@ -971,6 +1031,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         awaitingP2pLink = true
         lastP2pWaitProbeTime = now
         consecutiveLinkErrors = 0
+        firstConnectWiFiRecovery.reset()
         lastHeartbeatReply = null
         lastAcceptedJpegHeartbeatSentAt = Double.NEGATIVE_INFINITY
         heartbeatSentAt.clear()
@@ -1032,19 +1093,19 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         now: Double,
         force: Boolean = false,
         bypassDebounce: Boolean = false
-    ) {
-        if (!synchronized(lock) { active }) return
-        if (!force && unsupportedDashboardDetected) return
+    ): Boolean {
+        if (!synchronized(lock) { active }) return false
+        if (!force && unsupportedDashboardDetected) return false
         val inStartupHandshake = (lastHeartbeatReply == null && (now - startedAtSec) < 15.0)
         val cooldown = recoveryCooldownSec(inStartupHandshake, consecutiveNoReplyRecoveries)
         if (force) {
-            if (!bypassDebounce && (now - lastSocketRecoveryTime) < 1.5) return
+            if (!bypassDebounce && (now - lastSocketRecoveryTime) < 1.5) return false
         } else {
-            if ((now - lastSocketRecoveryTime) < cooldown) return
+            if ((now - lastSocketRecoveryTime) < cooldown) return false
         }
 
         if (handleP2pKernelMissingOnWorker(reason = reason, now = now)) {
-            return
+            return false
         }
 
         lastSocketRecoveryTime = now
@@ -1139,9 +1200,11 @@ class AndroidNinebotStreamer(private val appContext: Context) {
             emitLog("✅ UDP Socket 自愈完成（第 $socketRecoveryCount 次）：本地 ${opened.resolvedLocalIp ?: "auto"}，$portNote$subnetNote")
             syncVideoDemandOnWorker(now)
             publishStats()
+            return true
         } catch (t: Throwable) {
             emitLog("⚠️ UDP Socket 自愈重连失败（${cooldown.toInt()} 秒后将重试）：${t.message ?: t.javaClass.simpleName}")
             syncVideoDemandOnWorker(now)
+            return false
         }
     }
 
@@ -1190,6 +1253,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         consecutiveLinkErrors = 0
         awaitingP2pLink = false
         consecutiveNoReplyRecoveries = 0
+        firstConnectWiFiRecovery.reset()
 
         val demandCleared = synchronized(lock) {
             active = false
@@ -1421,6 +1485,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         // Bypass stepped backoff immediately if the device switched Wi-Fi/P2P IP while disconnected
         if (latestLocal != null && latestLocal != curLocal && (now - lastSocketRecoveryTime) >= 2.0) {
             consecutiveNoReplyRecoveries = 0
+            firstConnectWiFiRecovery.reset()
             attemptSocketRecoveryOnWorker(
                 reason = "检测到本机网卡 IP 变化 ($curLocal -> $latestLocal)",
                 now = now,
@@ -1439,16 +1504,33 @@ class AndroidNinebotStreamer(private val appContext: Context) {
             emitLog("⚠️ 当前 Wi-Fi IP ($latestLocal) 与目标仪表 ($activeTargetIP) 不在同一网段，请确认手机 Wi-Fi 已连接至仪表热点")
         }
 
-        val inStartupHandshake = (lastReply == null && (now - startedAtSec) < 15.0)
-        val cooldown = recoveryCooldownSec(inStartupHandshake, consecutiveNoReplyRecoveries)
-        if ((now - lastSocketRecoveryTime) < cooldown) return
-
-        if (lastReply != null && (now - lastReply) >= 8.0) {
-            attemptSocketRecoveryOnWorker(reason = "心跳失联已满 ${(now - lastReply).toInt()}s", now = now)
-            return
-        }
-        if (lastReply == null && (now - startedAtSec) >= 8.0 && hasConflict) {
-            attemptSocketRecoveryOnWorker(reason = "端口冲突且 8s 无回应，重试抢回 5012/5013", now = now)
+        when (val action = evaluateProactiveNoReplyAction(
+            startedAt = startedAtSec,
+            lastHeartbeatReply = lastReply,
+            lastSocketRecoveryTime = lastSocketRecoveryTime,
+            consecutiveNoReplyRecoveries = consecutiveNoReplyRecoveries,
+            hasPortConflict = hasConflict,
+            firstConnectState = firstConnectWiFiRecovery,
+            now = now,
+            unsupportedDashboardDetected = unsupportedDashboardDetected,
+            awaitingP2pLink = awaitingP2pLink
+        )) {
+            ProactiveNoReplyAction.None -> return
+            is ProactiveNoReplyAction.HeartbeatLost -> {
+                attemptSocketRecoveryOnWorker(reason = "心跳失联已满 ${action.elapsedSec}s", now = now)
+            }
+            ProactiveNoReplyAction.PortConflictNoReply -> {
+                attemptSocketRecoveryOnWorker(reason = "端口冲突且 8s 无回应，重试抢回 5012/5013", now = now)
+            }
+            is ProactiveNoReplyAction.FirstConnectNoHeartbeat -> {
+                val recovered = attemptSocketRecoveryOnWorker(
+                    reason = "首次连接 ${(now - startedAtSec).toInt()}s 无仪表心跳，第 ${action.attemptNumber} 次重建 5012/5013 Socket",
+                    now = now
+                )
+                if (recovered) {
+                    firstConnectWiFiRecovery.recordRecoveryTriggered(now)
+                }
+            }
         }
     }
 
@@ -1462,6 +1544,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         }
         consecutiveLinkErrors = 0
         consecutiveNoReplyRecoveries = 0
+        firstConnectWiFiRecovery.reset()
         awaitingP2pLink = false
         lastP2pMissingNotifyTime = Double.NEGATIVE_INFINITY
         if (unsupportedDashboardDetected) {

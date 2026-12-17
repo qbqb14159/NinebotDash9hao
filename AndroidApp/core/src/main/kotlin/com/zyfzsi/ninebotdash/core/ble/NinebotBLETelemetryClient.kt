@@ -4,6 +4,7 @@
 
 package com.zyfzsi.ninebotdash.core.ble
 
+import com.zyfzsi.ninebotdash.core.custom.ReconnectBackoffTracker
 import com.zyfzsi.ninebotdash.core.telemetry.ThemeCapabilities
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
@@ -11,8 +12,10 @@ import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.min
 import kotlin.math.pow
+import kotlin.math.roundToLong
 
 /**
  * Demand-driven read-only polling policy for Ninebot factory gear (`DIS 0x01:0x09`).
@@ -228,6 +231,7 @@ class NinebotBLETelemetryClient(
     private var shortHandshakeKeyExpired = false
     private var consecutiveShortHandshakeTimeouts = 0
     private var reconnectAttempt = 0
+    private val reconnectBackoff = ReconnectBackoffTracker()
     private var highFreqStep = 0
     private var lowFreqIndex = 0
     private var yieldLowFreqIndex = 0
@@ -345,6 +349,19 @@ class NinebotBLETelemetryClient(
                         nextPollFuture?.cancel(false)
                         nextPollFuture = null
                         sendNextPollIfIdle()
+                    }
+                } else if (userWantsConnection && activeCredentials != null) {
+                    val creds = activeCredentials
+                    val isWaitingReconnect = (state is NinebotBLEConnectionState.Reconnecting) || (reconnectFuture != null)
+                    reconnectBackoff.reset()
+                    if (isWaitingReconnect && creds != null) {
+                        reconnectFuture?.cancel(false)
+                        reconnectFuture = null
+                        reconnectAttempt = 0
+                        isReconnectingDisconnect = false
+                        setState(NinebotBLEConnectionState.Connecting)
+                        emitLog("回到前台或开始推流，九号蓝牙已重置退避并立即重连…")
+                        transport.connect(creds.preferredDeviceAddress, creds.normalizedSN)
                     }
                 }
             }
@@ -517,6 +534,7 @@ class NinebotBLETelemetryClient(
             activeProfile = profile
             userWantsConnection = true
             reconnectAttempt = 0
+            reconnectBackoff.reset()
             consecutiveTimeouts = 0
             consecutiveMACErrors = 0
             consecutivePreCommMACErrors = 0
@@ -610,6 +628,8 @@ class NinebotBLETelemetryClient(
         }
         executor.execute {
             userWantsConnection = false
+            reconnectAttempt = 0
+            reconnectBackoff.reset()
             cancelTimers()
             framer.reset()
             session?.reset()
@@ -1031,6 +1051,7 @@ class NinebotBLETelemetryClient(
             framer.isEncryptedMode = true
             handshakePhase = HandshakePhase.AUTHENTICATED
             reconnectAttempt = 0
+            reconnectBackoff.reset()
             consecutiveTimeouts = 0
             consecutiveMACErrors = 0
             consecutivePreCommMACErrors = 0
@@ -1187,6 +1208,7 @@ class NinebotBLETelemetryClient(
             val info = s.handleAuthResponse(frame, activeProfile.bleBoard)
             handshakePhase = HandshakePhase.AUTHENTICATED
             reconnectAttempt = 0
+            reconnectBackoff.reset()
             consecutiveTimeouts = 0
             consecutiveMACErrors = 0
             consecutivePreCommMACErrors = 0
@@ -2492,6 +2514,7 @@ class NinebotBLETelemetryClient(
                 consecutiveMACErrors = 0
                 consecutiveTimeouts = 0
                 reconnectAttempt = 0
+                reconnectBackoff.reset()
                 emitLog("${failedSource.displayName}未通过车辆验证（$reason）$diagSuffix，自动切换尝试下一顺位：${nextCandidate.source.displayName}（SN=${nextCandidate.credentials.normalizedSN} · 密钥=${nextCandidate.credentials.maskedBLEKey}）")
                 forceReconnect(
                     reason = "切换尝试${nextCandidate.source.displayName}",
@@ -2548,15 +2571,32 @@ class NinebotBLETelemetryClient(
         scheduleReconnect(reason, overrideDelaySec)
     }
 
+    private val usesDefaultReconnectTiming: Boolean
+        get() = abs(timing.reconnectBaseDelaySec - TimingConfig.STANDARD.reconnectBaseDelaySec) < 0.0001 &&
+            abs(timing.reconnectMaxDelaySec - TimingConfig.STANDARD.reconnectMaxDelaySec) < 0.0001
+
     private fun scheduleReconnect(reason: String, overrideDelaySec: Double? = null) {
         reconnectFuture?.cancel(false)
         reconnectAttempt += 1
-        val delay = overrideDelaySec ?: min(
-            timing.reconnectMaxDelaySec,
-            timing.reconnectBaseDelaySec * 2.0.pow(min(reconnectAttempt - 1, 4).toDouble())
-        )
+        val delay: Double
+        val stageSuffix: String
+        if (overrideDelaySec != null) {
+            delay = overrideDelaySec
+            stageSuffix = ""
+        } else if (usesDefaultReconnectTiming) {
+            val nowMs = (uptimeSec() * 1000.0).roundToLong()
+            val decision = reconnectBackoff.nextDelay(nowMs = nowMs, isBackground = backgroundStandbyMode)
+            delay = decision.delaySec
+            stageSuffix = " [backoff=${decision.stage.tag}]"
+        } else {
+            delay = min(
+                timing.reconnectMaxDelaySec,
+                timing.reconnectBaseDelaySec * 2.0.pow(min(reconnectAttempt - 1, 4).toDouble())
+            )
+            stageSuffix = ""
+        }
         setState(NinebotBLEConnectionState.Reconnecting(reconnectAttempt, reason))
-        emitLog(String.format(Locale.US, "BLE 断开（%s），%.1fs 后自动重连（将重置 counter 并重新握手）", reason, delay))
+        emitLog(String.format(Locale.US, "BLE 断开（%s），%.1fs 后自动重连（将重置 counter 并重新握手）%s", reason, delay, stageSuffix))
 
         val delayMs = (delay * 1000.0).toLong().coerceAtLeast(10L)
         reconnectFuture = executor.schedule({

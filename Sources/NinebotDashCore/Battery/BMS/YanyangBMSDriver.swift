@@ -128,6 +128,17 @@ public final class YanyangBMSDriver: BMSDriver {
     private var hwTypeReceived: Bool = false
     private var splitSocTempCap: Bool = false
     private var splitStatusFault: Bool = false
+    private var pollScheduler = YanyangPollScheduler()
+    private var explicitVehicleMoving: Bool? = nil
+    private var lastObservedCurrentAmps: Double = 0.0
+
+    public var isPollFallbackDegraded: Bool {
+        pollScheduler.isFallbackDegraded
+    }
+
+    public func setVehicleMoving(_ moving: Bool?) {
+        explicitVehicleMoving = moving
+    }
 
     public init() {}
 
@@ -143,6 +154,8 @@ public final class YanyangBMSDriver: BMSDriver {
         hwTypeReceived = false
         splitSocTempCap = false
         splitStatusFault = false
+        pollScheduler.reset()
+        lastObservedCurrentAmps = 0.0
     }
 
     public func matchConfidence(for device: BLEDiscoveredDevice) -> Int {
@@ -194,14 +207,20 @@ public final class YanyangBMSDriver: BMSDriver {
         pollIntervalSec: TimeInterval
     ) -> [Data] {
         let lastSent = pendingQuerySentUptime ?? lastPollUptime ?? connectedAtUptime
+        if pendingQuery == .pack && pendingQuerySentUptime == nil {
+            pendingQuerySentUptime = lastSent
+            pollScheduler.recordAttempt(group: .pack, now: lastSent)
+        }
 
         // If a request is still in flight, wait up to 1.5s before retrying/advancing so 9600-bps UART never collides.
         if let active = pendingQuery {
             guard (uptime - lastSent) >= 1.5 else { return [] }
+            pollScheduler.recordTimeout(now: uptime)
             if !hasReceivedValidDataFrame && lastValidFrameUptime == nil {
                 // Keep retrying core `pack` handshake until the BMS answers at least once.
                 pendingQuery = .pack
                 pendingQuerySentUptime = uptime
+                pollScheduler.recordAttempt(group: .pack, now: uptime)
                 return [Self.packCommand]
             }
             // Session is alive but this individual step timed out — drop it and advance cleanly.
@@ -212,8 +231,9 @@ public final class YanyangBMSDriver: BMSDriver {
             }
         }
 
-        // Continue remaining queued steps in the current poll cycle (spaced by >= 0.15s / next 0.5s watchdog tick).
-        if !stepQueue.isEmpty {
+        // Continue remaining queued steps in the current poll cycle (spaced by >= 0.15s / next 0.5s watchdog tick),
+        // unless we are in degraded fallback mode where `.pack` takes strict priority.
+        if !stepQueue.isEmpty && !pollScheduler.isFallbackDegraded {
             guard (uptime - lastSent) >= 0.15 else { return [] }
             if lastCycleStartUptime == nil {
                 lastCycleStartUptime = connectedAtUptime
@@ -221,30 +241,74 @@ public final class YanyangBMSDriver: BMSDriver {
             let next = stepQueue.removeFirst()
             pendingQuery = next
             pendingQuerySentUptime = uptime
+            let stepGroup: YanyangPollGroup? = {
+                switch next {
+                case .pack: return .pack
+                case .socTempCap, .tempsOnly, .capSocOnly: return .socTempCap
+                case .cells: return .cells
+                case .statusFault, .runStateOnly, .warningsOnly: return .statusFault
+                case .balancing: return .balancing
+                case .hwType: return nil
+                }
+            }()
+            if let stepGroup {
+                pollScheduler.recordAttempt(group: stepGroup, now: uptime)
+            }
             return [next.commandData()]
         }
 
-        // Start a fresh cycle once `pollIntervalSec` has elapsed since the previous cycle began.
-        let cycleRef = lastCycleStartUptime ?? connectedAtUptime
-        guard (uptime - cycleRef) >= pollIntervalSec else { return [] }
+        // After initial hydration completes, delegate to tiered fast/slow scheduler (pack 0.6s moving / 1.5s idle / 2.0s degraded,
+        // socTempCap 4.0s, cells/statusFault/balancing 10.0s) while keeping 9600-bps single-in-flight spacing.
+        guard (uptime - lastSent) >= 0.15 else { return [] }
+        let isMoving = explicitVehicleMoving ?? (lastObservedCurrentAmps >= 1.5)
+        let plan = pollScheduler.nextPollPlan(now: uptime, isMoving: isMoving)
+        guard plan.delaySec <= 0.001 else { return [] }
 
-        cycleCounter += 1
-        lastCycleStartUptime = uptime
-        enqueueSocTempCapSteps(into: &stepQueue)
-        if cycleCounter % 2 == 0 {
-            if let count = knownCellCount, (3...32).contains(count) {
-                stepQueue.append(.cells(count))
+        let targetQuery: QueryKind
+        let dispatchedGroup: YanyangPollGroup
+        switch plan.group {
+        case .pack:
+            cycleCounter += 1
+            lastCycleStartUptime = uptime
+            if !hwTypeReceived && cycleCounter <= 2 {
+                stepQueue.append(.hwType)
             }
-            enqueueStatusFaultSteps(into: &stepQueue)
-            stepQueue.append(.balancing)
-        }
-        if !hwTypeReceived && cycleCounter <= 2 {
-            stepQueue.append(.hwType)
+            targetQuery = .pack
+            dispatchedGroup = .pack
+        case .socTempCap:
+            if splitSocTempCap {
+                stepQueue.append(.capSocOnly)
+                targetQuery = .tempsOnly
+            } else {
+                targetQuery = .socTempCap
+            }
+            dispatchedGroup = .socTempCap
+        case .cells:
+            if let count = knownCellCount, (3...32).contains(count) {
+                targetQuery = .cells(count)
+                dispatchedGroup = .cells
+            } else {
+                pollScheduler.recordSuccess(group: .cells, now: uptime)
+                targetQuery = .pack
+                dispatchedGroup = .pack
+            }
+        case .statusFault:
+            if splitStatusFault {
+                stepQueue.append(.warningsOnly)
+                targetQuery = .runStateOnly
+            } else {
+                targetQuery = .statusFault
+            }
+            dispatchedGroup = .statusFault
+        case .balancing:
+            targetQuery = .balancing
+            dispatchedGroup = .balancing
         }
 
-        pendingQuery = .pack
+        pendingQuery = targetQuery
         pendingQuerySentUptime = uptime
-        return [Self.packCommand]
+        pollScheduler.recordAttempt(group: dispatchedGroup, now: uptime)
+        return [targetQuery.commandData()]
     }
 
     public func ingestNotification(
@@ -431,28 +495,47 @@ public final class YanyangBMSDriver: BMSDriver {
         uptime: TimeInterval,
         result: inout BMSDecodeResult
     ) -> Bool {
+        let accepted: Bool
+        let group: YanyangPollGroup?
         switch query {
         case .pack:
-            return parsePack(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parsePack(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .pack
+            if accepted, let current = telemetry.currentAmps, current.isFinite {
+                lastObservedCurrentAmps = abs(current)
+            }
         case .socTempCap:
-            return parseSocTempCap(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseSocTempCap(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .socTempCap
         case .tempsOnly:
-            return parseTempsOnly(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseTempsOnly(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .socTempCap
         case .capSocOnly:
-            return parseCapSocOnly(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseCapSocOnly(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .socTempCap
         case .cells(let count):
-            return parseCells(payload, expectedCount: count, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseCells(payload, expectedCount: count, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .cells
         case .statusFault:
-            return parseStatusFault(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseStatusFault(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .statusFault
         case .runStateOnly:
-            return parseRunStateOnly(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseRunStateOnly(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .statusFault
         case .warningsOnly:
-            return parseWarningsOnly(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseWarningsOnly(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .statusFault
         case .balancing:
-            return parseBalancing(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseBalancing(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = .balancing
         case .hwType:
-            return parseHwType(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            accepted = parseHwType(payload, into: &telemetry, now: now, uptime: uptime, result: &result)
+            group = nil
         }
+        if accepted, let group {
+            pollScheduler.recordSuccess(group: group, now: uptime)
+        }
+        return accepted
     }
 
     // MARK: - Register Decoders

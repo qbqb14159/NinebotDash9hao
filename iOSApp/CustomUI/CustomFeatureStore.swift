@@ -330,6 +330,9 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         coordinator.performStartupRecoveryAsync { [weak self] _ in
             self?.reloadRecordedTrips()
         }
+        Task { @MainActor in
+            TripCloudFolderManager.shared.start()
+        }
     }
 
     private func syncSafetyGuardianConfig() {
@@ -590,6 +593,67 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                         self.tripPersistenceErrorBanner = "删除未提交（原始数据已保留，请排查磁盘空间或权限后重试）：\(persistenceError.userFacingMessage)"
                     }
                 }
+            }
+        }
+    }
+
+    func updateRecordedTripNote(
+        id: String,
+        note: String?,
+        completion: ((RecordedTrip?) -> Void)? = nil
+    ) {
+        tripIOQueue.async { [weak self] in
+            do {
+                let updated = try TripRecorderStore.shared.updateNote(tripId: id, note: note)
+                let reloaded = TripRecorderStore.shared.loadAll()
+                DispatchQueue.main.async {
+                    self?.recordedTrips = reloaded
+                    completion?(updated)
+                }
+            } catch {
+                let err = TripPersistenceError.classify(error)
+                DispatchQueue.main.async {
+                    self?.tripPersistenceErrorBanner = "保存备注失败：\(err.userFacingMessage)"
+                    completion?(nil)
+                }
+            }
+        }
+    }
+
+    func importTripsFromURL(
+        _ url: URL,
+        allowOverwrite: Bool = false,
+        completion: @escaping (TripImportReport) -> Void
+    ) {
+        tripIOQueue.async { [weak self] in
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer {
+                if accessed {
+                    url.stopAccessingSecurityScopedResource()
+                }
+            }
+            let report: TripImportReport
+            do {
+                let data = try Data(contentsOf: url)
+                report = TripArchiveTransfer.importData(
+                    data,
+                    fileName: url.lastPathComponent,
+                    into: TripRecorderStore.shared,
+                    allowOverwrite: allowOverwrite,
+                    bindingState: TripCloudFolderManager.sharedBindingState,
+                    outboxStore: TripCloudFolderManager.sharedOutboxStore
+                )
+            } catch {
+                report = TripImportReport(
+                    detectedFormat: "unknown",
+                    failedCount: 1,
+                    errors: ["读取导入文件失败：\(error.localizedDescription)"]
+                )
+            }
+            let reloaded = TripRecorderStore.shared.loadAll()
+            DispatchQueue.main.async {
+                self?.recordedTrips = reloaded
+                completion(report)
             }
         }
     }

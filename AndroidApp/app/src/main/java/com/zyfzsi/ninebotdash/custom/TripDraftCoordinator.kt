@@ -158,13 +158,42 @@ data class TripDeletionOutcome(
     val tombstonePersisted: Boolean = false
 )
 
+/**
+ * Two-phase cloud deletion transaction hooks registered by [TripCloudFolderManager].
+ * Guarantees that cloud-sync deletion intent is durably prepared BEFORE local deletion starts,
+ * committed after local deletion succeeds, or rolled back if local deletion fails.
+ */
+class CloudDeletionTransactionHooks(
+    val begin: (sessionId: String) -> TripDeleteTransactionContext,
+    val prepare: (context: TripDeleteTransactionContext) -> Unit,
+    val commit: (context: TripDeleteTransactionContext) -> Unit,
+    val rollback: (context: TripDeleteTransactionContext) -> Unit,
+    val releaseActive: ((context: TripDeleteTransactionContext) -> Unit)? = null
+) {
+    /** Backward-compatible 3-lambda constructor for legacy callers/tests without explicit binding state. */
+    constructor(
+        prepare: (sessionId: String) -> Unit,
+        commit: (sessionId: String) -> Unit,
+        rollback: (sessionId: String) -> Unit
+    ) : this(
+        begin = { sessionId ->
+            TripDeleteTransactionContext(sessionId = sessionId, scopeId = null, bindingEpoch = 0L)
+        },
+        prepare = { ctx -> prepare(ctx.sessionId) },
+        commit = { ctx -> commit(ctx.sessionId) },
+        rollback = { ctx -> rollback(ctx.sessionId) },
+        releaseActive = null
+    )
+}
+
 /** Result returned by unified startup recovery arbitration. */
 data class TripRecoveryReport(
     val autoRecoveredTripIds: List<String>,
     val cleanedRedundantSessionIds: List<String>,
     val recoverableDrafts: List<RecoverableTripDraft>,
     val pendingFailedTrips: List<PendingRetryTripRecord>,
-    val quarantinedArtifacts: List<QuarantinedTripArtifact>
+    val quarantinedArtifacts: List<QuarantinedTripArtifact>,
+    val errors: List<String> = emptyList()
 )
 
 /** Configuration for [TripDraftCoordinator]. */
@@ -275,6 +304,7 @@ class TripDraftCoordinator(
     private val callbackLock = Any()
     private var _onStateChanged: ((TripPersistenceCoordinatorState) -> Unit)? = null
     private var _onTripSaved: ((RecordedTrip) -> Unit)? = null
+    private var _cloudDeletionHooks: CloudDeletionTransactionHooks? = null
 
     val draftsRootDir: File get() = File(recorderStore.storageDir, "Drafts")
     val pendingRetriesRootDir: File get() = File(recorderStore.storageDir, "PendingRetries")
@@ -292,6 +322,10 @@ class TripDraftCoordinator(
 
     fun setOnTripSaved(handler: ((RecordedTrip) -> Unit)?) {
         synchronized(callbackLock) { _onTripSaved = handler }
+    }
+
+    fun setCloudDeletionTransactionHooks(hooks: CloudDeletionTransactionHooks?) {
+        synchronized(callbackLock) { _cloudDeletionHooks = hooks }
     }
 
     /** Attaches periodic draft hooks to [sessionHub] and starts the background flush timer. */
@@ -649,15 +683,15 @@ class TripDraftCoordinator(
     ): Result<RecordedTrip> {
         val sid = packet.sessionId
 
-        when (val tomb = probeDeletionTombstoneOnIOQueue(sid)) {
-            FileExistenceOutcome.Exists ->
+        when (val tomb = readLocalDeletionMarkerOnIOQueue(sid)) {
+            is LocalDeletionMarkerReadOutcome.Loaded ->
                 return Result.failure(TripPersistenceError.IOFailed("该行程已被用户删除，禁止重新恢复"))
-            is FileExistenceOutcome.IOFailure -> {
+            is LocalDeletionMarkerReadOutcome.IOFailure -> {
                 lastErrorMessage = "无法确认删除标记状态，已暂停归档以防止误恢复已删除行程：${deletionErrorDetail(tomb.error)}"
                 emitStateOnIOQueue()
                 return Result.failure(tomb.error)
             }
-            FileExistenceOutcome.NotFound -> Unit
+            LocalDeletionMarkerReadOutcome.NotFound -> Unit
         }
 
         // Strict disk-backed idempotency by full `summary.id == packet.sessionId`.
@@ -778,8 +812,8 @@ class TripDraftCoordinator(
 
         // Final anti-resurrection guard: NEVER write or revive a trip whose deletion tombstone exists on disk,
         // even if startup scanning of the Deleted directory encountered EIO.
-        when (val tomb = probeDeletionTombstoneOnIOQueue(sid)) {
-            FileExistenceOutcome.Exists -> {
+        when (val tomb = readLocalDeletionMarkerOnIOQueue(sid)) {
+            is LocalDeletionMarkerReadOutcome.Loaded -> {
                 activeRetryFutures.remove(sid)?.cancel(false)
                 pendingRetryRecordsBySessionId.remove(sid)
                 recoverableDraftsBySessionId.remove(sid)
@@ -788,12 +822,12 @@ class TripDraftCoordinator(
                 emitStateOnIOQueue()
                 return Result.failure(err)
             }
-            is FileExistenceOutcome.IOFailure -> {
+            is LocalDeletionMarkerReadOutcome.IOFailure -> {
                 lastErrorMessage = "无法确认删除标记状态，已暂停写入以防止误恢复已删除行程：${deletionErrorDetail(tomb.error)}"
                 emitStateOnIOQueue()
                 return Result.failure(tomb.error)
             }
-            FileExistenceOutcome.NotFound -> Unit
+            LocalDeletionMarkerReadOutcome.NotFound -> Unit
         }
 
         // Always re-check higher-priority formal trip before final write.
@@ -964,14 +998,56 @@ class TripDraftCoordinator(
 
     // MARK: - Deletion Tombstone & Unified Formal Trip Deletion
 
-    private fun probeDeletionTombstoneOnIOQueue(sessionId: String): FileExistenceOutcome =
-        fileSystem.probeFileExistence(deletedMarkerFile(sessionId))
+    private fun readLocalDeletionMarkerOnIOQueue(sessionId: String): LocalDeletionMarkerReadOutcome =
+        TripFolderSyncEngine.readLocalDeletionMarkerOutcome(
+            sessionId = sessionId,
+            baseDir = recorderStore.storageDir,
+            fileSystem = fileSystem
+        )
 
-    private fun writeDeletionTombstoneOnIOQueue(sessionId: String): TripPersistenceError? {
+    private fun hasValidDeletionTombstoneOnIOQueue(sessionId: String): Boolean =
+        readLocalDeletionMarkerOnIOQueue(sessionId) is LocalDeletionMarkerReadOutcome.Loaded
+
+    /**
+     * R6-01: Marker read I/O errors (e.g. EIO) MUST be treated as uncertain/evidence-retained,
+     * never as "marker does not exist".
+     */
+    private fun deletionMarkerPreservedOnIOQueue(sessionId: String, step2Succeeded: Boolean): Boolean =
+        when (readLocalDeletionMarkerOnIOQueue(sessionId)) {
+            is LocalDeletionMarkerReadOutcome.Loaded,
+            is LocalDeletionMarkerReadOutcome.IOFailure -> true
+            is LocalDeletionMarkerReadOutcome.NotFound -> step2Succeeded
+        }
+
+    private fun escapeTombstoneJsonString(raw: String): String =
+        raw.replace("\\", "\\\\").replace("\"", "\\\"")
+
+    private fun writeDeletionTombstoneOnIOQueue(
+        sessionId: String,
+        scopeId: String? = null,
+        transactionId: String? = null,
+        stage: String? = LocalDeletionMarkerRecord.VALID_LOCAL_DELETE_INTENT_STAGE
+    ): TripPersistenceError? {
         return try {
             fileSystem.createDirectory(deletedMarkersRootDir, fileProtection = true)
             val nowSec = System.currentTimeMillis() / 1000.0
-            val payload = "{\"sessionId\":\"$sessionId\",\"deletedAt\":$nowSec}".toByteArray(Charsets.UTF_8)
+            val sb = StringBuilder(160)
+            sb.append("{\"sessionId\":\"").append(escapeTombstoneJsonString(sessionId)).append('"')
+            sb.append(",\"deletedAt\":").append(nowSec)
+            val trimmedScope = scopeId?.trim()?.takeIf { it.isNotEmpty() }
+            val trimmedTx = transactionId?.trim()?.takeIf { it.isNotEmpty() }
+            val trimmedStage = stage?.trim()?.takeIf { it.isNotEmpty() }
+            if (trimmedScope != null) {
+                sb.append(",\"scopeId\":\"").append(escapeTombstoneJsonString(trimmedScope)).append('"')
+            }
+            if (trimmedTx != null) {
+                sb.append(",\"transactionId\":\"").append(escapeTombstoneJsonString(trimmedTx)).append('"')
+            }
+            if (trimmedStage != null) {
+                sb.append(",\"stage\":\"").append(escapeTombstoneJsonString(trimmedStage)).append('"')
+            }
+            sb.append('}')
+            val payload = sb.toString().toByteArray(Charsets.UTF_8)
             fileSystem.writeAtomic(payload, deletedMarkerFile(sessionId), fileProtection = true)
             null
         } catch (t: Throwable) {
@@ -981,32 +1057,12 @@ class TripDraftCoordinator(
 
     private fun removeDeletionTombstoneOnIOQueue(sessionId: String) {
         runCatching { fileSystem.removeItem(deletedMarkerFile(sessionId)) }
-    }
-
-    private sealed class DeletionTombstoneScanResult {
-        data class Loaded(val ids: Set<String>) : DeletionTombstoneScanResult()
-        data class IOFailure(val error: TripPersistenceError) : DeletionTombstoneScanResult()
-    }
-
-    private fun loadDeletionTombstoneIdsOnIOQueue(): DeletionTombstoneScanResult {
-        val files = try {
-            fileSystem.contentsOfDirectory(deletedMarkersRootDir)
-        } catch (t: Throwable) {
-            if (TripPersistenceError.isFileNotFoundError(t)) {
-                return DeletionTombstoneScanResult.Loaded(emptySet())
-            }
-            return DeletionTombstoneScanResult.IOFailure(TripPersistenceError.classify(t))
-        }
-        val ids = HashSet<String>()
-        for (file in files) {
-            if (file.extension.equals("deleted", ignoreCase = true)) {
-                val sid = file.nameWithoutExtension
-                if (sid.isNotEmpty()) {
-                    ids.add(sid)
-                }
+        val safeId = TripFolderSyncEngine.sanitizeSessionId(sessionId)
+        if (safeId != sessionId) {
+            runCatching {
+                fileSystem.removeItem(File(deletedMarkersRootDir, "$safeId.${TripFolderSyncEngine.TOMBSTONE_EXT}"))
             }
         }
-        return DeletionTombstoneScanResult.Loaded(ids)
     }
 
     private fun clearDraftMemoryCachesOnIOQueue(sessionId: String) {
@@ -1069,20 +1125,94 @@ class TripDraftCoordinator(
             return Result.failure(formalCheck.error)
         }
 
-        // Step 2: Atomically persist deletion tombstone FIRST before ANY destructive deletion.
-        val tombstoneError = writeDeletionTombstoneOnIOQueue(sessionId)
-        if (tombstoneError != null) {
-            lastErrorMessage = "删除未提交（删除标记写入失败，原始数据已保留，请排查磁盘空间或权限后重试）：${deletionErrorDetail(tombstoneError)}"
-            emitStateOnIOQueue()
-            return Result.failure(tombstoneError)
+        // Step 1.2 (R6-02a / R6-02b): Inspect existing local deletion marker before starting a new
+        // cloud transaction so an unfinished attributed deletion (same scope or prior unbound/switched scope)
+        // is never overwritten or lost. Read I/O errors fail-closed.
+        val existingAttributedMarker: LocalDeletionMarkerRecord? = when (val markerRead = readLocalDeletionMarkerOnIOQueue(sessionId)) {
+            is LocalDeletionMarkerReadOutcome.IOFailure -> {
+                lastErrorMessage = "删除未提交（无法读取现有删除标记，原始数据已保留，请排查磁盘空间或权限后重试）：${deletionErrorDetail(markerRead.error)}"
+                emitStateOnIOQueue()
+                return Result.failure(markerRead.error)
+            }
+            is LocalDeletionMarkerReadOutcome.Loaded ->
+                if (markerRead.marker.hasAttributedTransaction) markerRead.marker else null
+            is LocalDeletionMarkerReadOutcome.NotFound -> null
         }
 
-        // Step 3: Delete formal trip file(s). If unremovable (EIO/EACCES), keep persisted tombstone and report error.
+        // Step 1.5 (R2-03, R3-01, R7-01): Freeze (scopeId, bindingEpoch, transactionId) ONCE and classify
+        // cross-scope vs same-scope retry BEFORE calling `prepare`:
+        // - Cross-scope retry (`preserveCrossScopeMarker == true`): NEVER prepare/commit/rollback on the
+        //   newly bound folder B (`txContext = null`), preventing Folder B outbox contamination.
+        // - Same-scope retry (`reuseSameScope == true`): reuse the original attributed `transactionId`
+        //   across `prepare`, `commit`, `rollback`, and `releaseActive`.
+        val cloudHooks = synchronized(callbackLock) { _cloudDeletionHooks }
+        val rawTxContext = cloudHooks?.begin?.invoke(sessionId)
+        val preserveCrossScopeMarker = (existingAttributedMarker != null && existingAttributedMarker.scopeId != rawTxContext?.scopeId)
+        val reuseSameScope = (!preserveCrossScopeMarker && existingAttributedMarker != null && existingAttributedMarker.scopeId == rawTxContext?.scopeId)
+        val txContext: TripDeleteTransactionContext? = when {
+            preserveCrossScopeMarker -> null
+            reuseSameScope && rawTxContext != null && !existingAttributedMarker?.transactionId.isNullOrBlank() ->
+                rawTxContext.copy(transactionId = existingAttributedMarker!!.transactionId!!)
+            else -> rawTxContext
+        }
+        if (cloudHooks != null && txContext != null) {
+            try {
+                cloudHooks.prepare(txContext)
+            } catch (t: Throwable) {
+                val err = TripPersistenceError.classify(t)
+                lastErrorMessage = "删除未提交（云同步删除事务准备失败，原始数据已保留，请排查磁盘空间或权限后重试）：${deletionErrorDetail(err)}"
+                emitStateOnIOQueue()
+                return Result.failure(err)
+            }
+        }
+
+        // Step 2: Atomically persist local crash-safe deletion tombstone FIRST before ANY destructive deletion.
+        // R6-02b / R7-01: If an unfinished attributed marker belongs to a DIFFERENT scope (e.g. folder unbound or switched),
+        // preserve it untouched so the original scope's PREPARING transaction is never orphaned.
+        val localMarkerCommittedForCurrentTx: Boolean
+        if (preserveCrossScopeMarker) {
+            localMarkerCommittedForCurrentTx = false
+        } else {
+            val tombstoneError = writeDeletionTombstoneOnIOQueue(
+                sessionId = sessionId,
+                scopeId = txContext?.scopeId,
+                transactionId = txContext?.transactionId,
+                stage = "local_delete_intent"
+            )
+            if (tombstoneError != null) {
+                if (cloudHooks != null && txContext != null) {
+                    if (reuseSameScope) {
+                        runCatching { cloudHooks.releaseActive?.invoke(txContext) }
+                    } else {
+                        runCatching { cloudHooks.rollback(txContext) }
+                            .onFailure { runCatching { cloudHooks.releaseActive?.invoke(txContext) } }
+                    }
+                }
+                lastErrorMessage = "删除未提交（删除标记写入失败，原始数据已保留，请排查磁盘空间或权限后重试）：${deletionErrorDetail(tombstoneError)}"
+                emitStateOnIOQueue()
+                return Result.failure(tombstoneError)
+            }
+            localMarkerCommittedForCurrentTx = true
+        }
+
+        // Step 3: Delete formal trip file(s). Once Step 2 succeeds for the current transaction (R4-02 & R6-01),
+        // NEVER roll back .preparing (even if re-reading the marker hits EIO); only release the in-process
+        // active lease so crash recovery reconciles to COMMITTED.
         try {
-            recorderStore.delete(sessionId)
+            recorderStore.delete(sessionId, notifySyncHooks = (cloudHooks == null && !preserveCrossScopeMarker))
         } catch (t: Throwable) {
             val err = TripPersistenceError.classify(t)
-            val tombstonePersisted = probeDeletionTombstoneOnIOQueue(sessionId) == FileExistenceOutcome.Exists
+            if (cloudHooks != null && txContext != null) {
+                if (localMarkerCommittedForCurrentTx) {
+                    runCatching { cloudHooks.releaseActive?.invoke(txContext) }
+                } else {
+                    runCatching { cloudHooks.rollback(txContext) }
+                        .onFailure { runCatching { cloudHooks.releaseActive?.invoke(txContext) } }
+                }
+            }
+            val tombstonePersisted = localMarkerCommittedForCurrentTx ||
+                preserveCrossScopeMarker ||
+                deletionMarkerPreservedOnIOQueue(sessionId, step2Succeeded = localMarkerCommittedForCurrentTx)
             lastErrorMessage = if (tombstonePersisted) {
                 "删除行程文件失败（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(err)}"
             } else {
@@ -1090,6 +1220,35 @@ class TripDraftCoordinator(
             }
             emitStateOnIOQueue()
             return Result.failure(err)
+        }
+
+        // Step 3.5: Local deletion succeeded -> commit cloud deletion transaction (R5-01 + R8-P1-02: capture error, release own lease, retain marker).
+        var cloudCommitError: TripPersistenceError? = null
+        if (cloudHooks != null && txContext != null) {
+            try {
+                cloudHooks.commit(txContext)
+            } catch (t: Throwable) {
+                cloudCommitError = TripPersistenceError.classify(t)
+                runCatching { cloudHooks.releaseActive?.invoke(txContext) }
+            }
+        }
+
+        // Step 3.6 (R6-02b): If a prior scope's attributed marker was preserved across unbind or folder switch,
+        // promote that original scope's matching PREPARING record to COMMITTED before removing the marker.
+        if (preserveCrossScopeMarker) {
+            val origScope = existingAttributedMarker?.scopeId
+            val origTx = existingAttributedMarker?.transactionId
+            if (!origScope.isNullOrBlank() && !origTx.isNullOrBlank()) {
+                try {
+                    TripSyncOutboxStore(recorderStore.storageDir, fileSystem).promotePreparedDeletionIfMatching(
+                        sessionId = sessionId,
+                        scopeId = origScope,
+                        transactionId = origTx
+                    )
+                } catch (t: Throwable) {
+                    if (cloudCommitError == null) {cloudCommitError = TripPersistenceError.classify(t)}
+                }
+            }
         }
 
         // Step 4: Cancel in-memory retry timers & purge in-memory state for this sessionId.
@@ -1100,20 +1259,29 @@ class TripDraftCoordinator(
         uncertainHighPrioritySessionIds.remove(sessionId)
         clearDraftMemoryCachesOnIOQueue(sessionId)
 
-        // Step 5: Strictly clean auxiliary files (PendingRetries + Drafts).
+        // Step 5: Strictly clean auxiliary files (PendingRetries + Drafts); retain Deleted/<id>.deleted on any failure.
         val auxError = tryRemoveAuxiliaryArtifactsStrictOnIOQueue(sessionId)
-        if (auxError != null) {
-            val tombstonePersisted = probeDeletionTombstoneOnIOQueue(sessionId) == FileExistenceOutcome.Exists
-            lastErrorMessage = if (tombstonePersisted) {
-                "行程已删除，但辅助缓存清理失败（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(auxError)}"
-            } else {
-                "删除未完全提交（删除标记未落盘，辅助缓存清理失败，请排查磁盘空间或权限后重试）：${deletionErrorDetail(auxError)}"
+        if (auxError != null || cloudCommitError != null) {
+            val tombstonePersisted = deletionMarkerPreservedOnIOQueue(
+                sessionId,
+                step2Succeeded = localMarkerCommittedForCurrentTx || preserveCrossScopeMarker
+            )
+            val primaryError = auxError ?: cloudCommitError!!
+            lastErrorMessage = when {
+                auxError != null && tombstonePersisted ->
+                    "行程已删除，但辅助缓存清理失败（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(auxError)}"
+                auxError != null ->
+                    "删除未完全提交（删除标记未落盘，辅助缓存清理失败，请排查磁盘空间或权限后重试）：${deletionErrorDetail(auxError)}"
+                tombstonePersisted ->
+                    "行程已在本地删除，但云同步删除事务提交失败（已保留删除标记，后续重启或同步将继续补提）：${deletionErrorDetail(primaryError)}"
+                else ->
+                    "行程已在本地删除，但云同步删除事务提交失败且删除标记未落盘，请检查存储后重试：${deletionErrorDetail(primaryError)}"
             }
             emitStateOnIOQueue()
             return Result.success(
                 TripDeletionOutcome(
                     sessionId = sessionId,
-                    auxiliaryCleanupError = auxError,
+                    auxiliaryCleanupError = primaryError,
                     tombstonePersisted = tombstonePersisted
                 )
             )
@@ -1155,18 +1323,24 @@ class TripDraftCoordinator(
         val autoRecoveredIds = mutableListOf<String>()
         val cleanedRedundantIds = mutableListOf<String>()
         val newQuarantined = mutableListOf<QuarantinedTripArtifact>()
+        val recoveryErrors = mutableListOf<String>()
         var recoveryIOErrorMessage: String? = null
 
         runCatching { fileSystem.createDirectory(recorderStore.storageDir, fileProtection = true) }
         runCatching { fileSystem.createDirectory(draftsRootDir, fileProtection = true) }
         runCatching { fileSystem.createDirectory(pendingRetriesRootDir, fileProtection = true) }
 
-        // 0. Process persistent deletion tombstones first.
+        // 0. Process persistent deletion tombstones first with strict schema/UTF-8 validation (R5-01, R5-02).
         // If Deleted directory itself cannot be read (EIO/EACCES), halt startup auto-recovery and destructive cleanup!
-        val deletedSessionIds: Set<String> = when (val scan = loadDeletionTombstoneIdsOnIOQueue()) {
-            is DeletionTombstoneScanResult.Loaded -> scan.ids
-            is DeletionTombstoneScanResult.IOFailure -> {
-                val msg = "无法读取删除标记目录，已暂停启动自动恢复与清理以防止误恢复已删除行程：${deletionErrorDetail(scan.error)}"
+        val deletedSessionIds = HashSet<String>()
+        val failedMarkerSessionIds = HashSet<String>()
+        val outboxForPromotion = TripSyncOutboxStore(recorderStore.storageDir, fileSystem)
+
+        val markerScan = TripFolderSyncEngine.scanLocalDeletionMarkersOutcome(recorderStore.storageDir, fileSystem)
+        when (markerScan) {
+            is LocalDeletionMarkerScanOutcome.DirectoryFailure -> {
+                val msg = "无法读取删除标记目录，已暂停启动自动恢复与清理以防止误恢复已删除行程：${deletionErrorDetail(markerScan.error)}"
+                recoveryErrors.add(msg)
                 lastErrorMessage = msg
                 emitStateOnIOQueue()
                 return TripRecoveryReport(
@@ -1174,34 +1348,72 @@ class TripDraftCoordinator(
                     cleanedRedundantSessionIds = emptyList(),
                     recoverableDrafts = recoverableDraftsBySessionId.values.sortedByDescending { it.startedAt },
                     pendingFailedTrips = pendingRetryRecordsBySessionId.values.sortedByDescending { it.createdAt },
-                    quarantinedArtifacts = emptyList()
+                    quarantinedArtifacts = emptyList(),
+                    errors = recoveryErrors
                 )
             }
-        }
+            is LocalDeletionMarkerScanOutcome.Scanned -> {
+                for (failure in markerScan.failures) {
+                    failedMarkerSessionIds.add(failure.fileStem)
+                    uncertainHighPrioritySessionIds.add(failure.fileStem)
+                    val msg = "删除标记文件异常（${failure.fileName}），已保留现场并暂停该行程恢复：${deletionErrorDetail(failure.error)}"
+                    recoveryErrors.add(msg)
+                    if (recoveryIOErrorMessage == null) {
+                        recoveryIOErrorMessage = msg
+                    }
+                }
+                for (marker in markerScan.validMarkers) {
+                    val deletedSid = marker.sessionId
+                    if (failedMarkerSessionIds.contains(deletedSid)) continue
+                    deletedSessionIds.add(deletedSid)
 
-        for (deletedSid in deletedSessionIds) {
-            activeRetryFutures.remove(deletedSid)?.cancel(false)
-            pendingRetryRecordsBySessionId.remove(deletedSid)
-            recoverableDraftsBySessionId.remove(deletedSid)
-            archivedSuccessSessionIds.remove(deletedSid)
-            uncertainHighPrioritySessionIds.remove(deletedSid)
-            clearDraftMemoryCachesOnIOQueue(deletedSid)
+                    activeRetryFutures.remove(deletedSid)?.cancel(false)
+                    pendingRetryRecordsBySessionId.remove(deletedSid)
+                    recoverableDraftsBySessionId.remove(deletedSid)
+                    archivedSuccessSessionIds.remove(deletedSid)
+                    uncertainHighPrioritySessionIds.remove(deletedSid)
+                    clearDraftMemoryCachesOnIOQueue(deletedSid)
 
-            var formalDeleteError: TripPersistenceError? = null
-            try {
-                recorderStore.delete(deletedSid)
-            } catch (t: Throwable) {
-                formalDeleteError = TripPersistenceError.classify(t)
-            }
+                    var formalDeleteError: TripPersistenceError? = null
+                    try {
+                        // R3-02: Local crash-recovery Deleted/ cleanup MUST NOT notify cloud sync hooks (prevents Folder B pollution).
+                        recorderStore.delete(deletedSid, notifySyncHooks = false)
+                    } catch (t: Throwable) {
+                        formalDeleteError = TripPersistenceError.classify(t)
+                    }
 
-            val auxErr = tryRemoveAuxiliaryArtifactsStrictOnIOQueue(deletedSid)
-            if (formalDeleteError == null && auxErr == null) {
-                removeDeletionTombstoneOnIOQueue(deletedSid)
-                cleanedRedundantIds.add(deletedSid)
-            } else {
-                val cleanupErr = formalDeleteError ?: auxErr
-                if (cleanupErr != null && recoveryIOErrorMessage == null) {
-                    recoveryIOErrorMessage = "已提交删除的行程补清未完成（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(cleanupErr)}"
+                    val auxErr = tryRemoveAuxiliaryArtifactsStrictOnIOQueue(deletedSid)
+
+                    // R5-01: Promote matching PREPARING outbox entry to COMMITTED BEFORE removing Deleted/<id>.deleted.
+                    var outboxPromoteError: TripPersistenceError? = null
+                    if (formalDeleteError == null && auxErr == null && marker.hasAttributedTransaction) {
+                        try {
+                            outboxForPromotion.promotePreparedDeletionIfMatching(
+                                sessionId = deletedSid,
+                                scopeId = marker.scopeId!!,
+                                transactionId = marker.transactionId!!,
+                                nowSec = nowSec
+                            )
+                        } catch (t: Throwable) {
+                            outboxPromoteError = TripPersistenceError.classify(t)
+                        }
+                    }
+
+                    if (formalDeleteError == null && auxErr == null && outboxPromoteError == null) {
+                        removeDeletionTombstoneOnIOQueue(deletedSid)
+                        cleanedRedundantIds.add(deletedSid)
+                    } else {
+                        val cleanupErr = formalDeleteError ?: auxErr ?: outboxPromoteError!!
+                        val msg = if (outboxPromoteError != null && formalDeleteError == null && auxErr == null) {
+                            "已提交删除的云同步事务晋升失败（已保留删除标记，后续重启或同步将继续补提）：${deletionErrorDetail(cleanupErr)}"
+                        } else {
+                            "已提交删除的行程补清未完成（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(cleanupErr)}"
+                        }
+                        recoveryErrors.add(msg)
+                        if (recoveryIOErrorMessage == null) {
+                            recoveryIOErrorMessage = msg
+                        }
+                    }
                 }
             }
         }
@@ -1256,7 +1468,7 @@ class TripDraftCoordinator(
             for (file in retryFiles) {
                 if (!file.extension.equals("json", ignoreCase = true)) continue
                 val expectedId = file.nameWithoutExtension
-                if (deletedSessionIds.contains(expectedId)) continue
+                if (deletedSessionIds.contains(expectedId) || failedMarkerSessionIds.contains(expectedId)) continue
 
                 val data = try {
                     fileSystem.readData(file)
@@ -1350,7 +1562,7 @@ class TripDraftCoordinator(
 
             for (dir in draftDirs) {
                 val sid = dir.name
-                if (deletedSessionIds.contains(sid)) continue
+                if (deletedSessionIds.contains(sid) || failedMarkerSessionIds.contains(sid)) continue
                 if (sid == activeSessionId) continue
 
                 if (validFormalIds.contains(sid)) {
@@ -1512,7 +1724,8 @@ class TripDraftCoordinator(
             cleanedRedundantSessionIds = cleanedRedundantIds,
             recoverableDrafts = sortedDrafts,
             pendingFailedTrips = sortedPending,
-            quarantinedArtifacts = newQuarantined
+            quarantinedArtifacts = newQuarantined,
+            errors = recoveryErrors
         )
     }
 
@@ -1534,15 +1747,15 @@ class TripDraftCoordinator(
         }.get()
 
     private fun recoverDraftOnIOQueue(sessionId: String): Result<RecordedTrip> {
-        when (val tomb = probeDeletionTombstoneOnIOQueue(sessionId)) {
-            FileExistenceOutcome.Exists ->
+        when (val tomb = readLocalDeletionMarkerOnIOQueue(sessionId)) {
+            is LocalDeletionMarkerReadOutcome.Loaded ->
                 return Result.failure(TripPersistenceError.IOFailed("该行程已被用户删除，无法恢复"))
-            is FileExistenceOutcome.IOFailure -> {
+            is LocalDeletionMarkerReadOutcome.IOFailure -> {
                 lastErrorMessage = "无法确认删除标记状态，已暂停恢复以防止误恢复已删除行程：${deletionErrorDetail(tomb.error)}"
                 emitStateOnIOQueue()
                 return Result.failure(tomb.error)
             }
-            FileExistenceOutcome.NotFound -> Unit
+            LocalDeletionMarkerReadOutcome.NotFound -> Unit
         }
 
         // Priority 1: Always re-check formal trip on disk before writing from lower-priority draft.
@@ -1704,18 +1917,81 @@ class TripDraftCoordinator(
                 return Result.failure(pendingCheck.error)
             }
 
-            val tombstoneError = writeDeletionTombstoneOnIOQueue(sessionId)
-            if (tombstoneError != null) {
-                lastErrorMessage = "放弃整趟行程未提交（删除标记写入失败，原始数据已保留，请排查磁盘空间或权限后重试）：${deletionErrorDetail(tombstoneError)}"
-                emitStateOnIOQueue()
-                return Result.failure(tombstoneError)
+            // R6-02a / R6-02b: Inspect existing local deletion marker before starting a new cloud transaction.
+            val existingAttributedMarker: LocalDeletionMarkerRecord? = when (val markerRead = readLocalDeletionMarkerOnIOQueue(sessionId)) {
+                is LocalDeletionMarkerReadOutcome.IOFailure -> {
+                    lastErrorMessage = "放弃整趟行程未提交（无法读取现有删除标记，原始数据已保留，请排查磁盘空间或权限后重试）：${deletionErrorDetail(markerRead.error)}"
+                    emitStateOnIOQueue()
+                    return Result.failure(markerRead.error)
+                }
+                is LocalDeletionMarkerReadOutcome.Loaded ->
+                    if (markerRead.marker.hasAttributedTransaction) markerRead.marker else null
+                is LocalDeletionMarkerReadOutcome.NotFound -> null
+            }
+
+            // R7-01: Classify cross-scope vs same-scope retry BEFORE calling `prepare`.
+            val cloudHooks = synchronized(callbackLock) { _cloudDeletionHooks }
+            val rawTxContext = cloudHooks?.begin?.invoke(sessionId)
+            val preserveCrossScopeMarker = (existingAttributedMarker != null && existingAttributedMarker.scopeId != rawTxContext?.scopeId)
+            val reuseSameScope = (!preserveCrossScopeMarker && existingAttributedMarker != null && existingAttributedMarker.scopeId == rawTxContext?.scopeId)
+            val txContext: TripDeleteTransactionContext? = when {
+                preserveCrossScopeMarker -> null
+                reuseSameScope && rawTxContext != null && !existingAttributedMarker?.transactionId.isNullOrBlank() ->
+                    rawTxContext.copy(transactionId = existingAttributedMarker!!.transactionId!!)
+                else -> rawTxContext
+            }
+            if (cloudHooks != null && txContext != null) {
+                try {
+                    cloudHooks.prepare(txContext)
+                } catch (t: Throwable) {
+                    val err = TripPersistenceError.classify(t)
+                    lastErrorMessage = "放弃整趟行程未提交（云同步删除事务准备失败，原始数据已保留，请排查磁盘空间或权限后重试）：${deletionErrorDetail(err)}"
+                    emitStateOnIOQueue()
+                    return Result.failure(err)
+                }
+            }
+
+            val localMarkerCommittedForCurrentTx: Boolean
+            if (preserveCrossScopeMarker) {
+                localMarkerCommittedForCurrentTx = false
+            } else {
+                val tombstoneError = writeDeletionTombstoneOnIOQueue(
+                    sessionId = sessionId,
+                    scopeId = txContext?.scopeId,
+                    transactionId = txContext?.transactionId,
+                    stage = "local_delete_intent"
+                )
+                if (tombstoneError != null) {
+                    if (cloudHooks != null && txContext != null) {
+                        if (reuseSameScope) {
+                            runCatching { cloudHooks.releaseActive?.invoke(txContext) }
+                        } else {
+                            runCatching { cloudHooks.rollback(txContext) }
+                                .onFailure { runCatching { cloudHooks.releaseActive?.invoke(txContext) } }
+                        }
+                    }
+                    lastErrorMessage = "放弃整趟行程未提交（删除标记写入失败，原始数据已保留，请排查磁盘空间或权限后重试）：${deletionErrorDetail(tombstoneError)}"
+                    emitStateOnIOQueue()
+                    return Result.failure(tombstoneError)
+                }
+                localMarkerCommittedForCurrentTx = true
             }
 
             try {
-                recorderStore.delete(sessionId)
+                recorderStore.delete(sessionId, notifySyncHooks = (cloudHooks == null && !preserveCrossScopeMarker))
             } catch (t: Throwable) {
                 val err = TripPersistenceError.classify(t)
-                val tombstonePersisted = probeDeletionTombstoneOnIOQueue(sessionId) == FileExistenceOutcome.Exists
+                if (cloudHooks != null && txContext != null) {
+                    if (localMarkerCommittedForCurrentTx) {
+                        runCatching { cloudHooks.releaseActive?.invoke(txContext) }
+                    } else {
+                        runCatching { cloudHooks.rollback(txContext) }
+                            .onFailure { runCatching { cloudHooks.releaseActive?.invoke(txContext) } }
+                    }
+                }
+                val tombstonePersisted = localMarkerCommittedForCurrentTx ||
+                    preserveCrossScopeMarker ||
+                    deletionMarkerPreservedOnIOQueue(sessionId, step2Succeeded = localMarkerCommittedForCurrentTx)
                 lastErrorMessage = if (tombstonePersisted) {
                     "放弃整趟行程时正式文件清理失败（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(err)}"
                 } else {
@@ -1723,6 +1999,32 @@ class TripDraftCoordinator(
                 }
                 emitStateOnIOQueue()
                 return Result.failure(err)
+            }
+
+            var cloudCommitError: TripPersistenceError? = null
+            if (cloudHooks != null && txContext != null) {
+                try {
+                    cloudHooks.commit(txContext)
+                } catch (t: Throwable) {
+                    cloudCommitError = TripPersistenceError.classify(t)
+                    runCatching { cloudHooks.releaseActive?.invoke(txContext) }
+                }
+            }
+
+            if (preserveCrossScopeMarker) {
+                val origScope = existingAttributedMarker?.scopeId
+                val origTx = existingAttributedMarker?.transactionId
+                if (!origScope.isNullOrBlank() && !origTx.isNullOrBlank()) {
+                    try {
+                        TripSyncOutboxStore(recorderStore.storageDir, fileSystem).promotePreparedDeletionIfMatching(
+                            sessionId = sessionId,
+                            scopeId = origScope,
+                            transactionId = origTx
+                        )
+                    } catch (t: Throwable) {
+                        if (cloudCommitError == null) {cloudCommitError = TripPersistenceError.classify(t)}
+                    }
+                }
             }
 
             activeRetryFutures.remove(sessionId)?.cancel(false)
@@ -1733,15 +2035,24 @@ class TripDraftCoordinator(
             clearDraftMemoryCachesOnIOQueue(sessionId)
 
             val auxError = tryRemoveAuxiliaryArtifactsStrictOnIOQueue(sessionId)
-            if (auxError != null) {
-                val tombstonePersisted = probeDeletionTombstoneOnIOQueue(sessionId) == FileExistenceOutcome.Exists
-                lastErrorMessage = if (tombstonePersisted) {
-                    "放弃整趟行程时辅助缓存清理失败（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(auxError)}"
-                } else {
-                    "放弃整趟行程未完全提交（删除标记未落盘，辅助缓存清理失败，请排查磁盘空间或权限后重试）：${deletionErrorDetail(auxError)}"
+            if (auxError != null || cloudCommitError != null) {
+                val tombstonePersisted = deletionMarkerPreservedOnIOQueue(
+                    sessionId,
+                    step2Succeeded = localMarkerCommittedForCurrentTx || preserveCrossScopeMarker
+                )
+                val primaryError = auxError ?: cloudCommitError!!
+                lastErrorMessage = when {
+                    auxError != null && tombstonePersisted ->
+                        "放弃整趟行程时辅助缓存清理失败（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(auxError)}"
+                    auxError != null ->
+                        "放弃整趟行程未完全提交（删除标记未落盘，辅助缓存清理失败，请排查磁盘空间或权限后重试）：${deletionErrorDetail(auxError)}"
+                    tombstonePersisted ->
+                        "放弃整趟行程本地已删除，但云同步删除事务提交失败（已保留删除标记，后续重启或同步将继续补提）：${deletionErrorDetail(primaryError)}"
+                    else ->
+                        "放弃整趟行程本地已删除，但云同步删除事务提交失败且删除标记未落盘，请检查存储后重试：${deletionErrorDetail(primaryError)}"
                 }
                 emitStateOnIOQueue()
-                return Result.failure(auxError)
+                return Result.failure(primaryError)
             }
 
             removeDeletionTombstoneOnIOQueue(sessionId)
@@ -1841,15 +2152,15 @@ class TripDraftCoordinator(
         }.get()
 
     private fun retryFailedTripOnIOQueue(sessionId: String): Result<RecordedTrip> {
-        when (val tomb = probeDeletionTombstoneOnIOQueue(sessionId)) {
-            FileExistenceOutcome.Exists ->
+        when (val tomb = readLocalDeletionMarkerOnIOQueue(sessionId)) {
+            is LocalDeletionMarkerReadOutcome.Loaded ->
                 return Result.failure(TripPersistenceError.IOFailed("该行程已被用户删除，无需重试"))
-            is FileExistenceOutcome.IOFailure -> {
+            is LocalDeletionMarkerReadOutcome.IOFailure -> {
                 lastErrorMessage = "无法确认删除标记状态，已暂停重试以防止误恢复已删除行程：${deletionErrorDetail(tomb.error)}"
                 emitStateOnIOQueue()
                 return Result.failure(tomb.error)
             }
-            FileExistenceOutcome.NotFound -> Unit
+            LocalDeletionMarkerReadOutcome.NotFound -> Unit
         }
 
         activeRetryFutures.remove(sessionId)?.cancel(false)
@@ -2094,7 +2405,8 @@ class TripDraftCoordinator(
             is TripPersistenceError.OutOfSpace -> "设备存储空间不足，请清理空间后重试"
             is TripPersistenceError.PermissionDenied -> "存储权限或系统文件保护受限，请解锁设备或检查权限后重试"
             is TripPersistenceError.EncodingFailed -> "数据编码失败"
-            is TripPersistenceError.CorruptedFile -> "文件损坏（${error.fileName}）"
+            is TripPersistenceError.CorruptedFile ->
+                if (error.reason.isNotBlank()) "文件损坏（${error.fileName}：${error.reason}）" else "文件损坏（${error.fileName}）"
             is TripPersistenceError.IOFailed -> if (error.detail.isEmpty()) "磁盘读写失败" else error.detail
         }
     }

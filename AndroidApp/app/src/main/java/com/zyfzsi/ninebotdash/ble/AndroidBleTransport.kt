@@ -33,6 +33,7 @@ import com.zyfzsi.ninebotdash.core.battery.XiaohaBatteryReading
 import com.zyfzsi.ninebotdash.core.ble.BLEAdapterState
 import com.zyfzsi.ninebotdash.core.ble.BLEDiscoveredDevice
 import com.zyfzsi.ninebotdash.core.ble.BLETransport
+import com.zyfzsi.ninebotdash.core.custom.ReconnectBackoffPolicy
 import com.zyfzsi.ninebotdash.core.ble.NinebotBLEAdvertisement
 import com.zyfzsi.ninebotdash.core.ble.NinebotDiscoveryEvidence
 import com.zyfzsi.ninebotdash.core.ble.NinebotNUSConstants
@@ -45,6 +46,7 @@ import com.zyfzsi.ninebotdash.core.controller.ControllerBLEProfile
 import com.zyfzsi.ninebotdash.core.controller.ControllerBLETransport
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerRegistry
 import com.zyfzsi.ninebotdash.core.controller.YanxinBLEConstants
+import com.zyfzsi.ninebotdash.core.custom.FirstConnectRecoveryPolicy
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -84,6 +86,23 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
 
         fun hasPermissions(context: Context): Boolean = requiredPermissions().all { perm ->
             ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+        }
+
+        /**
+         * Android 7+ 限制 30 秒内最多启动 5 次 BLE 扫描，否则系统静默降级为机会扫描。
+         * 默认阈值取 4 次留出 1 次余量；若窗口内已达上限，返回需要延迟的毫秒数，否则返回 0。
+         */
+        internal fun computeScanThrottleDelayMs(
+            recentStartTimestampsMs: Collection<Long>,
+            nowMs: Long,
+            windowMs: Long = 30_000L,
+            maxStartsInWindow: Int = 4
+        ): Long {
+            val cutoff = nowMs - windowMs
+            val active = recentStartTimestampsMs.filter { it > cutoff }.sorted()
+            if (active.size < maxStartsInWindow) return 0L
+            val oldestCounted = active[active.size - maxStartsInWindow]
+            return ((oldestCounted + windowMs) - nowMs + 100L).coerceAtLeast(100L)
         }
 
         internal fun matchesSnHint(candidateName: String?, targetSn: String): Boolean {
@@ -157,10 +176,14 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     private var serviceDiscoveryTimeouts = 0
     private var mtuFallbackFuture: ScheduledFuture<*>? = null
     private var serviceDiscoveryWatchdogFuture: ScheduledFuture<*>? = null
+    private var ninebotSetupTimeoutFuture: ScheduledFuture<*>? = null
     @Volatile
     private var fallbackScanWhileConnecting = false
     private var savedMacFallbackFuture: ScheduledFuture<*>? = null
+    private var fallbackScanWindowFuture: ScheduledFuture<*>? = null
     private var standbyReconnectScanStopFuture: ScheduledFuture<*>? = null
+    private val recentScanStartTimestampsMs = ArrayDeque<Long>()
+    private var scanThrottleRetryFuture: ScheduledFuture<*>? = null
     private var standbyReconnectScanUntilMs: Long = 0L
     private var gattConnectTimeoutFuture: ScheduledFuture<*>? = null
     private var deferredReconnectFuture: ScheduledFuture<*>? = null
@@ -264,6 +287,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     private var controllerServiceDiscoveryBusyRetries = 0
     private var controllerServiceDiscoveryTimeouts = 0
     private var controllerSavedMacFallbackFuture: ScheduledFuture<*>? = null
+    private var controllerFallbackScanWindowFuture: ScheduledFuture<*>? = null
     private var controllerServiceDiscoveryWatchdogFuture: ScheduledFuture<*>? = null
     private var controllerPreSubscribeFuture: ScheduledFuture<*>? = null
     private var controllerSetupWatchdogFuture: ScheduledFuture<*>? = null
@@ -406,6 +430,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     private var bmsServiceDiscoveryBusyRetries = 0
     private var bmsServiceDiscoveryTimeouts = 0
     private var bmsSavedMacFallbackFuture: ScheduledFuture<*>? = null
+    private var bmsFallbackScanWindowFuture: ScheduledFuture<*>? = null
     private var bmsServiceDiscoveryWatchdogFuture: ScheduledFuture<*>? = null
     private var bmsSetupTimeoutFuture: ScheduledFuture<*>? = null
     private var bmsCccdRetryFuture: ScheduledFuture<*>? = null
@@ -936,6 +961,8 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
             controllerUserScanning || scanForController ||
             bmsUserScanning || scanForBms || xiaohaWindowActive
         if (!wantScan) {
+            scanThrottleRetryFuture?.cancel(false)
+            scanThrottleRetryFuture = null
             stopUnderlyingScan()
             return
         }
@@ -988,6 +1015,24 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         if (isScanning && currentScanFilterSignature == filterSignature) return
         if (isScanning) stopUnderlyingScan()
 
+        val nowMs = SystemClock.elapsedRealtime()
+        while (recentScanStartTimestampsMs.isNotEmpty() && nowMs - recentScanStartTimestampsMs.first() >= 30_000L) {
+            recentScanStartTimestampsMs.removeFirst()
+        }
+        val throttleDelayMs = computeScanThrottleDelayMs(recentScanStartTimestampsMs, nowMs)
+        if (throttleDelayMs > 0L) {
+            if (scanThrottleRetryFuture == null || scanThrottleRetryFuture?.isDone == true) {
+                onLog?.invoke("触发 Android 30s BLE 扫描节流保护，将在 ${throttleDelayMs}ms 后启动扫描")
+                scanThrottleRetryFuture = worker.schedule({
+                    scanThrottleRetryFuture = null
+                    syncUnderlyingScanOnWorker()
+                }, throttleDelayMs, TimeUnit.MILLISECONDS)
+            }
+            return
+        }
+        scanThrottleRetryFuture?.cancel(false)
+        scanThrottleRetryFuture = null
+
         val scanMode = if (appInBackground && (xiaohaOnly || standbyFallbackOnly)) {
             ScanSettings.SCAN_MODE_LOW_POWER
         } else {
@@ -996,6 +1041,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         val settings = ScanSettings.Builder().setScanMode(scanMode).build()
         runCatching {
             scanner.startScan(filters, settings, scanCallback)
+            recentScanStartTimestampsMs.addLast(nowMs)
             isScanning = true
             currentScanFilterSignature = filterSignature
         }.onFailure {
@@ -1017,13 +1063,14 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     private fun armStandbyReconnectScanWindowOnWorker() {
         // Bounded 12s low-power scan window so a transiently disconnected known
         // vehicle can still recover in background without unbounded scanning.
-        standbyReconnectScanUntilMs = SystemClock.elapsedRealtime() + 12_000L
+        val windowMs = ReconnectBackoffPolicy.FALLBACK_SCAN_WINDOW_MS
+        standbyReconnectScanUntilMs = SystemClock.elapsedRealtime() + windowMs
         standbyReconnectScanStopFuture?.cancel(false)
         standbyReconnectScanStopFuture = worker.schedule({
             standbyReconnectScanStopFuture = null
             standbyReconnectScanUntilMs = 0L
             syncUnderlyingScanOnWorker()
-        }, 12_050L, TimeUnit.MILLISECONDS)
+        }, windowMs + 50L, TimeUnit.MILLISECONDS)
     }
 
     @SuppressLint("MissingPermission")
@@ -1052,9 +1099,26 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                         initiateGattConnection(alt, isSavedMacAttempt = false)
                     } else {
                         syncUnderlyingScanOnWorker()
+                        fallbackScanWindowFuture?.cancel(false)
+                        val windowMs = ReconnectBackoffPolicy.FALLBACK_SCAN_WINDOW_MS
+                        fallbackScanWindowFuture = worker.schedule({
+                            if (activeGatt == gatt && connectedDeviceAddress == null && fallbackScanWhileConnecting) {
+                                fallbackScanWhileConnecting = false
+                                fallbackScanWindowFuture = null
+                                onLog?.invoke("九号蓝牙兜底扫描窗口（${windowMs / 1_000L}s）已到期，停止补充扫描并保留定向直连等待")
+                                syncUnderlyingScanOnWorker()
+                            }
+                        }, windowMs, TimeUnit.MILLISECONDS)
                     }
                 }
             }, 2_000L, TimeUnit.MILLISECONDS)
+            gattConnectTimeoutFuture = worker.schedule({
+                if (activeGatt == gatt && connectedDeviceAddress == null) {
+                    onLog?.invoke("已记住设备地址直连 ${FirstConnectRecoveryPolicy.SAVED_MAC_GATT_CONNECT_TIMEOUT_MS / 1_000L} 秒仍未建链，关闭旧通道并继续广播扫描…")
+                    cleanupGatt(closeGatt = true)
+                    syncUnderlyingScanOnWorker()
+                }
+            }, FirstConnectRecoveryPolicy.SAVED_MAC_GATT_CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } else if (gatt != null) {
             gattConnectTimeoutFuture = worker.schedule({
                 if (activeGatt == gatt && connectedDeviceAddress == null) {
@@ -1115,14 +1179,33 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         }, 4_000L, TimeUnit.MILLISECONDS)
     }
 
+    private fun scheduleNinebotSetupTimeoutOnWorker(gatt: BluetoothGatt) {
+        cancelNinebotSetupTimeoutOnWorker()
+        ninebotSetupTimeoutFuture = worker.schedule({
+            if (activeGatt === gatt && !notifiedReady) {
+                onLog?.invoke("NUS 通道初始化超时（${FirstConnectRecoveryPolicy.NINEBOT_GATT_SETUP_TIMEOUT_MS / 1_000L}s），断开重连…")
+                cleanupGatt(closeGatt = true)
+                onDisconnected?.invoke("NUS 通道初始化超时")
+            }
+        }, FirstConnectRecoveryPolicy.NINEBOT_GATT_SETUP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+    }
+
+    private fun cancelNinebotSetupTimeoutOnWorker() {
+        ninebotSetupTimeoutFuture?.cancel(false)
+        ninebotSetupTimeoutFuture = null
+    }
+
     @SuppressLint("MissingPermission")
     private fun cleanupGatt(closeGatt: Boolean) {
+        cancelNinebotSetupTimeoutOnWorker()
         mtuFallbackFuture?.cancel(false)
         mtuFallbackFuture = null
         serviceDiscoveryWatchdogFuture?.cancel(false)
         serviceDiscoveryWatchdogFuture = null
         savedMacFallbackFuture?.cancel(false)
         savedMacFallbackFuture = null
+        fallbackScanWindowFuture?.cancel(false)
+        fallbackScanWindowFuture = null
         standbyReconnectScanStopFuture?.cancel(false)
         standbyReconnectScanStopFuture = null
         standbyReconnectScanUntilMs = 0L
@@ -1421,6 +1504,8 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     if (gatt != activeGatt) return@execute
                     savedMacFallbackFuture?.cancel(false)
                     savedMacFallbackFuture = null
+                    fallbackScanWindowFuture?.cancel(false)
+                    fallbackScanWindowFuture = null
                     standbyReconnectScanStopFuture?.cancel(false)
                     standbyReconnectScanStopFuture = null
                     standbyReconnectScanUntilMs = 0L
@@ -1428,6 +1513,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     gattConnectTimeoutFuture = null
                     fallbackScanWhileConnecting = false
                     syncUnderlyingScanOnWorker()
+                    scheduleNinebotSetupTimeoutOnWorker(gatt)
                     gatt.device?.address?.let { addr ->
                         connectedDeviceAddress = addr
                         onConnectedDeviceAddress?.invoke(addr)
@@ -1546,8 +1632,15 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     } else {
                         BluetoothGattDescriptor.ENABLE_INDICATION_VALUE
                     }
-                    writeDescriptorCompat(gatt, cccd, enableVal)
+                    val accepted = writeDescriptorCompat(gatt, cccd, enableVal)
+                    if (!accepted) {
+                        onLog?.invoke("开启 NUS 通知 CCCD 请求被系统拒绝，断开重连…")
+                        cleanupGatt(closeGatt = true)
+                        onDisconnected?.invoke("开启 NUS 通知失败")
+                        return@execute
+                    }
                 } else if (!notifiedReady) {
+                    cancelNinebotSetupTimeoutOnWorker()
                     notifiedReady = true
                     onConnected?.invoke()
                 }
@@ -1557,6 +1650,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (gatt != activeGatt || descriptor.uuid != CCCD_UUID) return
             worker.execute {
+                if (gatt != activeGatt) return@execute
                 if (status != BluetoothGatt.GATT_SUCCESS) {
                     onLog?.invoke("开启 NUS 通知 CCCD 失败 (status=$status)")
                     cleanupGatt(closeGatt = true)
@@ -1564,6 +1658,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     return@execute
                 }
                 if (!notifiedReady) {
+                    cancelNinebotSetupTimeoutOnWorker()
                     notifiedReady = true
                     onLog?.invoke("NUS 通知通道已开启（单次无回应最大写长 ${negotiatedPayloadMtu}B）")
                     onConnected?.invoke()
@@ -1615,13 +1710,19 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
 
     @SuppressLint("MissingPermission")
     @Suppress("DEPRECATION")
-    private fun writeDescriptorCompat(gatt: BluetoothGatt, desc: BluetoothGattDescriptor, value: ByteArray) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            gatt.writeDescriptor(desc, value)
-        } else {
-            desc.value = value
-            gatt.writeDescriptor(desc)
-        }
+    private fun writeDescriptorCompat(
+        gatt: BluetoothGatt,
+        desc: BluetoothGattDescriptor,
+        value: ByteArray
+    ): Boolean {
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeDescriptor(desc, value) == BluetoothStatusCodes.SUCCESS
+            } else {
+                desc.value = value
+                gatt.writeDescriptor(desc)
+            }
+        }.getOrDefault(false)
     }
 
     // MARK: - Secondary External Controller GATT Slot
@@ -1971,6 +2072,16 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                         initiateControllerGattConnection(alt, isSavedMacAttempt = false)
                     } else {
                         syncUnderlyingScanOnWorker()
+                        controllerFallbackScanWindowFuture?.cancel(false)
+                        val windowMs = ReconnectBackoffPolicy.FALLBACK_SCAN_WINDOW_MS
+                        controllerFallbackScanWindowFuture = worker.schedule({
+                            if (controllerGatt == gatt && controllerConnectedAddress == null && controllerFallbackScanWhileConnecting) {
+                                controllerFallbackScanWhileConnecting = false
+                                controllerFallbackScanWindowFuture = null
+                                controllerChannelAdapter.onLog?.invoke("外接控制器兜底扫描窗口（${windowMs / 1_000L}s）已到期，停止补充扫描并保留定向直连等待")
+                                syncUnderlyingScanOnWorker()
+                            }
+                        }, windowMs, TimeUnit.MILLISECONDS)
                     }
                 }
             }, delayMs, TimeUnit.MILLISECONDS)
@@ -2032,6 +2143,8 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         controllerServiceDiscoveryWatchdogFuture = null
         controllerSavedMacFallbackFuture?.cancel(false)
         controllerSavedMacFallbackFuture = null
+        controllerFallbackScanWindowFuture?.cancel(false)
+        controllerFallbackScanWindowFuture = null
         controllerPreSubscribeFuture?.cancel(false)
         controllerPreSubscribeFuture = null
         controllerSetupWatchdogFuture?.cancel(false)
@@ -2071,6 +2184,8 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     if (gatt != controllerGatt) return@execute
                     controllerSavedMacFallbackFuture?.cancel(false)
                     controllerSavedMacFallbackFuture = null
+                    controllerFallbackScanWindowFuture?.cancel(false)
+                    controllerFallbackScanWindowFuture = null
                     controllerFallbackScanWhileConnecting = false
                     syncUnderlyingScanOnWorker()
                     controllerConnectedAddress = gatt.device?.address
@@ -2624,6 +2739,16 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                         initiateBmsGattConnection(alt, isSavedMacAttempt = false)
                     } else {
                         syncUnderlyingScanOnWorker()
+                        bmsFallbackScanWindowFuture?.cancel(false)
+                        val windowMs = ReconnectBackoffPolicy.FALLBACK_SCAN_WINDOW_MS
+                        bmsFallbackScanWindowFuture = worker.schedule({
+                            if (bmsGatt == gatt && bmsConnectedAddress == null && bmsFallbackScanWhileConnecting) {
+                                bmsFallbackScanWhileConnecting = false
+                                bmsFallbackScanWindowFuture = null
+                                bmsChannelAdapter.onLog?.invoke("蓝牙 BMS 兜底扫描窗口（${windowMs / 1_000L}s）已到期，停止补充扫描并保留定向直连等待")
+                                syncUnderlyingScanOnWorker()
+                            }
+                        }, windowMs, TimeUnit.MILLISECONDS)
                     }
                 }
             }, 2_500L, TimeUnit.MILLISECONDS)
@@ -2683,6 +2808,8 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         bmsServiceDiscoveryWatchdogFuture = null
         bmsSavedMacFallbackFuture?.cancel(false)
         bmsSavedMacFallbackFuture = null
+        bmsFallbackScanWindowFuture?.cancel(false)
+        bmsFallbackScanWindowFuture = null
         bmsSetupTimeoutFuture?.cancel(false)
         bmsSetupTimeoutFuture = null
         bmsCccdRetryFuture?.cancel(false)
@@ -2817,6 +2944,8 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     if (gatt != bmsGatt) return@execute
                     bmsSavedMacFallbackFuture?.cancel(false)
                     bmsSavedMacFallbackFuture = null
+                    bmsFallbackScanWindowFuture?.cancel(false)
+                    bmsFallbackScanWindowFuture = null
                     bmsFallbackScanWhileConnecting = false
                     syncUnderlyingScanOnWorker()
                     bmsConnectedAddress = gatt.device?.address

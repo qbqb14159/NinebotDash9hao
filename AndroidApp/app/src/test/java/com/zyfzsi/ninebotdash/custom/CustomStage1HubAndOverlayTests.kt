@@ -54,15 +54,16 @@ class CustomStage1HubAndOverlayTests {
         assertEquals(0.0, mDead.consumedWh, 1e-6)
         assertEquals(0.0, mDead.regenWh, 1e-6)
 
-        // +3600W for 1s => +1.0 Wh consumed
+        // +3600W at t=1004 after NaN/Inf at 1002..1003 (last valid sample at 1001 is >2.5s stale -> fallback to 3600W = +1.0 Wh)
         val s4 = s3.copy(timestampMs = 1_004_000L, vehiclePowerWatts = 3600.0)
         hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s4, monotonicUptimeSec = 1004.0))
 
-        // -1800W for 1s => +0.5 Wh regen
+        // -1800W at t=1005 after +3600W at t=1004: trapezoidal zero-crossing splits 1s into
+        // 2/3s discharge triangle (+1/3 Wh -> 1.3333 Wh total) and 1/3s regen triangle (+1/12 Wh -> 0.0833 Wh)
         val s5 = s4.copy(timestampMs = 1_005_000L, vehiclePowerWatts = -1800.0)
         val mActive = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s5, monotonicUptimeSec = 1005.0))
-        assertEquals(1.0, mActive.consumedWh, 1e-4)
-        assertEquals(0.5, mActive.regenWh, 1e-4)
+        assertEquals(1.0 + (1.0 / 3.0), mActive.consumedWh, 1e-4)
+        assertEquals(1.0 / 12.0, mActive.regenWh, 1e-4)
     }
 
     @Test

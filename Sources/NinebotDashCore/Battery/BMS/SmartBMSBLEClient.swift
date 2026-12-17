@@ -48,6 +48,7 @@ public final class SmartBMSBLEClient {
     private var hasSentInitialHandshake = false
     private var isReconnectingDisconnect = false
     private var reconnectAttempt = 0
+    private var reconnectBackoff = ReconnectBackoffTracker()
     private var connectedAtUptime: TimeInterval = 0
     private var lastValidFrameUptime: TimeInterval?
     private var lastPollUptime: TimeInterval?
@@ -160,6 +161,7 @@ public final class SmartBMSBLEClient {
             self.userWantsConnection = true
             self.isReconnectingDisconnect = false
             self.reconnectAttempt = 0
+            self.reconnectBackoff.reset()
             self.connectedAtUptime = 0
             self.lastValidFrameUptime = nil
             self.lastPollUptime = nil
@@ -200,6 +202,8 @@ public final class SmartBMSBLEClient {
             self.deferredReconnectAfterStandby = false
             self.hasSentInitialHandshake = false
             self.isReconnectingDisconnect = false
+            self.reconnectAttempt = 0
+            self.reconnectBackoff.reset()
             self.cancelTimers()
             self.driver.reset()
             self.lastValidFrameUptime = nil
@@ -280,15 +284,18 @@ public final class SmartBMSBLEClient {
                             self.sendFramesOnQueue(pollFrames, now: now)
                         }
                     }
-                } else if self.deferredReconnectAfterStandby || self.reconnectWorkItem == nil {
+                } else {
                     self.deferredReconnectAfterStandby = false
+                    self.reconnectWorkItem?.cancel()
+                    self.reconnectWorkItem = nil
+                    self.reconnectBackoff.reset()
                     if case .connecting = self.state {
                         return
                     }
                     self.reconnectAttempt = 0
                     self.isReconnectingDisconnect = false
                     self.setState(.connecting)
-                    self.emitLog("回到前台或开始推流，蓝牙 BMS 恢复重连…")
+                    self.emitLog("回到前台或开始推流，蓝牙 BMS 已重置退避并立即重连…")
                     self.transport.connect(
                         deviceID: self.activeConfig.preferredDeviceID,
                         nameHint: self.activeConfig.deviceNameHint,
@@ -301,6 +308,15 @@ public final class SmartBMSBLEClient {
 
     public func syncBarrier() {
         queue.sync {}
+    }
+
+    /// Optional motion hint forwarded to tiered-polling BMS drivers (e.g. `YanyangBMSDriver`)
+    /// so `pack` frame sampling runs at 0.6s while moving and relaxes to 1.5s while idle.
+    public func setVehicleMoving(_ moving: Bool?) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            (self.driver as? YanyangBMSDriver)?.setVehicleMoving(moving)
+        }
     }
 
     // MARK: - Transport Wiring
@@ -330,6 +346,7 @@ public final class SmartBMSBLEClient {
         channelGeneration &+= 1
         isReconnectingDisconnect = false
         reconnectAttempt = 0
+        reconnectBackoff.reset()
         let now = uptimeProvider()
         connectedAtUptime = now
         lastValidFrameUptime = nil
@@ -537,6 +554,11 @@ public final class SmartBMSBLEClient {
         scheduleReconnectOnQueue(reason: reason)
     }
 
+    private var usesDefaultReconnectTiming: Bool {
+        abs(timing.reconnectBaseDelaySec - TimingConfig.standard.reconnectBaseDelaySec) < 0.0001
+            && abs(timing.reconnectMaxDelaySec - TimingConfig.standard.reconnectMaxDelaySec) < 0.0001
+    }
+
     private func scheduleReconnectOnQueue(reason: String) {
         reconnectWorkItem?.cancel()
         guard userWantsConnection else { return }
@@ -546,10 +568,19 @@ public final class SmartBMSBLEClient {
             return
         }
         reconnectAttempt += 1
-        let expFactor = pow(1.6, Double(min(reconnectAttempt - 1, 6)))
-        let delay = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
+        let delay: TimeInterval
+        let stageSuffix: String
+        if usesDefaultReconnectTiming {
+            let decision = reconnectBackoff.nextDelay(now: uptimeProvider(), isBackground: backgroundStandbyMode)
+            delay = decision.delaySec
+            stageSuffix = " [backoff=\(decision.stage.rawValue)]"
+        } else {
+            let expFactor = pow(1.6, Double(min(reconnectAttempt - 1, 6)))
+            delay = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
+            stageSuffix = ""
+        }
         setState(.reconnecting(attempt: reconnectAttempt, reason: reason))
-        emitLog(String(format: "蓝牙 BMS 将在 %.1fs 后尝试第 %d 次自动重连（原因：%@）", delay, reconnectAttempt, reason))
+        emitLog(String(format: "蓝牙 BMS 将在 %.1fs 后尝试第 %d 次自动重连（原因：%@）%@", delay, reconnectAttempt, reason, stageSuffix))
 
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.userWantsConnection else { return }

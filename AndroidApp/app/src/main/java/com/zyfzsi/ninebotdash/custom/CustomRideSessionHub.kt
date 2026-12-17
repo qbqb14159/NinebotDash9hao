@@ -6,6 +6,8 @@ package com.zyfzsi.ninebotdash.custom
 import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.bms.BMSTelemetry
 import com.zyfzsi.ninebotdash.core.controller.TelemetryPowerSource
+import com.zyfzsi.ninebotdash.core.custom.CoulombCrossCheckResult
+import com.zyfzsi.ninebotdash.core.custom.EnergyCredibilityPolicy
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import java.util.Locale
@@ -193,8 +195,28 @@ data class CustomTripArchiveSummary(
     val maxCellDeltaMv: Int?,
     val maxCellTempC: Double?,
     val maxMosTempC: Double?,
-    val archiveReason: String
+    val archiveReason: String,
+    val movingDurationSec: Double? = null,
+    val movingAvgSpeedKmh: Double? = null,
+    val elevationGainMeters: Double? = null,
+    val elevationLossMeters: Double? = null,
+    val startSocPercent: Int? = null,
+    val endSocPercent: Int? = null,
+    val startVoltageV: Double? = null,
+    val endVoltageV: Double? = null,
+    val peakDischargeCurrentA: Double? = null,
+    val peakChargeCurrentA: Double? = null,
+    val minFrontTireBar: Double? = null,
+    val minRearTireBar: Double? = null,
+    val weatherText: String? = null,
+    val ambientTempC: Double? = null,
+    val bmsConsumedAhDelta: Double? = null,
+    val note: String? = null,
+    val updatedAt: Double? = null
 ) {
+    fun withUpdatedNote(newNote: String?, updatedAt: Double): CustomTripArchiveSummary =
+        copy(note = newNote, updatedAt = updatedAt)
+
     /** Serializes this summary to pretty-printed JSON without Android-runtime-only dependencies. */
     fun toJsonString(): String {
         fun esc(s: String): String = buildString(s.length + 2) {
@@ -211,28 +233,46 @@ data class CustomTripArchiveSummary(
             }
             append('"')
         }
+        fun optStr(s: String?): String = if (s != null) esc(s) else "null"
         fun num(v: Double): String = if (v.isFinite()) String.format(Locale.US, "%.4f", v) else "0.0"
         fun optNum(v: Double?): String = if (v != null && v.isFinite()) num(v) else "null"
         fun optInt(v: Int?): String = v?.toString() ?: "null"
 
         return buildString {
             append("{\n")
+            append("  \"ambientTempC\": ").append(optNum(ambientTempC)).append(",\n")
             append("  \"archiveReason\": ").append(esc(archiveReason)).append(",\n")
             append("  \"avgSpeedKmh\": ").append(num(avgSpeedKmh)).append(",\n")
             append("  \"avgWhPerKm\": ").append(optNum(avgWhPerKm)).append(",\n")
+            append("  \"bmsConsumedAhDelta\": ").append(optNum(bmsConsumedAhDelta)).append(",\n")
             append("  \"consumedWh\": ").append(num(consumedWh)).append(",\n")
             append("  \"distanceKm\": ").append(num(distanceKm)).append(",\n")
             append("  \"durationSec\": ").append(num(durationSec)).append(",\n")
+            append("  \"elevationGainMeters\": ").append(optNum(elevationGainMeters)).append(",\n")
+            append("  \"elevationLossMeters\": ").append(optNum(elevationLossMeters)).append(",\n")
+            append("  \"endSocPercent\": ").append(optInt(endSocPercent)).append(",\n")
+            append("  \"endVoltageV\": ").append(optNum(endVoltageV)).append(",\n")
             append("  \"endedAt\": ").append(num(endedAt)).append(",\n")
             append("  \"id\": ").append(esc(id)).append(",\n")
             append("  \"maxCellDeltaMv\": ").append(optInt(maxCellDeltaMv)).append(",\n")
             append("  \"maxCellTempC\": ").append(optNum(maxCellTempC)).append(",\n")
             append("  \"maxMosTempC\": ").append(optNum(maxMosTempC)).append(",\n")
             append("  \"maxSpeedKmh\": ").append(num(maxSpeedKmh)).append(",\n")
+            append("  \"minFrontTireBar\": ").append(optNum(minFrontTireBar)).append(",\n")
+            append("  \"minRearTireBar\": ").append(optNum(minRearTireBar)).append(",\n")
+            append("  \"movingAvgSpeedKmh\": ").append(optNum(movingAvgSpeedKmh)).append(",\n")
+            append("  \"movingDurationSec\": ").append(optNum(movingDurationSec)).append(",\n")
+            append("  \"note\": ").append(optStr(note)).append(",\n")
+            append("  \"peakChargeCurrentA\": ").append(optNum(peakChargeCurrentA)).append(",\n")
+            append("  \"peakDischargeCurrentA\": ").append(optNum(peakDischargeCurrentA)).append(",\n")
             append("  \"peakPowerWatts\": ").append(num(peakPowerWatts)).append(",\n")
             append("  \"peakRegenWatts\": ").append(num(peakRegenWatts)).append(",\n")
             append("  \"regenWh\": ").append(num(regenWh)).append(",\n")
-            append("  \"startedAt\": ").append(num(startedAt)).append("\n")
+            append("  \"startSocPercent\": ").append(optInt(startSocPercent)).append(",\n")
+            append("  \"startVoltageV\": ").append(optNum(startVoltageV)).append(",\n")
+            append("  \"startedAt\": ").append(num(startedAt)).append(",\n")
+            append("  \"updatedAt\": ").append(optNum(updatedAt)).append(",\n")
+            append("  \"weatherText\": ").append(optStr(weatherText)).append("\n")
             append("}\n")
         }
     }
@@ -366,6 +406,12 @@ class CustomRideSessionHub(
 
     // Energy & rolling window state (integrated strictly via monotonic uptime)
     private var lastMonotonicUptimeSec: Double? = null
+    private var lastValidPowerWatts: Double? = null
+    private var lastValidPowerMonotonicUptime: Double? = null
+    private var sessionStartRemainingAh: Double? = null
+    private var sessionLatestRemainingAh: Double? = null
+    private var sessionVoltageSumV: Double = 0.0
+    private var sessionVoltageSampleCount: Int = 0
     private var lastVehicleOdoKm: Double? = null
     private var lastBleConnected: Boolean = false
     private var observedVehicleOdoDeltaKm: Double = 0.0
@@ -393,6 +439,19 @@ class CustomRideSessionHub(
     private var sessionMaxCellDeltaMv: Int? = null
     private var sessionMaxCellTempC: Double? = null
     private var sessionMaxMosTempC: Double? = null
+    // Schema v2 extended session dimensions
+    private var sessionMovingDurationSec: Double = 0.0
+    private var sessionElevationAnchorM: Double? = null
+    private var sessionElevationGainM: Double = 0.0
+    private var sessionElevationLossM: Double = 0.0
+    private var sessionStartSocPercent: Int? = null
+    private var sessionLatestSocPercent: Int? = null
+    private var sessionStartVoltageV: Double? = null
+    private var sessionLatestVoltageV: Double? = null
+    private var sessionMinFrontTireBar: Double? = null
+    private var sessionMinRearTireBar: Double? = null
+    private var sessionWeatherText: String? = null
+    private var sessionAmbientTempC: Double? = null
     private val archivedTripsHistory = mutableListOf<CustomTripArchiveSummary>()
     private val frozenOrArchivedSessionIds = HashSet<String>()
     private val frozenOrArchivedSessionIdOrder = ArrayDeque<String>()
@@ -579,6 +638,34 @@ class CustomRideSessionHub(
 
     val vehicleOdometerCheckDeltaKm: Double
         get() = synchronized(lock) { observedVehicleOdoDeltaKm }
+
+    /** Read-only BMS coulomb-counter consumed capacity delta (Ah) for the current session. */
+    val bmsConsumedAhDelta: Double?
+        get() = synchronized(lock) {
+            val start = sessionStartRemainingAh
+            val latest = sessionLatestRemainingAh
+            if (start != null && latest != null) start - latest else null
+        }
+
+    /** Read-only BMS coulomb-counter estimated net energy (Wh) for the current session. */
+    val bmsCrossCheckWh: Double?
+        get() = bmsCoulombCrossCheck?.estimatedWh
+
+    /** Read-only BMS coulomb-counter cross-check comparing remaining Ah delta against integrated net Wh. */
+    val bmsCoulombCrossCheck: CoulombCrossCheckResult?
+        get() = synchronized(lock) {
+            val avgV = if (sessionVoltageSampleCount > 0) {
+                sessionVoltageSumV / sessionVoltageSampleCount.toDouble()
+            } else {
+                null
+            }
+            EnergyCredibilityPolicy.coulombCounterCrossCheck(
+                startRemainingAh = sessionStartRemainingAh,
+                endRemainingAh = sessionLatestRemainingAh,
+                avgVoltageV = avgV,
+                integratedNetWh = consumedWh - regenWh
+            )
+        }
 
     /**
      * Exports a consistent read-only draft snapshot of the active session for background disk flushing.
@@ -827,22 +914,54 @@ class CustomRideSessionHub(
             val effectivePower = resolvePowerWattsLocked(input)
 
             val prevMono = lastMonotonicUptimeSec
-            if (!sessionJustStarted && prevMono != null) {
+            if (sessionJustStarted) {
+                if (effectivePower != null && effectivePower.isFinite()) {
+                    lastValidPowerWatts = if (abs(effectivePower) > POWER_DEADBAND_WATTS) effectivePower else 0.0
+                    lastValidPowerMonotonicUptime = mono
+                } else {
+                    lastValidPowerWatts = null
+                    lastValidPowerMonotonicUptime = null
+                }
+            } else if (prevMono != null) {
                 val dt = mono - prevMono
                 if (dt < 0.0) {
                     return@synchronized latestMetrics
                 }
                 if (dt > 0.0 && dt <= MAX_INTEGRATION_DT_SEC) {
                     accumulatedActiveDurationSec += dt
-                    // 1. Power integration with ±15W deadband and NaN/Inf rejection
+                    // 1. Trapezoidal power integration with ±15W deadband, NaN/Inf rejection, and 3.0s dt clamp
                     if (effectivePower != null && effectivePower.isFinite()) {
+                        val currentDeadbandedP = if (abs(effectivePower) > POWER_DEADBAND_WATTS) effectivePower else 0.0
+                        val prevP = lastValidPowerWatts
+                        val prevAt = lastValidPowerMonotonicUptime
+                        val prevDeadbandedP = if (
+                            prevP != null &&
+                            prevAt != null &&
+                            (mono - prevAt) <= EnergyCredibilityPolicy.MAX_POWER_SAMPLE_AGE_SEC
+                        ) {
+                            prevP
+                        } else {
+                            currentDeadbandedP
+                        }
+                        val delta = EnergyCredibilityPolicy.trapezoidalEnergyWh(
+                            prevPowerW = prevDeadbandedP,
+                            currentPowerW = currentDeadbandedP,
+                            dtSec = dt
+                        )
+                        consumedWh += delta.dischargeWh
+                        regenWh += delta.regenWh
                         if (effectivePower > POWER_DEADBAND_WATTS) {
-                            consumedWh += (effectivePower * dt) / 3600.0
                             sessionPeakPowerW = max(sessionPeakPowerW, effectivePower)
                         } else if (effectivePower < -POWER_DEADBAND_WATTS) {
-                            regenWh += (abs(effectivePower) * dt) / 3600.0
                             sessionPeakRegenW = max(sessionPeakRegenW, abs(effectivePower))
                         }
+                        lastValidPowerWatts = currentDeadbandedP
+                        lastValidPowerMonotonicUptime = mono
+                    }
+
+                    // 1.5 Moving duration accumulation (speed >= 2.0 km/h)
+                    if (validSpeedKmh != null && validSpeedKmh >= 2.0) {
+                        sessionMovingDurationSec += dt
                     }
 
                     // 2. Single-source continuous distance integration (NEVER adds 100m-quantized tripDistanceKm).
@@ -863,6 +982,15 @@ class CustomRideSessionHub(
                             }
                         }
                     }
+                } else if (dt > MAX_INTEGRATION_DT_SEC) {
+                    // Re-anchor power state across blind gaps without integrating across the gap.
+                    if (effectivePower != null && effectivePower.isFinite()) {
+                        lastValidPowerWatts = if (abs(effectivePower) > POWER_DEADBAND_WATTS) effectivePower else 0.0
+                        lastValidPowerMonotonicUptime = mono
+                    } else {
+                        lastValidPowerWatts = null
+                        lastValidPowerMonotonicUptime = null
+                    }
                 }
             }
 
@@ -879,6 +1007,7 @@ class CustomRideSessionHub(
             }
 
             if (sessionActive) {
+                updateSessionV2DimensionsLocked(snapshot = snapshot, atMonotonicUptime = mono)
                 val effectiveCoord = input.coordinateSample ?: latestCoordinate
                 if (effectiveCoord != null &&
                     effectiveCoord.isValidFix &&
@@ -906,7 +1035,12 @@ class CustomRideSessionHub(
                         } else {
                             effectiveCoord.altitudeMeters
                         }
-                        val cellDelta = if (isBMSFreshLocked(mono)) _bmsTelemetry?.deltaCellMillivolts else null
+                        val bmsFresh = isBMSFreshLocked(mono)
+                        val cellDelta = if (bmsFresh) _bmsTelemetry?.deltaCellMillivolts else null
+                        val tpVoltage = (if (bmsFresh) _bmsTelemetry?.packVoltageVolts else null) ?: snapshot.vehicleBatteryVoltage
+                        val tpCurrent = if (bmsFresh) _bmsTelemetry?.currentAmps else null
+                        val tpSoc = (if (bmsFresh) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
+                        val tpGear = if (snapshot.vehicleGear.isSamplePreview) null else snapshot.vehicleGear.rawValue
                         val didAppend = appendTrackPointIfNeededLocked(
                             timestamp = wallTs,
                             latitude = effectiveCoord.latitude,
@@ -914,7 +1048,11 @@ class CustomRideSessionHub(
                             altitudeMeters = alt,
                             speedKmh = validSpeedKmh ?: 0.0,
                             powerWatts = effectivePower,
-                            cellDeltaMv = cellDelta
+                            cellDeltaMv = cellDelta,
+                            voltageV = tpVoltage,
+                            currentA = tpCurrent,
+                            socPercent = tpSoc,
+                            gearRaw = tpGear
                         )
                         if (didAppend) {
                             lastRecordedCoordFixUptime = effectiveCoord.fixUptimeSec
@@ -1187,6 +1325,12 @@ class CustomRideSessionHub(
 
     private fun resetSessionLocked() {
         lastMonotonicUptimeSec = null
+        lastValidPowerWatts = null
+        lastValidPowerMonotonicUptime = null
+        sessionStartRemainingAh = null
+        sessionLatestRemainingAh = null
+        sessionVoltageSumV = 0.0
+        sessionVoltageSampleCount = 0
         lastVehicleOdoKm = null
         lastBleConnected = false
         observedVehicleOdoDeltaKm = 0.0
@@ -1211,6 +1355,18 @@ class CustomRideSessionHub(
         sessionMaxCellDeltaMv = null
         sessionMaxCellTempC = null
         sessionMaxMosTempC = null
+        sessionMovingDurationSec = 0.0
+        sessionElevationAnchorM = null
+        sessionElevationGainM = 0.0
+        sessionElevationLossM = 0.0
+        sessionStartSocPercent = null
+        sessionLatestSocPercent = null
+        sessionStartVoltageV = null
+        sessionLatestVoltageV = null
+        sessionMinFrontTireBar = null
+        sessionMinRearTireBar = null
+        sessionWeatherText = null
+        sessionAmbientTempC = null
         bufferedTrackPoints.clear()
         nextTrackSequence = 1
         lastFlushedTrackSequence = 0
@@ -1300,7 +1456,8 @@ class CustomRideSessionHub(
             return false
         }
         val age = atMonotonicUptimeSec - powerUpdatedAt
-        return age >= -1.0 && age <= max(0.5, _config.bmsMaxAgeSec)
+        val maxAge = min(max(0.5, _config.bmsMaxAgeSec), EnergyCredibilityPolicy.MAX_POWER_SAMPLE_AGE_SEC)
+        return age >= -1.0 && age <= maxAge
     }
 
     private fun isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptimeSec: Double): Boolean {
@@ -1361,7 +1518,11 @@ class CustomRideSessionHub(
         altitudeMeters: Double,
         speedKmh: Double,
         powerWatts: Double?,
-        cellDeltaMv: Int?
+        cellDeltaMv: Int?,
+        voltageV: Double? = null,
+        currentA: Double? = null,
+        socPercent: Int? = null,
+        gearRaw: Int? = null
     ): Boolean {
         if (!TripGeoMath.isValidCoordinate(latitude, longitude)) return false
 
@@ -1388,7 +1549,11 @@ class CustomRideSessionHub(
             altitudeMeters = if (altitudeMeters.isFinite()) altitudeMeters else 0.0,
             speedKmh = if (speedKmh.isFinite()) max(0.0, speedKmh) else 0.0,
             powerWatts = cleanPower,
-            cellDeltaMv = cellDeltaMv
+            cellDeltaMv = cellDeltaMv,
+            voltageV = voltageV?.takeIf { it.isFinite() },
+            currentA = currentA?.takeIf { it.isFinite() },
+            socPercent = socPercent,
+            gearRaw = gearRaw
         )
         val seq = nextTrackSequence
         nextTrackSequence += 1
@@ -1413,7 +1578,8 @@ class CustomRideSessionHub(
             return when (source) {
                 TelemetryPowerSource.EXTERNAL_CONTROLLER, TelemetryPowerSource.VEHICLE_BLE -> {
                     val age = input.powerAgeSeconds
-                    if (age != null && (!age.isFinite() || age < -1.0 || age > max(0.5, _config.vehiclePowerMaxAgeSec))) {
+                    val maxAge = min(max(0.5, _config.vehiclePowerMaxAgeSec), EnergyCredibilityPolicy.MAX_POWER_SAMPLE_AGE_SEC)
+                    if (age != null && (!age.isFinite() || age < -1.0 || age > maxAge)) {
                         null
                     } else {
                         snapshot.vehiclePowerWatts?.takeIf { it.isFinite() }
@@ -1658,6 +1824,18 @@ class CustomRideSessionHub(
                 }
             }
         }
+        val remAh = bms.remainingCapacityAh
+        if (remAh != null && remAh.isFinite() && remAh >= 0.0) {
+            if (sessionStartRemainingAh == null) {
+                sessionStartRemainingAh = remAh
+            }
+            sessionLatestRemainingAh = remAh
+        }
+        val packV = bms.packVoltageVolts
+        if (packV != null && packV.isFinite() && packV > 10.0) {
+            sessionVoltageSumV += packV
+            sessionVoltageSampleCount += 1
+        }
     }
 
     private fun archiveCurrentSessionLocked(
@@ -1690,6 +1868,20 @@ class CustomRideSessionHub(
             null
         }
 
+        val movingSec: Double? = if (sessionMovingDurationSec > 0.0) sessionMovingDurationSec else null
+        val movingAvg: Double? = if (movingSec != null && movingSec >= 1.0) {
+            (sessionDistanceKm / movingSec) * 3600.0
+        } else {
+            null
+        }
+        val elevGain: Double? = if (sessionElevationAnchorM != null) sessionElevationGainM else null
+        val elevLoss: Double? = if (sessionElevationAnchorM != null) sessionElevationLossM else null
+        val bmsAhDelta: Double? = run {
+            val s = sessionStartRemainingAh
+            val e = sessionLatestRemainingAh
+            if (s != null && e != null && s.isFinite() && e.isFinite()) max(0.0, s - e) else null
+        }
+
         return CustomTripArchiveSummary(
             id = sessionId,
             startedAt = startTs,
@@ -1706,8 +1898,80 @@ class CustomRideSessionHub(
             maxCellDeltaMv = sessionMaxCellDeltaMv,
             maxCellTempC = sessionMaxCellTempC,
             maxMosTempC = sessionMaxMosTempC,
-            archiveReason = reason
+            archiveReason = reason,
+            movingDurationSec = movingSec,
+            movingAvgSpeedKmh = movingAvg,
+            elevationGainMeters = elevGain,
+            elevationLossMeters = elevLoss,
+            startSocPercent = sessionStartSocPercent,
+            endSocPercent = sessionLatestSocPercent,
+            startVoltageV = sessionStartVoltageV,
+            endVoltageV = sessionLatestVoltageV,
+            peakDischargeCurrentA = if (sessionPeakDischargeCurrentA > 0.0) sessionPeakDischargeCurrentA else null,
+            peakChargeCurrentA = if (sessionPeakChargeCurrentA > 0.0) sessionPeakChargeCurrentA else null,
+            minFrontTireBar = sessionMinFrontTireBar,
+            minRearTireBar = sessionMinRearTireBar,
+            weatherText = sessionWeatherText,
+            ambientTempC = sessionAmbientTempC,
+            bmsConsumedAhDelta = bmsAhDelta,
+            note = null,
+            updatedAt = effectiveEndTs
         )
+    }
+
+    private fun updateSessionV2DimensionsLocked(snapshot: TelemetrySnapshot, atMonotonicUptime: Double) {
+        // 1. Elevation gain/loss with 1.5m hysteresis deadband
+        if (snapshot.hasGPSFix && snapshot.altitudeMeters.isFinite()) {
+            val alt = snapshot.altitudeMeters
+            val anchor = sessionElevationAnchorM
+            if (anchor != null) {
+                val delta = alt - anchor
+                if (delta >= 1.5) {
+                    sessionElevationGainM += delta
+                    sessionElevationAnchorM = alt
+                } else if (delta <= -1.5) {
+                    sessionElevationLossM += abs(delta)
+                    sessionElevationAnchorM = alt
+                }
+            } else if (abs(alt) > 0.01) {
+                sessionElevationAnchorM = alt
+            }
+        }
+
+        // 2. SOC & pack voltage start/end tracking (prefer fresh BMS, fallback to vehicle BLE)
+        val bmsFresh = isBMSFreshLocked(atMonotonicUptime)
+        val soc = (if (bmsFresh) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
+        if (soc != null && soc in 0..100) {
+            if (sessionStartSocPercent == null) sessionStartSocPercent = soc
+            sessionLatestSocPercent = soc
+        }
+        val volt = (if (bmsFresh) _bmsTelemetry?.packVoltageVolts else null) ?: snapshot.vehicleBatteryVoltage
+        if (volt != null && volt.isFinite() && volt > 10.0) {
+            if (sessionStartVoltageV == null) sessionStartVoltageV = volt
+            sessionLatestVoltageV = volt
+        }
+
+        // 3. Minimum front/rear tire pressures (ignoring preview samples)
+        if (!snapshot.tirePressure.isSamplePreview) {
+            val f = snapshot.tirePressure.frontPressureBar
+            if (f != null && f.isFinite() && f > 0.2 && f < 10.0) {
+                sessionMinFrontTireBar = sessionMinFrontTireBar?.let { min(it, f) } ?: f
+            }
+            val r = snapshot.tirePressure.rearPressureBar
+            if (r != null && r.isFinite() && r > 0.2 && r < 10.0) {
+                sessionMinRearTireBar = sessionMinRearTireBar?.let { min(it, r) } ?: r
+            }
+        }
+
+        // 4. Weather & ambient temperature
+        val cond = snapshot.weather.conditionText.trim()
+        if (cond.isNotEmpty()) {
+            sessionWeatherText = cond
+        }
+        val temp = snapshot.weather.temperatureC
+        if (temp != null && temp.isFinite() && temp > -50.0 && temp < 70.0) {
+            sessionAmbientTempC = temp
+        }
     }
 
     companion object {

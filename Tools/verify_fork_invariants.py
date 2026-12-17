@@ -517,6 +517,132 @@ class InvariantChecker:
                 f"Android build.gradle.kts defaultConfig 保持纯上游整数字面量 versionCode = {default_version_code} 且与上游基线一致（零冲突隔离）"
             )
 
+    def _extract_numeric_const(self, text: str, pattern: str) -> float | None:
+        m = re.search(pattern, text)
+        if not m:
+            return None
+        raw = m.group(1).replace("_", "").rstrip("LlFf")
+        try:
+            return float(raw)
+        except ValueError:
+            return None
+
+    def check_batch1_to_4_cross_platform_invariants(self) -> None:
+        # 1. FirstConnectRecoveryPolicy parity (Batch 1)
+        fc_ios = self.root / "Sources/NinebotDashCore/Custom/FirstConnectRecoveryPolicy.swift"
+        fc_and = self.root / "AndroidApp/core/src/main/kotlin/com/zyfzsi/ninebotdash/core/custom/FirstConnectRecoveryPolicy.kt"
+        if not fc_ios.is_file() or not fc_and.is_file():
+            self.fail("Batch 1 FirstConnectRecoveryPolicy 双端文件缺失")
+        else:
+            ios_txt = fc_ios.read_text(encoding="utf-8")
+            and_txt = fc_and.read_text(encoding="utf-8")
+            pairs = [
+                ("ninebotGattSetupTimeoutSec", r"ninebotGattSetupTimeoutSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"NINEBOT_GATT_SETUP_TIMEOUT_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("wifiFirstHeartbeatInitialWaitSec", r"wifiFirstHeartbeatInitialWaitSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"WIFI_FIRST_HEARTBEAT_INITIAL_WAIT_SEC\s*:\s*Double\s*=\s*([0-9_.]+)", 1.0),
+            ]
+            fc_ok = True
+            for name, p_ios, p_and, scale in pairs:
+                v_ios = self._extract_numeric_const(ios_txt, p_ios)
+                v_and = self._extract_numeric_const(and_txt, p_and)
+                if v_ios is None or v_and is None or abs(v_ios * scale - v_and) > 1e-6:
+                    self.fail(f"FirstConnectRecoveryPolicy 常量 {name} 双端不一致 (iOS={v_ios}, Android={v_and})")
+                    fc_ok = False
+            if "2.0, 6.0, 15.0, 30.0" not in ios_txt or "2.0, 6.0, 15.0, 30.0" not in and_txt:
+                self.fail("FirstConnectRecoveryPolicy 冷却阶梯 [2.0, 6.0, 15.0, 30.0] 双端不一致")
+                fc_ok = False
+            if fc_ok:
+                self.ok("Batch 1 双端 FirstConnectRecoveryPolicy 存在且核心常量一致")
+
+        # 2. ReconnectBackoffPolicy parity (Batch 2)
+        rb_ios = self.root / "Sources/NinebotDashCore/Custom/ReconnectBackoffPolicy.swift"
+        rb_and = self.root / "AndroidApp/core/src/main/kotlin/com/zyfzsi/ninebotdash/core/custom/ReconnectBackoffPolicy.kt"
+        if not rb_ios.is_file() or not rb_and.is_file():
+            self.fail("Batch 2 ReconnectBackoffPolicy 双端文件缺失")
+        else:
+            ios_txt = rb_ios.read_text(encoding="utf-8")
+            and_txt = rb_and.read_text(encoding="utf-8")
+            pairs = [
+                ("shortWindow", r"shortWindowSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"SHORT_WINDOW_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("mediumWindow", r"mediumWindowSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"MEDIUM_WINDOW_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("longForegroundDelay", r"longForegroundDelaySec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"LONG_FOREGROUND_DELAY_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("longBackgroundDelay", r"longBackgroundDelaySec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"LONG_BACKGROUND_DELAY_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("fallbackScanWindow", r"fallbackScanWindowSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"FALLBACK_SCAN_WINDOW_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("connectedReprobeFast", r"connectedReprobeFastIntervalSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"CONNECTED_REPROBE_FAST_INTERVAL_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("connectedReprobeSlow", r"connectedReprobeSlowIntervalSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"CONNECTED_REPROBE_SLOW_INTERVAL_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("connectedReprobeSlowdownAfter", r"connectedReprobeSlowdownAfterSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"CONNECTED_REPROBE_SLOWDOWN_AFTER_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+                ("wakeLockReleaseNoHeartbeat", r"wakeLockReleaseNoHeartbeatSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"WAKE_LOCK_RELEASE_NO_HEARTBEAT_MS\s*:\s*Long\s*=\s*([0-9_]+L?)", 1000.0),
+            ]
+            rb_ok = True
+            for name, p_ios, p_and, scale in pairs:
+                v_ios = self._extract_numeric_const(ios_txt, p_ios)
+                v_and = self._extract_numeric_const(and_txt, p_and)
+                if v_ios is None or v_and is None or abs(v_ios * scale - v_and) > 1e-6:
+                    self.fail(f"ReconnectBackoffPolicy 常量 {name} 双端不一致 (iOS={v_ios}, Android={v_and})")
+                    rb_ok = False
+            if rb_ok:
+                self.ok("Batch 2 双端 ReconnectBackoffPolicy 存在且核心常量一致")
+
+        # 3. EnergyCredibilityPolicy parity (Batch 3)
+        ec_ios = self.root / "Sources/NinebotDashCore/Custom/EnergyCredibilityPolicy.swift"
+        ec_and = self.root / "AndroidApp/core/src/main/kotlin/com/zyfzsi/ninebotdash/core/custom/EnergyCredibilityPolicy.kt"
+        if not ec_ios.is_file() or not ec_and.is_file():
+            self.fail("Batch 3 EnergyCredibilityPolicy 双端文件缺失")
+        else:
+            ios_txt = ec_ios.read_text(encoding="utf-8")
+            and_txt = ec_and.read_text(encoding="utf-8")
+            pairs = [
+                ("yanyangFastPackIntervalSec", r"yanyangFastPackIntervalSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"YANYANG_FAST_PACK_INTERVAL_SEC\s*:\s*Double\s*=\s*([0-9_.]+)"),
+                ("yanyangIdlePackIntervalSec", r"yanyangIdlePackIntervalSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"YANYANG_IDLE_PACK_INTERVAL_SEC\s*:\s*Double\s*=\s*([0-9_.]+)"),
+                ("yanyangFallbackPackIntervalSec", r"yanyangFallbackPackIntervalSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"YANYANG_FALLBACK_PACK_INTERVAL_SEC\s*:\s*Double\s*=\s*([0-9_.]+)"),
+                ("yanyangConsecutiveTimeoutFallbackThreshold", r"yanyangConsecutiveTimeoutFallbackThreshold\s*:\s*Int\s*=\s*([0-9_]+)", r"YANYANG_CONSECUTIVE_TIMEOUT_FALLBACK_THRESHOLD\s*:\s*Int\s*=\s*([0-9_]+)"),
+                ("yanyangRecoverySuccessThreshold", r"yanyangRecoverySuccessThreshold\s*:\s*Int\s*=\s*([0-9_]+)", r"YANYANG_RECOVERY_SUCCESS_THRESHOLD\s*:\s*Int\s*=\s*([0-9_]+)"),
+                ("yanyangSocTempCapIntervalSec", r"yanyangSocTempCapIntervalSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"YANYANG_SOC_TEMP_CAP_INTERVAL_SEC\s*:\s*Double\s*=\s*([0-9_.]+)"),
+                ("yanyangSlowMetaIntervalSec", r"yanyangSlowMetaIntervalSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"YANYANG_SLOW_META_INTERVAL_SEC\s*:\s*Double\s*=\s*([0-9_.]+)"),
+                ("maxPowerSampleAgeSec", r"maxPowerSampleAgeSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"MAX_POWER_SAMPLE_AGE_SEC\s*:\s*Double\s*=\s*([0-9_.]+)"),
+                ("maxIntegrationDtSec", r"maxIntegrationDtSec\s*:\s*\w+\s*=\s*([0-9_.]+)", r"MAX_INTEGRATION_DT_SEC\s*:\s*Double\s*=\s*([0-9_.]+)"),
+            ]
+            ec_ok = True
+            for name, p_ios, p_and in pairs:
+                v_ios = self._extract_numeric_const(ios_txt, p_ios)
+                v_and = self._extract_numeric_const(and_txt, p_and)
+                if v_ios is None or v_and is None or abs(v_ios - v_and) > 1e-6:
+                    self.fail(f"EnergyCredibilityPolicy 常量 {name} 双端不一致 (iOS={v_ios}, Android={v_and})")
+                    ec_ok = False
+            if ec_ok:
+                self.ok("Batch 3 双端 EnergyCredibilityPolicy 存在且核心常量一致")
+
+        # 4. Golden test vectors & baseline docs (Batch 4)
+        vector_files = (
+            "Custom/test_vectors/first_connect_recovery_vectors.json",
+            "Custom/test_vectors/reconnect_backoff_vectors.json",
+            "Custom/test_vectors/energy_credibility_vectors.json",
+        )
+        for rel in vector_files:
+            vf = self.root / rel
+            if not vf.is_file():
+                self.fail(f"Batch 4 黄金测试向量缺失: {rel}")
+                continue
+            try:
+                payload = json.loads(vf.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict) or not payload.get("constants"):
+                    self.fail(f"Batch 4 黄金测试向量结构无效或为空: {rel}")
+                else:
+                    self.ok(f"Batch 4 黄金测试向量校验通过: {rel}")
+            except Exception as exc:
+                self.fail(f"Batch 4 黄金测试向量 JSON 解析失败 ({rel}): {exc}")
+
+        for doc_rel in (
+            "Custom/FEATURE_PARITY_MATRIX.md",
+            "Custom/REAL_DEVICE_REGRESSION_CHECKLIST.md",
+            "Tests/NinebotDashCoreTests/CrossPlatformGoldenVectorsTests.swift",
+            "AndroidApp/core/src/test/kotlin/com/zyfzsi/ninebotdash/core/custom/CrossPlatformGoldenVectorsTest.kt",
+        ):
+            dp = self.root / doc_rel
+            if not dp.is_file() or dp.stat().st_size == 0:
+                self.fail(f"Batch 4 基线文档或黄金向量测试缺失/为空: {doc_rel}")
+            else:
+                self.ok(f"Batch 4 基线交付物就绪: {doc_rel}")
+
     def run_all(self) -> int:
         print(f"=== NinebotDash9hao Fork 不变量验收 ({self.root}) ===")
         self.check_app_names()
@@ -526,6 +652,7 @@ class InvariantChecker:
         self.check_preinstalled_ndthemes()
         self.check_stage1_stage2_custom_invariants()
         self.check_custom_version_invariants()
+        self.check_batch1_to_4_cross_platform_invariants()
         print(f"=== 结果: {len(self.passes)} 项通过, {len(self.failures)} 项失败 ===")
         return 0 if not self.failures else 1
 

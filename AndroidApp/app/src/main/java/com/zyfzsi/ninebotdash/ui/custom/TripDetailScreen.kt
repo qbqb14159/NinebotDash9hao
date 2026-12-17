@@ -24,8 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.LocationOff
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.AlertDialog
@@ -34,11 +36,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -67,6 +71,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
+import com.zyfzsi.ninebotdash.custom.CustomTripArchiveSummary
 import com.zyfzsi.ninebotdash.custom.RecordedTrip
 import com.zyfzsi.ninebotdash.custom.TripGeoMath
 import com.zyfzsi.ninebotdash.custom.TripTrackPoint
@@ -85,8 +90,8 @@ enum class TripHeatmapMode(val title: String) {
 /**
  * 功能 #6：骑行黑匣子行程复盘详情页
  * - 等比墨卡托投影热力着色轨迹图（离线可用、支持车速 / 功率切换 + 起终点标 + 比例尺）
- * - 一键导出 GPX 1.1 / CSV（FileProvider + ACTION_SEND）
- * - 行程概览与能耗 / 电池极值统计卡
+ * - 一键导出 GPX 1.1 / CSV / 无损 JSON（FileProvider + ACTION_SEND）
+ * - 行程概览、能耗 / 电池极值、Schema v2 进阶维度分析与行程备注编辑
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -96,14 +101,20 @@ fun TripDetailScreen(
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    val summary = trip.summary
-    val validPoints = remember(trip.trackPoints) {
-        trip.trackPoints.filter { TripGeoMath.isValidCoordinate(it.latitude, it.longitude) }
+    var currentTrip by remember(trip.id) { mutableStateOf(trip) }
+    val summary = currentTrip.summary
+    val validPoints = remember(currentTrip.trackPoints) {
+        currentTrip.trackPoints.filter { TripGeoMath.isValidCoordinate(it.latitude, it.longitude) }
     }
 
     var heatmapMode by remember { mutableStateOf(TripHeatmapMode.SPEED) }
     var exportError by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var noteDraft by remember(trip.id) { mutableStateOf(trip.summary.note.orEmpty()) }
+    var isSavingNote by remember(trip.id) { mutableStateOf(false) }
+    var noteFeedback by remember(trip.id) { mutableStateOf<String?>(null) }
+
+    val v2Cells = remember(summary) { buildExtendedV2Cells(summary) }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -211,44 +222,58 @@ fun TripDetailScreen(
                 }
             }
 
-            // 2. 一键导出 GPX / CSV
+            // 2. 一键导出 GPX / CSV / JSON
             DetailSectionCard {
-                Text("导出数据（支持视频 HUD 叠加）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text("导出数据（视频 HUD 叠加 / 跨端备份）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    text = "导出标准 GPX 1.1 或 CSV 文件，可直接导入 Insta360 / GoPro / 剪映等工具制作仪表字幕与数据分析。",
+                    text = "导出标准 GPX 1.1、CSV 或无损 JSON（可跨 iOS / Android 导入与分享）。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Spacer(Modifier.height(10.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
                         onClick = {
                             runCatching {
-                                val file = customStore.exportTripFile(trip, isGpx = true)
+                                val file = customStore.exportTripFile(currentTrip, isGpx = true)
                                 shareExportedFile(context, file, "application/gpx+xml")
                             }.onFailure { exportError = it.localizedMessage ?: "导出 GPX 失败" }
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("导出 GPX", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("GPX", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                     }
                     OutlinedButton(
                         onClick = {
                             runCatching {
-                                val file = customStore.exportTripFile(trip, isGpx = false)
+                                val file = customStore.exportTripFile(currentTrip, isGpx = false)
                                 shareExportedFile(context, file, "text/csv")
                             }.onFailure { exportError = it.localizedMessage ?: "导出 CSV 失败" }
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
                     ) {
-                        Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("导出 CSV", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                        Icon(Icons.Default.TableChart, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("CSV", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runCatching {
+                                val file = customStore.exportSingleTripJsonFile(currentTrip)
+                                shareExportedFile(context, file, "application/json")
+                            }.onFailure { exportError = it.localizedMessage ?: "导出 JSON 失败" }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(12.dp)
+                    ) {
+                        Icon(Icons.Default.Code, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("JSON", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                     }
                 }
             }
@@ -307,6 +332,90 @@ fun TripDetailScreen(
                 }
             }
 
+            // 5. 进阶维度分析（Schema v2，按需展示非空维度）
+            if (v2Cells.isNotEmpty()) {
+                DetailSectionCard {
+                    Text("进阶维度分析", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                    Spacer(Modifier.height(10.dp))
+                    val rows = v2Cells.chunked(2)
+                    rows.forEachIndexed { rowIdx, pair ->
+                        if (rowIdx > 0) Spacer(Modifier.height(8.dp))
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            DetailStatCell(pair[0].first, pair[0].second, Modifier.weight(1f))
+                            if (pair.size > 1) {
+                                DetailStatCell(pair[1].first, pair[1].second, Modifier.weight(1f))
+                            } else {
+                                Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 6. 行程备注编辑与保存
+            DetailSectionCard {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("行程备注", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    if (!noteFeedback.isNullOrEmpty()) {
+                        Text(
+                            text = noteFeedback ?: "",
+                            fontSize = 11.5.sp,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                OutlinedTextField(
+                    value = noteDraft,
+                    onValueChange = {
+                        noteDraft = it
+                        noteFeedback = null
+                    },
+                    placeholder = { Text("记录路况、胎压/改装状态或续航感受...", fontSize = 13.sp) },
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    FilledTonalButton(
+                        enabled = !isSavingNote,
+                        onClick = {
+                            isSavingNote = true
+                            noteFeedback = null
+                            customStore.updateRecordedTripNote(currentTrip.id, noteDraft) { result ->
+                                isSavingNote = false
+                                result.onSuccess { updated ->
+                                    if (updated != null) {
+                                        currentTrip = updated
+                                        noteDraft = updated.summary.note.orEmpty()
+                                        noteFeedback = "已保存并同步"
+                                    } else {
+                                        noteFeedback = "未找到行程文件"
+                                    }
+                                }.onFailure { err ->
+                                    noteFeedback = "保存失败：${err.localizedMessage ?: "未知错误"}"
+                                }
+                            }
+                        }
+                    ) {
+                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (isSavingNote) "保存中..." else "保存备注", fontSize = 12.sp)
+                    }
+                }
+            }
+
             Spacer(Modifier.height(10.dp))
         }
     }
@@ -330,7 +439,7 @@ fun TripDetailScreen(
             confirmButton = {
                 Button(
                     onClick = {
-                        customStore.deleteRecordedTrip(trip.id)
+                        customStore.deleteRecordedTrip(currentTrip.id)
                         confirmDelete = false
                         onBack()
                     },
@@ -346,6 +455,50 @@ fun TripDetailScreen(
     }
 }
 
+private fun buildExtendedV2Cells(s: CustomTripArchiveSummary): List<Pair<String, String>> {
+    val cells = mutableListOf<Pair<String, String>>()
+    s.movingDurationSec?.takeIf { it > 0.0 && it.isFinite() }?.let {
+        cells.add("移动时长" to TripFormatUtils.formatDuration(it))
+    }
+    s.movingAvgSpeedKmh?.takeIf { it > 0.0 && it.isFinite() }?.let {
+        cells.add("移动均速" to String.format(Locale.US, "%.1f km/h", it))
+    }
+    if (s.elevationGainMeters != null || s.elevationLossMeters != null) {
+        val up = s.elevationGainMeters?.let { String.format(Locale.US, "+%.0f m", it) } ?: "--"
+        val down = s.elevationLossMeters?.let { String.format(Locale.US, "-%.0f m", it) } ?: "--"
+        cells.add("累计爬升 / 下降" to "$up / $down")
+    }
+    if (s.startSocPercent != null || s.endSocPercent != null) {
+        val start = s.startSocPercent?.let { "$it%" } ?: "--"
+        val end = s.endSocPercent?.let { "$it%" } ?: "--"
+        cells.add("起止电量 (SOC)" to "$start → $end")
+    }
+    if (s.startVoltageV != null || s.endVoltageV != null) {
+        val start = s.startVoltageV?.let { String.format(Locale.US, "%.1fV", it) } ?: "--"
+        val end = s.endVoltageV?.let { String.format(Locale.US, "%.1fV", it) } ?: "--"
+        cells.add("起止电压" to "$start → $end")
+    }
+    if (s.peakDischargeCurrentA != null || s.peakChargeCurrentA != null) {
+        val dis = s.peakDischargeCurrentA?.let { String.format(Locale.US, "%.1f A", it) } ?: "--"
+        val chg = s.peakChargeCurrentA?.let { String.format(Locale.US, "%.1f A", it) } ?: "--"
+        cells.add("峰值放电 / 回充电流" to "$dis / $chg")
+    }
+    if (s.minFrontTireBar != null || s.minRearTireBar != null) {
+        val f = s.minFrontTireBar?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+        val r = s.minRearTireBar?.let { String.format(Locale.US, "%.2f", it) } ?: "--"
+        cells.add("最低前 / 后胎压" to "$f / $r bar")
+    }
+    s.bmsConsumedAhDelta?.takeIf { it.isFinite() }?.let {
+        cells.add("库仑计净耗电" to String.format(Locale.US, "%.2f Ah", it))
+    }
+    if (!s.weatherText.isNullOrBlank() || s.ambientTempC != null) {
+        val w = s.weatherText?.takeIf { it.isNotBlank() } ?: "--"
+        val t = s.ambientTempC?.let { String.format(Locale.US, "%.0f°C", it) } ?: "--"
+        cells.add("骑行天气 / 气温" to "$w · $t")
+    }
+    return cells
+}
+
 @Composable
 private fun TripHeatmapCanvas(
     points: List<TripTrackPoint>,
@@ -354,7 +507,6 @@ private fun TripHeatmapCanvas(
     peakPowerWatts: Double,
     modifier: Modifier = Modifier
 ) {
-    // 计算等比平面投影范围（以平均纬度做 cos(lat) 经度缩放，避免高纬拉伸）
     val projection = remember(points) {
         val avgLatRad = (points.sumOf { it.latitude } / points.size) * PI / 180.0
         val cosLat = cos(avgLatRad).coerceAtLeast(0.1)
@@ -382,7 +534,6 @@ private fun TripHeatmapCanvas(
             val drawW = (size.width - pad * 2f).coerceAtLeast(1f)
             val drawH = (size.height - pad * 2f).coerceAtLeast(1f)
 
-            // 暗色坐标网格
             val gridColor = Color.White.copy(alpha = 0.06f)
             for (i in 1..4) {
                 val gx = size.width * (i / 5f)
@@ -405,7 +556,6 @@ private fun TripHeatmapCanvas(
                 return Offset(x, y)
             }
 
-            // 逐段热力着色折线
             val strokePx = 4.dp.toPx()
             for (i in 0 until points.lastIndex) {
                 val p0 = points[i]
@@ -426,7 +576,6 @@ private fun TripHeatmapCanvas(
                 )
             }
 
-            // 起点（绿）与终点（红）圆标
             val startOff = toOffset(points.first())
             val endOff = toOffset(points.last())
             drawCircle(Color.White, radius = 7.dp.toPx(), center = startOff)
@@ -435,7 +584,6 @@ private fun TripHeatmapCanvas(
             drawCircle(Color(0xFFFF3B30), radius = 5.dp.toPx(), center = endOff)
         }
 
-        // 左上角起终点图例
         Row(
             modifier = Modifier
                 .align(Alignment.TopStart)
@@ -456,7 +604,6 @@ private fun TripHeatmapCanvas(
             }
         }
 
-        // 右下角跨度比例尺提示
         val spanText = if (projection.third >= 1000.0) {
             String.format(Locale.US, "跨度 %.2f km", projection.third / 1000.0)
         } else {

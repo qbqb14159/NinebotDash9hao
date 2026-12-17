@@ -1,0 +1,41 @@
+{
+  "schemaVersion": 1,
+  "policy": "ReconnectBackoffPolicy",
+  "constants": {
+    "shortWindowSec": 60.0,
+    "mediumWindowSec": 600.0,
+    "shortDelaysSec": [2.0, 4.0, 8.0, 15.0],
+    "mediumDelaysSec": [30.0, 60.0],
+    "longForegroundDelaySec": 180.0,
+    "longBackgroundDelaySec": 300.0,
+    "fallbackScanWindowSec": 12.0,
+    "connectedReprobeFastIntervalSec": 3.0,
+    "connectedReprobeSlowIntervalSec": 15.0,
+    "connectedReprobeSlowdownAfterSec": 60.0,
+    "wakeLockReleaseNoHeartbeatSec": 60.0
+  },
+  "backoffTimeline": [
+    { "reset": false, "nowSec": 1000.0, "isBackground": false, "expectedStage": "short",  "expectedDelaySec": 2.0,   "expectedAttemptInStage": 1, "expectedTotalAttempt": 1 },
+    { "reset": false, "nowSec": 1002.0, "isBackground": false, "expectedStage": "short",  "expectedDelaySec": 4.0,   "expectedAttemptInStage": 2, "expectedTotalAttempt": 2 },
+    { "reset": false, "nowSec": 1006.0, "isBackground": false, "expectedStage": "short",  "expectedDelaySec": 8.0,   "expectedAttemptInStage": 3, "expectedTotalAttempt": 3 },
+    { "reset": false, "nowSec": 1014.0, "isBackground": false, "expectedStage": "short",  "expectedDelaySec": 15.0,  "expectedAttemptInStage": 4, "expectedTotalAttempt": 4 },
+    { "reset": false, "nowSec": 1029.0, "isBackground": false, "expectedStage": "short",  "expectedDelaySec": 15.0,  "expectedAttemptInStage": 5, "expectedTotalAttempt": 5 },
+    { "reset": false, "nowSec": 1060.0, "isBackground": false, "expectedStage": "medium", "expectedDelaySec": 30.0,  "expectedAttemptInStage": 1, "expectedTotalAttempt": 6 },
+    { "reset": false, "nowSec": 1090.0, "isBackground": false, "expectedStage": "medium", "expectedDelaySec": 60.0,  "expectedAttemptInStage": 2, "expectedTotalAttempt": 7 },
+    { "reset": false, "nowSec": 1150.0, "isBackground": false, "expectedStage": "medium", "expectedDelaySec": 60.0,  "expectedAttemptInStage": 3, "expectedTotalAttempt": 8 },
+    { "reset": false, "nowSec": 1600.0, "isBackground": false, "expectedStage": "long",   "expectedDelaySec": 180.0, "expectedAttemptInStage": 1, "expectedTotalAttempt": 9 },
+    { "reset": false, "nowSec": 1780.0, "isBackground": true,  "expectedStage": "long",   "expectedDelaySec": 300.0, "expectedAttemptInStage": 2, "expectedTotalAttempt": 10 },
+    { "reset": true,  "nowSec": 2000.0, "isBackground": false, "expectedStage": "short",  "expectedDelaySec": 2.0,   "expectedAttemptInStage": 1, "expectedTotalAttempt": 1 }
+  ],
+  "connectedReprobeCases": [
+    { "elapsedSec": 0.0,   "expectedIntervalSec": 3.0 },
+    { "elapsedSec": 59.9,  "expectedIntervalSec": 3.0 },
+    { "elapsedSec": 60.0,  "expectedIntervalSec": 15.0 },
+    { "elapsedSec": 120.0, "expectedIntervalSec": 15.0 }
+  ],
+  "wakeLockCases": [
+    { "noHeartbeatSec": 59.9,  "expectedRelease": false },
+    { "noHeartbeatSec": 60.0,  "expectedRelease": true },
+    { "noHeartbeatSec": 120.0, "expectedRelease": true }
+  ]
+}

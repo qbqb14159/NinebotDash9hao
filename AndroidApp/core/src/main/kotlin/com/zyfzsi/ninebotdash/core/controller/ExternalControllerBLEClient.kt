@@ -5,10 +5,12 @@
 package com.zyfzsi.ninebotdash.core.controller
 
 import com.zyfzsi.ninebotdash.core.ble.BLEDiscoveredDevice
+import com.zyfzsi.ninebotdash.core.custom.ReconnectBackoffTracker
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -51,6 +53,7 @@ class ExternalControllerBLEClient(
     private var hasSentInitialReadOnlyFrames = false
     private var isReconnectingDisconnect = false
     private var reconnectAttempt = 0
+    private val reconnectBackoff = ReconnectBackoffTracker()
     private var connectedAtUptimeSec = 0.0
     private var lastRealtimeUptimeSec: Double? = null
     private var lastWriteUptimeSec: Double? = null
@@ -213,6 +216,7 @@ class ExternalControllerBLEClient(
         userWantsConnection = true
         isReconnectingDisconnect = false
         reconnectAttempt = 0
+        reconnectBackoff.reset()
         connectedAtUptimeSec = 0.0
         lastRealtimeUptimeSec = null
         lastWriteUptimeSec = null
@@ -281,15 +285,18 @@ class ExternalControllerBLEClient(
                         }
                     }
                     startWatchdogOnWorker()
-                } else if (deferredReconnectAfterStandby || reconnectFuture == null) {
+                } else {
                     deferredReconnectAfterStandby = false
+                    reconnectFuture?.cancel(false)
+                    reconnectFuture = null
+                    reconnectBackoff.reset()
                     if (state is ExternalControllerConnectionState.Connecting) return@execute
                     reconnectAttempt = 0
                     isReconnectingDisconnect = false
                     connectionAttemptToken += 1L
                     val attempt = connectionAttemptToken
                     setState(ExternalControllerConnectionState.Connecting)
-                    emitLog("回到前台或开始推流，外接控制器蓝牙恢复重连…")
+                    emitLog("回到前台或开始推流，外接控制器蓝牙已重置退避并立即重连…")
                     transport.connect(
                         activeConfig.preferredDeviceID,
                         activeConfig.deviceNameHint,
@@ -306,6 +313,8 @@ class ExternalControllerBLEClient(
         deferredReconnectAfterStandby = false
         hasSentInitialReadOnlyFrames = false
         isReconnectingDisconnect = false
+        reconnectAttempt = 0
+        reconnectBackoff.reset()
         sessionToken += 1L
         connectionAttemptToken += 1L
         cancelTimers()
@@ -357,6 +366,7 @@ class ExternalControllerBLEClient(
         driver.reset()
         isReconnectingDisconnect = false
         reconnectAttempt = 0
+        reconnectBackoff.reset()
         val now = clockSec()
         connectedAtUptimeSec = now
         lastRealtimeUptimeSec = null
@@ -618,6 +628,10 @@ class ExternalControllerBLEClient(
         scheduleReconnectOnWorker(reason)
     }
 
+    private val usesDefaultReconnectTiming: Boolean
+        get() = abs(timing.reconnectBaseDelaySec - TimingConfig.STANDARD.reconnectBaseDelaySec) < 0.0001 &&
+            abs(timing.reconnectMaxDelaySec - TimingConfig.STANDARD.reconnectMaxDelaySec) < 0.0001
+
     private fun scheduleReconnectOnWorker(reason: String) {
         reconnectFuture?.cancel(false)
         if (!userWantsConnection) return
@@ -627,10 +641,20 @@ class ExternalControllerBLEClient(
             return
         }
         reconnectAttempt += 1
-        val expFactor = 1.6.pow(min(reconnectAttempt - 1, 6).toDouble())
-        val delaySec = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
+        val delaySec: Double
+        val stageSuffix: String
+        if (usesDefaultReconnectTiming) {
+            val nowMs = (clockSec() * 1000.0).roundToLong()
+            val decision = reconnectBackoff.nextDelay(nowMs = nowMs, isBackground = backgroundStandbyMode)
+            delaySec = decision.delaySec
+            stageSuffix = " [backoff=${decision.stage.tag}]"
+        } else {
+            val expFactor = 1.6.pow(min(reconnectAttempt - 1, 6).toDouble())
+            delaySec = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
+            stageSuffix = ""
+        }
         setState(ExternalControllerConnectionState.Reconnecting(reconnectAttempt, reason))
-        emitLog(String.format(Locale.US, "外接控制器将在 %.1fs 后尝试第 %d 次自动重连（原因：%s）", delaySec, reconnectAttempt, reason))
+        emitLog(String.format(Locale.US, "外接控制器将在 %.1fs 后尝试第 %d 次自动重连（原因：%s）%s", delaySec, reconnectAttempt, reason, stageSuffix))
 
         val expectedSession = sessionToken
         val delayMs = max(50L, (delaySec * 1000.0).roundToLong())

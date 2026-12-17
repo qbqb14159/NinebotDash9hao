@@ -775,7 +775,8 @@ class CustomRideDataIntegrityRegressionTests {
             assertEquals(TelemetryPowerSource.VEHICLE_BLE, res.arbitrated.powerSource)
             assertEquals(1080.0, res.arbitrated.snapshot.vehiclePowerWatts ?: 0.0, 1e-6)
         }
-        assertEquals(6.2, hub.latestEnergyMetrics.consumedWh, 0.05)
+        // 4s gap is clamped to EnergyCredibilityPolicy.MAX_INTEGRATION_DT_SEC (3.0s): 2.0 + 3.0 + 3 * (1080 / 3600) = 5.9 Wh
+        assertEquals(5.9, hub.latestEnergyMetrics.consumedWh, 0.05)
     }
 
     // MARK: - 10. Integration: 24S Battery crossing 3.55V/Cell never flips tier or auto-persists
@@ -1072,7 +1073,8 @@ class CustomRideDataIntegrityRegressionTests {
                 )
             )
         }
-        assertEquals(5.0, hub.latestEnergyMetrics.consumedWh, 0.05)
+        // Even with bmsMaxAgeSec = 5.0, EnergyCredibilityPolicy.MAX_POWER_SAMPLE_AGE_SEC (2.5s) caps BMS power freshness -> 2.0 Wh
+        assertEquals(2.0, hub.latestEnergyMetrics.consumedWh, 0.05)
 
         val socFrame = makeYanyangSocTempCapFrame(soc = 80, designDeciAh = 400, actualDeciAh = 320)
         val (telAfterSoc, rSoc) = driver.ingestNotification(socFrame, bmsTel, nowWallMs = 1_700_000_106_000L, uptimeSec = 106.0)
@@ -1109,8 +1111,8 @@ class CustomRideDataIntegrityRegressionTests {
 
         assertEquals(TelemetryPowerSource.NONE, lastArbSource)
         assertEquals(
-            "Frozen pack register must stop integrating at 5.0 Wh even when SOC/temp frames keep refreshing",
-            5.0,
+            "Frozen pack register must stop integrating at 2.0 Wh (2.5s power freshness cap) even when SOC/temp frames keep refreshing",
+            2.0,
             hub.latestEnergyMetrics.consumedWh,
             0.05
         )

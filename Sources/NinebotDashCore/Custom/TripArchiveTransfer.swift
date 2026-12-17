@@ -1,0 +1,868 @@
+// Copyright (c) 2026 NinebotDash9hao Contributors (Fork of zyfzsi/NinebotDash)
+// SPDX-License-Identifier: GPL-3.0-only
+
+import Foundation
+
+/// Cross-platform lossless backup bundle format (`.ndtrips.json`) shared 1:1 between iOS and Android.
+/// Zero third-party ZIP dependency; plain UTF-8 JSON.
+public struct TripBackupBundle: Codable, Equatable, Sendable {
+    public static let currentBundleVersion = 1
+
+    public let bundleVersion: Int
+    public let exportedAt: TimeInterval
+    public let sourcePlatform: String
+    public let trips: [RecordedTrip]
+    public let deletedSessionIds: [String]
+
+    public init(
+        bundleVersion: Int = TripBackupBundle.currentBundleVersion,
+        exportedAt: TimeInterval = Date().timeIntervalSince1970,
+        sourcePlatform: String = "ios",
+        trips: [RecordedTrip],
+        deletedSessionIds: [String] = []
+    ) {
+        self.bundleVersion = bundleVersion
+        self.exportedAt = exportedAt
+        self.sourcePlatform = sourcePlatform
+        self.trips = trips
+        self.deletedSessionIds = deletedSessionIds
+    }
+}
+
+/// Detailed result of importing JSON / `.ndtrips.json` / `.gpx` data into `TripRecorderStore`.
+public struct TripImportReport: Equatable, Sendable {
+    public let detectedFormat: String
+    public let importedCount: Int
+    public let updatedCount: Int
+    public let skippedDuplicateCount: Int
+    public let skippedDeletedCount: Int
+    public let failedCount: Int
+    public let importedIds: [String]
+    public let errors: [String]
+
+    public init(
+        detectedFormat: String,
+        importedCount: Int = 0,
+        updatedCount: Int = 0,
+        skippedDuplicateCount: Int = 0,
+        skippedDeletedCount: Int = 0,
+        failedCount: Int = 0,
+        importedIds: [String] = [],
+        errors: [String] = []
+    ) {
+        self.detectedFormat = detectedFormat
+        self.importedCount = importedCount
+        self.updatedCount = updatedCount
+        self.skippedDuplicateCount = skippedDuplicateCount
+        self.skippedDeletedCount = skippedDeletedCount
+        self.failedCount = failedCount
+        self.importedIds = importedIds
+        self.errors = errors
+    }
+
+    public var summaryText: String {
+        var parts: [String] = []
+        if importedCount > 0 { parts.append("新增 \(importedCount) 条") }
+        if updatedCount > 0 { parts.append("更新 \(updatedCount) 条") }
+        if skippedDuplicateCount > 0 { parts.append("跳过重复 \(skippedDuplicateCount) 条") }
+        if skippedDeletedCount > 0 { parts.append("跳过已删除 \(skippedDeletedCount) 条") }
+        if failedCount > 0 { parts.append("失败 \(failedCount) 条") }
+        if parts.isEmpty {
+            return "未导入任何新行程"
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Cross-platform import/export engine supporting:
+/// 1. Single `RecordedTrip` JSON (v1/v2 & legacy summary)
+/// 2. Full `TripBackupBundle` JSON (`.ndtrips.json`)
+/// 3. Standard external GPX 1.1 XML (`.gpx`)
+public enum TripArchiveTransfer {
+
+    // MARK: - Export
+
+    public static func exportSingleTripJSON(_ trip: RecordedTrip) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(trip)
+    }
+
+    public static func exportSingleTripFile(
+        _ trip: RecordedTrip,
+        in directory: URL? = nil,
+        fileSystem: TripFileSystem = DefaultTripFileSystem()
+    ) throws -> URL {
+        let dir = directory ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("NinebotDashExports", isDirectory: true)
+        try fileSystem.createDirectory(at: dir, fileProtection: false)
+        let fileURL = dir.appendingPathComponent(TripExportFormatter.suggestedFileName(for: trip, ext: "json"))
+        let data = try exportSingleTripJSON(trip)
+        try fileSystem.writeAtomic(data, to: fileURL, fileProtection: false)
+        return fileURL
+    }
+
+    public static func exportBackupBundleJSON(
+        from store: TripRecorderStore,
+        includeTombstones: Bool = true,
+        sourcePlatform: String = "ios",
+        exportedAt: TimeInterval = Date().timeIntervalSince1970
+    ) throws -> Data {
+        let trips = store.loadAll()
+        let tombstones: [String]
+        if includeTombstones {
+            switch TripFolderSyncEngine.readTombstonesOutcome(in: store.directoryURL, fileSystem: store.underlyingFileSystem) {
+            case .loaded(let set):
+                tombstones = Array(set).sorted()
+            case .ioFailure(let err):
+                throw err
+            }
+        } else {
+            tombstones = []
+        }
+        let bundle = TripBackupBundle(
+            bundleVersion: TripBackupBundle.currentBundleVersion,
+            exportedAt: exportedAt,
+            sourcePlatform: sourcePlatform,
+            trips: trips,
+            deletedSessionIds: tombstones
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(bundle)
+    }
+
+    public static func exportBackupBundleFile(
+        from store: TripRecorderStore,
+        includeTombstones: Bool = true,
+        sourcePlatform: String = "ios",
+        in directory: URL? = nil,
+        exportedAt: TimeInterval = Date().timeIntervalSince1970,
+        fileSystem: TripFileSystem = DefaultTripFileSystem()
+    ) throws -> URL {
+        let dir = directory ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+            .appendingPathComponent("NinebotDashExports", isDirectory: true)
+        try fileSystem.createDirectory(at: dir, fileProtection: false)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.timeZone = TimeZone.current
+        df.dateFormat = "yyyyMMdd_HHmmss"
+        let stamp = df.string(from: Date(timeIntervalSince1970: exportedAt))
+        let fileURL = dir.appendingPathComponent("NinebotDash_Backup_\(stamp).ndtrips.json")
+        let data = try exportBackupBundleJSON(
+            from: store,
+            includeTombstones: includeTombstones,
+            sourcePlatform: sourcePlatform,
+            exportedAt: exportedAt
+        )
+        try fileSystem.writeAtomic(data, to: fileURL, fileProtection: false)
+        return fileURL
+    }
+
+    // MARK: - Import
+
+    /// Production import entry point that snapshots `bindingState` (`epoch` + `scopeId`),
+    /// checks local `Deleted/`, active-scope `SyncPendingDeletions/<scopeId>/` (`.preparing` + `.committed`),
+    /// and `SyncConfirmedDeletions/<scopeId>/` with fail-closed I/O semantics, and re-verifies
+    /// `bindingState.currentEpoch()` before each write so a concurrent folder switch/unbind aborts cleanly (R3-03 / R3-04).
+    public static func importData(
+        _ data: Data,
+        fileName: String? = nil,
+        into store: TripRecorderStore,
+        allowOverwrite: Bool = false,
+        bindingState: TripCloudBindingState,
+        outboxStore: TripSyncOutboxStore? = nil
+    ) -> TripImportReport {
+        importDataInternal(
+            data,
+            fileName: fileName,
+            into: store,
+            allowOverwrite: allowOverwrite,
+            outboxStore: outboxStore,
+            activeSyncScopeId: nil,
+            bindingState: bindingState
+        )
+    }
+
+    public static func importData(
+        _ data: Data,
+        fileName: String? = nil,
+        into store: TripRecorderStore,
+        allowOverwrite: Bool = false,
+        outboxStore: TripSyncOutboxStore? = nil,
+        activeSyncScopeId: String? = nil
+    ) -> TripImportReport {
+        importDataInternal(
+            data,
+            fileName: fileName,
+            into: store,
+            allowOverwrite: allowOverwrite,
+            outboxStore: outboxStore,
+            activeSyncScopeId: activeSyncScopeId,
+            bindingState: nil
+        )
+    }
+
+    private static func importDataInternal(
+        _ data: Data,
+        fileName: String?,
+        into store: TripRecorderStore,
+        allowOverwrite: Bool,
+        outboxStore: TripSyncOutboxStore?,
+        activeSyncScopeId: String?,
+        bindingState: TripCloudBindingState?
+    ) -> TripImportReport {
+        guard !data.isEmpty else {
+            return TripImportReport(
+                detectedFormat: "unknown",
+                failedCount: 1,
+                errors: ["导入文件为空"]
+            )
+        }
+
+        let trimmedPrefix = String(decoding: data.prefix(64), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let ext = fileName.map { URL(fileURLWithPath: $0).pathExtension.lowercased() } ?? ""
+
+        // 1. JSON path (TripBackupBundle or single RecordedTrip)
+        if trimmedPrefix.hasPrefix("{") || ext == "json" {
+            let decoder = JSONDecoder()
+            if let bundle = try? decoder.decode(TripBackupBundle.self, from: data),
+               bundle.bundleVersion >= 1 {
+                return ingestTrips(
+                    bundle.trips,
+                    detectedFormat: "backup_bundle",
+                    into: store,
+                    allowOverwrite: allowOverwrite,
+                    outboxStore: outboxStore,
+                    activeSyncScopeId: activeSyncScopeId,
+                    bindingState: bindingState
+                )
+            }
+            if let singleTrip = TripRecorderStore.decodeValidTrip(from: data) {
+                return ingestTrips(
+                    [singleTrip],
+                    detectedFormat: "single_trip",
+                    into: store,
+                    allowOverwrite: allowOverwrite,
+                    outboxStore: outboxStore,
+                    activeSyncScopeId: activeSyncScopeId,
+                    bindingState: bindingState
+                )
+            }
+            // If it was XML disguised or failed JSON, fall through to GPX only if starts with '<'
+            if !trimmedPrefix.hasPrefix("<") {
+                return TripImportReport(
+                    detectedFormat: "unknown",
+                    failedCount: 1,
+                    errors: ["JSON 解析失败或不符合 NinebotDash 行程/备份包格式"]
+                )
+            }
+        }
+
+        // 2. GPX 1.1 XML path
+        if trimmedPrefix.hasPrefix("<") || ext == "gpx" {
+            switch GPXTripParser.parse(data: data, fileName: fileName) {
+            case .success(let gpxTrip):
+                return ingestTrips(
+                    [gpxTrip],
+                    detectedFormat: "gpx",
+                    into: store,
+                    allowOverwrite: allowOverwrite,
+                    outboxStore: outboxStore,
+                    activeSyncScopeId: activeSyncScopeId,
+                    bindingState: bindingState
+                )
+            case .failure(let err):
+                return TripImportReport(
+                    detectedFormat: "gpx",
+                    failedCount: 1,
+                    errors: [err.localizedDescription]
+                )
+            }
+        }
+
+        return TripImportReport(
+            detectedFormat: "unknown",
+            failedCount: 1,
+            errors: ["不支持的文件格式（仅支持单条行程 JSON、.ndtrips.json 备份包或标准 GPX 文件）"]
+        )
+    }
+
+    private static func ingestTrips(
+        _ trips: [RecordedTrip],
+        detectedFormat: String,
+        into store: TripRecorderStore,
+        allowOverwrite: Bool,
+        outboxStore: TripSyncOutboxStore? = nil,
+        activeSyncScopeId: String? = nil,
+        bindingState: TripCloudBindingState? = nil
+    ) -> TripImportReport {
+        let initialBinding = bindingState?.snapshot()
+        if initialBinding?.isPendingResolution == true {
+            return TripImportReport(
+                detectedFormat: detectedFormat,
+                failedCount: max(1, trips.count),
+                errors: ["同步文件夹尚未完成首次解析，请先完成同步初始化后再导入行程以防止已删除行程复活"]
+            )
+        }
+        let resolvedScopeId: String? = bindingState != nil ? initialBinding?.scopeId : activeSyncScopeId
+
+        // R3-04: Fail-closed reading of local `Deleted/` tombstones.
+        // Only ENOENT returns empty; EIO/EACCES/corrupted markers abort import with zero writes.
+        var settledDeletedIds: Set<String>
+        switch TripFolderSyncEngine.readTombstonesOutcome(
+            in: store.directoryURL,
+            fileSystem: store.underlyingFileSystem
+        ) {
+        case .loaded(let set):
+            settledDeletedIds = set
+        case .ioFailure(let err):
+            return TripImportReport(
+                detectedFormat: detectedFormat,
+                failedCount: max(1, trips.count),
+                errors: ["读取本地删除标记失败，已中止导入以防止已删除行程复活：\(err.userFacingMessage)"]
+            )
+        }
+
+        // Active-scope cloud deletion markers:
+        // - `pendingDeletionIds`: unpushed `.preparing` + `.committed` deletions in active scope.
+        //   Always blocked even when `allowOverwrite == true` to prevent racing with an in-flight cloud delete.
+        // - `settledDeletedIds`: local `Deleted/` + active scope `SyncConfirmedDeletions/<scopeId>/`.
+        //   Blocked on normal import (`allowOverwrite == false`), overridden on explicit restore (`allowOverwrite == true`).
+        var pendingDeletionIds: Set<String> = []
+        if let scopeId = resolvedScopeId, !scopeId.isEmpty {
+            let outbox = outboxStore ?? TripSyncOutboxStore(
+                storageDirectory: store.directoryURL,
+                fileSystem: store.underlyingFileSystem
+            )
+            switch outbox.pendingDeletionRecordsOutcome(scopeId: scopeId) {
+            case .loaded(let records):
+                pendingDeletionIds.formUnion(records.map(\.sessionId))
+            case .ioFailure(let err):
+                return TripImportReport(
+                    detectedFormat: detectedFormat,
+                    failedCount: max(1, trips.count),
+                    errors: ["读取当前同步目录待删除队列失败，已中止导入：\(err.userFacingMessage)"]
+                )
+            }
+            switch outbox.confirmedDeletionsOutcome(scopeId: scopeId) {
+            case .loaded(let set):
+                settledDeletedIds.formUnion(set)
+            case .ioFailure(let err):
+                return TripImportReport(
+                    detectedFormat: detectedFormat,
+                    failedCount: max(1, trips.count),
+                    errors: ["读取当前同步目录已确认删除记录失败，已中止导入：\(err.userFacingMessage)"]
+                )
+            }
+        }
+
+        if let bindingState, let initialBinding, bindingState.currentEpoch() != initialBinding.epoch {
+            return TripImportReport(
+                detectedFormat: detectedFormat,
+                failedCount: max(1, trips.count),
+                errors: ["同步目录绑定状态在导入准备期间发生变化，已中止导入以避免跨目录误写"]
+            )
+        }
+
+        var importedCount = 0
+        var updatedCount = 0
+        var skippedDuplicateCount = 0
+        var skippedDeletedCount = 0
+        var failedCount = 0
+        var importedIds: [String] = []
+        var errors: [String] = []
+
+        for (index, trip) in trips.enumerated() {
+            if let bindingState, let initialBinding, bindingState.currentEpoch() != initialBinding.epoch {
+                let remaining = trips.count - index
+                failedCount += remaining
+                errors.append("同步目录绑定状态在导入过程中发生变化，已中止剩余 \(remaining) 条行程导入")
+                break
+            }
+
+            guard TripRecorderStore.isValidRecordedTrip(trip) else {
+                failedCount += 1
+                errors.append("行程字段校验失败（id: \(trip.id)）")
+                continue
+            }
+
+            if pendingDeletionIds.contains(trip.id) {
+                skippedDeletedCount += 1
+                continue
+            }
+
+            if settledDeletedIds.contains(trip.id) && !allowOverwrite {
+                skippedDeletedCount += 1
+                continue
+            }
+
+            switch store.findValidFormalTrip(sessionId: trip.id) {
+            case .valid(let existing):
+                let shouldUpdate: Bool
+                if allowOverwrite {
+                    shouldUpdate = true
+                } else if detectedFormat == "gpx" {
+                    // GPX session IDs are content-addressed over all trackpoints & timestamps;
+                    // re-importing the same GPX track without allowOverwrite is always a duplicate.
+                    shouldUpdate = false
+                } else {
+                    shouldUpdate = TripFolderSyncEngine.compareFreshness(trip, existing) > 0
+                }
+                if shouldUpdate {
+                    if let bindingState, let initialBinding, bindingState.currentEpoch() != initialBinding.epoch {
+                        let remaining = trips.count - index
+                        failedCount += remaining
+                        errors.append("同步目录绑定状态在导入写入前发生变化，已中止剩余 \(remaining) 条行程导入")
+                        break
+                    }
+                    do {
+                        _ = try store.save(trip, bypassMinimumDistance: true)
+                        updatedCount += 1
+                        importedIds.append(trip.id)
+                    } catch {
+                        failedCount += 1
+                        errors.append("更新行程失败(\(trip.id)): \(error.localizedDescription)")
+                    }
+                } else {
+                    skippedDuplicateCount += 1
+                }
+
+            case .notFound:
+                if let bindingState, let initialBinding, bindingState.currentEpoch() != initialBinding.epoch {
+                    let remaining = trips.count - index
+                    failedCount += remaining
+                    errors.append("同步目录绑定状态在导入写入前发生变化，已中止剩余 \(remaining) 条行程导入")
+                    break
+                }
+                do {
+                    _ = try store.save(trip, bypassMinimumDistance: true)
+                    importedCount += 1
+                    importedIds.append(trip.id)
+                } catch {
+                    failedCount += 1
+                    errors.append("保存行程失败(\(trip.id)): \(error.localizedDescription)")
+                }
+
+            case .corrupted(let reason):
+                if allowOverwrite {
+                    if let bindingState, let initialBinding, bindingState.currentEpoch() != initialBinding.epoch {
+                        let remaining = trips.count - index
+                        failedCount += remaining
+                        errors.append("同步目录绑定状态在导入写入前发生变化，已中止剩余 \(remaining) 条行程导入")
+                        break
+                    }
+                    do {
+                        _ = try store.save(trip, bypassMinimumDistance: true)
+                        updatedCount += 1
+                        importedIds.append(trip.id)
+                    } catch {
+                        failedCount += 1
+                        errors.append("覆盖损坏行程失败(\(trip.id)): \(error.localizedDescription)")
+                    }
+                } else {
+                    failedCount += 1
+                    errors.append("本地行程文件损坏已保护，未盲目覆盖(\(trip.id)): \(reason)")
+                }
+
+            case .ioFailure(let ioErr):
+                failedCount += 1
+                errors.append("读取本地行程冲突状态失败(\(trip.id)): \(ioErr.userFacingMessage)")
+            }
+        }
+
+        return TripImportReport(
+            detectedFormat: detectedFormat,
+            importedCount: importedCount,
+            updatedCount: updatedCount,
+            skippedDuplicateCount: skippedDuplicateCount,
+            skippedDeletedCount: skippedDeletedCount,
+            failedCount: failedCount,
+            importedIds: importedIds,
+            errors: errors
+        )
+    }
+}
+
+/// Cross-platform deterministic GPX session fingerprint generator.
+/// - When ALL trackpoints have explicit `<time>` timestamps, preserves the legacy v1 format
+///   `%.5f_%.5f_%.0f_%.0f_%d` so previously imported timestamped GPX files keep identical IDs.
+/// - When ANY trackpoint lacks `<time>`, uses the v2 trajectory fingerprint across all points
+///   (`v2|n=<count>|lat5,lon5,ele1,time3;...`) so timestampless / partial GPX files are
+///   100% deterministic across import times and collision-resistant across different paths.
+public enum GPXDeterministicFingerprint {
+    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+    public static func sessionIdForTesting(
+        points: [(lat: Double, lon: Double, ele: Double?, time: TimeInterval?)]
+    ) -> String {
+        sessionId(points: points)
+    }
+
+    public static func sessionId(
+        points: [(lat: Double, lon: Double, ele: Double?, time: TimeInterval?)]
+    ) -> String {
+        guard let first = points.first, let last = points.last else {
+            return "gpx-empty"
+        }
+        let allHaveTime = points.allSatisfy { $0.time != nil }
+        if allHaveTime, let firstT = first.time, let lastT = last.time {
+            let startedAt = firstT
+            let endedAt = max(startedAt, lastT)
+            let legacy = String(
+                format: "%.5f_%.5f_%.0f_%.0f_%d",
+                locale: posixLocale,
+                first.lat,
+                first.lon,
+                startedAt,
+                endedAt,
+                points.count
+            )
+            return "gpx-\(fnv1a64Hex(legacy))"
+        }
+
+        var parts: [String] = []
+        parts.reserveCapacity(points.count)
+        for pt in points {
+            let latStr = String(format: "%.5f", locale: posixLocale, pt.lat)
+            let lonStr = String(format: "%.5f", locale: posixLocale, pt.lon)
+            let eleStr = pt.ele.map { String(format: "%.1f", locale: posixLocale, $0) } ?? ""
+            let timeStr = pt.time.map { String(format: "%.3f", locale: posixLocale, $0) } ?? ""
+            parts.append("\(latStr),\(lonStr),\(eleStr),\(timeStr)")
+        }
+        let canonical = "v2|n=\(points.count)|\(parts.joined(separator: ";"))"
+        return "gpx-\(fnv1a64Hex(canonical))"
+    }
+
+    public static func fnv1a64Hex(_ input: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
+    }
+}
+
+// MARK: - GPX 1.1 Parser
+
+private enum GPXParseError: LocalizedError {
+    case invalidXML
+    case noValidTrackPoints
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidXML: return "GPX XML 解析失败"
+        case .noValidTrackPoints: return "GPX 文件中未找到有效的经纬度轨迹点"
+        }
+    }
+}
+
+private final class GPXTripParser: NSObject, XMLParserDelegate {
+    private struct RawPoint {
+        var lat: Double
+        var lon: Double
+        var ele: Double = 0
+        var hasEle: Bool = false
+        var time: TimeInterval?
+        var speedKmh: Double?
+        var powerWatts: Double?
+        var cellDeltaMv: Int?
+        var voltageV: Double?
+        var currentA: Double?
+        var socPercent: Int?
+        var gearRaw: Int?
+    }
+
+    private var rawPoints: [RawPoint] = []
+    private var currentPoint: RawPoint?
+    private var currentText: String = ""
+    private var inMetadata: Bool = false
+    private var metadataNote: String?
+    private var metadataTitle: String?
+    private var parseFailed: Bool = false
+
+    static func parse(data: Data, fileName: String?) -> Result<RecordedTrip, GPXParseError> {
+        let delegate = GPXTripParser()
+        let parser = XMLParser(data: data)
+        parser.delegate = delegate
+        guard parser.parse(), !delegate.parseFailed else {
+            return .failure(.invalidXML)
+        }
+        guard !delegate.rawPoints.isEmpty else {
+            return .failure(.noValidTrackPoints)
+        }
+        return .success(delegate.buildRecordedTrip(fileName: fileName))
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didStartElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?,
+        attributes attributeDict: [String: String] = [:]
+    ) {
+        currentText = ""
+        let local = Self.stripNamespace(elementName)
+        if local == "metadata" {
+            inMetadata = true
+        } else if local == "trkpt" {
+            if let latStr = attributeDict["lat"],
+               let lonStr = attributeDict["lon"],
+               let lat = Double(latStr),
+               let lon = Double(lonStr),
+               TripGeoMath.isValidCoordinate(latitude: lat, longitude: lon) {
+                currentPoint = RawPoint(lat: lat, lon: lon)
+            } else {
+                currentPoint = nil
+            }
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        currentText.append(string)
+    }
+
+    func parser(
+        _ parser: XMLParser,
+        didEndElement elementName: String,
+        namespaceURI: String?,
+        qualifiedName qName: String?
+    ) {
+        let local = Self.stripNamespace(elementName)
+        let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if local == "metadata" {
+            inMetadata = false
+        } else if inMetadata && currentPoint == nil {
+            if local == "note", !text.isEmpty {
+                metadataNote = text
+            } else if local == "name", !text.isEmpty, metadataTitle == nil {
+                metadataTitle = text
+            }
+        } else if var pt = currentPoint {
+            switch local {
+            case "ele":
+                if let v = Double(text), v.isFinite {
+                    pt.ele = v
+                    pt.hasEle = true
+                }
+            case "time":
+                if let ts = Self.parseISO8601(text) {
+                    pt.time = ts
+                }
+            case "speed_kmh":
+                if let v = Double(text), v.isFinite { pt.speedKmh = max(0, v) }
+            case "power_w":
+                if let v = Double(text), v.isFinite { pt.powerWatts = v }
+            case "cell_delta_mv":
+                if let v = Int(text), v >= 0 { pt.cellDeltaMv = v }
+            case "voltage_v":
+                if let v = Double(text), v.isFinite { pt.voltageV = v }
+            case "current_a":
+                if let v = Double(text), v.isFinite { pt.currentA = v }
+            case "soc_pct":
+                if let v = Int(text) { pt.socPercent = v }
+            case "gear_raw":
+                if let v = Int(text) { pt.gearRaw = v }
+            case "trkpt":
+                rawPoints.append(pt)
+                currentPoint = nil
+                currentText = ""
+                return
+            default:
+                break
+            }
+            currentPoint = pt
+        }
+        currentText = ""
+    }
+
+    func parser(_ parser: XMLParser, parseErrorOccurred parseError: Error) {
+        parseFailed = true
+    }
+
+    private func buildRecordedTrip(fileName: String?) -> RecordedTrip {
+        let fallbackStart = Date().timeIntervalSince1970 - Double(rawPoints.count)
+        let baseStart = rawPoints.first?.time ?? fallbackStart
+
+        var trackPoints: [TripTrackPoint] = []
+        trackPoints.reserveCapacity(rawPoints.count)
+
+        var totalDistanceMeters = 0.0
+        var movingDurationSec = 0.0
+        var maxSpeedKmh = 0.0
+        var peakPowerW = 0.0
+        var peakRegenW = 0.0
+        var maxCellDeltaMv: Int?
+        var elevationGain = 0.0
+        var elevationLoss = 0.0
+        var hasElevation = false
+        var lastAnchorAlt: Double?
+
+        var prevPoint: (lat: Double, lon: Double, ts: TimeInterval)?
+        for (idx, raw) in rawPoints.enumerated() {
+            let ts = raw.time ?? (baseStart + Double(idx))
+            var speedKmh = raw.speedKmh ?? 0.0
+
+            if let prev = prevPoint {
+                let segMeters = TripGeoMath.haversineMeters(
+                    lat1: prev.lat, lon1: prev.lon,
+                    lat2: raw.lat, lon2: raw.lon
+                )
+                let dt = max(0.0, ts - prev.ts)
+                if segMeters < 5000.0 {
+                    totalDistanceMeters += segMeters
+                }
+                if raw.speedKmh == nil, dt > 0.2 {
+                    let derived = (segMeters / dt) * 3.6
+                    if derived.isFinite && derived <= 160.0 {
+                        speedKmh = derived
+                    }
+                }
+                if speedKmh >= 2.0 && dt > 0 && dt <= 60.0 {
+                    movingDurationSec += dt
+                }
+            }
+
+            if raw.hasEle {
+                hasElevation = true
+                if let anchor = lastAnchorAlt {
+                    let delta = raw.ele - anchor
+                    if delta >= 1.5 {
+                        elevationGain += delta
+                        lastAnchorAlt = raw.ele
+                    } else if delta <= -1.5 {
+                        elevationLoss += (-delta)
+                        lastAnchorAlt = raw.ele
+                    }
+                } else {
+                    lastAnchorAlt = raw.ele
+                }
+            }
+
+            if speedKmh > maxSpeedKmh { maxSpeedKmh = speedKmh }
+            if let p = raw.powerWatts {
+                if p > peakPowerW { peakPowerW = p }
+                if p < 0 && (-p) > peakRegenW { peakRegenW = -p }
+            }
+            if let dmv = raw.cellDeltaMv {
+                maxCellDeltaMv = max(maxCellDeltaMv ?? 0, dmv)
+            }
+
+            trackPoints.append(
+                TripTrackPoint(
+                    timestamp: ts,
+                    latitude: raw.lat,
+                    longitude: raw.lon,
+                    altitudeMeters: raw.ele,
+                    speedKmh: speedKmh,
+                    powerWatts: raw.powerWatts,
+                    cellDeltaMv: raw.cellDeltaMv,
+                    voltageV: raw.voltageV,
+                    currentA: raw.currentA,
+                    socPercent: raw.socPercent,
+                    gearRaw: raw.gearRaw
+                )
+            )
+            prevPoint = (raw.lat, raw.lon, ts)
+        }
+
+        let startedAt = trackPoints.first?.timestamp ?? baseStart
+        let endedAt = max(startedAt, trackPoints.last?.timestamp ?? startedAt)
+        let durationSec = max(0.0, endedAt - startedAt)
+        let distanceKm = totalDistanceMeters / 1000.0
+        let avgSpeedKmh = durationSec >= 1.0 ? (distanceKm / (durationSec / 3600.0)) : 0.0
+        let movingAvg: Double? = movingDurationSec >= 1.0 ? (distanceKm / (movingDurationSec / 3600.0)) : nil
+
+        let startSoc = trackPoints.first(where: { $0.socPercent != nil })?.socPercent
+        let endSoc = trackPoints.last(where: { $0.socPercent != nil })?.socPercent
+        let startVoltage = trackPoints.first(where: { $0.voltageV != nil })?.voltageV
+        let endVoltage = trackPoints.last(where: { $0.voltageV != nil })?.voltageV
+
+        // Deterministic session ID so re-importing the same GPX is 100% idempotent.
+        let fingerprintPoints = rawPoints.map { raw in
+            (lat: raw.lat, lon: raw.lon, ele: raw.hasEle ? raw.ele : nil, time: raw.time)
+        }
+        let sessionId = GPXDeterministicFingerprint.sessionId(points: fingerprintPoints)
+
+        let resolvedNote: String? = {
+            if let metadataNote, !metadataNote.isEmpty { return metadataNote }
+            if let metadataTitle, !metadataTitle.isEmpty { return "GPX 导入：\(metadataTitle)" }
+            if let fileName, !fileName.isEmpty { return "GPX 导入：\(fileName)" }
+            return "外部 GPX 导入"
+        }()
+
+        let summary = CustomTripArchiveSummary(
+            id: sessionId,
+            startedAt: startedAt,
+            endedAt: endedAt,
+            distanceKm: distanceKm,
+            durationSec: durationSec,
+            maxSpeedKmh: maxSpeedKmh,
+            avgSpeedKmh: avgSpeedKmh,
+            peakPowerWatts: peakPowerW,
+            peakRegenWatts: peakRegenW,
+            consumedWh: 0,
+            regenWh: 0,
+            avgWhPerKm: nil,
+            maxCellDeltaMv: maxCellDeltaMv,
+            maxCellTempC: nil,
+            maxMosTempC: nil,
+            archiveReason: "gpx_import",
+            movingDurationSec: movingDurationSec > 0 ? movingDurationSec : nil,
+            movingAvgSpeedKmh: movingAvg,
+            elevationGainMeters: hasElevation ? elevationGain : nil,
+            elevationLossMeters: hasElevation ? elevationLoss : nil,
+            startSocPercent: startSoc,
+            endSocPercent: endSoc,
+            startVoltageV: startVoltage,
+            endVoltageV: endVoltage,
+            peakDischargeCurrentA: nil,
+            peakChargeCurrentA: nil,
+            minFrontTireBar: nil,
+            minRearTireBar: nil,
+            weatherText: nil,
+            ambientTempC: nil,
+            bmsConsumedAhDelta: nil,
+            note: resolvedNote,
+            updatedAt: endedAt
+        )
+        return RecordedTrip(
+            schemaVersion: RecordedTrip.currentSchemaVersion,
+            summary: summary,
+            trackPoints: trackPoints
+        )
+    }
+
+    private static func stripNamespace(_ name: String) -> String {
+        if let idx = name.lastIndex(of: ":") {
+            return String(name[name.index(after: idx)...]).lowercased()
+        }
+        return name.lowercased()
+    }
+
+    private static func parseISO8601(_ raw: String) -> TimeInterval? {
+        let withFrac = ISO8601DateFormatter()
+        withFrac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = withFrac.date(from: raw) {
+            return d.timeIntervalSince1970
+        }
+        let plain = ISO8601DateFormatter()
+        plain.formatOptions = [.withInternetDateTime]
+        if let d = plain.date(from: raw) {
+            return d.timeIntervalSince1970
+        }
+        return nil
+    }
+
+    private static func fnv1a64Hex(_ input: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* 0x100000001b3
+        }
+        return String(format: "%016llx", hash)
+    }
+}

@@ -43,13 +43,14 @@ final class CustomStage1HubAndOverlayTests: XCTestCase {
         s4.vehiclePowerWatts = 3600.0
         _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s4, monotonicUptimeSec: 1004.0))
 
-        // -1800W for 1s => +0.5 Wh regen
+        // -1800W at t=1005 after +3600W at t=1004: trapezoidal zero-crossing splits 1s into
+        // 2/3s discharge triangle (+1/3 Wh -> 1.3333 Wh total) and 1/3s regen triangle (+1/12 Wh -> 0.0833 Wh)
         var s5 = s4
         s5.timestamp = Date(timeIntervalSince1970: 1005.0)
         s5.vehiclePowerWatts = -1800.0
         let mActive = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s5, monotonicUptimeSec: 1005.0))
-        XCTAssertEqual(mActive.consumedWh, 1.0, accuracy: 1e-4)
-        XCTAssertEqual(mActive.regenWh, 0.5, accuracy: 1e-4)
+        XCTAssertEqual(mActive.consumedWh, 1.0 + (1.0 / 3.0), accuracy: 1e-4)
+        XCTAssertEqual(mActive.regenWh, 1.0 / 12.0, accuracy: 1e-4)
     }
 
     func testRollingWhPerKmMinDistanceThresholdAndDynamicRange() {

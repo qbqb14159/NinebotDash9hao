@@ -3,9 +3,14 @@
 
 package com.zyfzsi.ninebotdash.ui.custom
 
+import android.content.Context
+import android.content.Intent
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -21,19 +26,31 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.CloudDone
+import androidx.compose.material.icons.filled.CloudOff
 import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
+import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -46,6 +63,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -53,17 +71,23 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomFeatureUiState
 import com.zyfzsi.ninebotdash.custom.CustomRideSessionHub
 import com.zyfzsi.ninebotdash.custom.PendingRetryTripRecord
 import com.zyfzsi.ninebotdash.custom.RecordedTrip
 import com.zyfzsi.ninebotdash.custom.RecoverableTripDraft
+import com.zyfzsi.ninebotdash.custom.TripCloudFolderState
+import com.zyfzsi.ninebotdash.custom.TripImportReport
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -72,11 +96,12 @@ import kotlin.math.roundToInt
 /**
  * 功能 #6：骑行黑匣子历史行程列表页
  * - 持久化错误横幅（带关闭按钮）
- * - 待重试保存队列卡片（支持手动立即重试）
- * - 崩溃未归档草稿恢复卡片（支持恢复归档 / 放弃确认）
  * - 累计里程 / 趟数 / 总时长汇总卡
+ * - 方案 B 文件夹自动同步状态卡（SAF 目录选择 / 立即同步 / 解绑）
+ * - 顶部菜单：导出全部备份 (.ndtrips.json) / 导入记录 (JSON / 备份包 / GPX) / 同步文件夹管理
+ * - 待重试保存队列卡片与崩溃未归档草稿恢复卡片
  * - 进行中行程「保存归档」横幅
- * - 历史行程卡片列表（点击进入热力轨迹复盘，支持删除确认）
+ * - 历史行程卡片列表（含备注摘要、点击进入热力轨迹复盘，支持删除确认）
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -86,15 +111,38 @@ fun TripHistoryScreen(
     onBack: () -> Unit,
     onSelectTrip: (RecordedTrip) -> Unit
 ) {
+    val context = LocalContext.current
     val trips = customState.recordedTrips
     val pendingRetries = customState.pendingFailedTrips
     val recoverableDrafts = customState.recoverableTripDrafts
     val persistenceError = customState.tripPersistenceErrorMessage
+    val syncState by customStore.tripCloudFolderManager.state.collectAsState()
 
     var pendingDeleteTrip by remember { mutableStateOf<RecordedTrip?>(null) }
     var pendingDiscardDraft by remember { mutableStateOf<RecoverableTripDraft?>(null) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var importResultReport by remember { mutableStateOf<TripImportReport?>(null) }
+    var exportErrorMessage by remember { mutableStateOf<String?>(null) }
     var activeDistanceKm by remember { mutableStateOf(CustomRideSessionHub.shared.currentSessionDistanceKm) }
     var activeTrackCount by remember { mutableStateOf(CustomRideSessionHub.shared.currentSessionTrackPointCount) }
+
+    val folderPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            customStore.tripCloudFolderManager.bindFolder(uri)
+        }
+    }
+
+    val importDocumentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            customStore.importTripsFromUri(uri, allowOverwrite = false) { report ->
+                importResultReport = report
+            }
+        }
+    }
 
     LaunchedEffect(Unit) {
         customStore.reloadRecordedTrips()
@@ -113,6 +161,89 @@ fun TripHistoryScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    }
+                },
+                actions = {
+                    Box {
+                        IconButton(onClick = { showOverflowMenu = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "更多操作")
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("导出全部备份 (.ndtrips.json)") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    runCatching {
+                                        val file = customStore.exportBackupBundleFile()
+                                        shareHistoryExportFile(context, file, "application/json")
+                                    }.onFailure { err ->
+                                        exportErrorMessage = err.localizedMessage ?: "导出全部备份失败"
+                                    }
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = { Text("导入记录 (JSON / GPX)") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    importDocumentLauncher.launch(
+                                        arrayOf(
+                                            "application/json",
+                                            "application/gpx+xml",
+                                            "application/xml",
+                                            "text/xml",
+                                            "*/*"
+                                        )
+                                    )
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text(if (syncState.isBound) "更换同步文件夹" else "绑定同步文件夹") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    folderPickerLauncher.launch(null)
+                                }
+                            )
+                            if (syncState.isBound) {
+                                DropdownMenuItem(
+                                    text = { Text("立即双向同步") },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        customStore.tripCloudFolderManager.syncNow()
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("解除文件夹绑定", color = MaterialTheme.colorScheme.error) },
+                                    leadingIcon = {
+                                        Icon(
+                                            Icons.Default.LinkOff,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.error,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    },
+                                    onClick = {
+                                        showOverflowMenu = false
+                                        customStore.tripCloudFolderManager.unbindFolder()
+                                    }
+                                )
+                            }
+                        }
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -189,6 +320,16 @@ fun TripHistoryScreen(
                         )
                     }
                 }
+            }
+
+            // 1.2 方案 B 文件夹自动同步卡片
+            item(key = "cloud_sync_card") {
+                CloudSyncFolderCard(
+                    syncState = syncState,
+                    onPickFolder = { folderPickerLauncher.launch(null) },
+                    onSyncNow = { customStore.tripCloudFolderManager.syncNow() },
+                    onUnbind = { customStore.tripCloudFolderManager.unbindFolder() }
+                )
             }
 
             // 1.5 待重试保存行程卡片
@@ -277,7 +418,7 @@ fun TripHistoryScreen(
                             )
                             Text("暂无骑行记录", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
                             Text(
-                                text = "骑行里程 ≥ 100 米时，停止投屏、熄火 5 秒自动停流或清零行程时会自动归档，支持热力轨迹复盘与 GPX / CSV 导出。",
+                                text = "骑行里程 ≥ 100 米时，停止投屏、熄火 5 秒自动停流或清零行程时会自动归档，支持热力轨迹复盘、文件夹双向同步与 GPX / CSV / JSON 导入导出。",
                                 fontSize = 12.sp,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
@@ -368,6 +509,159 @@ fun TripHistoryScreen(
                 }
             }
         )
+    }
+
+    val report = importResultReport
+    if (report != null) {
+        AlertDialog(
+            onDismissRequest = { importResultReport = null },
+            title = { Text("导入结果", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(report.summaryText, fontWeight = FontWeight.Medium)
+                    if (report.errors.isNotEmpty()) {
+                        Text(
+                            text = report.errors.take(3).joinToString("\n"),
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { importResultReport = null }) {
+                    Text("确定")
+                }
+            }
+        )
+    }
+
+    val expErr = exportErrorMessage
+    if (expErr != null) {
+        AlertDialog(
+            onDismissRequest = { exportErrorMessage = null },
+            title = { Text("导出失败", fontWeight = FontWeight.Bold) },
+            text = { Text(expErr) },
+            confirmButton = {
+                TextButton(onClick = { exportErrorMessage = null }) {
+                    Text("确定")
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun CloudSyncFolderCard(
+    syncState: TripCloudFolderState,
+    onPickFolder: () -> Unit,
+    onSyncNow: () -> Unit,
+    onUnbind: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = if (syncState.isBound) Icons.Default.CloudDone else Icons.Default.CloudOff,
+                    contentDescription = null,
+                    tint = if (syncState.isBound) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(20.dp)
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = if (syncState.isBound) "文件夹自动同步已启用" else "文件夹自动同步（未绑定）",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        text = if (syncState.isBound) {
+                            syncState.folderDisplayName ?: "已授权目录"
+                        } else {
+                            "选择本地 / 网盘同步目录，自动双向同步骑行记录（与 iOS 100% 互通）"
+                        },
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                if (syncState.isSyncing) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp
+                    )
+                }
+            }
+
+            if (syncState.isBound) {
+                val statusLine = buildString {
+                    syncState.lastSyncedAtSec?.let {
+                        append("上次同步 ")
+                        append(TripFormatUtils.formatDateHeader(it))
+                    }
+                    syncState.lastSyncSummary?.takeIf { it.isNotBlank() }?.let {
+                        if (isNotEmpty()) append(" · ")
+                        append(it)
+                    }
+                }
+                if (statusLine.isNotEmpty()) {
+                    Text(
+                        text = statusLine,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                if (!syncState.lastSyncError.isNullOrBlank()) {
+                    Text(
+                        text = syncState.lastSyncError,
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End)
+                ) {
+                    OutlinedButton(
+                        onClick = onUnbind,
+                        enabled = !syncState.isSyncing
+                    ) {
+                        Text("解绑", fontSize = 12.sp)
+                    }
+                    FilledTonalButton(
+                        onClick = onSyncNow,
+                        enabled = !syncState.isSyncing
+                    ) {
+                        Icon(Icons.Default.Sync, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(if (syncState.isSyncing) "同步中..." else "立即同步", fontSize = 12.sp)
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End
+                ) {
+                    FilledTonalButton(onClick = onPickFolder) {
+                        Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("选择同步文件夹", fontSize = 12.sp)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -609,8 +903,31 @@ private fun TripRowCard(
                     modifier = Modifier.size(18.dp)
                 )
             }
+
+            val notePreview = s.note?.trim().orEmpty()
+            if (notePreview.isNotEmpty()) {
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "备注：$notePreview",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
+}
+
+private fun shareHistoryExportFile(context: Context, file: File, mimeType: String) {
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = mimeType
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(Intent.EXTRA_SUBJECT, file.name)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(Intent.createChooser(intent, "导出骑行备份 (${file.name})"))
 }
 
 internal object TripFormatUtils {
@@ -638,6 +955,7 @@ internal object TripFormatUtils {
         "stop_streaming" -> "停流自动归档"
         "reset_trip" -> "清零前归档"
         "crash_recovery" -> "崩溃恢复归档"
+        "gpx_import" -> "GPX 导入"
         "manual" -> "手动归档"
         else -> reason
     }

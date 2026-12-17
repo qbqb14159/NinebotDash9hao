@@ -42,7 +42,11 @@ data class TripTrackPoint(
     val altitudeMeters: Double = 0.0,
     val speedKmh: Double,
     val powerWatts: Double? = null,
-    val cellDeltaMv: Int? = null
+    val cellDeltaMv: Int? = null,
+    val voltageV: Double? = null,
+    val currentA: Double? = null,
+    val socPercent: Int? = null,
+    val gearRaw: Int? = null
 )
 
 /**
@@ -56,8 +60,20 @@ data class RecordedTrip(
 ) {
     val id: String get() = summary.id
 
+    fun updatingNote(
+        note: String?,
+        at: Double = System.currentTimeMillis() / 1000.0
+    ): RecordedTrip {
+        val trimmed = note?.trim()
+        val normalizedNote = if (!trimmed.isNullOrEmpty()) trimmed else null
+        return copy(
+            schemaVersion = maxOf(schemaVersion, CURRENT_SCHEMA_VERSION),
+            summary = summary.withUpdatedNote(normalizedNote, updatedAt = at)
+        )
+    }
+
     companion object {
-        const val CURRENT_SCHEMA_VERSION: Int = 1
+        const val CURRENT_SCHEMA_VERSION: Int = 2
     }
 }
 
@@ -149,6 +165,36 @@ object TripExportFormatter {
         sb.append("    <name>").append(name).append("</name>\n")
         sb.append("    <desc>").append(desc).append("</desc>\n")
         sb.append("    <time>").append(iso8601UTC(trip.summary.startedAt)).append("</time>\n")
+        val metaExt = mutableListOf<String>()
+        trip.summary.movingDurationSec?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:moving_duration_sec>${fmt(it, 1)}</nd:moving_duration_sec>")
+        }
+        trip.summary.movingAvgSpeedKmh?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:moving_avg_speed_kmh>${fmt(it, 2)}</nd:moving_avg_speed_kmh>")
+        }
+        trip.summary.elevationGainMeters?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:elevation_gain_m>${fmt(it, 1)}</nd:elevation_gain_m>")
+        }
+        trip.summary.elevationLossMeters?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:elevation_loss_m>${fmt(it, 1)}</nd:elevation_loss_m>")
+        }
+        trip.summary.startSocPercent?.let {
+            metaExt.add("      <nd:start_soc_pct>$it</nd:start_soc_pct>")
+        }
+        trip.summary.endSocPercent?.let {
+            metaExt.add("      <nd:end_soc_pct>$it</nd:end_soc_pct>")
+        }
+        trip.summary.bmsConsumedAhDelta?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:bms_consumed_ah_delta>${fmt(it, 3)}</nd:bms_consumed_ah_delta>")
+        }
+        trip.summary.note?.takeIf { it.isNotEmpty() }?.let {
+            metaExt.add("      <nd:note>${xmlEscape(it)}</nd:note>")
+        }
+        if (metaExt.isNotEmpty()) {
+            sb.append("    <extensions>\n")
+            for (line in metaExt) sb.append(line).append('\n')
+            sb.append("    </extensions>\n")
+        }
         sb.append("  </metadata>\n")
         sb.append("  <trk>\n")
         sb.append("    <name>").append(name).append("</name>\n")
@@ -173,6 +219,20 @@ object TripExportFormatter {
             if (delta != null && delta >= 0) {
                 sb.append("          <nd:cell_delta_mv>").append(delta).append("</nd:cell_delta_mv>\n")
             }
+            val volt = pt.voltageV
+            if (volt != null && volt.isFinite()) {
+                sb.append("          <nd:voltage_v>").append(fmt(volt, 2)).append("</nd:voltage_v>\n")
+            }
+            val curr = pt.currentA
+            if (curr != null && curr.isFinite()) {
+                sb.append("          <nd:current_a>").append(fmt(curr, 2)).append("</nd:current_a>\n")
+            }
+            pt.socPercent?.let {
+                sb.append("          <nd:soc_pct>").append(it).append("</nd:soc_pct>\n")
+            }
+            pt.gearRaw?.let {
+                sb.append("          <nd:gear_raw>").append(it).append("</nd:gear_raw>\n")
+            }
             sb.append("        </extensions>\n")
             sb.append("      </trkpt>\n")
         }
@@ -183,9 +243,13 @@ object TripExportFormatter {
         return sb.toString()
     }
 
-    fun makeCSV(trip: RecordedTrip): String {
-        val sb = StringBuilder(trip.trackPoints.size * 96 + 96)
-        sb.append("timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv\n")
+    fun makeCSV(trip: RecordedTrip, includeExtendedV2Columns: Boolean = false): String {
+        val sb = StringBuilder(trip.trackPoints.size * 112 + 128)
+        if (includeExtendedV2Columns) {
+            sb.append("timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv,voltage_v,current_a,soc_pct,gear_raw\n")
+        } else {
+            sb.append("timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv\n")
+        }
 
         for (pt in trip.trackPoints) {
             if (!TripGeoMath.isValidCoordinate(pt.latitude, pt.longitude)) continue
@@ -204,9 +268,54 @@ object TripExportFormatter {
                 .append(alt).append(',')
                 .append(spd).append(',')
                 .append(pwr).append(',')
-                .append(dmv).append('\n')
+                .append(dmv)
+            if (includeExtendedV2Columns) {
+                val volt = pt.voltageV?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: ""
+                val curr = pt.currentA?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: ""
+                val soc = pt.socPercent?.toString() ?: ""
+                val gear = pt.gearRaw?.toString() ?: ""
+                sb.append(',').append(volt)
+                    .append(',').append(curr)
+                    .append(',').append(soc)
+                    .append(',').append(gear)
+            }
+            sb.append('\n')
         }
         return sb.toString()
+    }
+
+    fun makeSummaryCSV(trip: RecordedTrip): String {
+        val s = trip.summary
+        val header = "session_id,started_iso,ended_iso,distance_km,duration_sec,moving_duration_sec,avg_speed_kmh,moving_avg_speed_kmh,max_speed_kmh,consumed_wh,regen_wh,avg_wh_per_km,elevation_gain_m,elevation_loss_m,start_soc_pct,end_soc_pct,start_voltage_v,end_voltage_v,peak_discharge_a,peak_charge_a,min_front_tire_bar,min_rear_tire_bar,bms_consumed_ah_delta,weather,ambient_temp_c,note"
+        val cols = listOf(
+            s.id,
+            iso8601UTC(s.startedAt),
+            iso8601UTC(s.endedAt),
+            fmt(s.distanceKm, 3),
+            fmt(s.durationSec, 1),
+            s.movingDurationSec?.takeIf { it.isFinite() }?.let { fmt(it, 1) } ?: "",
+            fmt(s.avgSpeedKmh, 2),
+            s.movingAvgSpeedKmh?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: "",
+            fmt(s.maxSpeedKmh, 2),
+            fmt(s.consumedWh, 2),
+            fmt(s.regenWh, 2),
+            s.avgWhPerKm?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: "",
+            s.elevationGainMeters?.takeIf { it.isFinite() }?.let { fmt(it, 1) } ?: "",
+            s.elevationLossMeters?.takeIf { it.isFinite() }?.let { fmt(it, 1) } ?: "",
+            s.startSocPercent?.toString() ?: "",
+            s.endSocPercent?.toString() ?: "",
+            s.startVoltageV?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: "",
+            s.endVoltageV?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: "",
+            s.peakDischargeCurrentA?.takeIf { it.isFinite() }?.let { fmt(it, 1) } ?: "",
+            s.peakChargeCurrentA?.takeIf { it.isFinite() }?.let { fmt(it, 1) } ?: "",
+            s.minFrontTireBar?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: "",
+            s.minRearTireBar?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: "",
+            s.bmsConsumedAhDelta?.takeIf { it.isFinite() }?.let { fmt(it, 3) } ?: "",
+            (s.weatherText ?: "").replace(',', ' '),
+            s.ambientTempC?.takeIf { it.isFinite() }?.let { fmt(it, 1) } ?: "",
+            (s.note ?: "").replace(',', ' ').replace('\n', ' ')
+        )
+        return header + "\n" + cols.joinToString(",") + "\n"
     }
 }
 
@@ -582,10 +691,27 @@ data class FormalTripScanResult(
     )
 }
 
+/** Atomic snapshot pairing a formal trip scan with per-session mutation revisions for CAS sync write-back. */
+data class FormalTripScanSnapshot(
+    val scan: FormalTripScanResult,
+    val globalRevision: Long,
+    val sessionRevisions: Map<String, Long>
+) {
+    fun sessionRevision(sessionId: String): Long = sessionRevisions[sessionId] ?: 0L
+}
+
+/** Result of a compare-and-swap (CAS) local store mutation initiated by cloud sync. */
+enum class SyncStoreWriteOutcome {
+    APPLIED,
+    SKIPPED_CONCURRENT_MUTATION,
+    SKIPPED_LOCAL_NEWER,
+    SKIPPED_LOCAL_CORRUPTED
+}
+
 /**
  * Per-trip JSON file store for the Riding Blackbox (#6).
  * Pure Kotlin JSON codec (zero `org.json` dependency so JVM unit tests run reliably).
- * 1:1 port of iOS `TripRecorderStore` (Stage 2A Rev 5 Follow-up).
+ * 1:1 port of iOS `TripRecorderStore` (Stage 2A Rev 5 Follow-up + Rev 2 CAS).
  */
 class TripRecorderStore(
     val storageDir: File,
@@ -595,26 +721,134 @@ class TripRecorderStore(
     private val lock = Any()
     private val minDistanceKm: Double = max(0.0, minimumDistanceKm)
     private val fileSystem: TripFileSystem get() = underlyingFileSystem
+    private var mutationRevision: Long = 0L
+    private val sessionMutationRevision = HashMap<String, Long>()
+
+    @Volatile
+    var onTripSaved: ((RecordedTrip) -> Unit)? = null
+
+    @Volatile
+    var onTripDeleted: ((String) -> Unit)? = null
 
     val quarantineDir: File get() = File(storageDir, "Quarantine")
 
+    private fun bumpRevisionLocked(sessionId: String): Long {
+        mutationRevision += 1L
+        sessionMutationRevision[sessionId] = mutationRevision
+        return mutationRevision
+    }
+
+    fun sessionRevision(sessionId: String): Long = synchronized(lock) {
+        sessionMutationRevision[sessionId] ?: 0L
+    }
+
+    @Throws(TripPersistenceError::class)
+    private fun saveLocked(trip: RecordedTrip): File {
+        try {
+            fileSystem.createDirectory(storageDir, fileProtection = true)
+            val target = fileForTripLocked(trip.summary)
+            val json = TripJsonCodec.encodeRecordedTrip(trip)
+            fileSystem.writeAtomic(json.toByteArray(Charsets.UTF_8), target, fileProtection = true)
+            bumpRevisionLocked(trip.id)
+            return target
+        } catch (t: Throwable) {
+            throw TripPersistenceError.classify(t)
+        }
+    }
+
     /** Persists a [RecordedTrip] atomically. Returns `null` if shorter than [minDistanceKm]. */
     @Throws(TripPersistenceError::class)
-    fun save(trip: RecordedTrip, bypassMinimumDistance: Boolean = false): File? {
+    fun save(
+        trip: RecordedTrip,
+        bypassMinimumDistance: Boolean = false,
+        notifySyncHooks: Boolean = true
+    ): File? {
         if (!bypassMinimumDistance && trip.summary.distanceKm < minDistanceKm) {
             return null
         }
-        return synchronized(lock) {
-            try {
-                fileSystem.createDirectory(storageDir, fileProtection = true)
-                val target = fileForTripLocked(trip.summary)
-                val json = TripJsonCodec.encodeRecordedTrip(trip)
-                fileSystem.writeAtomic(json.toByteArray(Charsets.UTF_8), target, fileProtection = true)
-                target
-            } catch (t: Throwable) {
-                throw TripPersistenceError.classify(t)
+        val savedFile = synchronized(lock) {
+            saveLocked(trip)
+        }
+        if (notifySyncHooks) {
+            onTripSaved?.invoke(trip)
+        }
+        return savedFile
+    }
+
+    /**
+     * Scans formal trip files and captures a consistent revision snapshot under [lock]
+     * so [saveFromSyncIfUnchanged] and [deleteFromSyncIfUnchanged] can detect concurrent
+     * local mutations without holding [lock] across remote I/O.
+     */
+    fun scanFormalTripFilesWithRevision(): FormalTripScanSnapshot = synchronized(lock) {
+        val scan = scanFormalTripFilesLocked()
+        val revisions = HashMap<String, Long>(sessionMutationRevision)
+        for (sid in scan.validBySessionId.keys) {
+            if (!revisions.containsKey(sid)) {
+                revisions[sid] = 0L
             }
         }
+        FormalTripScanSnapshot(
+            scan = scan,
+            globalRevision = mutationRevision,
+            sessionRevisions = revisions
+        )
+    }
+
+    /**
+     * Atomic CAS write-back for cloud sync. Runs purely under [lock] with zero remote I/O.
+     * Rejects stale sync writes if:
+     * - [sessionMutationRevision] changed since scan,
+     * - disk existence changed concurrently (deleted or newly created while scanning),
+     * - target file on disk is corrupted (never blindly overwrites corrupted local files),
+     * - current on-disk trip is equal or fresher according to [isIncomingFresher].
+     */
+    @Throws(TripPersistenceError::class)
+    fun saveFromSyncIfUnchanged(
+        trip: RecordedTrip,
+        expectedSessionRevision: Long,
+        expectedExistedAtScan: Boolean,
+        isIncomingFresher: (incoming: RecordedTrip, currentLocal: RecordedTrip) -> Boolean
+    ): SyncStoreWriteOutcome = synchronized(lock) {
+        val currentRev = sessionMutationRevision[trip.id] ?: 0L
+        if (currentRev != expectedSessionRevision) {
+            return@synchronized SyncStoreWriteOutcome.SKIPPED_CONCURRENT_MUTATION
+        }
+        when (val diskOutcome = findValidFormalTripLocked(trip.id)) {
+            is TripFileReadOutcome.IOFailure -> throw diskOutcome.error
+            is TripFileReadOutcome.Corrupted -> return@synchronized SyncStoreWriteOutcome.SKIPPED_LOCAL_CORRUPTED
+            is TripFileReadOutcome.NotFound -> {
+                if (expectedExistedAtScan) {
+                    return@synchronized SyncStoreWriteOutcome.SKIPPED_CONCURRENT_MUTATION
+                }
+            }
+            is TripFileReadOutcome.Valid -> {
+                if (!expectedExistedAtScan) {
+                    return@synchronized SyncStoreWriteOutcome.SKIPPED_CONCURRENT_MUTATION
+                }
+                if (!isIncomingFresher(trip, diskOutcome.value)) {
+                    return@synchronized SyncStoreWriteOutcome.SKIPPED_LOCAL_NEWER
+                }
+            }
+        }
+        saveLocked(trip)
+        SyncStoreWriteOutcome.APPLIED
+    }
+
+    /**
+     * Atomic CAS deletion for cloud sync. Skips deletion if local session was concurrently mutated.
+     */
+    @Throws(TripPersistenceError::class)
+    fun deleteFromSyncIfUnchanged(
+        sessionId: String,
+        expectedSessionRevision: Long
+    ): SyncStoreWriteOutcome = synchronized(lock) {
+        val currentRev = sessionMutationRevision[sessionId] ?: 0L
+        if (currentRev != expectedSessionRevision) {
+            return@synchronized SyncStoreWriteOutcome.SKIPPED_CONCURRENT_MUTATION
+        }
+        deleteLocked(sessionId)
+        SyncStoreWriteOutcome.APPLIED
     }
 
     /**
@@ -625,13 +859,17 @@ class TripRecorderStore(
      * Does NOT mutate or delete any files.
      */
     fun scanFormalTripFiles(): FormalTripScanResult = synchronized(lock) {
+        scanFormalTripFilesLocked()
+    }
+
+    private fun scanFormalTripFilesLocked(): FormalTripScanResult {
         val files = try {
             fileSystem.contentsOfDirectory(storageDir)
         } catch (t: Throwable) {
             if (TripPersistenceError.isFileNotFoundError(t)) {
-                return@synchronized FormalTripScanResult(emptyMap(), emptyList(), emptyList())
+                return FormalTripScanResult(emptyMap(), emptyList(), emptyList())
             }
-            return@synchronized FormalTripScanResult(
+            return FormalTripScanResult(
                 validBySessionId = emptyMap(),
                 corruptedFiles = emptyList(),
                 ioFailures = listOf(
@@ -682,7 +920,7 @@ class TripRecorderStore(
                 )
             }
         }
-        FormalTripScanResult(
+        return FormalTripScanResult(
             validBySessionId = validMap,
             corruptedFiles = corrupted,
             ioFailures = ioFailures
@@ -697,13 +935,17 @@ class TripRecorderStore(
      * - Only performs full [RecordedTrip] decoding when `summary.id == sessionId` matches.
      */
     fun findValidFormalTrip(sessionId: String): TripFileReadOutcome<RecordedTrip> = synchronized(lock) {
+        findValidFormalTripLocked(sessionId)
+    }
+
+    private fun findValidFormalTripLocked(sessionId: String): TripFileReadOutcome<RecordedTrip> {
         val files = try {
             fileSystem.contentsOfDirectory(storageDir)
         } catch (t: Throwable) {
             if (TripPersistenceError.isFileNotFoundError(t)) {
-                return@synchronized TripFileReadOutcome.NotFound
+                return TripFileReadOutcome.NotFound
             }
-            return@synchronized TripFileReadOutcome.IOFailure(TripPersistenceError.classify(t))
+            return TripFileReadOutcome.IOFailure(TripPersistenceError.classify(t))
         }
 
         val targetPrefix = sessionId.take(8)
@@ -763,10 +1005,10 @@ class TripRecorderStore(
             }
         }
 
-        bestMatch?.let { return@synchronized TripFileReadOutcome.Valid(it) }
-        candidateIOFailure?.let { return@synchronized TripFileReadOutcome.IOFailure(it) }
-        directCorruptedReason?.let { return@synchronized TripFileReadOutcome.Corrupted(it) }
-        TripFileReadOutcome.NotFound
+        bestMatch?.let { return TripFileReadOutcome.Valid(it) }
+        candidateIOFailure?.let { return TripFileReadOutcome.IOFailure(it) }
+        directCorruptedReason?.let { return TripFileReadOutcome.Corrupted(it) }
+        return TripFileReadOutcome.NotFound
     }
 
     /**
@@ -799,70 +1041,108 @@ class TripRecorderStore(
             .sortedByDescending { it.summary.startedAt }
     }
 
+    @Throws(TripPersistenceError::class)
+    private fun deleteLocked(tripId: String) {
+        val files = try {
+            fileSystem.contentsOfDirectory(storageDir)
+        } catch (t: Throwable) {
+            if (TripPersistenceError.isFileNotFoundError(t)) {
+                bumpRevisionLocked(tripId)
+                return
+            }
+            throw TripPersistenceError.classify(t)
+        }
+
+        val targetPrefix = tripId.take(8)
+        val directCandidates = mutableListOf<File>()
+        val legacyNonStandardCandidates = mutableListOf<File>()
+
+        for (file in files) {
+            if (!file.extension.equals("json", ignoreCase = true)) continue
+            val prefixHint = extractStandardSessionIdPrefix(file)
+            if (prefixHint != null) {
+                if (prefixHint == targetPrefix || file.name.contains(tripId)) {
+                    directCandidates.add(file)
+                }
+            } else {
+                legacyNonStandardCandidates.add(file)
+            }
+        }
+
+        val orderedCandidates = directCandidates + legacyNonStandardCandidates
+        var candidateIOFailure: TripPersistenceError? = null
+
+        for (file in orderedCandidates) {
+            val data = try {
+                fileSystem.readData(file)
+            } catch (t: Throwable) {
+                if (TripPersistenceError.isFileNotFoundError(t)) continue
+                if (candidateIOFailure == null) {
+                    candidateIOFailure = TripPersistenceError.classify(t)
+                }
+                continue
+            }
+
+            val matchesTarget = decodeSummaryHeader(data)?.let { it.id == tripId }
+                ?: decodeValidTrip(data)?.let { it.id == tripId }
+                ?: false
+
+            if (matchesTarget) {
+                try {
+                    fileSystem.removeItem(file)
+                } catch (t: Throwable) {
+                    if (!TripPersistenceError.isFileNotFoundError(t)) {
+                        throw TripPersistenceError.classify(t)
+                    }
+                }
+            }
+        }
+
+        if (candidateIOFailure != null) {
+            throw candidateIOFailure
+        }
+        bumpRevisionLocked(tripId)
+    }
+
     /**
      * Deletes the trip matching [tripId] from disk. Throws [TripPersistenceError] on failure.
      * Reuses prefix-filtered lookup and strict I/O error classification so unreadable target files
      * (`EIO` / `EACCES`) NEVER silently succeed.
      */
     @Throws(TripPersistenceError::class)
-    fun delete(tripId: String) {
+    fun delete(tripId: String, notifySyncHooks: Boolean = true) {
         synchronized(lock) {
-            val files = try {
-                fileSystem.contentsOfDirectory(storageDir)
-            } catch (t: Throwable) {
-                if (TripPersistenceError.isFileNotFoundError(t)) return@synchronized
-                throw TripPersistenceError.classify(t)
-            }
+            deleteLocked(tripId)
+        }
+        if (notifySyncHooks) {
+            onTripDeleted?.invoke(tripId)
+        }
+    }
 
-            val targetPrefix = tripId.take(8)
-            val directCandidates = mutableListOf<File>()
-            val legacyNonStandardCandidates = mutableListOf<File>()
-
-            for (file in files) {
-                if (!file.extension.equals("json", ignoreCase = true)) continue
-                val prefixHint = extractStandardSessionIdPrefix(file)
-                if (prefixHint != null) {
-                    if (prefixHint == targetPrefix || file.name.contains(tripId)) {
-                        directCandidates.add(file)
-                    }
-                } else {
-                    legacyNonStandardCandidates.add(file)
+    /** Updates a stored trip's user note and `updatedAt` timestamp atomically inside a single [lock]. */
+    @Throws(TripPersistenceError::class)
+    fun updateNote(
+        tripId: String,
+        note: String?,
+        updatedAt: Double = System.currentTimeMillis() / 1000.0,
+        notifySyncHooks: Boolean = true
+    ): RecordedTrip? {
+        val updated = synchronized(lock) {
+            when (val outcome = findValidFormalTripLocked(tripId)) {
+                is TripFileReadOutcome.Valid -> {
+                    val next = outcome.value.updatingNote(note, at = updatedAt)
+                    saveLocked(next)
+                    next
                 }
-            }
-
-            val orderedCandidates = directCandidates + legacyNonStandardCandidates
-            var candidateIOFailure: TripPersistenceError? = null
-
-            for (file in orderedCandidates) {
-                val data = try {
-                    fileSystem.readData(file)
-                } catch (t: Throwable) {
-                    if (TripPersistenceError.isFileNotFoundError(t)) continue
-                    if (candidateIOFailure == null) {
-                        candidateIOFailure = TripPersistenceError.classify(t)
-                    }
-                    continue
-                }
-
-                val matchesTarget = decodeSummaryHeader(data)?.let { it.id == tripId }
-                    ?: decodeValidTrip(data)?.let { it.id == tripId }
-                    ?: false
-
-                if (matchesTarget) {
-                    try {
-                        fileSystem.removeItem(file)
-                    } catch (t: Throwable) {
-                        if (!TripPersistenceError.isFileNotFoundError(t)) {
-                            throw TripPersistenceError.classify(t)
-                        }
-                    }
-                }
-            }
-
-            if (candidateIOFailure != null) {
-                throw candidateIOFailure
+                is TripFileReadOutcome.NotFound -> null
+                is TripFileReadOutcome.Corrupted -> throw TripPersistenceError.CorruptedFile(tripId, outcome.reason)
+                is TripFileReadOutcome.IOFailure -> throw outcome.error
             }
         }
+        if (updated != null && notifySyncHooks) {
+            onTripSaved?.invoke(updated)
+        }
+        return updated
     }
 
     /** Deletes all stored trips. Throws [TripPersistenceError] on failure. */
@@ -885,6 +1165,10 @@ class TripRecorderStore(
                 if (!TripPersistenceError.isFileNotFoundError(t)) {
                     throw TripPersistenceError.classify(t)
                 }
+            }
+            mutationRevision += 1L
+            for (key in sessionMutationRevision.keys.toList()) {
+                sessionMutationRevision[key] = mutationRevision
             }
         }
     }
@@ -1123,37 +1407,112 @@ internal object TripJsonCodec {
         sb.append(",\"seq\":").append(item.seq).append('}')
     }
 
+    internal fun encodeTripBackupBundle(bundle: TripBackupBundle): String {
+        val sb = StringBuilder(bundle.trips.size * 512 + 256)
+        sb.append("{\n")
+        sb.append("  \"bundleVersion\": ").append(bundle.bundleVersion).append(",\n")
+        sb.append("  \"deletedSessionIds\": [")
+        bundle.deletedSessionIds.forEachIndexed { idx, sid ->
+            if (idx > 0) sb.append(", ")
+            sb.append(escStr(sid))
+        }
+        sb.append("],\n")
+        sb.append("  \"exportedAt\": ").append(fmtNum(bundle.exportedAt, 4)).append(",\n")
+        sb.append("  \"sourcePlatform\": ").append(escStr(bundle.sourcePlatform)).append(",\n")
+        sb.append("  \"trips\": [")
+        if (bundle.trips.isNotEmpty()) {
+            sb.append('\n')
+            bundle.trips.forEachIndexed { idx, trip ->
+                sb.append("    ")
+                appendRecordedTrip(sb, trip, indent = "    ")
+                if (idx < bundle.trips.lastIndex) sb.append(',')
+                sb.append('\n')
+            }
+            sb.append("  ")
+        }
+        sb.append("]\n")
+        sb.append("}\n")
+        return sb.toString()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    internal fun decodeTripBackupBundle(raw: String): TripBackupBundle? {
+        val root = parseJsonObject(raw) ?: return null
+        val bundleVersion = (root["bundleVersion"] as? Number)?.toInt() ?: return null
+        if (bundleVersion < 1) return null
+        val rawTrips = root["trips"] as? List<Any?> ?: return null
+        val trips = ArrayList<RecordedTrip>(rawTrips.size)
+        for (item in rawTrips) {
+            val tripMap = item as? Map<String, Any?> ?: continue
+            val trip = mapToRecordedTrip(tripMap) ?: continue
+            trips.add(trip)
+        }
+        val deletedIds = (root["deletedSessionIds"] as? List<Any?>)
+            ?.mapNotNull { it as? String }
+            ?: emptyList()
+        val exportedAt = (root["exportedAt"] as? Number)?.toDouble() ?: (System.currentTimeMillis() / 1000.0)
+        val sourcePlatform = (root["sourcePlatform"] as? String) ?: "unknown"
+        return TripBackupBundle(
+            bundleVersion = bundleVersion,
+            exportedAt = exportedAt,
+            sourcePlatform = sourcePlatform,
+            trips = trips,
+            deletedSessionIds = deletedIds
+        )
+    }
+
     private fun appendTrackPoint(sb: StringBuilder, pt: TripTrackPoint) {
         sb.append('{')
         sb.append("\"altitudeMeters\":").append(fmtNum(pt.altitudeMeters, 2)).append(',')
         sb.append("\"cellDeltaMv\":").append(pt.cellDeltaMv?.toString() ?: "null").append(',')
+        sb.append("\"currentA\":").append(optNum(pt.currentA, 2)).append(',')
+        sb.append("\"gearRaw\":").append(pt.gearRaw?.toString() ?: "null").append(',')
         sb.append("\"latitude\":").append(fmtNum(pt.latitude, 6)).append(',')
         sb.append("\"longitude\":").append(fmtNum(pt.longitude, 6)).append(',')
         sb.append("\"powerWatts\":").append(optNum(pt.powerWatts, 1)).append(',')
+        sb.append("\"socPercent\":").append(pt.socPercent?.toString() ?: "null").append(',')
         sb.append("\"speedKmh\":").append(fmtNum(pt.speedKmh, 2)).append(',')
-        sb.append("\"timestamp\":").append(fmtNum(pt.timestamp, 3))
+        sb.append("\"timestamp\":").append(fmtNum(pt.timestamp, 3)).append(',')
+        sb.append("\"voltageV\":").append(optNum(pt.voltageV, 2))
         sb.append('}')
     }
 
     private fun appendSummary(sb: StringBuilder, s: CustomTripArchiveSummary, indent: String) {
         val inner = "$indent  "
         sb.append("{\n")
+        sb.append(inner).append("\"ambientTempC\": ").append(optNum(s.ambientTempC, 2)).append(",\n")
         sb.append(inner).append("\"archiveReason\": ").append(escStr(s.archiveReason)).append(",\n")
         sb.append(inner).append("\"avgSpeedKmh\": ").append(fmtNum(s.avgSpeedKmh, 4)).append(",\n")
         sb.append(inner).append("\"avgWhPerKm\": ").append(optNum(s.avgWhPerKm, 4)).append(",\n")
+        sb.append(inner).append("\"bmsConsumedAhDelta\": ").append(optNum(s.bmsConsumedAhDelta, 4)).append(",\n")
         sb.append(inner).append("\"consumedWh\": ").append(fmtNum(s.consumedWh, 4)).append(",\n")
         sb.append(inner).append("\"distanceKm\": ").append(fmtNum(s.distanceKm, 4)).append(",\n")
         sb.append(inner).append("\"durationSec\": ").append(fmtNum(s.durationSec, 4)).append(",\n")
+        sb.append(inner).append("\"elevationGainMeters\": ").append(optNum(s.elevationGainMeters, 2)).append(",\n")
+        sb.append(inner).append("\"elevationLossMeters\": ").append(optNum(s.elevationLossMeters, 2)).append(",\n")
+        sb.append(inner).append("\"endSocPercent\": ").append(s.endSocPercent?.toString() ?: "null").append(",\n")
+        sb.append(inner).append("\"endVoltageV\": ").append(optNum(s.endVoltageV, 3)).append(",\n")
         sb.append(inner).append("\"endedAt\": ").append(fmtNum(s.endedAt, 4)).append(",\n")
         sb.append(inner).append("\"id\": ").append(escStr(s.id)).append(",\n")
         sb.append(inner).append("\"maxCellDeltaMv\": ").append(s.maxCellDeltaMv?.toString() ?: "null").append(",\n")
         sb.append(inner).append("\"maxCellTempC\": ").append(optNum(s.maxCellTempC, 4)).append(",\n")
         sb.append(inner).append("\"maxMosTempC\": ").append(optNum(s.maxMosTempC, 4)).append(",\n")
         sb.append(inner).append("\"maxSpeedKmh\": ").append(fmtNum(s.maxSpeedKmh, 4)).append(",\n")
+        sb.append(inner).append("\"minFrontTireBar\": ").append(optNum(s.minFrontTireBar, 3)).append(",\n")
+        sb.append(inner).append("\"minRearTireBar\": ").append(optNum(s.minRearTireBar, 3)).append(",\n")
+        sb.append(inner).append("\"movingAvgSpeedKmh\": ").append(optNum(s.movingAvgSpeedKmh, 4)).append(",\n")
+        sb.append(inner).append("\"movingDurationSec\": ").append(optNum(s.movingDurationSec, 4)).append(",\n")
+        sb.append(inner).append("\"note\": ").append(optStr(s.note)).append(",\n")
+        sb.append(inner).append("\"peakChargeCurrentA\": ").append(optNum(s.peakChargeCurrentA, 3)).append(",\n")
+        sb.append(inner).append("\"peakDischargeCurrentA\": ").append(optNum(s.peakDischargeCurrentA, 3)).append(",\n")
         sb.append(inner).append("\"peakPowerWatts\": ").append(fmtNum(s.peakPowerWatts, 4)).append(",\n")
         sb.append(inner).append("\"peakRegenWatts\": ").append(fmtNum(s.peakRegenWatts, 4)).append(",\n")
         sb.append(inner).append("\"regenWh\": ").append(fmtNum(s.regenWh, 4)).append(",\n")
-        sb.append(inner).append("\"startedAt\": ").append(fmtNum(s.startedAt, 4)).append("\n")
+        sb.append(inner).append("\"startSocPercent\": ").append(s.startSocPercent?.toString() ?: "null").append(",\n")
+        sb.append(inner).append("\"startVoltageV\": ").append(optNum(s.startVoltageV, 3)).append(",\n")
+        sb.append(inner).append("\"startedAt\": ").append(fmtNum(s.startedAt, 4)).append(",\n")
+        sb.append(inner).append("\"updatedAt\": ").append(optNum(s.updatedAt, 4)).append(",\n")
+        sb.append(inner).append("\"weatherText\": ").append(optStr(s.weatherText)).append("\n")
         sb.append(indent).append('}')
     }
 
@@ -1277,7 +1636,7 @@ internal object TripJsonCodec {
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun parseJsonObject(raw: String): Map<String, Any?>? {
+    internal fun parseJsonObject(raw: String): Map<String, Any?>? {
         val parser = MiniJsonParser(raw)
         val parsed = runCatching { parser.parseFullValue() }.getOrNull() ?: return null
         return parsed as? Map<String, Any?>
@@ -1355,7 +1714,24 @@ internal object TripJsonCodec {
             maxCellDeltaMv = (m["maxCellDeltaMv"] as? Number)?.toInt(),
             maxCellTempC = (m["maxCellTempC"] as? Number)?.toDouble(),
             maxMosTempC = (m["maxMosTempC"] as? Number)?.toDouble(),
-            archiveReason = (m["archiveReason"] as? String) ?: "manual"
+            archiveReason = (m["archiveReason"] as? String) ?: "manual",
+            movingDurationSec = (m["movingDurationSec"] as? Number)?.toDouble(),
+            movingAvgSpeedKmh = (m["movingAvgSpeedKmh"] as? Number)?.toDouble(),
+            elevationGainMeters = (m["elevationGainMeters"] as? Number)?.toDouble(),
+            elevationLossMeters = (m["elevationLossMeters"] as? Number)?.toDouble(),
+            startSocPercent = (m["startSocPercent"] as? Number)?.toInt(),
+            endSocPercent = (m["endSocPercent"] as? Number)?.toInt(),
+            startVoltageV = (m["startVoltageV"] as? Number)?.toDouble(),
+            endVoltageV = (m["endVoltageV"] as? Number)?.toDouble(),
+            peakDischargeCurrentA = (m["peakDischargeCurrentA"] as? Number)?.toDouble(),
+            peakChargeCurrentA = (m["peakChargeCurrentA"] as? Number)?.toDouble(),
+            minFrontTireBar = (m["minFrontTireBar"] as? Number)?.toDouble(),
+            minRearTireBar = (m["minRearTireBar"] as? Number)?.toDouble(),
+            weatherText = m["weatherText"] as? String,
+            ambientTempC = (m["ambientTempC"] as? Number)?.toDouble(),
+            bmsConsumedAhDelta = (m["bmsConsumedAhDelta"] as? Number)?.toDouble(),
+            note = m["note"] as? String,
+            updatedAt = (m["updatedAt"] as? Number)?.toDouble()
         )
     }
 
@@ -1371,11 +1747,47 @@ internal object TripJsonCodec {
             altitudeMeters = (m["altitudeMeters"] as? Number)?.toDouble() ?: 0.0,
             speedKmh = spd,
             powerWatts = (m["powerWatts"] as? Number)?.toDouble(),
-            cellDeltaMv = (m["cellDeltaMv"] as? Number)?.toInt()
+            cellDeltaMv = (m["cellDeltaMv"] as? Number)?.toInt(),
+            voltageV = (m["voltageV"] as? Number)?.toDouble(),
+            currentA = (m["currentA"] as? Number)?.toDouble(),
+            socPercent = (m["socPercent"] as? Number)?.toInt(),
+            gearRaw = (m["gearRaw"] as? Number)?.toInt()
         )
     }
 
-    private class MiniJsonParser(private val s: String) {
+    internal fun escapeJsonString(value: String): String {
+        val sb = StringBuilder(value.length + 8)
+        for (ch in value) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\b' -> sb.append("\\b")
+                '\u000C' -> sb.append("\\f")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> {
+                    if (ch.code < 0x20) {
+                        sb.append(String.format(Locale.US, "\\u%04x", ch.code))
+                    } else {
+                        sb.append(ch)
+                    }
+                }
+            }
+        }
+        return sb.toString()
+    }
+
+    internal fun parseJsonObjectStrict(text: String): Map<String, Any?> {
+        val parsed = MiniJsonParser(text, strict = true).parseFullValue()
+        @Suppress("UNCHECKED_CAST")
+        return parsed as? Map<String, Any?> ?: error("Top-level JSON value must be an object")
+    }
+
+    private class MiniJsonParser(
+        private val s: String,
+        private val strict: Boolean = false
+    ) {
         private var pos = 0
 
         fun parseFullValue(): Any? {
@@ -1414,6 +1826,9 @@ internal object TripJsonCodec {
                 skipWs()
                 expect(':')
                 val value = parseValue()
+                if (strict && map.containsKey(key)) {
+                    error("Duplicate JSON key '$key'")
+                }
                 map[key] = value
                 skipWs()
                 when (peek()) {
@@ -1476,7 +1891,12 @@ internal object TripJsonCodec {
                             else -> error("Invalid escape '\\$esc'")
                         }
                     }
-                    else -> sb.append(ch)
+                    else -> {
+                        if (strict && ch.code < 0x20) {
+                            error("Unescaped control char in JSON string")
+                        }
+                        sb.append(ch)
+                    }
                 }
             }
             error("Unterminated string")
@@ -1485,21 +1905,51 @@ internal object TripJsonCodec {
         private fun parseNumber(): Number {
             val start = pos
             if (peek() == '-') pos++
-            while (pos < s.length && s[pos] in '0'..'9') pos++
+            val intStart = pos
+            if (strict) {
+                val first = peek() ?: error("Invalid JSON number at $start")
+                if (first == '0') {
+                    pos++
+                    if (pos < s.length && s[pos] in '0'..'9') {
+                        error("Leading zero in JSON number at $start")
+                    }
+                } else if (first in '1'..'9') {
+                    while (pos < s.length && s[pos] in '0'..'9') pos++
+                } else {
+                    error("Invalid JSON number at $start")
+                }
+            } else {
+                while (pos < s.length && s[pos] in '0'..'9') pos++
+            }
+            if (pos == intStart) error("Invalid JSON number at $start")
             var isFloat = false
             if (pos < s.length && s[pos] == '.') {
                 isFloat = true
                 pos++
+                val fracStart = pos
                 while (pos < s.length && s[pos] in '0'..'9') pos++
+                if (strict && pos == fracStart) error("Missing fractional digits in JSON number at $start")
             }
             if (pos < s.length && (s[pos] == 'e' || s[pos] == 'E')) {
                 isFloat = true
                 pos++
                 if (pos < s.length && (s[pos] == '+' || s[pos] == '-')) pos++
+                val expStart = pos
                 while (pos < s.length && s[pos] in '0'..'9') pos++
+                if (strict && pos == expStart) error("Missing exponent digits in JSON number at $start")
             }
             val token = s.substring(start, pos)
-            return if (isFloat) token.toDouble() else token.toLongOrNull() ?: token.toDouble()
+            return if (isFloat) {
+                val d = token.toDouble()
+                if (strict && !d.isFinite()) error("Non-finite JSON number '$token'")
+                d
+            } else {
+                token.toLongOrNull() ?: run {
+                    val d = token.toDouble()
+                    if (strict && !d.isFinite()) error("Non-finite JSON number '$token'")
+                    d
+                }
+            }
         }
 
         private fun parseLiteral(lit: String, value: Any?): Any? {

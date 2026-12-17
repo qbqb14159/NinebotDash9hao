@@ -4,7 +4,11 @@
 package com.zyfzsi.ninebotdash.custom
 
 import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.battery.BatterySettingsConfig
 import com.zyfzsi.ninebotdash.core.battery.BatteryVoltagePlatform
@@ -13,6 +17,7 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
 import com.zyfzsi.ninebotdash.sensor.AndroidLocationMotionProvider
 import com.zyfzsi.ninebotdash.service.DashboardRuntime
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -95,6 +100,12 @@ class CustomFeatureStore private constructor(context: Context) {
         sessionHub = CustomRideSessionHub.shared,
         recorderStore = tripRecorderStore
     )
+    val tripCloudFolderManager: TripCloudFolderManager = TripCloudFolderManager(
+        context = appContext,
+        tripRecorderStore = tripRecorderStore,
+        onLocalTripsChanged = { reloadRecordedTrips() }
+    )
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val calibrator = HallGPSSpeedCalibrator()
     private val amapHDFetcher = AmapHDTileFetcher(appContext)
@@ -210,10 +221,12 @@ class CustomFeatureStore private constructor(context: Context) {
             _uiState.update { it.copy(lastAutoArchivedTrip = savedTrip.summary) }
             reloadRecordedTrips()
         }
+        tripCloudFolderManager.attachDraftCoordinator(tripDraftCoordinator)
         tripDraftCoordinator.startMonitoring()
         tripDraftCoordinator.performStartupRecoveryAsync {
             reloadRecordedTrips()
         }
+        tripCloudFolderManager.start()
         reloadRecordedTrips()
     }
 
@@ -646,6 +659,23 @@ class CustomFeatureStore private constructor(context: Context) {
         tripDraftCoordinator.dismissErrorBanner()
     }
 
+    /** Updates a recorded trip's user note and triggers Plan B folder sync automatically. */
+    fun updateRecordedTripNote(
+        tripId: String,
+        note: String?,
+        onComplete: ((Result<RecordedTrip?>) -> Unit)? = null
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val result = runCatching { tripRecorderStore.updateNote(tripId, note) }
+            if (result.isSuccess) {
+                reloadRecordedTrips()
+            }
+            if (onComplete != null) {
+                mainHandler.post { onComplete(result) }
+            }
+        }
+    }
+
     /** Exports a trip to `cacheDir/exports/` (covered by `file_paths.xml`) for FileProvider sharing. */
     fun exportTripFile(trip: RecordedTrip, isGpx: Boolean): File {
         val exportDir = File(appContext.cacheDir, "exports")
@@ -654,6 +684,76 @@ class CustomFeatureStore private constructor(context: Context) {
         } else {
             tripRecorderStore.exportCSVFile(trip, exportDir)
         }
+    }
+
+    /** Exports a single trip as lossless cross-platform JSON (`cacheDir/exports/`). */
+    fun exportSingleTripJsonFile(trip: RecordedTrip): File {
+        val exportDir = File(appContext.cacheDir, "exports")
+        return TripArchiveTransfer.exportSingleTripFile(trip, exportDir)
+    }
+
+    /** Exports all recorded trips + tombstones as `.ndtrips.json` backup bundle (`cacheDir/exports/`). */
+    fun exportBackupBundleFile(): File {
+        val exportDir = File(appContext.cacheDir, "exports")
+        return TripArchiveTransfer.exportBackupBundleFile(tripRecorderStore, exportDir)
+    }
+
+    /** Imports single JSON / `.ndtrips.json` backup bundle / GPX 1.1 from a SAF content [Uri]. */
+    fun importTripsFromUri(
+        uri: Uri,
+        allowOverwrite: Boolean = false,
+        onComplete: (TripImportReport) -> Unit
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val report = try {
+                val fileName = resolveContentDisplayName(uri)
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes == null) {
+                    mainHandler.post {
+                        onComplete(
+                            TripImportReport(
+                                detectedFormat = "unknown",
+                                failedCount = 1,
+                                errors = listOf("无法读取所选文件内容")
+                            )
+                        )
+                    }
+                    return@launch
+                }
+                TripArchiveTransfer.importData(
+                    data = bytes,
+                    fileName = fileName,
+                    store = tripRecorderStore,
+                    allowOverwrite = allowOverwrite,
+                    bindingState = tripCloudFolderManager.bindingState,
+                    outboxStore = tripCloudFolderManager.syncOutboxStore
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                TripImportReport(
+                    detectedFormat = "unknown",
+                    failedCount = 1,
+                    errors = listOf("导入失败：${t.message ?: t.javaClass.simpleName}")
+                )
+            }
+            if (report.importedCount > 0 || report.updatedCount > 0) {
+                reloadRecordedTrips()
+            }
+            mainHandler.post { onComplete(report) }
+        }
+    }
+
+    private fun resolveContentDisplayName(uri: Uri): String? {
+        runCatching {
+            appContext.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) return c.getString(idx)
+                }
+            }
+        }
+        return uri.lastPathSegment
     }
 
     private fun persistRecordedTripAsync(trip: RecordedTrip) {

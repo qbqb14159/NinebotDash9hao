@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "policy": "FirstConnectRecoveryPolicy",
+  "constants": {
+    "ninebotGattSetupTimeoutSec": 8.0,
+    "wifiFirstHeartbeatInitialWaitSec": 8.0,
+    "wifiFirstConnectCooldownLadderSec": [2.0, 6.0, 15.0, 30.0]
+  },
+  "cooldownCases": [
+    { "afterAttemptCount": 0, "expectedCooldownSec": 0.0 },
+    { "afterAttemptCount": 1, "expectedCooldownSec": 2.0 },
+    { "afterAttemptCount": 2, "expectedCooldownSec": 6.0 },
+    { "afterAttemptCount": 3, "expectedCooldownSec": 15.0 },
+    { "afterAttemptCount": 4, "expectedCooldownSec": 30.0 },
+    { "afterAttemptCount": 7, "expectedCooldownSec": 30.0 }
+  ],
+  "timelineScenarios": [
+    {
+      "name": "initial_wait_and_stepped_cooldown",
+      "startedAt": 100.0,
+      "steps": [
+        { "now": 107.9, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": false, "recordOnTrigger": false, "expectedAttemptCountAfter": 0 },
+        { "now": 108.0, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": true,  "recordOnTrigger": true,  "expectedAttemptCountAfter": 1 },
+        { "now": 109.9, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": false, "recordOnTrigger": false, "expectedAttemptCountAfter": 1 },
+        { "now": 110.0, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": true,  "recordOnTrigger": true,  "expectedAttemptCountAfter": 2 },
+        { "now": 115.9, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": false, "recordOnTrigger": false, "expectedAttemptCountAfter": 2 },
+        { "now": 116.0, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": true,  "recordOnTrigger": true,  "expectedAttemptCountAfter": 3 },
+        { "now": 130.9, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": false, "recordOnTrigger": false, "expectedAttemptCountAfter": 3 },
+        { "now": 131.0, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": true,  "recordOnTrigger": true,  "expectedAttemptCountAfter": 4 },
+        { "now": 160.9, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": false, "recordOnTrigger": false, "expectedAttemptCountAfter": 4 },
+        { "now": 161.0, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": true,  "recordOnTrigger": true,  "expectedAttemptCountAfter": 5 }
+      ]
+    },
+    {
+      "name": "heartbeat_arrival_resets_and_blocks",
+      "startedAt": 200.0,
+      "steps": [
+        { "now": 208.0, "hasReceivedHeartbeat": false, "hasPortConflict": false, "reset": false, "expectedTrigger": true,  "recordOnTrigger": true,  "expectedAttemptCountAfter": 1 },
+        { "now": 215.0, "hasReceivedHeartbeat": true,  "hasPortConflict": false, "reset": true,  "expectedTrigger": false, "recordOnTrigger": false, "expectedAttemptCountAfter": 0 }
+      ]
+    },
+    {
+      "name": "port_conflict_blocks_trigger",
+      "startedAt": 300.0,
+      "steps": [
+        { "now": 320.0, "hasReceivedHeartbeat": false, "hasPortConflict": true,  "reset": false, "expectedTrigger": false, "recordOnTrigger": false, "expectedAttemptCountAfter": 0 }
+      ]
+    }
+  ]
+}

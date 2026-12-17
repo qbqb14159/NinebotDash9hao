@@ -740,8 +740,9 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
             XCTAssertEqual(res.arbitrated.powerSource, .vehicleBLE)
             XCTAssertEqual(res.arbitrated.snapshot.vehiclePowerWatts, 1080.0)
         }
-        // dt from 202->206 is 4s (<=5s, integrates 4s*1080W/3600 = 1.2 Wh) + 10s (206->216, 3.0 Wh) = +4.2 Wh -> 6.2 Wh
-        XCTAssertEqual(hub.latestEnergyMetrics.consumedWh, 6.2, accuracy: 0.05)
+        // dt from 202->206 is 4s (clamped to EnergyCredibilityPolicy.maxIntegrationDtSec = 3s -> 0.9 Wh)
+        // + 10s (206->216, 3.0 Wh) = +3.9 Wh -> 5.9 Wh
+        XCTAssertEqual(hub.latestEnergyMetrics.consumedWh, 5.9, accuracy: 0.05)
     }
 
     // MARK: - 10. Integration: 24S Battery crossing 3.55V/Cell never flips tier or auto-persists
@@ -1015,7 +1016,9 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
         XCTAssertEqual(bmsTel.powerUpdatedUptime, 100.0)
         XCTAssertEqual(bmsTel.lastUpdatedUptime, 100.0)
 
-        // t = 100..105: 5 seconds of valid BMS power -> 3600W * 5s / 3600 = 5.0 Wh
+        // t = 100..105: Even with bmsMaxAgeSec = 5.0, EnergyCredibilityPolicy.maxPowerSampleAgeSec (2.5s) caps
+        // BMS power freshness, so only t = 100..102 (2s) integrates -> 3600W * 2s / 3600 = 2.0 Wh;
+        // t = 103..105 (age 3s..5s > 2.5s) must stop integrating.
         for sec in 0...5 {
             let mono = 100.0 + Double(sec)
             hub.updateBMSTelemetry(bmsTel, connected: true, at: 1_700_000_000.0 + mono, monotonicUptime: bmsTel.lastUpdatedUptime)
@@ -1038,7 +1041,7 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
                 )
             )
         }
-        XCTAssertEqual(hub.latestEnergyMetrics.consumedWh, 5.0, accuracy: 0.05)
+        XCTAssertEqual(hub.latestEnergyMetrics.consumedWh, 2.0, accuracy: 0.05)
 
         // t = 106: Only SOC/Temp/Cap frame arrives (pack register is frozen!)
         let socFrame = Self.makeYanyangSocTempCapFrame(soc: 80, designDeciAh: 400, actualDeciAh: 320)
@@ -1047,7 +1050,7 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
         XCTAssertEqual(bmsTel.lastUpdatedUptime, 106.0, "General BMS uptime advances on SOC/temp frame")
         XCTAssertEqual(bmsTel.powerUpdatedUptime, 100.0, "Power uptime MUST NOT advance on non-power frame")
 
-        // t = 106, 107: Even though lastUpdatedUptime is fresh (106), power is expired (age 6s, 7s > 5s)
+        // t = 106, 107: Even though lastUpdatedUptime is fresh (106), power is expired (age 6s, 7s > 2.5s freshness cap)
         var lastArbSource: TelemetryPowerSource = .smartBMS
         for sec in 6...7 {
             let mono = 100.0 + Double(sec)
@@ -1076,9 +1079,9 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
         XCTAssertEqual(lastArbSource, .none)
         XCTAssertEqual(
             hub.latestEnergyMetrics.consumedWh,
-            5.0,
+            2.0,
             accuracy: 0.05,
-            "Frozen pack register must stop integrating at 5.0 Wh even when SOC/temp frames keep refreshing"
+            "Frozen pack register must stop integrating at 2.0 Wh (2.5s power freshness cap) even when SOC/temp frames keep refreshing"
         )
     }
 

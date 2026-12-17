@@ -55,6 +55,7 @@ public final class ExternalControllerBLEClient {
     private var hasSentInitialReadOnlyFrames = false
     private var isReconnectingDisconnect = false
     private var reconnectAttempt = 0
+    private var reconnectBackoff = ReconnectBackoffTracker()
     private var connectedAtUptime: TimeInterval = 0
     /// Monotonic uptime of the last USABLE realtime telemetry update (separate from diagnostic `_validFrames`).
     private var lastRealtimeUptime: TimeInterval?
@@ -245,8 +246,11 @@ public final class ExternalControllerBLEClient {
                         }
                     }
                     self.startWatchdogTimerOnQueue()
-                } else if self.deferredReconnectAfterStandby || self.reconnectWorkItem == nil {
+                } else {
                     self.deferredReconnectAfterStandby = false
+                    self.reconnectWorkItem?.cancel()
+                    self.reconnectWorkItem = nil
+                    self.reconnectBackoff.reset()
                     if case .connecting = self.state {
                         return
                     }
@@ -255,7 +259,7 @@ public final class ExternalControllerBLEClient {
                     self.connectionAttemptToken &+= 1
                     let attempt = self.connectionAttemptToken
                     self.setState(.connecting)
-                    self.emitLog("回到前台或开始推流，外接控制器蓝牙恢复重连…")
+                    self.emitLog("回到前台或开始推流，外接控制器蓝牙已重置退避并立即重连…")
                     self.transport.connect(
                         deviceID: self.activeConfig.preferredDeviceID,
                         nameHint: self.activeConfig.deviceNameHint,
@@ -303,6 +307,7 @@ public final class ExternalControllerBLEClient {
         userWantsConnection = true
         isReconnectingDisconnect = false
         reconnectAttempt = 0
+        reconnectBackoff.reset()
         connectedAtUptime = 0
         lastRealtimeUptime = nil
         lastWriteUptime = nil
@@ -341,6 +346,8 @@ public final class ExternalControllerBLEClient {
         deferredReconnectAfterStandby = false
         hasSentInitialReadOnlyFrames = false
         isReconnectingDisconnect = false
+        reconnectAttempt = 0
+        reconnectBackoff.reset()
         sessionToken &+= 1
         connectionAttemptToken &+= 1
         cancelTimers()
@@ -397,6 +404,7 @@ public final class ExternalControllerBLEClient {
         driver.reset()
         isReconnectingDisconnect = false
         reconnectAttempt = 0
+        reconnectBackoff.reset()
         let now = uptimeProvider()
         connectedAtUptime = now
         lastRealtimeUptime = nil
@@ -679,6 +687,11 @@ public final class ExternalControllerBLEClient {
         scheduleReconnectOnQueue(reason: reason)
     }
 
+    private var usesDefaultReconnectTiming: Bool {
+        abs(timing.reconnectBaseDelaySec - TimingConfig.standard.reconnectBaseDelaySec) < 0.0001
+            && abs(timing.reconnectMaxDelaySec - TimingConfig.standard.reconnectMaxDelaySec) < 0.0001
+    }
+
     private func scheduleReconnectOnQueue(reason: String) {
         reconnectWorkItem?.cancel()
         guard userWantsConnection else { return }
@@ -688,10 +701,19 @@ public final class ExternalControllerBLEClient {
             return
         }
         reconnectAttempt += 1
-        let expFactor = pow(1.6, Double(min(reconnectAttempt - 1, 6)))
-        let delay = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
+        let delay: TimeInterval
+        let stageSuffix: String
+        if usesDefaultReconnectTiming {
+            let decision = reconnectBackoff.nextDelay(now: uptimeProvider(), isBackground: backgroundStandbyMode)
+            delay = decision.delaySec
+            stageSuffix = " [backoff=\(decision.stage.rawValue)]"
+        } else {
+            let expFactor = pow(1.6, Double(min(reconnectAttempt - 1, 6)))
+            delay = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
+            stageSuffix = ""
+        }
         setState(.reconnecting(attempt: reconnectAttempt, reason: reason))
-        emitLog(String(format: "外接控制器将在 %.1fs 后尝试第 %d 次自动重连（原因：%@）", delay, reconnectAttempt, reason))
+        emitLog(String(format: "外接控制器将在 %.1fs 后尝试第 %d 次自动重连（原因：%@）%@", delay, reconnectAttempt, reason, stageSuffix))
 
         let expectedSession = sessionToken
         let item = DispatchWorkItem { [weak self] in

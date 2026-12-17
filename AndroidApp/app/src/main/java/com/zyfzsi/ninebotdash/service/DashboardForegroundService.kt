@@ -16,11 +16,15 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
+import com.zyfzsi.ninebotdash.core.custom.ReconnectBackoffPolicy
 import com.zyfzsi.ninebotdash.ui.MainActivity
 
 /**
@@ -48,8 +52,25 @@ class DashboardForegroundService : Service() {
         private var stopRequestedWhilePending: Boolean = false
 
         @Volatile
+        private var activeInstance: DashboardForegroundService? = null
+
+        @Volatile
         var lastStartedWithLocation: Boolean = false
             internal set
+
+        /**
+         * 由 `DashboardRuntime` 在收到 5013 心跳状态更新时调用：
+         * - 连续 >= 60s 无心跳自动释放 WakeLock / WifiLock；
+         * - 心跳恢复时立即重新获取。
+         */
+        fun onStreamHeartbeatState(hasHeartbeat: Boolean) {
+            activeInstance?.handleHeartbeatState(hasHeartbeat)
+        }
+
+        /** 由 `DashboardRuntime` 在主动启动或重启推流时调用，立即恢复电源锁并重置无心跳计时。 */
+        fun onStreamRestarted() {
+            activeInstance?.handleStreamRestarted()
+        }
 
         /**
          * Returns ordered foreground-service type masks from strongest to safest fallback.
@@ -181,8 +202,20 @@ class DashboardForegroundService : Service() {
         }
     }
 
+    private val powerLockGuard = Any()
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var hasActiveHeartbeat: Boolean = false
+    private var lastHeartbeatActiveElapsedMs: Long = 0L
+    private var powerLocksReleasedForNoHeartbeat: Boolean = false
+
+    private val heartbeatPowerCheckRunnable = object : Runnable {
+        override fun run() {
+            evaluateNoHeartbeatPowerLocks()
+            mainHandler.postDelayed(this, 5_000L)
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -221,12 +254,20 @@ class DashboardForegroundService : Service() {
                 if (shouldStopNow) {
                     // Always stop only after startForegroundSafe() has satisfied Android O+ FGS contract,
                     // using stopSelf(startId) so a newer concurrent start command is never cancelled.
+                    stopHeartbeatPowerWatchdog()
                     releaseLocks()
                     ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                acquireLocks()
+                activeInstance = this
+                synchronized(powerLockGuard) {
+                    hasActiveHeartbeat = false
+                    lastHeartbeatActiveElapsedMs = SystemClock.elapsedRealtime()
+                    powerLocksReleasedForNoHeartbeat = false
+                    acquireLocksLocked()
+                }
+                startHeartbeatPowerWatchdog()
                 return START_NOT_STICKY
             }
         }
@@ -256,6 +297,10 @@ class DashboardForegroundService : Service() {
         }
         // Never wipe companion pendingStartTokens here: an older dying service instance must not
         // clear tokens belonging to a newly scheduled startForegroundService() call.
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        stopHeartbeatPowerWatchdog()
         lastStartedWithLocation = false
         releaseLocks()
         super.onDestroy()
@@ -323,12 +368,95 @@ class DashboardForegroundService : Service() {
         }
     }
 
-    private fun acquireLocks() {
+    private fun startHeartbeatPowerWatchdog() {
+        mainHandler.removeCallbacks(heartbeatPowerCheckRunnable)
+        mainHandler.postDelayed(heartbeatPowerCheckRunnable, 5_000L)
+    }
+
+    private fun stopHeartbeatPowerWatchdog() {
+        mainHandler.removeCallbacks(heartbeatPowerCheckRunnable)
+    }
+
+    private fun handleHeartbeatState(hasHeartbeat: Boolean) {
+        var reacquired = false
+        var released = false
+        val nowMs = SystemClock.elapsedRealtime()
+        synchronized(powerLockGuard) {
+            if (hasHeartbeat) {
+                hasActiveHeartbeat = true
+                lastHeartbeatActiveElapsedMs = nowMs
+                if (powerLocksReleasedForNoHeartbeat) {
+                    acquireLocksLocked()
+                    powerLocksReleasedForNoHeartbeat = false
+                    reacquired = true
+                }
+            } else {
+                hasActiveHeartbeat = false
+                val elapsedMs = (nowMs - lastHeartbeatActiveElapsedMs).coerceAtLeast(0L)
+                if (!powerLocksReleasedForNoHeartbeat && ReconnectBackoffPolicy.shouldReleasePowerLocks(elapsedMs)) {
+                    releaseLocksLocked()
+                    powerLocksReleasedForNoHeartbeat = true
+                    released = true
+                }
+            }
+        }
+        if (reacquired) {
+            runCatching {
+                DashboardRuntime.get(this).appendLog("5013 心跳已恢复，已重新获取 WakeLock / WifiLock", "SYS")
+            }
+        } else if (released) {
+            runCatching {
+                val sec = ReconnectBackoffPolicy.WAKE_LOCK_RELEASE_NO_HEARTBEAT_MS / 1_000L
+                DashboardRuntime.get(this).appendLog("连续 ${sec}s 未收到 5013 心跳，已自动释放 WakeLock / WifiLock 以降低功耗", "SYS")
+            }
+        }
+    }
+
+    private fun handleStreamRestarted() {
+        var reacquired = false
+        synchronized(powerLockGuard) {
+            hasActiveHeartbeat = false
+            lastHeartbeatActiveElapsedMs = SystemClock.elapsedRealtime()
+            if (powerLocksReleasedForNoHeartbeat || wakeLock == null || wifiLock == null) {
+                acquireLocksLocked()
+                reacquired = powerLocksReleasedForNoHeartbeat
+                powerLocksReleasedForNoHeartbeat = false
+            }
+        }
+        if (reacquired) {
+            runCatching {
+                DashboardRuntime.get(this).appendLog("主动重启推流，已重新获取 WakeLock / WifiLock", "SYS")
+            }
+        }
+    }
+
+    private fun evaluateNoHeartbeatPowerLocks() {
+        var released = false
+        val nowMs = SystemClock.elapsedRealtime()
+        synchronized(powerLockGuard) {
+            if (!hasActiveHeartbeat && !powerLocksReleasedForNoHeartbeat) {
+                val elapsedMs = (nowMs - lastHeartbeatActiveElapsedMs).coerceAtLeast(0L)
+                if (ReconnectBackoffPolicy.shouldReleasePowerLocks(elapsedMs)) {
+                    releaseLocksLocked()
+                    powerLocksReleasedForNoHeartbeat = true
+                    released = true
+                }
+            }
+        }
+        if (released) {
+            runCatching {
+                val sec = ReconnectBackoffPolicy.WAKE_LOCK_RELEASE_NO_HEARTBEAT_MS / 1_000L
+                DashboardRuntime.get(this).appendLog("连续 ${sec}s 未收到 5013 心跳，已自动释放 WakeLock / WifiLock 以降低功耗", "SYS")
+            }
+        }
+    }
+
+    private fun acquireLocksLocked() {
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NinebotDash::StreamWakeLock")?.apply {
                 setReferenceCounted(false)
-                acquire(6 * 60 * 60 * 1000L) // 6h safety cap
+                runCatching { acquire(6 * 60 * 60 * 1000L) } // 6h safety cap
             }
         }
         if (wifiLock == null) {
@@ -341,12 +469,19 @@ class DashboardForegroundService : Service() {
             }
             wifiLock = wm?.createWifiLock(mode, "NinebotDash::WifiLowLatencyLock")?.apply {
                 setReferenceCounted(false)
-                acquire()
+                runCatching { acquire() }
             }
         }
     }
 
     private fun releaseLocks() {
+        synchronized(powerLockGuard) {
+            releaseLocksLocked()
+            powerLocksReleasedForNoHeartbeat = false
+        }
+    }
+
+    private fun releaseLocksLocked() {
         runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
         wakeLock = null
         runCatching { wifiLock?.takeIf { it.isHeld }?.release() }

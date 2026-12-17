@@ -3,18 +3,35 @@
 
 #if os(iOS)
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if canImport(NinebotDashCore)
 import NinebotDashCore
 #endif
 
-/// 功能 #6：骑行黑匣子行程列表页
+/// 功能 #6：骑行黑匣子行程列表页（含方案 B iCloud 文件夹自动同步 + 导入/导出备份）
 struct TripHistoryView: View {
     @ObservedObject var customStore: CustomFeatureStore
+    @ObservedObject private var cloudFolderManager = TripCloudFolderManager.shared
+
     @State private var tripPendingDelete: RecordedTrip?
     @State private var draftPendingDiscard: RecoverableTripDraft?
     @State private var liveDistanceKm: Double = 0
     @State private var livePointCount: Int = 0
+    @State private var showFolderPicker = false
+    @State private var showFileImporter = false
+    @State private var confirmUnbindFolder = false
+    @State private var shareItem: CustomShareableURL?
+    @State private var transferAlertTitle: String = ""
+    @State private var transferAlertMessage: String?
+
+    private var importAllowedTypes: [UTType] {
+        var types: [UTType] = [.json, .xml]
+        if let gpx = UTType(filenameExtension: "gpx") {
+            types.append(gpx)
+        }
+        return types
+    }
 
     private var totalDistanceKm: Double {
         customStore.recordedTrips.reduce(0) { $0 + $1.summary.distanceKm }
@@ -35,6 +52,7 @@ struct TripHistoryView: View {
         ScrollView {
             VStack(spacing: 16) {
                 summaryOverviewCard
+                cloudSyncCard
 
                 if let errorText = customStore.tripPersistenceErrorBanner {
                     persistenceErrorBanner(errorText)
@@ -64,6 +82,11 @@ struct TripHistoryView: View {
                             }
                             .buttonStyle(.plain)
                             .contextMenu {
+                                Button {
+                                    exportSingleTripJSON(trip)
+                                } label: {
+                                    Label("导出单条 JSON", systemImage: "square.and.arrow.up")
+                                }
                                 Button(role: .destructive) {
                                     tripPendingDelete = trip
                                 } label: {
@@ -80,13 +103,117 @@ struct TripHistoryView: View {
         .background(Color(uiColor: .systemGroupedBackground))
         .navigationTitle("骑行记录")
         .navigationBarTitleDisplayMode(.large)
+        .toolbar {
+            ToolbarItem(placement: .topBarTrailing) {
+                Menu {
+                    Button {
+                        exportAllBackupBundle()
+                    } label: {
+                        Label("导出全部备份 (.ndtrips.json)", systemImage: "archivebox")
+                    }
+                    .disabled(customStore.recordedTrips.isEmpty)
+
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("导入记录 (JSON / 备份包 / GPX)", systemImage: "square.and.arrow.down")
+                    }
+
+                    Divider()
+
+                    Button {
+                        showFolderPicker = true
+                    } label: {
+                        Label(
+                            cloudFolderManager.isBound ? "更换同步文件夹" : "绑定 iCloud / 本地同步文件夹",
+                            systemImage: "folder.badge.gearshape"
+                        )
+                    }
+
+                    if cloudFolderManager.isBound {
+                        Button {
+                            cloudFolderManager.syncNow()
+                        } label: {
+                            Label("立即双向同步", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(cloudFolderManager.isSyncing)
+
+                        Button(role: .destructive) {
+                            confirmUnbindFolder = true
+                        } label: {
+                            Label("解除文件夹绑定", systemImage: "link.badge.minus")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+            }
+        }
         .onAppear {
             customStore.reloadRecordedTrips()
             refreshLiveSessionStats()
         }
         .refreshable {
             customStore.reloadRecordedTrips()
+            if cloudFolderManager.isBound {
+                cloudFolderManager.syncNow()
+            }
             refreshLiveSessionStats()
+        }
+        .sheet(isPresented: $showFolderPicker) {
+            TripFolderPickerSheet { url in
+                showFolderPicker = false
+                cloudFolderManager.bindFolder(url: url)
+            }
+        }
+        .sheet(item: $shareItem) { item in
+            CustomActivityShareSheet(items: [item.url])
+        }
+        .fileImporter(
+            isPresented: $showFileImporter,
+            allowedContentTypes: importAllowedTypes,
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                customStore.importTripsFromURL(url) { report in
+                    transferAlertTitle = report.failedCount > 0 && report.importedCount == 0 && report.updatedCount == 0
+                        ? "导入失败"
+                        : "导入完成"
+                    if !report.errors.isEmpty {
+                        transferAlertMessage = "\(report.summaryText)\n\n详情：\(report.errors.prefix(3).joined(separator: "；"))"
+                    } else {
+                        transferAlertMessage = report.summaryText
+                    }
+                }
+            case .failure(let error):
+                transferAlertTitle = "选择文件失败"
+                transferAlertMessage = error.localizedDescription
+            }
+        }
+        .alert(
+            transferAlertTitle,
+            isPresented: Binding(
+                get: { transferAlertMessage != nil },
+                set: { if !$0 { transferAlertMessage = nil } }
+            )
+        ) {
+            Button("确定", role: .cancel) { transferAlertMessage = nil }
+        } message: {
+            Text(transferAlertMessage ?? "")
+        }
+        .confirmationDialog(
+            "解除同步文件夹绑定？",
+            isPresented: $confirmUnbindFolder,
+            titleVisibility: .visible
+        ) {
+            Button("解除绑定", role: .destructive) {
+                cloudFolderManager.unbindFolder()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("解除后将停止自动同步，已保存在本地和 iCloud 文件夹中的骑行记录均会保留。")
         }
         .confirmationDialog(
             "删除这条骑行记录？",
@@ -127,6 +254,129 @@ struct TripHistoryView: View {
             }
         } message: {
             Text("放弃后将永久删除该草稿记录且无法恢复；若草稿正被待重试行程依赖，系统将自动阻止单独删除。")
+        }
+    }
+
+    private var cloudSyncCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            CustomCardHeader(
+                title: "iCloud / 文件夹自动同步",
+                systemImage: cloudFolderManager.isBound ? "icloud.and.arrow.up.fill" : "folder.badge.plus",
+                trailingText: cloudFolderManager.isBound ? "已绑定" : "未开启",
+                tint: cloudFolderManager.isBound ? .blue : .secondary
+            )
+
+            if cloudFolderManager.isBound {
+                HStack(spacing: 8) {
+                    Image(systemName: "folder.fill")
+                        .foregroundStyle(.blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(cloudFolderManager.folderDisplayName ?? "同步文件夹")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                        if let summary = cloudFolderManager.lastSyncSummary {
+                            let timeText = cloudFolderManager.lastSyncedAt.map {
+                                Self.formatDateHeader($0.timeIntervalSince1970)
+                            } ?? ""
+                            Text(timeText.isEmpty ? summary : "\(timeText) · \(summary)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text("归档、编辑备注或删除行程时将自动同步至此文件夹")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                }
+
+                if let err = cloudFolderManager.lastSyncError, !err.isEmpty {
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(2)
+                }
+
+                HStack(spacing: 8) {
+                    Button {
+                        cloudFolderManager.syncNow()
+                    } label: {
+                        if cloudFolderManager.isSyncing {
+                            ProgressView()
+                                .controlSize(.small)
+                                .frame(maxWidth: .infinity)
+                        } else {
+                            Label("立即同步", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption.weight(.semibold))
+                                .frame(maxWidth: .infinity)
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(cloudFolderManager.isSyncing)
+
+                    Button("更换") {
+                        showFolderPicker = true
+                    }
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button("解绑", role: .destructive) {
+                        confirmUnbindFolder = true
+                    }
+                    .font(.caption.weight(.medium))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            } else {
+                Text("选择任意 iCloud Drive 或本地文件夹，无需付费开发者账号，即可在骑行归档/改备注/删除时自动双向同步，并支持与 Android 端互导。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 8) {
+                    Button {
+                        showFolderPicker = true
+                    } label: {
+                        Label("选择同步文件夹", systemImage: "folder.badge.plus")
+                            .font(.caption.weight(.semibold))
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button {
+                        showFileImporter = true
+                    } label: {
+                        Label("导入记录", systemImage: "square.and.arrow.down")
+                            .font(.caption.weight(.medium))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(14)
+        .customNativeCard()
+    }
+
+    private func exportAllBackupBundle() {
+        do {
+            let url = try TripArchiveTransfer.exportBackupBundleFile(from: TripRecorderStore.shared)
+            shareItem = CustomShareableURL(url: url)
+        } catch {
+            transferAlertTitle = "导出备份失败"
+            transferAlertMessage = error.localizedDescription
+        }
+    }
+
+    private func exportSingleTripJSON(_ trip: RecordedTrip) {
+        do {
+            let url = try TripArchiveTransfer.exportSingleTripFile(trip)
+            shareItem = CustomShareableURL(url: url)
+        } catch {
+            transferAlertTitle = "导出 JSON 失败"
+            transferAlertMessage = error.localizedDescription
         }
     }
 
@@ -376,6 +626,18 @@ struct TripHistoryView: View {
                     value: s.avgWhPerKm.map { String(format: "%.0f Wh/km", $0) } ?? "--"
                 )
             }
+
+            if let note = s.note, !note.isEmpty {
+                HStack(spacing: 4) {
+                    Image(systemName: "note.text")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
         }
         .padding(14)
         .customNativeCard(cornerRadius: 14)
@@ -420,6 +682,7 @@ struct TripHistoryView: View {
         case "stop_streaming", "stop_stream": return "停流归档"
         case "reset_trip": return "清零前归档"
         case "crash_recovery": return "异常恢复"
+        case "gpx_import": return "GPX 导入"
         default: return "手动保存"
         }
     }

@@ -242,6 +242,8 @@ public final class NinebotBLETelemetryClient {
     private var shortHandshakeKeyExpired = false
     private var consecutiveShortHandshakeTimeouts = 0
     private var reconnectAttempt = 0
+    private var reconnectBackoff = ReconnectBackoffTracker()
+    private let uptimeProvider: () -> TimeInterval
     private var highFreqStep = 0
     private var lowFreqIndex = 0
     private var yieldLowFreqIndex = 0
@@ -379,6 +381,23 @@ public final class NinebotBLETelemetryClient {
                         self.nextPollWorkItem = nil
                         self.sendNextPollIfIdleOnQueue()
                     }
+                } else if self.userWantsConnection, let creds = self.activeCredentials {
+                    let isWaitingReconnect: Bool
+                    if case .reconnecting = self.state {
+                        isWaitingReconnect = true
+                    } else {
+                        isWaitingReconnect = (self.reconnectWorkItem != nil)
+                    }
+                    self.reconnectBackoff.reset()
+                    if isWaitingReconnect {
+                        self.reconnectWorkItem?.cancel()
+                        self.reconnectWorkItem = nil
+                        self.reconnectAttempt = 0
+                        self.isReconnectingDisconnect = false
+                        self.setState(.connecting)
+                        self.emitLog("回到前台或开始推流，九号蓝牙已重置退避并立即重连…")
+                        self.transport.connect(deviceID: creds.preferredPeripheralID, snHint: creds.sn)
+                    }
                 }
             }
         }
@@ -466,6 +485,7 @@ public final class NinebotBLETelemetryClient {
     public init(
         transport: BLETransport,
         timing: TimingConfig = .standard,
+        uptimeProvider: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         sessionFactory: @escaping (NinebotBLECredentials) throws -> NinebotReadOnlySessionProtocol = { creds in
             switch creds.protocolKind {
             case .v2Auth:
@@ -488,6 +508,7 @@ public final class NinebotBLETelemetryClient {
     ) {
         self.transport = transport
         self.timing = timing
+        self.uptimeProvider = uptimeProvider
         self.sessionFactory = sessionFactory
         self.tftBootGuard = NinebotVehicleBootGuard(settleDelaySec: timing.tftBootSettleDelaySec)
         wireTransportCallbacks()
@@ -600,6 +621,7 @@ public final class NinebotBLETelemetryClient {
             self.activeProfile = profile
             self.userWantsConnection = true
             self.reconnectAttempt = 0
+            self.reconnectBackoff.reset()
             self.consecutiveTimeouts = 0
             self.consecutiveMACErrors = 0
             self.consecutivePreCommMACErrors = 0
@@ -694,6 +716,8 @@ public final class NinebotBLETelemetryClient {
         queue.async { [weak self] in
             guard let self else { return }
             self.userWantsConnection = false
+            self.reconnectAttempt = 0
+            self.reconnectBackoff.reset()
             self.cancelTimers()
             self.framer.reset()
             self.session?.reset()
@@ -1120,6 +1144,7 @@ public final class NinebotBLETelemetryClient {
             framer.isEncryptedMode = true
             handshakePhase = .authenticated
             reconnectAttempt = 0
+            reconnectBackoff.reset()
             consecutiveTimeouts = 0
             consecutiveMACErrors = 0
             consecutivePreCommMACErrors = 0
@@ -1285,6 +1310,7 @@ public final class NinebotBLETelemetryClient {
             let info = try session.handleAuthResponse(frame, bleBoard: activeProfile.bleBoard)
             handshakePhase = .authenticated
             reconnectAttempt = 0
+            reconnectBackoff.reset()
             consecutiveTimeouts = 0
             consecutiveMACErrors = 0
             consecutivePreCommMACErrors = 0
@@ -2563,6 +2589,7 @@ public final class NinebotBLETelemetryClient {
                 self.consecutiveMACErrors = 0
                 self.consecutiveTimeouts = 0
                 self.reconnectAttempt = 0
+                self.reconnectBackoff.reset()
                 self.emitLog("\(failedSource.displayName)未通过车辆验证（\(reason)）\(diagSuffix)，自动切换尝试下一顺位：\(nextCandidate.source.displayName)（SN=\(nextCandidate.credentials.sn) · 密钥=\(nextCandidate.credentials.maskedBLEKey)）")
                 self.forceReconnectOnQueue(
                     reason: "切换尝试\(nextCandidate.source.displayName)",
@@ -2625,15 +2652,32 @@ public final class NinebotBLETelemetryClient {
         scheduleReconnectOnQueue(reason: reason, overrideDelaySec: overrideDelaySec)
     }
 
+    private var usesDefaultReconnectTiming: Bool {
+        abs(timing.reconnectBaseDelaySec - TimingConfig.standard.reconnectBaseDelaySec) < 0.0001
+            && abs(timing.reconnectMaxDelaySec - TimingConfig.standard.reconnectMaxDelaySec) < 0.0001
+    }
+
     private func scheduleReconnectOnQueue(reason: String, overrideDelaySec: TimeInterval? = nil) {
         reconnectWorkItem?.cancel()
         reconnectAttempt += 1
-        let delay = overrideDelaySec ?? min(
-            timing.reconnectMaxDelaySec,
-            timing.reconnectBaseDelaySec * pow(2.0, Double(min(reconnectAttempt - 1, 4)))
-        )
+        let delay: TimeInterval
+        let stageSuffix: String
+        if let overrideDelaySec {
+            delay = overrideDelaySec
+            stageSuffix = ""
+        } else if usesDefaultReconnectTiming {
+            let decision = reconnectBackoff.nextDelay(now: uptimeProvider(), isBackground: backgroundStandbyMode)
+            delay = decision.delaySec
+            stageSuffix = " [backoff=\(decision.stage.rawValue)]"
+        } else {
+            delay = min(
+                timing.reconnectMaxDelaySec,
+                timing.reconnectBaseDelaySec * pow(2.0, Double(min(reconnectAttempt - 1, 4)))
+            )
+            stageSuffix = ""
+        }
         setState(.reconnecting(attempt: reconnectAttempt, reason: reason))
-        emitLog("BLE 断开（\(reason)），\(String(format: "%.1fs", delay)) 后自动重连（将重置 counter 并重新握手）")
+        emitLog("BLE 断开（\(reason)），\(String(format: "%.1fs", delay)) 后自动重连（将重置 counter 并重新握手）\(stageSuffix)")
 
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.userWantsConnection, let creds = self.activeCredentials else { return }

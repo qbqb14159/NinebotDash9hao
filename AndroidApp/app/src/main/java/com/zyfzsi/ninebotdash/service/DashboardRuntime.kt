@@ -383,6 +383,15 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             instance ?: synchronized(this) {
                 instance ?: DashboardRuntime(context.applicationContext).also { instance = it }
             }
+
+        internal fun resolveBmsVehicleMoving(
+            isDemoMode: Boolean,
+            bmsConnected: Boolean,
+            speedKmh: Double
+        ): Boolean? {
+            if (isDemoMode || !bmsConnected) return null
+            return speedKmh.isFinite() && speedKmh >= 2.0
+        }
     }
 
     private val prefs = appContext.getSharedPreferences("ninebotdash_prefs", Context.MODE_PRIVATE)
@@ -555,6 +564,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     private var cachedBatteryLevel = 0.85
     private var cachedBatteryCharging = false
     private var lastReportedSource: TelemetrySource? = null
+    private val bmsMovingSyncLock = Any()
+    private var lastReportedBmsVehicleMoving: Boolean? = null
+    private var hasReportedBmsVehicleMoving: Boolean = false
     private var lastReportedBattery: ResolvedBatteryState? = null
     @Volatile
     private var latestXiaohaReadingRef: XiaohaBatteryReading? = null
@@ -2464,6 +2476,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             if (_uiState.value.keepAliveEnabled) {
                 val fgsStarted = DashboardForegroundService.start(appContext, "NinebotDash 正在投屏到${model.shortActionTitle}")
                 fgsRejectedInBg = !fgsStarted && !appForeground
+                DashboardForegroundService.onStreamRestarted()
             }
             streamer.setPowerSavingEnabled(_uiState.value.powerSavingEnabled)
             streamer.setP2pGroupFormed(_uiState.value.p2pState.isGroupFormed)
@@ -3721,6 +3734,28 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 stableDeviceId = activeOnlineDeviceId
             )
         )
+        val liveSpeedKmh = when {
+            state.externalControllerConfig.enabled && state.externalControllerConfig.useControllerSpeed && ctrlConnected && ctrl.speedKmh != null -> ctrl.speedKmh!!
+            state.preferBleTelemetry && bleConnected && ble.speedKmh != null -> ble.speedKmh!!
+            else -> baseSnap.speedKmh
+        }
+        syncBmsVehicleMoving(isDemoMode = state.isDemoMode, bmsConnected = bmsConnected, speedKmh = liveSpeedKmh)
+    }
+
+    private fun syncBmsVehicleMoving(isDemoMode: Boolean, bmsConnected: Boolean, speedKmh: Double) {
+        val next = resolveBmsVehicleMoving(isDemoMode = isDemoMode, bmsConnected = bmsConnected, speedKmh = speedKmh)
+        val shouldEmit = synchronized(bmsMovingSyncLock) {
+            if (hasReportedBmsVehicleMoving && lastReportedBmsVehicleMoving == next) {
+                false
+            } else {
+                hasReportedBmsVehicleMoving = true
+                lastReportedBmsVehicleMoving = next
+                true
+            }
+        }
+        if (shouldEmit) {
+            smartBMSClient.setVehicleMoving(next)
+        }
     }
 
     private fun setRenderPaused(paused: Boolean) {
@@ -3936,6 +3971,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             batteryIsEstimated = resolvedBat.isEstimated
         )
 
+        syncBmsVehicleMoving(
+            isDemoMode = state.isDemoMode,
+            bmsConnected = smartBMSClient.state.isConnected,
+            speedKmh = snap.speedKmh
+        )
         val nbConnForNitro = !state.isDemoMode && bleClient.state.isConnected
         val freshNbForNitro = if (nbConnForNitro) bleClient.telemetry.freshReadings(now) else VehicleBLETelemetry()
         val nitroCfg = NitroBoostConfig(
@@ -4487,6 +4527,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val wasConnected = wasStreamHeartbeatConnected
             wasStreamHeartbeatConnected = stats.isConnected
             _uiState.update { it.copy(streamStats = stats) }
+            if (stats.isRunning && _uiState.value.keepAliveEnabled) {
+                DashboardForegroundService.onStreamHeartbeatState(stats.isConnected)
+            }
             if (stats.isConnected && !wasConnected) {
                 cancelStreamP2pRecovery(resetAttempt = true)
                 var reopenNote: String? = null
@@ -5072,6 +5115,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
         smartBMSClient.onStateChanged = { st ->
             _uiState.update { it.copy(bmsState = st) }
+            if (!st.isConnected) {
+                syncBmsVehicleMoving(isDemoMode = _uiState.value.isDemoMode, bmsConnected = false, speedKmh = 0.0)
+            }
         }
         smartBMSClient.onTelemetryUpdated = { tel ->
             _uiState.update { it.copy(bmsTelemetry = tel) }

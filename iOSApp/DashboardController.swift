@@ -102,6 +102,7 @@ private final class RenderPipeline {
     private var lastReportedNavStatus: NavigationStatus?
     private var lastBLEDiagLogUptime: Double = 0
     private var lastNinebotYieldMode: Bool = false
+    private var lastSentBmsMoving: Bool? = nil
     private var loggedXiaohaBgHold: Bool = false
     private var lastSnapshot: TelemetrySnapshot?
     private var wasStreamerReady: Bool = false
@@ -515,6 +516,10 @@ private final class RenderPipeline {
                 lastNinebotYieldMode = false
                 bleClient.setExternalControllerYieldMode(false)
             }
+            if lastSentBmsMoving != nil {
+                lastSentBmsMoving = nil
+                smartBMSClient.setVehicleMoving(nil)
+            }
             snap = simulator.advance(
                 dt: dt,
                 dashboardConnected: stats.isConnected,
@@ -620,6 +625,12 @@ private final class RenderPipeline {
             if arb.controllerOwnsSpeedAndPower != lastNinebotYieldMode {
                 lastNinebotYieldMode = arb.controllerOwnsSpeedAndPower
                 bleClient.setExternalControllerYieldMode(arb.controllerOwnsSpeedAndPower)
+            }
+
+            let nextBmsMoving: Bool? = bmsConnected ? (snap.speedKmh >= 2.0) : nil
+            if nextBmsMoving != lastSentBmsMoving {
+                lastSentBmsMoving = nextBmsMoving
+                smartBMSClient.setVehicleMoving(nextBmsMoving)
             }
 
             let allowXiaohaBgHold = curStreaming && !curForeground && bleTransport.isXiaohaBackgroundScanRestricted

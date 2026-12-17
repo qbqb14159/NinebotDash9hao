@@ -299,6 +299,24 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
     public let maxCellTempC: Double?
     public let maxMosTempC: Double?
     public let archiveReason: String
+    // Schema v2 optional dimensions (100% backward-compatible with v1 JSON)
+    public let movingDurationSec: Double?
+    public let movingAvgSpeedKmh: Double?
+    public let elevationGainMeters: Double?
+    public let elevationLossMeters: Double?
+    public let startSocPercent: Int?
+    public let endSocPercent: Int?
+    public let startVoltageV: Double?
+    public let endVoltageV: Double?
+    public let peakDischargeCurrentA: Double?
+    public let peakChargeCurrentA: Double?
+    public let minFrontTireBar: Double?
+    public let minRearTireBar: Double?
+    public let weatherText: String?
+    public let ambientTempC: Double?
+    public let bmsConsumedAhDelta: Double?
+    public let note: String?
+    public let updatedAt: Double?
 
     public init(
         id: String = UUID().uuidString,
@@ -316,7 +334,24 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
         maxCellDeltaMv: Int?,
         maxCellTempC: Double?,
         maxMosTempC: Double?,
-        archiveReason: String
+        archiveReason: String,
+        movingDurationSec: Double? = nil,
+        movingAvgSpeedKmh: Double? = nil,
+        elevationGainMeters: Double? = nil,
+        elevationLossMeters: Double? = nil,
+        startSocPercent: Int? = nil,
+        endSocPercent: Int? = nil,
+        startVoltageV: Double? = nil,
+        endVoltageV: Double? = nil,
+        peakDischargeCurrentA: Double? = nil,
+        peakChargeCurrentA: Double? = nil,
+        minFrontTireBar: Double? = nil,
+        minRearTireBar: Double? = nil,
+        weatherText: String? = nil,
+        ambientTempC: Double? = nil,
+        bmsConsumedAhDelta: Double? = nil,
+        note: String? = nil,
+        updatedAt: Double? = nil
     ) {
         self.id = id
         self.startedAt = startedAt
@@ -334,6 +369,61 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
         self.maxCellTempC = maxCellTempC
         self.maxMosTempC = maxMosTempC
         self.archiveReason = archiveReason
+        self.movingDurationSec = movingDurationSec
+        self.movingAvgSpeedKmh = movingAvgSpeedKmh
+        self.elevationGainMeters = elevationGainMeters
+        self.elevationLossMeters = elevationLossMeters
+        self.startSocPercent = startSocPercent
+        self.endSocPercent = endSocPercent
+        self.startVoltageV = startVoltageV
+        self.endVoltageV = endVoltageV
+        self.peakDischargeCurrentA = peakDischargeCurrentA
+        self.peakChargeCurrentA = peakChargeCurrentA
+        self.minFrontTireBar = minFrontTireBar
+        self.minRearTireBar = minRearTireBar
+        self.weatherText = weatherText
+        self.ambientTempC = ambientTempC
+        self.bmsConsumedAhDelta = bmsConsumedAhDelta
+        self.note = note
+        self.updatedAt = updatedAt
+    }
+
+    public func withUpdatedNote(_ newNote: String?, updatedAt: Double) -> CustomTripArchiveSummary {
+        CustomTripArchiveSummary(
+            id: id,
+            startedAt: startedAt,
+            endedAt: endedAt,
+            distanceKm: distanceKm,
+            durationSec: durationSec,
+            maxSpeedKmh: maxSpeedKmh,
+            avgSpeedKmh: avgSpeedKmh,
+            peakPowerWatts: peakPowerWatts,
+            peakRegenWatts: peakRegenWatts,
+            consumedWh: consumedWh,
+            regenWh: regenWh,
+            avgWhPerKm: avgWhPerKm,
+            maxCellDeltaMv: maxCellDeltaMv,
+            maxCellTempC: maxCellTempC,
+            maxMosTempC: maxMosTempC,
+            archiveReason: archiveReason,
+            movingDurationSec: movingDurationSec,
+            movingAvgSpeedKmh: movingAvgSpeedKmh,
+            elevationGainMeters: elevationGainMeters,
+            elevationLossMeters: elevationLossMeters,
+            startSocPercent: startSocPercent,
+            endSocPercent: endSocPercent,
+            startVoltageV: startVoltageV,
+            endVoltageV: endVoltageV,
+            peakDischargeCurrentA: peakDischargeCurrentA,
+            peakChargeCurrentA: peakChargeCurrentA,
+            minFrontTireBar: minFrontTireBar,
+            minRearTireBar: minRearTireBar,
+            weatherText: weatherText,
+            ambientTempC: ambientTempC,
+            bmsConsumedAhDelta: bmsConsumedAhDelta,
+            note: newNote,
+            updatedAt: updatedAt
+        )
     }
 }
 
@@ -549,6 +639,24 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
     // Energy & rolling window state (integrated strictly via monotonic uptime)
     private var lastMonotonicUptimeSec: TimeInterval?
+    private var lastValidPowerWatts: Double?
+    private var lastValidPowerMonotonicUptime: TimeInterval?
+    private var sessionStartRemainingAh: Double?
+    private var sessionLatestRemainingAh: Double?
+    private var sessionVoltageSumV: Double = 0.0
+    private var sessionVoltageSampleCount: Int = 0
+    private var sessionMovingDurationSec: Double = 0.0
+    private var sessionElevationAnchorM: Double?
+    private var sessionElevationGainM: Double = 0.0
+    private var sessionElevationLossM: Double = 0.0
+    private var sessionStartSocPercent: Int?
+    private var sessionLatestSocPercent: Int?
+    private var sessionStartVoltageV: Double?
+    private var sessionLatestVoltageV: Double?
+    private var sessionMinFrontTireBar: Double?
+    private var sessionMinRearTireBar: Double?
+    private var sessionWeatherText: String?
+    private var sessionAmbientTempC: Double?
     private var lastVehicleOdoKm: Double?
     private var lastBleConnected: Bool = false
     private var observedVehicleOdoDeltaKm: Double = 0.0
@@ -855,6 +963,37 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         lock.withLock { observedVehicleOdoDeltaKm }
     }
 
+    /// Read-only BMS coulomb-counter consumed capacity delta (Ah) for the current session.
+    public var bmsConsumedAhDelta: Double? {
+        lock.withLock {
+            guard let start = sessionStartRemainingAh,
+                  let latest = sessionLatestRemainingAh else {
+                return nil
+            }
+            return start - latest
+        }
+    }
+
+    /// Read-only BMS coulomb-counter estimated net energy (Wh) for the current session.
+    public var bmsCrossCheckWh: Double? {
+        bmsCoulombCrossCheck?.estimatedWh
+    }
+
+    /// Read-only BMS coulomb-counter cross-check comparing remaining Ah delta against integrated net Wh.
+    public var bmsCoulombCrossCheck: CoulombCrossCheckResult? {
+        lock.withLock {
+            let avgV: Double? = sessionVoltageSampleCount > 0
+                ? (sessionVoltageSumV / Double(sessionVoltageSampleCount))
+                : nil
+            return EnergyCredibilityPolicy.coulombCounterCrossCheck(
+                startRemainingAh: sessionStartRemainingAh,
+                endRemainingAh: sessionLatestRemainingAh,
+                avgVoltageV: avgV,
+                integratedNetWh: consumedWh - regenWh
+            )
+        }
+    }
+
     /// Returns session-scoped BMS & power extremes for the YYBMS Health Detail page (#5).
     public func currentSessionBMSExtremes() -> CustomSessionBMSExtremes {
         lock.withLock {
@@ -1072,7 +1211,15 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
             let effectivePower = resolvePowerWattsLocked(input: input)
 
-            if !sessionJustStarted, let prevMono = lastMonotonicUptimeSec {
+            if sessionJustStarted {
+                if let p = effectivePower, p.isFinite {
+                    lastValidPowerWatts = abs(p) > Self.powerDeadbandWatts ? p : 0.0
+                    lastValidPowerMonotonicUptime = mono
+                } else {
+                    lastValidPowerWatts = nil
+                    lastValidPowerMonotonicUptime = nil
+                }
+            } else if let prevMono = lastMonotonicUptimeSec {
                 let dt = mono - prevMono
                 if dt < 0 {
                     // Monotonic clock should never go backwards; if a caller passes an out-of-order sample,
@@ -1081,21 +1228,40 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 }
                 if dt > 0 && dt <= Self.maxIntegrationDtSec {
                     accumulatedActiveDurationSec += dt
-                    // 1. Power integration with ±15W deadband and NaN/Inf rejection
+                    // 1. Trapezoidal power integration with ±15W deadband, NaN/Inf rejection, and 3.0s dt clamp
                     if let p = effectivePower, p.isFinite {
+                        let currentDeadbandedP = abs(p) > Self.powerDeadbandWatts ? p : 0.0
+                        let prevDeadbandedP: Double
+                        if let prevP = lastValidPowerWatts,
+                           let prevAt = lastValidPowerMonotonicUptime,
+                           (mono - prevAt) <= EnergyCredibilityPolicy.maxPowerSampleAgeSec {
+                            prevDeadbandedP = prevP
+                        } else {
+                            prevDeadbandedP = currentDeadbandedP
+                        }
+                        let (dWh, rWh) = EnergyCredibilityPolicy.trapezoidalEnergyWh(
+                            prevPowerW: prevDeadbandedP,
+                            currentPowerW: currentDeadbandedP,
+                            dtSec: dt
+                        )
+                        consumedWh += dWh
+                        regenWh += rWh
                         if p > Self.powerDeadbandWatts {
-                            consumedWh += (p * dt) / 3600.0
                             sessionPeakPowerW = max(sessionPeakPowerW, p)
                         } else if p < -Self.powerDeadbandWatts {
-                            regenWh += (abs(p) * dt) / 3600.0
                             sessionPeakRegenW = max(sessionPeakRegenW, abs(p))
                         }
+                        lastValidPowerWatts = currentDeadbandedP
+                        lastValidPowerMonotonicUptime = mono
                     }
 
                     // 2. Single-source continuous distance integration:
                     //    Primary: calibrated Hall / external controller speed (`isDirectBLE`).
                     //    Fallback: fresh, valid GPS speed (`gpsIMU`).
                     //    Vehicle 100m-quantized `tripDistanceKm` is NEVER added here.
+                    if let spd = validSpeedKmh, spd >= 2.0 {
+                        sessionMovingDurationSec += dt
+                    }
                     if let spd = validSpeedKmh, spd > 0.5 {
                         let deltaKm = (spd * dt) / 3600.0
                         if deltaKm > 0 && deltaKm < 2.0 {
@@ -1113,9 +1279,17 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                             }
                         }
                     }
+                } else if dt > Self.maxIntegrationDtSec {
+                    // Note: if dt > maxIntegrationDtSec (e.g. app resumed after lock/background/disconnect gap),
+                    // we skip integrating across the blind gap and re-anchor power state from `mono`.
+                    if let p = effectivePower, p.isFinite {
+                        lastValidPowerWatts = abs(p) > Self.powerDeadbandWatts ? p : 0.0
+                        lastValidPowerMonotonicUptime = mono
+                    } else {
+                        lastValidPowerWatts = nil
+                        lastValidPowerMonotonicUptime = nil
+                    }
                 }
-                // Note: if dt > maxIntegrationDtSec (e.g. app resumed after lock/background/disconnect gap),
-                // we skip integrating across the blind gap and seamlessly continue the session from `mono`.
             }
 
             lastMonotonicUptimeSec = mono
@@ -1132,6 +1306,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             }
 
             if sessionActive {
+                updateSessionV2DimensionsLocked(snapshot: snapshot, atMonotonicUptime: mono)
                 let effectiveCoord: LiveTrackCoordinateSample?
                 if let sampleCoord = input.coordinateSample {
                     effectiveCoord = sampleCoord
@@ -1158,7 +1333,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                         let alt = snapshot.altitudeMeters.isFinite && abs(snapshot.altitudeMeters) > 0.01
                             ? snapshot.altitudeMeters
                             : coord.altitudeMeters
-                        let cellDelta = isBMSFreshLocked(atMonotonicUptime: mono) ? _bmsTelemetry?.deltaCellMillivolts : nil
+                        let bmsFresh = isBMSFreshLocked(atMonotonicUptime: mono)
+                        let cellDelta = bmsFresh ? _bmsTelemetry?.deltaCellMillivolts : nil
+                        let tpVoltage = (bmsFresh ? _bmsTelemetry?.packVoltageVolts : nil) ?? snapshot.vehicleBatteryVoltage
+                        let tpCurrent = bmsFresh ? _bmsTelemetry?.currentAmps : nil
+                        let tpSoc = (bmsFresh ? _bmsTelemetry?.socPercent : nil) ?? snapshot.vehicleBatteryPercent
+                        let tpGear = snapshot.vehicleGear.isSamplePreview ? nil : snapshot.vehicleGear.rawValue
                         let didAppend = appendTrackPointIfNeededLocked(
                             timestamp: wallTs,
                             latitude: coord.latitude,
@@ -1166,7 +1346,11 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                             altitudeMeters: alt,
                             speedKmh: validSpeedKmh ?? 0.0,
                             powerWatts: effectivePower,
-                            cellDeltaMv: cellDelta
+                            cellDeltaMv: cellDelta,
+                            voltageV: tpVoltage,
+                            currentA: tpCurrent,
+                            socPercent: tpSoc,
+                            gearRaw: tpGear
                         )
                         if didAppend {
                             lastRecordedCoordFixUptime = coord.fixUptimeSec
@@ -1482,6 +1666,24 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
     private func resetSessionLocked() {
         lastMonotonicUptimeSec = nil
+        lastValidPowerWatts = nil
+        lastValidPowerMonotonicUptime = nil
+        sessionStartRemainingAh = nil
+        sessionLatestRemainingAh = nil
+        sessionVoltageSumV = 0.0
+        sessionVoltageSampleCount = 0
+        sessionMovingDurationSec = 0.0
+        sessionElevationAnchorM = nil
+        sessionElevationGainM = 0.0
+        sessionElevationLossM = 0.0
+        sessionStartSocPercent = nil
+        sessionLatestSocPercent = nil
+        sessionStartVoltageV = nil
+        sessionLatestVoltageV = nil
+        sessionMinFrontTireBar = nil
+        sessionMinRearTireBar = nil
+        sessionWeatherText = nil
+        sessionAmbientTempC = nil
         lastVehicleOdoKm = nil
         lastBleConnected = false
         observedVehicleOdoDeltaKm = 0.0
@@ -1597,7 +1799,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             return false
         }
         let age = now - powerUpdatedAt
-        return age >= -1.0 && age <= max(0.5, _config.bmsMaxAgeSec)
+        let maxAge = min(max(0.5, _config.bmsMaxAgeSec), EnergyCredibilityPolicy.maxPowerSampleAgeSec)
+        return age >= -1.0 && age <= maxAge
     }
 
     /// Session-bounded freshness check for BMS power readings used in ride energy integration and peak stats.
@@ -1663,7 +1866,11 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         altitudeMeters: Double,
         speedKmh: Double,
         powerWatts: Double?,
-        cellDeltaMv: Int?
+        cellDeltaMv: Int?,
+        voltageV: Double? = nil,
+        currentA: Double? = nil,
+        socPercent: Int? = nil,
+        gearRaw: Int? = nil
     ) -> Bool {
         guard TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude) else { return false }
 
@@ -1690,7 +1897,11 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             altitudeMeters: altitudeMeters.isFinite ? altitudeMeters : 0,
             speedKmh: speedKmh.isFinite ? max(0.0, speedKmh) : 0,
             powerWatts: cleanPower,
-            cellDeltaMv: cellDeltaMv
+            cellDeltaMv: cellDeltaMv,
+            voltageV: voltageV.flatMap { $0.isFinite ? $0 : nil },
+            currentA: currentA.flatMap { $0.isFinite ? $0 : nil },
+            socPercent: socPercent,
+            gearRaw: gearRaw
         )
         let seq = nextTrackSequence
         nextTrackSequence += 1
@@ -1718,7 +1929,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             switch source {
             case .externalController, .vehicleBLE:
                 if let age = input.powerAgeSeconds {
-                    guard age.isFinite, age >= -1.0, age <= max(0.5, _config.vehiclePowerMaxAgeSec) else {
+                    let maxAge = min(max(0.5, _config.vehiclePowerMaxAgeSec), EnergyCredibilityPolicy.maxPowerSampleAgeSec)
+                    guard age.isFinite, age >= -1.0, age <= maxAge else {
                         return nil
                     }
                 }
@@ -1966,6 +2178,16 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 }
             }
         }
+        if let remAh = bms.remainingCapacityAh, remAh.isFinite, remAh >= 0.0 {
+            if sessionStartRemainingAh == nil {
+                sessionStartRemainingAh = remAh
+            }
+            sessionLatestRemainingAh = remAh
+        }
+        if let packV = bms.packVoltageVolts, packV.isFinite, packV > 10.0 {
+            sessionVoltageSumV += packV
+            sessionVoltageSampleCount += 1
+        }
     }
 
     private func archiveCurrentSessionLocked(
@@ -1995,6 +2217,19 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             ? (netWh > 0.01 ? netWh / sessionDistanceKm : (consumedWh > 0.01 ? consumedWh / sessionDistanceKm : nil))
             : nil
 
+        let movingDuration: Double? = sessionMovingDurationSec > 0.0 ? sessionMovingDurationSec : nil
+        let movingAvgSpeed: Double? = movingDuration.map { (sessionDistanceKm / $0) * 3600.0 }
+        let elevGain: Double? = sessionElevationAnchorM != nil ? sessionElevationGainM : nil
+        let elevLoss: Double? = sessionElevationAnchorM != nil ? sessionElevationLossM : nil
+        let peakDisA: Double? = sessionPeakDischargeCurrentA > 0.0 ? sessionPeakDischargeCurrentA : nil
+        let peakChgA: Double? = sessionPeakChargeCurrentA > 0.0 ? sessionPeakChargeCurrentA : nil
+        let ahDelta: Double? = {
+            if let s = sessionStartRemainingAh, let e = sessionLatestRemainingAh {
+                return s - e
+            }
+            return nil
+        }()
+
         return CustomTripArchiveSummary(
             id: sessionId,
             startedAt: startTs,
@@ -2011,7 +2246,75 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             maxCellDeltaMv: sessionMaxCellDeltaMv,
             maxCellTempC: sessionMaxCellTempC,
             maxMosTempC: sessionMaxMosTempC,
-            archiveReason: reason
+            archiveReason: reason,
+            movingDurationSec: movingDuration,
+            movingAvgSpeedKmh: movingAvgSpeed,
+            elevationGainMeters: elevGain,
+            elevationLossMeters: elevLoss,
+            startSocPercent: sessionStartSocPercent,
+            endSocPercent: sessionLatestSocPercent,
+            startVoltageV: sessionStartVoltageV,
+            endVoltageV: sessionLatestVoltageV,
+            peakDischargeCurrentA: peakDisA,
+            peakChargeCurrentA: peakChgA,
+            minFrontTireBar: sessionMinFrontTireBar,
+            minRearTireBar: sessionMinRearTireBar,
+            weatherText: sessionWeatherText,
+            ambientTempC: sessionAmbientTempC,
+            bmsConsumedAhDelta: ahDelta,
+            note: nil,
+            updatedAt: effectiveEndTs
         )
+    }
+
+    private func updateSessionV2DimensionsLocked(snapshot: TelemetrySnapshot, atMonotonicUptime mono: TimeInterval) {
+        // 1. Elevation gain/loss with 1.5m hysteresis deadband
+        if snapshot.hasGPSFix, snapshot.altitudeMeters.isFinite {
+            let alt = snapshot.altitudeMeters
+            if let anchor = sessionElevationAnchorM {
+                let delta = alt - anchor
+                if delta >= 1.5 {
+                    sessionElevationGainM += delta
+                    sessionElevationAnchorM = alt
+                } else if delta <= -1.5 {
+                    sessionElevationLossM += abs(delta)
+                    sessionElevationAnchorM = alt
+                }
+            } else if abs(alt) > 0.01 {
+                sessionElevationAnchorM = alt
+            }
+        }
+
+        // 2. SOC & pack voltage start/end tracking (prefer fresh BMS, fallback to vehicle BLE)
+        let bmsFresh = isBMSFreshLocked(atMonotonicUptime: mono)
+        if let soc = (bmsFresh ? _bmsTelemetry?.socPercent : nil) ?? snapshot.vehicleBatteryPercent,
+           (0...100).contains(soc) {
+            if sessionStartSocPercent == nil { sessionStartSocPercent = soc }
+            sessionLatestSocPercent = soc
+        }
+        if let v = (bmsFresh ? _bmsTelemetry?.packVoltageVolts : nil) ?? snapshot.vehicleBatteryVoltage,
+           v.isFinite, v > 10.0 {
+            if sessionStartVoltageV == nil { sessionStartVoltageV = v }
+            sessionLatestVoltageV = v
+        }
+
+        // 3. Minimum front/rear tire pressures (ignoring preview samples)
+        if !snapshot.tirePressure.isSamplePreview {
+            if let f = snapshot.tirePressure.frontPressureBar, f.isFinite, f > 0.2, f < 10.0 {
+                sessionMinFrontTireBar = sessionMinFrontTireBar.map { min($0, f) } ?? f
+            }
+            if let r = snapshot.tirePressure.rearPressureBar, r.isFinite, r > 0.2, r < 10.0 {
+                sessionMinRearTireBar = sessionMinRearTireBar.map { min($0, r) } ?? r
+            }
+        }
+
+        // 4. Weather & ambient temperature
+        let cond = snapshot.weather.conditionText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cond.isEmpty {
+            sessionWeatherText = cond
+        }
+        if let temp = snapshot.weather.temperatureC, temp.isFinite, temp > -50.0, temp < 70.0 {
+            sessionAmbientTempC = temp
+        }
     }
 }

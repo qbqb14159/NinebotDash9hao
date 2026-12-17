@@ -4,10 +4,12 @@
 
 package com.zyfzsi.ninebotdash.core.bms
 
+import com.zyfzsi.ninebotdash.core.custom.ReconnectBackoffTracker
 import java.util.Locale
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
@@ -50,6 +52,7 @@ class SmartBMSBLEClient(
     private var hasSentInitialHandshake = false
     private var isReconnectingDisconnect = false
     private var reconnectAttempt = 0
+    private val reconnectBackoff = ReconnectBackoffTracker()
     private var connectedAtUptimeSec = 0.0
     private var lastValidFrameUptimeSec: Double? = null
     private var lastPollUptimeSec: Double? = null
@@ -132,6 +135,7 @@ class SmartBMSBLEClient(
             userWantsConnection = true
             isReconnectingDisconnect = false
             reconnectAttempt = 0
+            reconnectBackoff.reset()
             connectedAtUptimeSec = 0.0
             lastValidFrameUptimeSec = null
             lastPollUptimeSec = null
@@ -172,6 +176,8 @@ class SmartBMSBLEClient(
             deferredReconnectAfterStandby = false
             hasSentInitialHandshake = false
             isReconnectingDisconnect = false
+            reconnectAttempt = 0
+            reconnectBackoff.reset()
             cancelTimers()
             driver.reset()
             lastValidFrameUptimeSec = null
@@ -200,6 +206,12 @@ class SmartBMSBLEClient(
                 _telemetry
             }
             onTelemetryUpdated?.invoke(updated)
+        }
+    }
+
+    fun setVehicleMoving(moving: Boolean?) {
+        worker.execute {
+            (driver as? YanyangBMSDriver)?.setVehicleMoving(moving)
         }
     }
 
@@ -257,13 +269,16 @@ class SmartBMSBLEClient(
                             sendFramesOnWorker(pollFrames, now)
                         }
                     }
-                } else if (deferredReconnectAfterStandby || reconnectFuture == null) {
+                } else {
                     deferredReconnectAfterStandby = false
+                    reconnectFuture?.cancel(false)
+                    reconnectFuture = null
+                    reconnectBackoff.reset()
                     if (state is BMSConnectionState.Connecting) return@execute
                     reconnectAttempt = 0
                     isReconnectingDisconnect = false
                     setState(BMSConnectionState.Connecting)
-                    emitLog("回到前台或开始推流，蓝牙 BMS 恢复重连…")
+                    emitLog("回到前台或开始推流，蓝牙 BMS 已重置退避并立即重连…")
                     transport.connect(
                         deviceID = activeConfig.preferredDeviceID,
                         nameHint = activeConfig.deviceNameHint,
@@ -299,6 +314,7 @@ class SmartBMSBLEClient(
         channelGeneration += 1L
         isReconnectingDisconnect = false
         reconnectAttempt = 0
+        reconnectBackoff.reset()
         val now = clockSec()
         connectedAtUptimeSec = now
         lastValidFrameUptimeSec = null
@@ -497,6 +513,10 @@ class SmartBMSBLEClient(
         scheduleReconnectOnWorker(reason)
     }
 
+    private val usesDefaultReconnectTiming: Boolean
+        get() = abs(timing.reconnectBaseDelaySec - TimingConfig.STANDARD.reconnectBaseDelaySec) < 0.0001 &&
+            abs(timing.reconnectMaxDelaySec - TimingConfig.STANDARD.reconnectMaxDelaySec) < 0.0001
+
     private fun scheduleReconnectOnWorker(reason: String) {
         reconnectFuture?.cancel(false)
         if (!userWantsConnection) return
@@ -506,10 +526,20 @@ class SmartBMSBLEClient(
             return
         }
         reconnectAttempt += 1
-        val expFactor = 1.6.pow(min(reconnectAttempt - 1, 6))
-        val delaySec = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
+        val delaySec: Double
+        val stageSuffix: String
+        if (usesDefaultReconnectTiming) {
+            val nowMs = (clockSec() * 1000.0).roundToLong()
+            val decision = reconnectBackoff.nextDelay(nowMs = nowMs, isBackground = backgroundStandbyMode)
+            delaySec = decision.delaySec
+            stageSuffix = " [backoff=${decision.stage.tag}]"
+        } else {
+            val expFactor = 1.6.pow(min(reconnectAttempt - 1, 6))
+            delaySec = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
+            stageSuffix = ""
+        }
         setState(BMSConnectionState.Reconnecting(reconnectAttempt, reason))
-        emitLog(String.format(Locale.US, "蓝牙 BMS 将在 %.1fs 后尝试第 %d 次自动重连（原因：%s）", delaySec, reconnectAttempt, reason))
+        emitLog(String.format(Locale.US, "蓝牙 BMS 将在 %.1fs 后尝试第 %d 次自动重连（原因：%s）%s", delaySec, reconnectAttempt, reason, stageSuffix))
 
         reconnectFuture = worker.schedule({
             if (!userWantsConnection) return@schedule

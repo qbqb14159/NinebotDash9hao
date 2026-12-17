@@ -119,6 +119,7 @@ public final class NinebotStreamer {
     private var lastSocketRecoveryTime: Double = -.infinity
     private var consecutiveLinkErrors: Int = 0
     private var consecutiveNoReplyRecoveries: Int = 0
+    private var firstConnectWiFiRecovery = FirstConnectWiFiRecoveryState()
     private var awaitingWiFiLink: Bool = false
     private var powerSavingEnabled: Bool = true
     private var _acceptsVideoFrames: Bool = false
@@ -260,6 +261,50 @@ public final class NinebotStreamer {
         case 3: return 15.0
         default: return 30.0
         }
+    }
+
+    public enum ProactiveNoReplyAction: Equatable, Sendable {
+        case none
+        case heartbeatLost(elapsedSec: Int)
+        case portConflictNoReply
+        case firstConnectNoHeartbeat(attemptNumber: Int)
+    }
+
+    public static func evaluateProactiveNoReplyAction(
+        startedAt: Double,
+        lastHeartbeatReply: Double?,
+        lastSocketRecoveryTime: Double,
+        now: Double,
+        hasPortConflict: Bool,
+        consecutiveNoReplyRecoveries: Int,
+        firstConnectState: FirstConnectWiFiRecoveryState
+    ) -> ProactiveNoReplyAction {
+        let disconnected8s = (lastHeartbeatReply != nil && (now - lastHeartbeatReply!) >= 8.0) ||
+            (lastHeartbeatReply == nil && (now - startedAt) >= FirstConnectRecoveryPolicy.wifiFirstHeartbeatInitialWaitSec)
+        guard disconnected8s else { return .none }
+
+        let inStartupHandshake = (lastHeartbeatReply == nil && (now - startedAt) < 15.0)
+        let cooldown = Self.recoveryCooldownSec(
+            inStartupHandshake: inStartupHandshake,
+            consecutiveNoReplyRecoveries: consecutiveNoReplyRecoveries
+        )
+        guard (now - lastSocketRecoveryTime) >= cooldown else { return .none }
+
+        if let lastReply = lastHeartbeatReply, (now - lastReply) >= 8.0 {
+            return .heartbeatLost(elapsedSec: Int(now - lastReply))
+        }
+        if lastHeartbeatReply == nil, (now - startedAt) >= 8.0, hasPortConflict {
+            return .portConflictNoReply
+        }
+        if firstConnectState.shouldTriggerRecovery(
+            startedAt: startedAt,
+            now: now,
+            hasReceivedHeartbeat: lastHeartbeatReply != nil,
+            hasPortConflict: hasPortConflict
+        ) {
+            return .firstConnectNoHeartbeat(attemptNumber: firstConnectState.attemptCount + 1)
+        }
+        return .none
     }
 
     /// Validates that a 4.3-inch UDP 5013 reply matches a recent, unconsumed probe sent in the current
@@ -629,6 +674,7 @@ public final class NinebotStreamer {
             lastSocketRecoveryTime = now - 5.5
             consecutiveLinkErrors = 0
             consecutiveNoReplyRecoveries = 0
+            firstConnectWiFiRecovery.reset()
             awaitingWiFiLink = false
             loggedFiveInchPowerPause = false
             windowFrames = 0
@@ -723,6 +769,7 @@ public final class NinebotStreamer {
         awaitingWiFiLink = true
         consecutiveLinkErrors = 0
         consecutiveNoReplyRecoveries = 0
+        firstConnectWiFiRecovery.reset()
         lastHeartbeatReply = nil
         lastAcceptedJpegHeartbeatSentAt = -.infinity
         heartbeatSentAt.removeAll(keepingCapacity: true)
@@ -754,26 +801,27 @@ public final class NinebotStreamer {
         publishStats()
     }
 
-    private func attemptSocketRecoveryOnQueue(reason: String, at now: Double, force: Bool = false, bypassDebounce: Bool = false) {
-        guard lock.withLock({ active }) else { return }
+    @discardableResult
+    private func attemptSocketRecoveryOnQueue(reason: String, at now: Double, force: Bool = false, bypassDebounce: Bool = false) -> Bool {
+        guard lock.withLock({ active }) else { return false }
         let inStartupHandshake = (lastHeartbeatReply == nil && (now - startedAt) < 15.0)
         if force {
             if !bypassDebounce && (now - lastSocketRecoveryTime) < 1.5 {
-                return
+                return false
             }
         } else {
             let cooldown = Self.recoveryCooldownSec(
                 inStartupHandshake: inStartupHandshake,
                 consecutiveNoReplyRecoveries: consecutiveNoReplyRecoveries
             )
-            guard !unsupportedDashboardDetected, (now - lastSocketRecoveryTime) >= cooldown else { return }
+            guard !unsupportedDashboardDetected, (now - lastSocketRecoveryTime) >= cooldown else { return false }
         }
         if !force &&
             explicitLocalIP == nil &&
             !activeTargetIP.hasPrefix("127.") &&
             currentReachableDashboardLocalIPv4() == nil {
             enterAwaitingWiFiLinkOnQueue(reason: reason, at: now)
-            return
+            return false
         }
         lastSocketRecoveryTime = now
         consecutiveLinkErrors = 0
@@ -842,9 +890,11 @@ public final class NinebotStreamer {
             emitLog("🔄 自愈重建 UDP Socket（第 \(socketRecoveryCount) 次，原因：\(reason)）：本地 \(opened.resolvedLocal ?? "auto")，\(portState)")
             syncVideoDemandOnQueue(now: now)
             publishStats()
+            return true
         } catch {
             emitLog("UDP Socket 自愈重建失败（\(reason)）：\(error.localizedDescription)")
             syncVideoDemandOnQueue(now: now)
+            return false
         }
     }
 
@@ -854,6 +904,7 @@ public final class NinebotStreamer {
         heartbeatPacer.reset()
         awaitingWiFiLink = false
         consecutiveNoReplyRecoveries = 0
+        firstConnectWiFiRecovery.reset()
         kcpTimer?.cancel()
         kcpTimer = nil
         kcpSession = nil
@@ -1081,6 +1132,7 @@ public final class NinebotStreamer {
         // Immediately bypass stepped cooldown when Wi-Fi/target-subnet IP comes back or changes while disconnected.
         if let latestWifi, latestWifi != curLocal, (disconnected4s || lastHeartbeatReply == nil), (now - lastSocketRecoveryTime) >= 2.0 {
             consecutiveNoReplyRecoveries = 0
+            firstConnectWiFiRecovery.reset()
             attemptSocketRecoveryOnQueue(
                 reason: "检测到本机 Wi-Fi IP 变化 (\(curLocal) -> \(latestWifi))",
                 at: now,
@@ -1095,20 +1147,28 @@ public final class NinebotStreamer {
             return
         }
 
-        guard disconnected8s else { return }
-        let inStartupHandshake = (lastHeartbeatReply == nil && (now - startedAt) < 15.0)
-        let cooldown = Self.recoveryCooldownSec(
-            inStartupHandshake: inStartupHandshake,
-            consecutiveNoReplyRecoveries: consecutiveNoReplyRecoveries
-        )
-        guard (now - lastSocketRecoveryTime) >= cooldown else { return }
-
-        if let lastReply = lastHeartbeatReply, (now - lastReply) >= 8.0 {
-            attemptSocketRecoveryOnQueue(reason: "心跳失联已满 \(Int(now - lastReply))s", at: now)
+        switch Self.evaluateProactiveNoReplyAction(
+            startedAt: startedAt,
+            lastHeartbeatReply: lastHeartbeatReply,
+            lastSocketRecoveryTime: lastSocketRecoveryTime,
+            now: now,
+            hasPortConflict: hasConflict,
+            consecutiveNoReplyRecoveries: consecutiveNoReplyRecoveries,
+            firstConnectState: firstConnectWiFiRecovery
+        ) {
+        case .none:
             return
-        }
-        if lastHeartbeatReply == nil, (now - startedAt) >= 8.0, hasConflict {
+        case .heartbeatLost(let elapsedSec):
+            attemptSocketRecoveryOnQueue(reason: "心跳失联已满 \(elapsedSec)s", at: now)
+        case .portConflictNoReply:
             attemptSocketRecoveryOnQueue(reason: "端口冲突且 8s 无回应，重试抢回 5012/5013", at: now)
+        case .firstConnectNoHeartbeat(let attemptNumber):
+            if attemptSocketRecoveryOnQueue(
+                reason: "首次连接超过 8s 未收到 5013 心跳，触发第 \(attemptNumber) 次主动重建",
+                at: now
+            ) {
+                firstConnectWiFiRecovery.recordRecoveryTriggered(at: now)
+            }
         }
     }
 
@@ -1128,6 +1188,7 @@ public final class NinebotStreamer {
         }
         consecutiveLinkErrors = 0
         consecutiveNoReplyRecoveries = 0
+        firstConnectWiFiRecovery.reset()
         awaitingWiFiLink = false
         if unsupportedDashboardDetected {
             unsupportedDashboardDetected = false

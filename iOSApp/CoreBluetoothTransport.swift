@@ -36,7 +36,11 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     private var ninebotDiscoveryEvidence: [UUID: NinebotDiscoveryEvidence] = [:]
     private var fallbackScanWhileConnecting = false
     private var savedUUIDFallbackWork: DispatchWorkItem?
+    private var fallbackScanWindowWork: DispatchWorkItem?
+    private var ninebotSetupTimeoutWork: DispatchWorkItem?
     private var connectedReprobeTimer: DispatchSourceTimer?
+    private var connectedReprobeTracker = ConnectedReprobeTracker()
+    private var connectedReprobeCurrentIntervalSec: TimeInterval = ReconnectBackoffPolicy.connectedReprobeFastIntervalSec
     private var triedFallbackConnectedIDs: [UUID: TimeInterval] = [:]
     private var connectingViaFallbackCandidate: UUID?
     private var connectingStartUptime: TimeInterval = 0
@@ -86,6 +90,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     private var controllerNotifiedReady = false
     private var controllerFallbackScanWhileConnecting = false
     private var controllerSavedUUIDFallbackWork: DispatchWorkItem?
+    private var controllerFallbackScanWindowWork: DispatchWorkItem?
     private var _connectedControllerPeripheralID: String?
     private var controllerAdapter: CoreBluetoothControllerChannelAdapter?
 
@@ -105,6 +110,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     private var bmsNotifiedReady = false
     private var bmsFallbackScanWhileConnecting = false
     private var bmsSavedUUIDFallbackWork: DispatchWorkItem?
+    private var bmsFallbackScanWindowWork: DispatchWorkItem?
     private var _connectedBMSPeripheralID: String?
     private var bmsAdapter: CoreBluetoothBMSChannelAdapter?
 
@@ -269,6 +275,12 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             let allowConnectScan = !inBackground || allowBackgroundConnectScan
             if !allowConnectScan {
                 self.stopConnectedReprobeTimerOnQueue()
+            } else if !inBackground && bgChanged && self.connectedReprobeTimer != nil {
+                // Returning to foreground immediately restores 3s fast connected-reprobe cadence.
+                self.stopConnectedReprobeTimerOnQueue()
+                if self.needsScanForNinebotConnect {
+                    self.startConnectedReprobeTimerOnQueue()
+                }
             } else if (bgChanged || allowScanChanged) && self.needsScanForNinebotConnect {
                 self.startConnectedReprobeTimerOnQueue()
             }
@@ -890,8 +902,11 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     private func startConnectedReprobeTimerOnQueue() {
         guard !appInBackground || allowBackgroundConnectScan else { return }
         guard connectedReprobeTimer == nil else { return }
+        let fastInterval = ReconnectBackoffPolicy.connectedReprobeFastIntervalSec
+        connectedReprobeTracker.start(now: ProcessInfo.processInfo.systemUptime)
+        connectedReprobeCurrentIntervalSec = fastInterval
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 3.0, repeating: 3.0, leeway: .milliseconds(300))
+        timer.schedule(deadline: .now() + fastInterval, repeating: fastInterval, leeway: .milliseconds(300))
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             guard self.central.state == .poweredOn else { return }
@@ -905,6 +920,8 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             }
             let excludeID = self.fallbackScanWhileConnecting ? self.activePeripheral?.identifier : nil
             if let match = self.findConnectedNinebotPeripheralOnQueue(excludingID: excludeID) {
+                self.connectedReprobeTracker.reset()
+                self.connectedReprobeCurrentIntervalSec = ReconnectBackoffPolicy.connectedReprobeFastIntervalSec
                 if self.activePeripheral != nil {
                     self.cleanupActivePeripheral(cancelConnection: true)
                 }
@@ -914,6 +931,14 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
                     isSavedUUIDAttempt: false,
                     isUnnamedFallback: match.isUnnamedFallback
                 )
+                return
+            }
+            let nextInterval = self.connectedReprobeTracker.nextInterval(now: ProcessInfo.processInfo.systemUptime)
+            if abs(nextInterval - self.connectedReprobeCurrentIntervalSec) > 0.01,
+               let activeTimer = self.connectedReprobeTimer {
+                self.connectedReprobeCurrentIntervalSec = nextInterval
+                activeTimer.schedule(deadline: .now() + nextInterval, repeating: nextInterval, leeway: .seconds(1))
+                self.onLog?("系统已连设备重探连续 \(Int(ReconnectBackoffPolicy.connectedReprobeSlowdownAfterSec))s 未命中，降频至 \(Int(nextInterval))s/次")
             }
         }
         connectedReprobeTimer = timer
@@ -923,11 +948,33 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     private func stopConnectedReprobeTimerOnQueue() {
         connectedReprobeTimer?.cancel()
         connectedReprobeTimer = nil
+        connectedReprobeTracker.reset()
+        connectedReprobeCurrentIntervalSec = ReconnectBackoffPolicy.connectedReprobeFastIntervalSec
     }
 
     private func cancelSavedUUIDFallbackOnQueue() {
         savedUUIDFallbackWork?.cancel()
         savedUUIDFallbackWork = nil
+        fallbackScanWindowWork?.cancel()
+        fallbackScanWindowWork = nil
+    }
+
+    private func scheduleFallbackScanWindowOnQueue(for expectedID: UUID) {
+        fallbackScanWindowWork?.cancel()
+        let windowSec = ReconnectBackoffPolicy.fallbackScanWindowSec
+        let windowWork = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            guard self.fallbackScanWhileConnecting,
+                  let active = self.activePeripheral,
+                  active.identifier == expectedID,
+                  active.state != .connected else { return }
+            self.fallbackScanWhileConnecting = false
+            self.fallbackScanWindowWork = nil
+            self.onLog?("九号蓝牙兜底扫描窗口（\(Int(windowSec))s）已到期，停止补充扫描并保留定向直连等待")
+            self.syncUnderlyingScanOnQueue()
+        }
+        fallbackScanWindowWork = windowWork
+        queue.asyncAfter(deadline: .now() + windowSec, execute: windowWork)
     }
 
     private func scheduleSavedUUIDFallbackOnQueue(for expectedID: UUID) {
@@ -950,6 +997,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
                 return
             }
             self.syncUnderlyingScanOnQueue()
+            self.scheduleFallbackScanWindowOnQueue(for: expectedID)
             self.startConnectedReprobeTimerOnQueue()
         }
         savedUUIDFallbackWork = work
@@ -1005,6 +1053,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
         isUnnamedFallback: Bool = false
     ) {
         cancelSavedUUIDFallbackOnQueue()
+        cancelNinebotSetupTimeoutOnQueue()
         fallbackScanWhileConnecting = false
         stopConnectedReprobeTimerOnQueue()
         activePeripheral = peripheral
@@ -1026,6 +1075,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
 
     private func cleanupActivePeripheral(cancelConnection: Bool) {
         cancelSavedUUIDFallbackOnQueue()
+        cancelNinebotSetupTimeoutOnQueue()
         fallbackScanWhileConnecting = false
         if let peripheral = activePeripheral {
             if cancelConnection && (peripheral.state == .connected || peripheral.state == .connecting) {
@@ -1042,6 +1092,31 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             _connectedPeripheralID = nil
             _connectedPeripheralName = nil
         }
+    }
+
+    private func scheduleNinebotSetupTimeoutOnQueue(for expectedID: UUID) {
+        cancelNinebotSetupTimeoutOnQueue()
+        let timeoutSec = FirstConnectRecoveryPolicy.ninebotGattSetupTimeoutSec
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.ninebotSetupTimeoutWork = nil
+            guard self.activePeripheral?.identifier == expectedID, !self.notifiedReady else {
+                return
+            }
+            if self.connectingViaFallbackCandidate == expectedID {
+                self.triedFallbackConnectedIDs[expectedID] = ProcessInfo.processInfo.systemUptime
+            }
+            self.onLog?("BLE 物理建链后 \(Int(timeoutSec))s 内未完成 NUS 服务/通知初始化，主动断开并触发退避重连")
+            self.cleanupActivePeripheral(cancelConnection: true)
+            self.onDisconnected?("NUS 通道初始化超时")
+        }
+        ninebotSetupTimeoutWork = work
+        queue.asyncAfter(deadline: .now() + timeoutSec, execute: work)
+    }
+
+    private func cancelNinebotSetupTimeoutOnQueue() {
+        ninebotSetupTimeoutWork?.cancel()
+        ninebotSetupTimeoutWork = nil
     }
 
     private func mapState(_ state: CBManagerState) -> BLEAdapterState {
@@ -1340,6 +1415,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             }
             onConnectedDeviceID?(idStr)
             onLog?("BLE 物理建链成功，正在发现 Nordic UART (NUS) 服务…")
+            scheduleNinebotSetupTimeoutOnQueue(for: peripheral.identifier)
             peripheral.discoverServices([Self.nusServiceUUID])
             return
         }
@@ -1478,6 +1554,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             }
             if notifyChar.isNotifying {
                 if !notifiedReady {
+                    cancelNinebotSetupTimeoutOnQueue()
                     notifiedReady = true
                     let mtu = peripheral.maximumWriteValueLength(for: .withoutResponse)
                     onLog?("NUS 通知通道已复用开启（单次无回应最大写长 \(mtu)B）")
@@ -1506,6 +1583,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
                 return
             }
             if characteristic.isNotifying && !notifiedReady {
+                cancelNinebotSetupTimeoutOnQueue()
                 notifiedReady = true
                 let mtu = peripheral.maximumWriteValueLength(for: .withoutResponse)
                 onLog?("NUS 通知通道已开启（单次无回应最大写长 \(mtu)B）")
@@ -1825,6 +1903,22 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
                 self.controllerFallbackScanWhileConnecting = true
                 self.controllerAdapter?.onLog?("已记住的控制器地址暂未响应，自动切换按名称扫描广播…")
                 self.syncUnderlyingScanOnQueue()
+                self.controllerFallbackScanWindowWork?.cancel()
+                let windowSec = ReconnectBackoffPolicy.fallbackScanWindowSec
+                let windowWork = DispatchWorkItem { [weak self] in
+                    guard let self,
+                          self.controllerSessionToken == expectedSession,
+                          self.controllerFallbackScanWhileConnecting,
+                          let current = self.controllerPeripheral,
+                          current === peripheral,
+                          current.state != .connected else { return }
+                    self.controllerFallbackScanWhileConnecting = false
+                    self.controllerFallbackScanWindowWork = nil
+                    self.controllerAdapter?.onLog?("外接控制器兜底扫描窗口（\(Int(windowSec))s）已到期，停止补充扫描并保留定向直连等待")
+                    self.syncUnderlyingScanOnQueue()
+                }
+                self.controllerFallbackScanWindowWork = windowWork
+                self.queue.asyncAfter(deadline: .now() + windowSec, execute: windowWork)
             }
             controllerSavedUUIDFallbackWork = work
             queue.asyncAfter(deadline: .now() + delay, execute: work)
@@ -1834,6 +1928,8 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     private func cancelControllerSavedUUIDFallbackOnQueue() {
         controllerSavedUUIDFallbackWork?.cancel()
         controllerSavedUUIDFallbackWork = nil
+        controllerFallbackScanWindowWork?.cancel()
+        controllerFallbackScanWindowWork = nil
     }
 
     private func cleanupControllerPeripheral(cancelConnection: Bool) {
@@ -2181,6 +2277,21 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
                 self.bmsFallbackScanWhileConnecting = true
                 self.bmsAdapter?.onLog?("已记住的 BMS 设备地址暂未响应，自动切换按名称扫描广播…")
                 self.syncUnderlyingScanOnQueue()
+                self.bmsFallbackScanWindowWork?.cancel()
+                let windowSec = ReconnectBackoffPolicy.fallbackScanWindowSec
+                let windowWork = DispatchWorkItem { [weak self] in
+                    guard let self,
+                          self.bmsFallbackScanWhileConnecting,
+                          let current = self.bmsPeripheral,
+                          current.identifier == peripheral.identifier,
+                          current.state != .connected else { return }
+                    self.bmsFallbackScanWhileConnecting = false
+                    self.bmsFallbackScanWindowWork = nil
+                    self.bmsAdapter?.onLog?("蓝牙 BMS 兜底扫描窗口（\(Int(windowSec))s）已到期，停止补充扫描并保留定向直连等待")
+                    self.syncUnderlyingScanOnQueue()
+                }
+                self.bmsFallbackScanWindowWork = windowWork
+                self.queue.asyncAfter(deadline: .now() + windowSec, execute: windowWork)
             }
             bmsSavedUUIDFallbackWork = work
             queue.asyncAfter(deadline: .now() + 3.0, execute: work)
@@ -2190,6 +2301,8 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     private func cancelBMSSavedUUIDFallbackOnQueue() {
         bmsSavedUUIDFallbackWork?.cancel()
         bmsSavedUUIDFallbackWork = nil
+        bmsFallbackScanWindowWork?.cancel()
+        bmsFallbackScanWindowWork = nil
     }
 
     private func cleanupBMSPeripheral(cancelConnection: Bool) {

@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "policy": "EnergyCredibilityPolicy",
+  "constants": {
+    "yanyangFastPackIntervalSec": 0.6,
+    "yanyangIdlePackIntervalSec": 1.5,
+    "yanyangFallbackPackIntervalSec": 2.0,
+    "yanyangConsecutiveTimeoutFallbackThreshold": 3,
+    "yanyangRecoverySuccessThreshold": 2,
+    "yanyangSocTempCapIntervalSec": 4.0,
+    "yanyangSlowMetaIntervalSec": 10.0,
+    "maxPowerSampleAgeSec": 2.5,
+    "maxIntegrationDtSec": 3.0
+  },
+  "trapezoidalCases": [
+    { "name": "constant_discharge", "prevPowerW": 3600.0, "currentPowerW": 3600.0, "dtSec": 1.0,  "expectedDischargeWh": 1.0,                "expectedRegenWh": 0.0 },
+    { "name": "linear_ramp",        "prevPowerW": 0.0,    "currentPowerW": 3600.0, "dtSec": 1.0,  "expectedDischargeWh": 0.5,                "expectedRegenWh": 0.0 },
+    { "name": "constant_regen",     "prevPowerW": -1800.0,"currentPowerW": -1800.0,"dtSec": 2.0,  "expectedDischargeWh": 0.0,                "expectedRegenWh": 1.0 },
+    { "name": "cross_pos_to_neg",   "prevPowerW": 3600.0, "currentPowerW": -1800.0,"dtSec": 1.0,  "expectedDischargeWh": 0.3333333333333333, "expectedRegenWh": 0.08333333333333333 },
+    { "name": "cross_neg_to_pos",   "prevPowerW": -1800.0,"currentPowerW": 3600.0, "dtSec": 1.0,  "expectedDischargeWh": 0.3333333333333333, "expectedRegenWh": 0.08333333333333333 },
+    { "name": "dt_clamped_3s",      "prevPowerW": 3600.0, "currentPowerW": 3600.0, "dtSec": 10.0, "expectedDischargeWh": 3.0,                "expectedRegenWh": 0.0 },
+    { "name": "zero_dt",            "prevPowerW": 3600.0, "currentPowerW": 3600.0, "dtSec": 0.0,  "expectedDischargeWh": 0.0,                "expectedRegenWh": 0.0 }
+  ],
+  "coulombCrossCheckCases": [
+    { "name": "nominal_5pct_deviation", "startRemainingAh": 40.0, "endRemainingAh": 39.0, "avgVoltageV": 72.0, "integratedNetWh": 75.6, "expectedValid": true,  "expectedConsumedAhDelta": 1.0, "expectedEstimatedWh": 72.0, "expectedDeviationPercent": 5.0 },
+    { "name": "zero_delta_null_dev",    "startRemainingAh": 40.0, "endRemainingAh": 40.0, "avgVoltageV": 72.0, "integratedNetWh": 0.0,  "expectedValid": true,  "expectedConsumedAhDelta": 0.0, "expectedEstimatedWh": 0.0,  "expectedDeviationPercent": null },
+    { "name": "low_voltage_rejected",   "startRemainingAh": 40.0, "endRemainingAh": 39.0, "avgVoltageV": 9.5,  "integratedNetWh": 72.0, "expectedValid": false, "expectedConsumedAhDelta": null, "expectedEstimatedWh": null, "expectedDeviationPercent": null },
+    { "name": "missing_start_rejected", "startRemainingAh": null, "endRemainingAh": 39.0, "avgVoltageV": 72.0, "integratedNetWh": 72.0, "expectedValid": false, "expectedConsumedAhDelta": null, "expectedEstimatedWh": null, "expectedDeviationPercent": null }
+  ],
+  "pollSchedulerTimeline": [
+    { "action": "plan",    "nowSec": 10.0, "isMoving": true,  "expectedGroup": "pack",       "expectedDelaySec": 0.0, "expectedDegraded": false },
+    { "action": "success", "group": "pack",        "nowSec": 10.0 },
+    { "action": "plan",    "nowSec": 10.1, "isMoving": true,  "expectedGroup": "socTempCap", "expectedDelaySec": 0.0, "expectedDegraded": false },
+    { "action": "success", "group": "socTempCap",  "nowSec": 10.1 },
+    { "action": "success", "group": "cells",       "nowSec": 10.2 },
+    { "action": "success", "group": "statusFault", "nowSec": 10.3 },
+    { "action": "success", "group": "balancing",   "nowSec": 10.4 },
+    { "action": "plan",    "nowSec": 10.5, "isMoving": true,  "expectedGroup": "pack",       "expectedDelaySec": 0.1, "expectedDegraded": false },
+    { "action": "plan",    "nowSec": 10.6, "isMoving": true,  "expectedGroup": "pack",       "expectedDelaySec": 0.0, "expectedDegraded": false },
+    { "action": "plan",    "nowSec": 10.6, "isMoving": false, "expectedGroup": "pack",       "expectedDelaySec": 0.9, "expectedDegraded": false },
+    { "action": "timeout", "nowSec": 11.0 },
+    { "action": "timeout", "nowSec": 12.5 },
+    { "action": "timeout", "nowSec": 14.0 },
+    { "action": "plan",    "nowSec": 14.0, "isMoving": true,  "expectedGroup": "pack",       "expectedDelaySec": 0.0, "expectedDegraded": true },
+    { "action": "success", "group": "pack",        "nowSec": 14.0 },
+    { "action": "plan",    "nowSec": 15.0, "isMoving": true,  "expectedGroup": "socTempCap", "expectedDelaySec": 0.0, "expectedDegraded": true },
+    { "action": "success", "group": "socTempCap",  "nowSec": 15.0 },
+    { "action": "plan",    "nowSec": 15.0, "isMoving": true,  "expectedGroup": "pack",       "expectedDelaySec": 0.0, "expectedDegraded": false }
+  ]
+}
