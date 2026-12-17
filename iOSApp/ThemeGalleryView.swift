@@ -211,6 +211,7 @@ private struct GalleryThumbnailKey: Hashable {
     let themeId: String
     let screen: GalleryPreviewScreen
     let scenario: GalleryPreviewScenario
+    let maxScaleKmh: Double
 }
 
 /// Offscreen preview & thumbnail renderer completely isolated from the vehicle casting pipeline.
@@ -219,7 +220,8 @@ private struct GalleryThumbnailKey: Hashable {
 /// - `thumbnailRenderer` renders half-resolution static thumbnails on a serial background queue so
 ///   switching/animating the pinned preview never invalidates or blocks the 2-column thumbnail grid.
 private final class ThemeGalleryPreviewEngine: ObservableObject {
-    @Published var previewImage: CGImage?
+    @Published private var previewImage: CGImage?
+    private var previewMaxScaleKmh: Double = 80
     @Published var thumbnails: [GalleryThumbnailKey: CGImage] = [:]
 
     private let queue = DispatchQueue(label: "NinebotDash.themeGalleryPreview", qos: .userInitiated)
@@ -242,7 +244,7 @@ private final class ThemeGalleryPreviewEngine: ObservableObject {
     private var thumbGeneration: UInt64 = 0
     private var simTimer: DispatchSourceTimer?
     private var lastSimTick: TimeInterval = 0
-    private var activeSimConfig: (selection: ThemeSelection, scenario: GalleryPreviewScenario, screen: GalleryPreviewScreen, keepout: Bool)?
+    private var activeSimConfig: (selection: ThemeSelection, scenario: GalleryPreviewScenario, screen: GalleryPreviewScreen, keepout: Bool, maxScaleKmh: Double, requestID: UInt64)?
     private var boundLiveWallpaperKey: String = ""
 
     private static var referenceThumbnailDate: Date {
@@ -251,6 +253,10 @@ private final class ThemeGalleryPreviewEngine: ObservableObject {
 
     deinit {
         simTimer?.cancel()
+    }
+
+    func image(forMaxScaleKmh maxScaleKmh: Double) -> CGImage? {
+        previewMaxScaleKmh == maxScaleKmh ? previewImage : nil
     }
 
     func attachHotThemeStore(_ store: HotThemeStore) {
@@ -311,20 +317,26 @@ private final class ThemeGalleryPreviewEngine: ObservableObject {
         screen: GalleryPreviewScreen,
         keepoutGuides: Bool,
         simulateRide: Bool,
-        wallpaperStore: CustomWallpaperStore
+        wallpaperStore: CustomWallpaperStore,
+        maxScaleKmh: Double
     ) {
         requestID &+= 1
         let currentID = requestID
+        if previewMaxScaleKmh != maxScaleKmh {
+            previewMaxScaleKmh = maxScaleKmh
+            previewImage = nil
+        }
         let profile = screen.profile
 
         queue.async { [weak self] in
             guard let self else { return }
-            self.activeSimConfig = (descriptor.selection, scenario, screen, keepoutGuides)
+            self.activeSimConfig = (descriptor.selection, scenario, screen, keepoutGuides, maxScaleKmh, currentID)
             self.bindWallpaperOnQueue(renderer: self.liveRenderer, descriptor: descriptor, store: wallpaperStore, trackLiveCache: true)
 
             if simulateRide {
                 self.ensureSimulationTimerOnQueue()
-                let snap = scenario.makeSimulatedSnapshot(using: self.simulator, dt: 1.0 / 60.0)
+                var snap = scenario.makeSimulatedSnapshot(using: self.simulator, dt: 1.0 / 60.0)
+                snap.maxScaleKmh = maxScaleKmh
                 if let pb = self.liveRenderer.renderPixelBuffer(
                     snapshot: snap,
                     selection: descriptor.selection,
@@ -338,7 +350,8 @@ private final class ThemeGalleryPreviewEngine: ObservableObject {
                 }
             } else {
                 self.stopSimulationTimerOnQueue()
-                let snap = scenario.makeStaticSnapshot()
+                var snap = scenario.makeStaticSnapshot()
+                snap.maxScaleKmh = maxScaleKmh
                 guard let pb = self.liveRenderer.renderPixelBuffer(
                     snapshot: snap,
                     selection: descriptor.selection,
@@ -373,24 +386,26 @@ private final class ThemeGalleryPreviewEngine: ObservableObject {
         descriptors: [AnyThemeDescriptor],
         screen: GalleryPreviewScreen,
         scenario: GalleryPreviewScenario,
-        wallpaperStore: CustomWallpaperStore
+        wallpaperStore: CustomWallpaperStore,
+        maxScaleKmh: Double
     ) {
         thumbGeneration &+= 1
         let gen = thumbGeneration
         let existingKeys = Set(thumbnails.keys)
-        let missing = descriptors.filter { !existingKeys.contains(GalleryThumbnailKey(themeId: $0.id, screen: screen, scenario: scenario)) }
+        let missing = descriptors.filter { !existingKeys.contains(GalleryThumbnailKey(themeId: $0.id, screen: screen, scenario: scenario, maxScaleKmh: maxScaleKmh)) }
         guard !missing.isEmpty else { return }
 
         let profile = screen.profile
         let thumbW = max(180, Int((profile.width * 0.5).rounded()))
         let thumbH = max(100, Int((profile.height * 0.5).rounded()))
-        let snap = scenario.makeStaticSnapshot(timestamp: Self.referenceThumbnailDate)
+        var snap = scenario.makeStaticSnapshot(timestamp: Self.referenceThumbnailDate)
+        snap.maxScaleKmh = maxScaleKmh
 
         queue.async { [weak self] in
             guard let self else { return }
             for desc in missing {
                 if self.thumbGeneration != gen { return }
-                let key = GalleryThumbnailKey(themeId: desc.id, screen: screen, scenario: scenario)
+                let key = GalleryThumbnailKey(themeId: desc.id, screen: screen, scenario: scenario, maxScaleKmh: maxScaleKmh)
                 self.bindWallpaperOnQueue(renderer: self.thumbnailRenderer, descriptor: desc, store: wallpaperStore, trackLiveCache: false)
                 guard let pb = self.thumbnailRenderer.renderPixelBuffer(
                     snapshot: snap,
@@ -440,7 +455,8 @@ private final class ThemeGalleryPreviewEngine: ObservableObject {
             let now = ProcessInfo.processInfo.systemUptime
             let dt = min(max(now - self.lastSimTick, 0.016), 0.12)
             self.lastSimTick = now
-            let snap = cfg.scenario.makeSimulatedSnapshot(using: self.simulator, dt: dt)
+            var snap = cfg.scenario.makeSimulatedSnapshot(using: self.simulator, dt: dt)
+            snap.maxScaleKmh = cfg.maxScaleKmh
             guard let pb = self.liveRenderer.renderPixelBuffer(
                 snapshot: snap,
                 selection: cfg.selection,
@@ -450,6 +466,7 @@ private final class ThemeGalleryPreviewEngine: ObservableObject {
                 return
             }
             DispatchQueue.main.async {
+                guard self.requestID == cfg.requestID else { return }
                 self.previewImage = cg
             }
         }
@@ -624,6 +641,7 @@ struct ThemeGalleryView: View {
         .onChange(of: scenePhase) { _ in
             syncPreviewState()
         }
+        .onChange(of: galleryMaxScaleKmh) { _ in refreshPreviewAndThumbnails() }
         .onChange(of: controller.dashboardModel) { model in
             previewScreen = GalleryPreviewScreen.from(model: model)
         }
@@ -721,6 +739,8 @@ struct ThemeGalleryView: View {
         .animation(.easeInOut(duration: 0.18), value: isZoomed)
     }
 
+    private var galleryMaxScaleKmh: Double { controller.maxScaleKmh == 25 ? 25 : 80 }
+
     private func syncPreviewState() {
         guard isActiveTab else {
             previewEngine.pauseSimulation()
@@ -732,7 +752,8 @@ struct ThemeGalleryView: View {
             screen: previewScreen,
             keepoutGuides: showKeepoutGuides,
             simulateRide: shouldRunSimulation,
-            wallpaperStore: controller.wallpaperStore
+            wallpaperStore: controller.wallpaperStore,
+            maxScaleKmh: galleryMaxScaleKmh
         )
     }
 
@@ -743,7 +764,8 @@ struct ThemeGalleryView: View {
             descriptors: controller.allThemeDescriptors,
             screen: previewScreen,
             scenario: previewScenario,
-            wallpaperStore: controller.wallpaperStore
+            wallpaperStore: controller.wallpaperStore,
+            maxScaleKmh: galleryMaxScaleKmh
         )
     }
 
@@ -952,7 +974,7 @@ struct ThemeGalleryView: View {
         ZStack {
             RoundedRectangle(cornerRadius: DS.innerRadius, style: .continuous)
                 .fill(Color.black)
-            if let cg = previewEngine.previewImage {
+            if let cg = previewEngine.image(forMaxScaleKmh: galleryMaxScaleKmh) {
                 Image(decorative: cg, scale: 1.0)
                     .resizable()
                     .aspectRatio(contentMode: .fit)
@@ -1191,7 +1213,7 @@ struct ThemeGalleryView: View {
                 } else {
                     LazyVGrid(columns: columns, spacing: 10) {
                         ForEach(filteredThemes) { desc in
-                            let thumbKey = GalleryThumbnailKey(themeId: desc.id, screen: previewScreen, scenario: previewScenario)
+                            let thumbKey = GalleryThumbnailKey(themeId: desc.id, screen: previewScreen, scenario: previewScenario, maxScaleKmh: galleryMaxScaleKmh)
                             GalleryThemeGridCard(
                                 descriptor: desc,
                                 thumbnail: previewEngine.thumbnails[thumbKey],
@@ -1368,7 +1390,7 @@ struct ThemeGalleryView: View {
         ZStack {
             Color.black.opacity(0.95)
                 .ignoresSafeArea()
-            if let cg = previewEngine.previewImage {
+            if let cg = previewEngine.image(forMaxScaleKmh: galleryMaxScaleKmh) {
                 Image(decorative: cg, scale: 1.0)
                     .resizable()
                     .aspectRatio(contentMode: .fit)

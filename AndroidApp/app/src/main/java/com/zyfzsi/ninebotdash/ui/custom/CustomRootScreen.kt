@@ -513,6 +513,7 @@ fun CustomRootScreen(
                         availableHotThemeUpdates = state.availableHotThemeUpdates,
                         hotThemeChangeCounter = state.hotThemeChangeCounter,
                         currentDashboardModel = state.dashboardModel,
+                        maxScaleKmh = state.maxScaleKmh,
                         wallpaperStore = runtime.wallpaperStore,
                         wallpaperThemeIdsWithImage = state.wallpaperThemeIdsWithImage,
                         wallpaperConfigsById = state.wallpaperConfigsById,
