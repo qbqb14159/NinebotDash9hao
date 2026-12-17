@@ -202,6 +202,24 @@ fun CustomRootScreen(
         }
     }
 
+    // 响应外部 Intent / URL 导入（高德分享链接、GPX/KML 路线文件）自动打开导航弹窗
+    LaunchedEffect(state.pendingOpenNavigationSheet) {
+        if (state.pendingOpenNavigationSheet) {
+            runtime.consumePendingOpenNavigationSheet()
+            showFullScreenHud = false
+            showThemeGallery = false
+            showWallpaperEditor = false
+            showBleSettings = false
+            showBatterySettings = false
+            showP2pScanner = false
+            showYYBMSHealth = false
+            showTripHistory = false
+            selectedTrip = null
+            confirmResetTrip = false
+            showNavigationSheet = true
+        }
+    }
+
     val onOpenPhoneFullScreen: () -> Unit = {
         if (!state.isDemoMode && !state.hasFineLocationPermission) {
             onRequestLocationPermissions()
@@ -681,6 +699,16 @@ fun CustomRootScreen(
                     runtime.previewNavigationRoutes(poi)
                 },
                 onSelectCandidateRoute = { idx -> runtime.selectCandidateRoute(idx) },
+                onRemoveCandidateWaypoint = { idx -> runtime.removeCandidateWaypoint(idx) },
+                onIncludeImportedOriginAsWaypoint = { runtime.includeImportedOriginAsFirstWaypoint() },
+                onImportRouteText = { text ->
+                    if (!state.hasFineLocationPermission) onRequestLocationPermissions()
+                    runtime.importExternalRouteText(text)
+                },
+                onImportRouteFile = { bytes, fileName ->
+                    if (!state.hasFineLocationPermission) onRequestLocationPermissions()
+                    runtime.importExternalRouteFile(bytes, fileName)
+                },
                 onClearCandidateRoutes = { runtime.clearNavigationCandidates() },
                 onConfirmCandidateRoute = {
                     if (!state.hasFineLocationPermission) onRequestLocationPermissions()

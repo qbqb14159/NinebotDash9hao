@@ -18,6 +18,7 @@ struct CustomRootView: View {
     @ObservedObject private var customStore = CustomFeatureStore.shared
     @AppStorage("custom.colorSchemePreference") private var colorSchemeRaw = CustomColorSchemePreference.system.rawValue
     @State private var selectedTab = 0
+    @State private var dismissModalsToken = 0
 
     private var colorSchemePref: CustomColorSchemePreference {
         CustomColorSchemePreference(rawValue: colorSchemeRaw) ?? .system
@@ -35,62 +36,109 @@ struct CustomRootView: View {
     }
 
     var body: some View {
-        TabView(selection: $selectedTab) {
-            CustomCockpitHomeView(controller: controller, customStore: customStore)
+        Group {
+            TabView(selection: $selectedTab) {
+                CustomCockpitHomeView(
+                    controller: controller,
+                    customStore: customStore,
+                    dismissModalsToken: dismissModalsToken
+                )
                 .tabItem {
                     Label("仪表", systemImage: "gauge.with.dots.needle.67percent")
                 }
                 .tag(0)
 
-            CustomNavigationTabView(controller: controller, customStore: customStore)
-                .tabItem {
-                    Label("导航", systemImage: "location.north.line.fill")
-                }
-                .tag(1)
+                CustomNavigationTabView(controller: controller, customStore: customStore)
+                    .tabItem {
+                        Label("导航", systemImage: "location.north.line.fill")
+                    }
+                    .tag(1)
 
-            CustomConnectTabView(controller: controller, customStore: customStore)
+                CustomConnectTabView(
+                    controller: controller,
+                    customStore: customStore,
+                    dismissModalsToken: dismissModalsToken
+                )
                 .tabItem {
                     Label("连接", systemImage: "antenna.radiowaves.left.and.right")
                 }
                 .tag(2)
 
-            CustomSettingsTabView(
-                controller: controller,
-                customStore: customStore,
-                colorSchemeRaw: $colorSchemeRaw
-            )
-            .tabItem {
-                Label("设置", systemImage: "gearshape.fill")
-            }
-            .tag(3)
-        }
-        .preferredColorScheme(colorSchemePref.swiftUIScheme)
-        .onAppear {
-            customStore.bind(controller: controller)
-            if controller.bmsConfig.kind != .yanyang {
-                var next = controller.bmsConfig
-                next.kind = .yanyang
-                controller.updateBMSConfig(next)
-            }
-        }
-        .alert("建议校准霍尔车速倍率", isPresented: calibrationAlertPresented) {
-            if let s = customStore.pendingCalibrationSuggestion {
-                Button("应用 \(s.formattedSuggestedMultiplier)×") {
-                    customStore.applyCalibrationSuggestion()
-                }
-                Button("稍后提醒") {
-                    customStore.snoozeCalibrationSuggestion()
-                }
-                Button("本次骑行忽略", role: .cancel) {
-                    customStore.ignoreCalibrationSuggestion()
-                }
-            }
-        } message: {
-            if let s = customStore.pendingCalibrationSuggestion {
-                Text(
-                    "稳态巡航检测到 GPS 约 \(String(format: "%.1f", s.medianGPSKmh)) km/h，原始霍尔约 \(String(format: "%.1f", s.medianRawHallKmh)) km/h。\n建议将霍尔车速倍率由 \(String(format: "%.3f", s.currentMultiplier))× 调整为 \(s.formattedSuggestedMultiplier)×（显示 = 原始霍尔 × \(s.formattedSuggestedMultiplier)）。"
+                CustomSettingsTabView(
+                    controller: controller,
+                    customStore: customStore,
+                    colorSchemeRaw: $colorSchemeRaw,
+                    dismissModalsToken: dismissModalsToken
                 )
+                .tabItem {
+                    Label("设置", systemImage: "gearshape.fill")
+                }
+                .tag(3)
             }
+            .preferredColorScheme(colorSchemePref.swiftUIScheme)
+            .onAppear {
+                customStore.bind(controller: controller)
+                if controller.bmsConfig.kind != .yanyang {
+                    var next = controller.bmsConfig
+                    next.kind = .yanyang
+                    controller.updateBMSConfig(next)
+                }
+                if controller.pendingOpenNavigationSheet {
+                    controller.pendingOpenNavigationSheet = false
+                    dismissModalsToken &+= 1
+                    selectedTab = 1
+                }
+            }
+            .onChange(of: controller.pendingOpenNavigationSheet) { shouldOpen in
+                if shouldOpen {
+                    controller.pendingOpenNavigationSheet = false
+                    dismissModalsToken &+= 1
+                    selectedTab = 1
+                }
+            }
+            .onOpenURL { url in
+                let ext = url.pathExtension.lowercased()
+                if url.isFileURL && (ext == "zip" || ext == "ndtheme") {
+                    do {
+                        let installed = try controller.importHotThemeFromLocalFileURL(url, activate: true)
+                        controller.pendingImportedThemeNotice = "已成功导入并切换热加载主题「\(installed.manifest.name)」v\(installed.manifest.version)"
+                    } catch {
+                        controller.pendingImportedThemeNotice = "导入主题包失败：\(error.localizedDescription)"
+                    }
+                    return
+                }
+                controller.handleIncomingExternalURL(url)
+            }
+            .alert("建议校准霍尔车速倍率", isPresented: calibrationAlertPresented) {
+                if let s = customStore.pendingCalibrationSuggestion {
+                    Button("应用 \(s.formattedSuggestedMultiplier)×") {
+                        customStore.applyCalibrationSuggestion()
+                    }
+                    Button("稍后提醒") {
+                        customStore.snoozeCalibrationSuggestion()
+                    }
+                    Button("本次骑行忽略", role: .cancel) {
+                        customStore.ignoreCalibrationSuggestion()
+                    }
+                }
+            } message: {
+                if let s = customStore.pendingCalibrationSuggestion {
+                    Text(
+                        "稳态巡航检测到 GPS 约 \(String(format: "%.1f", s.medianGPSKmh)) km/h，原始霍尔约 \(String(format: "%.1f", s.medianRawHallKmh)) km/h。\n建议将霍尔车速倍率由 \(String(format: "%.3f", s.currentMultiplier))× 调整为 \(s.formattedSuggestedMultiplier)×（显示 = 原始霍尔 × \(s.formattedSuggestedMultiplier)）。"
+                    )
+                }
+            }
+        }
+        .alert(
+            "热加载主题导入",
+            isPresented: Binding(
+                get: { controller.pendingImportedThemeNotice != nil },
+                set: { if !$0 { controller.pendingImportedThemeNotice = nil } }
+            )
+        ) {
+            Button("知道了", role: .cancel) { controller.pendingImportedThemeNotice = nil }
+        } message: {
+            Text(controller.pendingImportedThemeNotice ?? "")
         }
     }
 }
@@ -100,6 +148,7 @@ struct CustomRootView: View {
 struct CustomCockpitHomeView: View {
     @ObservedObject var controller: DashboardController
     @ObservedObject var customStore: CustomFeatureStore
+    var dismissModalsToken: Int = 0
     @State private var showFullScreenHUD = false
     @State private var showThemeGallery = false
     @State private var showBLESettings = false
@@ -196,6 +245,13 @@ struct CustomCockpitHomeView: View {
             }
             .sheet(isPresented: $showBLESettings) {
                 BLESettingsView(controller: controller, initialPage: .settings)
+            }
+            .onChange(of: dismissModalsToken) { _ in
+                showFullScreenHUD = false
+                showThemeGallery = false
+                showBLESettings = false
+                confirmResetTrip = false
+                draftPendingDiscard = nil
             }
             .confirmationDialog("清零本次行程？", isPresented: $confirmResetTrip, titleVisibility: .visible) {
                 Button("清零", role: .destructive) {
@@ -720,6 +776,7 @@ struct CustomNavigationTabView: View {
 struct CustomConnectTabView: View {
     @ObservedObject var controller: DashboardController
     @ObservedObject var customStore: CustomFeatureStore
+    var dismissModalsToken: Int = 0
     @State private var showBLESettings = false
     @State private var showBLEPairing = false
     @State private var showBatterySettings = false
@@ -836,6 +893,11 @@ struct CustomConnectTabView: View {
             .sheet(isPresented: $showBatterySettings) {
                 BatterySettingsView(controller: controller, lockedBMSKind: .yanyang)
             }
+            .onChange(of: dismissModalsToken) { _ in
+                showBLESettings = false
+                showBLEPairing = false
+                showBatterySettings = false
+            }
         }
     }
 
@@ -861,6 +923,7 @@ struct CustomSettingsTabView: View {
     @ObservedObject var controller: DashboardController
     @ObservedObject var customStore: CustomFeatureStore
     @Binding var colorSchemeRaw: String
+    var dismissModalsToken: Int = 0
     @State private var showBLESettings = false
     @State private var showDiagnosticLogs = false
     @State private var copiedLogHint = false
@@ -1279,6 +1342,10 @@ struct CustomSettingsTabView: View {
             }
             .sheet(item: $exportedShareItem) { item in
                 CustomActivityShareSheet(items: [item.url])
+            }
+            .onChange(of: dismissModalsToken) { _ in
+                showBLESettings = false
+                exportedShareItem = nil
             }
         }
     }
