@@ -28,6 +28,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         static let safetyTireLowBar = "custom.safetyTireLowBar"
         static let safetyTireHighBar = "custom.safetyTireHighBar"
         static let autoStopOnPowerOff = "custom.autoStopOnPowerOffEnabled"
+        static let lastNon25MaxScaleKmh = "custom.last_non25_max_scale_kmh"
         static let deviceNominalVoltages = "custom.deviceNominalVoltages.v1"
         static let deviceBatteryProfiles = "custom.deviceBatteryProfiles.v1"
         static let defaultBatteryProfile = "custom.defaultBatteryProfile.v1"
@@ -190,6 +191,17 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @Published var lastNon25MaxScaleKmh: Double {
+        didSet {
+            let clamped = Self.clampNon25MaxScaleKmh(lastNon25MaxScaleKmh)
+            if clamped != lastNon25MaxScaleKmh {
+                lastNon25MaxScaleKmh = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Keys.lastNon25MaxScaleKmh)
+        }
+    }
+
     // 用户显式可配置的电池规格（标称电压、化学体系、串数、容量），按稳定设备 UUID 持久化
     @Published var batteryConfigChemistry: BatteryChemistry = .ternaryLithium
     /// 0 表示未手动指定串数（或由 BMS 串数配合化学体系推导）
@@ -247,6 +259,9 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         let savedAutoStop = ud.object(forKey: Keys.autoStopOnPowerOff) != nil
             ? ud.bool(forKey: Keys.autoStopOnPowerOff)
             : true
+        let savedLastNon25Scale = ud.object(forKey: Keys.lastNon25MaxScaleKmh) != nil
+            ? Self.clampNon25MaxScaleKmh(ud.double(forKey: Keys.lastNon25MaxScaleKmh))
+            : 80.0
 
         self._params = LiveCalibrationParams(
             multiplier: savedMult,
@@ -271,6 +286,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         self.safetyTireLowBar = savedTireLow
         self.safetyTireHighBar = savedTireHigh
         self.autoStopOnPowerOffEnabled = savedAutoStop
+        self.lastNon25MaxScaleKmh = savedLastNon25Scale
         if let savedData = ud.data(forKey: Keys.deviceBatteryProfiles),
            let decoded = try? JSONDecoder().decode([String: CustomBatteryPackProfile].self, from: savedData) {
             CustomRideSessionHub.shared.setPersistedBatteryProfiles(decoded)
@@ -994,6 +1010,24 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         hallSpeedMultiplier = 1.0
         lock.withLock { calibrator.resetAll() }
         pendingCalibrationSuggestion = nil
+    }
+
+    static func clampNon25MaxScaleKmh(_ value: Double) -> Double {
+        guard value.isFinite else { return 80.0 }
+        return min(160.0, max(60.0, value))
+    }
+
+    func rememberNon25MaxScaleKmh(_ scale: Double) {
+        guard scale != 25.0, scale.isFinite else { return }
+        lastNon25MaxScaleKmh = Self.clampNon25MaxScaleKmh(scale)
+    }
+
+    func toggled25ModeScale(currentMaxScaleKmh: Double) -> Double {
+        if currentMaxScaleKmh == 25.0 {
+            return Self.clampNon25MaxScaleKmh(lastNon25MaxScaleKmh)
+        }
+        rememberNon25MaxScaleKmh(currentMaxScaleKmh)
+        return 25.0
     }
 }
 #endif

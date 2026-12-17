@@ -465,7 +465,7 @@ struct CustomCockpitHomeView: View {
     private var telemetryGridCard: some View {
         let speedText: String = {
             if let v = controller.bleTelemetry.speedKmh, controller.bleState.isConnected {
-                let cal = v * customStore.hallSpeedMultiplier
+                let cal = dashboardDisplaySpeedKmh(v * customStore.hallSpeedMultiplier, maxScaleKmh: controller.maxScaleKmh)
                 return String(format: "%.1f", cal)
             }
             return controller.isDemoMode ? "模拟中" : "--"
@@ -561,7 +561,21 @@ struct CustomCockpitHomeView: View {
     }
 
     private var quickActionCard: some View {
-        VStack(spacing: 12) {
+        let is25Mode = controller.maxScaleKmh == 25.0
+        let displayDelay = NitroBoostConfig.clampStrobeDelay(controller.nitroStrobeDelaySec)
+        let strobeBadge: String = {
+            if NitroBoostConfig.isInfiniteStrobeDelay(displayDelay) { return "仅爆闪 ∞" }
+            if displayDelay <= 0.01 { return "0s 瞬入" }
+            return String(format: "%.1fs", displayDelay)
+        }()
+        let strobePresets: [(label: String, value: Double)] = [
+            ("0s 瞬入", 0.0),
+            ("1.0s", 1.0),
+            ("2.0s", 2.0),
+            ("仅爆闪 ∞", NitroBoostConfig.infiniteStrobeDelaySec)
+        ]
+
+        return VStack(spacing: 12) {
             CustomCardHeader(title: "快捷控制", systemImage: "slider.horizontal.3", tint: .blue)
 
             Toggle(isOn: $controller.isDemoMode) {
@@ -569,9 +583,74 @@ struct CustomCockpitHomeView: View {
                     .font(.subheadline)
             }
             Divider()
+            HStack(spacing: 10) {
+                Label("25 码模式", systemImage: "speedometer")
+                    .font(.subheadline)
+                Spacer()
+                Button {
+                    controller.maxScaleKmh = customStore.toggled25ModeScale(currentMaxScaleKmh: controller.maxScaleKmh)
+                } label: {
+                    Text(is25Mode ? "25 码封顶" : "常规 (\(Int(controller.maxScaleKmh.rounded())) km/h)")
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(
+                            is25Mode ? Color.orange : Color(uiColor: .tertiarySystemGroupedBackground),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(is25Mode ? .white : .primary)
+                }
+                .buttonStyle(.plain)
+            }
+            Divider()
             Toggle(isOn: $controller.nitroEnabled) {
                 Label("氮气加速特效", systemImage: "flame.fill")
                     .font(.subheadline)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("爆闪延迟")
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(strobeBadge)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(
+                            (controller.nitroEnabled ? Color.accentColor : Color.secondary).opacity(0.14),
+                            in: Capsule()
+                        )
+                        .foregroundStyle(controller.nitroEnabled ? Color.accentColor : .secondary)
+                }
+                HStack(spacing: 6) {
+                    ForEach(strobePresets, id: \.value) { preset in
+                        let isInfinitePreset = NitroBoostConfig.isInfiniteStrobeDelay(preset.value)
+                        let isSelected = controller.nitroEnabled && (isInfinitePreset
+                            ? NitroBoostConfig.isInfiniteStrobeDelay(displayDelay)
+                            : (!NitroBoostConfig.isInfiniteStrobeDelay(displayDelay) && abs(displayDelay - preset.value) < 0.05))
+                        Button {
+                            if !controller.nitroEnabled {
+                                controller.nitroEnabled = true
+                            }
+                            controller.nitroStrobeDelaySec = preset.value
+                            controller.logNitroStrobeDelayChange()
+                        } label: {
+                            Text(preset.label)
+                                .font(.caption2.weight(isSelected ? .semibold : .medium))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 7)
+                                .background(
+                                    isSelected ? Color.accentColor : Color(uiColor: .tertiarySystemGroupedBackground),
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(isSelected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
             }
             Divider()
             HStack(spacing: 10) {
@@ -847,11 +926,44 @@ struct CustomSettingsTabView: View {
                     }
 
                     Picker("表盘满量程", selection: $controller.maxScaleKmh) {
+                        Text("25 km/h").tag(25.0)
                         Text("60 km/h").tag(60.0)
                         Text("80 km/h").tag(80.0)
                         Text("100 km/h").tag(100.0)
                         Text("120 km/h").tag(120.0)
                         Text("160 km/h").tag(160.0)
+                    }
+                    .onChange(of: controller.maxScaleKmh) { newValue in
+                        customStore.rememberNon25MaxScaleKmh(newValue)
+                    }
+
+                    if controller.nitroEnabled {
+                        let displayDelay = NitroBoostConfig.clampStrobeDelay(controller.nitroStrobeDelaySec)
+                        let delayLabel: String = {
+                            if NitroBoostConfig.isInfiniteStrobeDelay(displayDelay) { return "无限（仅爆闪）" }
+                            if displayDelay <= 0.01 { return "0.0s（立即进入）" }
+                            return String(format: "%.1f 秒", displayDelay)
+                        }()
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("氮气爆闪延迟")
+                                Spacer()
+                                Text(delayLabel)
+                                    .font(.caption.monospacedDigit().weight(.semibold))
+                                    .foregroundStyle(.blue)
+                            }
+                            Slider(
+                                value: $controller.nitroStrobeDelaySec,
+                                in: NitroBoostConfig.minStrobeDelaySec...NitroBoostConfig.maxStrobeDelaySec,
+                                step: 0.1
+                            ) {
+                                Text("氮气爆闪延迟")
+                            } onEditingChanged: { editing in
+                                if !editing {
+                                    controller.logNitroStrobeDelayChange()
+                                }
+                            }
+                        }
                     }
                 }
 

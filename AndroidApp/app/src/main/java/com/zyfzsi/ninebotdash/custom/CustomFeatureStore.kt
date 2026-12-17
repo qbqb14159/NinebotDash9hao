@@ -63,6 +63,7 @@ data class CustomFeatureUiState(
     val safetyTireLowBar: Double = 1.8,
     val safetyTireHighBar: Double = 3.2,
     val autoStopOnPowerOffEnabled: Boolean = true,
+    val lastNon25MaxScaleKmh: Double = 80.0,
     val lastAutoArchivedTrip: CustomTripArchiveSummary? = null,
     val recordedTrips: List<RecordedTrip> = emptyList(),
     val recoverableTripDrafts: List<RecoverableTripDraft> = emptyList(),
@@ -152,6 +153,11 @@ class CustomFeatureStore private constructor(context: Context) {
         val savedTireLow = prefs.getFloat(KEY_SAFETY_TIRE_LOW_BAR, 1.8f).toDouble().coerceIn(1.0, 2.5)
         val savedTireHigh = prefs.getFloat(KEY_SAFETY_TIRE_HIGH_BAR, 3.2f).toDouble().coerceIn(2.4, 4.5)
         val savedAutoStop = prefs.getBoolean(KEY_AUTO_STOP_ON_POWER_OFF, true)
+        val savedLastNon25Scale = if (prefs.contains(KEY_LAST_NON25_MAX_SCALE_KMH)) {
+            clampNon25MaxScaleKmh(prefs.getFloat(KEY_LAST_NON25_MAX_SCALE_KMH, 80.0f).toDouble())
+        } else {
+            80.0
+        }
 
         liveParams = LiveCalibrationParams(
             multiplier = savedMult,
@@ -196,6 +202,7 @@ class CustomFeatureStore private constructor(context: Context) {
                 safetyTireLowBar = savedTireLow,
                 safetyTireHighBar = savedTireHigh,
                 autoStopOnPowerOffEnabled = savedAutoStop,
+                lastNon25MaxScaleKmh = savedLastNon25Scale,
                 batteryConfigChemistry = loadedDefault?.chemistry,
                 batteryConfigCellCount = loadedDefault?.sanitizedCellCount ?: 0,
                 batteryConfigNominalVoltage = loadedDefault?.sanitizedNominalVoltageV ?: 0.0,
@@ -350,6 +357,21 @@ class CustomFeatureStore private constructor(context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_STOP_ON_POWER_OFF, enabled).apply()
         _uiState.update { it.copy(autoStopOnPowerOffEnabled = enabled) }
         syncRideSessionConfig()
+    }
+
+    fun rememberNon25MaxScaleKmh(scale: Double) {
+        if (scale == 25.0 || !scale.isFinite()) return
+        val clamped = clampNon25MaxScaleKmh(scale)
+        prefs.edit().putFloat(KEY_LAST_NON25_MAX_SCALE_KMH, clamped.toFloat()).apply()
+        _uiState.update { it.copy(lastNon25MaxScaleKmh = clamped) }
+    }
+
+    fun toggled25ModeScale(currentMaxScaleKmh: Double): Double {
+        if (currentMaxScaleKmh == 25.0) {
+            return clampNon25MaxScaleKmh(_uiState.value.lastNon25MaxScaleKmh)
+        }
+        rememberNon25MaxScaleKmh(currentMaxScaleKmh)
+        return 25.0
     }
 
     private fun syncSafetyGuardianConfig() {
@@ -945,8 +967,14 @@ class CustomFeatureStore private constructor(context: Context) {
         private const val KEY_SAFETY_TIRE_LOW_BAR = "custom.safetyTireLowBar"
         private const val KEY_SAFETY_TIRE_HIGH_BAR = "custom.safetyTireHighBar"
         private const val KEY_AUTO_STOP_ON_POWER_OFF = "custom.autoStopOnPowerOffEnabled"
+        private const val KEY_LAST_NON25_MAX_SCALE_KMH = "custom.last_non25_max_scale_kmh"
         private const val KEY_DEVICE_BATTERY_PROFILES = "custom.deviceBatteryProfilesJson"
         private const val KEY_DEFAULT_BATTERY_PROFILE = "custom.defaultBatteryProfileJson"
+
+        fun clampNon25MaxScaleKmh(value: Double): Double {
+            if (!value.isFinite()) return 80.0
+            return value.coerceIn(60.0, 160.0)
+        }
 
         @Volatile
         private var instance: CustomFeatureStore? = null

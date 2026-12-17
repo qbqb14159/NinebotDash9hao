@@ -116,6 +116,8 @@ import com.zyfzsi.ninebotdash.core.navigation.NavigationTravelMode
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardBrand
 import com.zyfzsi.ninebotdash.core.telemetry.DashboardTheme
+import com.zyfzsi.ninebotdash.core.telemetry.NitroBoostConfig
+import com.zyfzsi.ninebotdash.core.telemetry.dashboardDisplaySpeedKmh
 import com.zyfzsi.ninebotdash.core.hottheme.ThemeSelection
 import com.zyfzsi.ninebotdash.custom.CustomBatteryPackProfile
 import com.zyfzsi.ninebotdash.custom.CustomColorSchemePreference
@@ -136,6 +138,7 @@ import com.zyfzsi.ninebotdash.ui.PhoneFullScreenDashboard
 import com.zyfzsi.ninebotdash.ui.P2pScannerSheet
 import com.zyfzsi.ninebotdash.ui.ThemeGalleryPage
 import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class CustomTab(val label: String, val icon: ImageVector) {
@@ -1068,8 +1071,10 @@ private fun CockpitTabContent(
 
         // 4. 4 宫格状态与遥测总览
         val speedText = when {
-            state.bleState.isConnected && state.bleTelemetry.speedKmh != null ->
-                String.format(Locale.US, "%.1f", (state.bleTelemetry.speedKmh ?: 0.0) * customState.hallSpeedMultiplier)
+            state.bleState.isConnected && state.bleTelemetry.speedKmh != null -> {
+                val calibrated = (state.bleTelemetry.speedKmh ?: 0.0) * customState.hallSpeedMultiplier
+                String.format(Locale.US, "%.1f", dashboardDisplaySpeedKmh(calibrated, state.maxScaleKmh))
+            }
             state.isDemoMode -> "模拟中"
             else -> "--"
         }
@@ -1199,6 +1204,19 @@ private fun CockpitTabContent(
         }
 
         // 6. 快捷控制分组卡
+        val is25Mode = state.maxScaleKmh == 25.0
+        val displayDelaySec = NitroBoostConfig.clampStrobeDelay(state.nitroStrobeDelaySec)
+        val strobeBadge = when {
+            NitroBoostConfig.isInfiniteStrobeDelay(displayDelaySec) -> "仅爆闪 ∞"
+            displayDelaySec <= 0.01 -> "0s 瞬入"
+            else -> String.format(Locale.US, "%.1fs", displayDelaySec)
+        }
+        val strobePresets = listOf(
+            "0s 瞬入" to 0.0,
+            "1.0s" to 1.0,
+            "2.0s" to 2.0,
+            "仅爆闪 ∞" to NitroBoostConfig.INFINITE_STROBE_DELAY_SEC
+        )
         CustomSectionCard {
             Text("快捷控制", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
             Spacer(Modifier.height(8.dp))
@@ -1208,11 +1226,95 @@ private fun CockpitTabContent(
                 onCheckedChange = { runtime.setDemoMode(it) }
             )
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("25 码模式", fontSize = 14.sp, modifier = Modifier.weight(1f))
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = if (is25Mode) Color(0xFFFF9500) else MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable {
+                            runtime.setMaxScaleKmh(customStore.toggled25ModeScale(state.maxScaleKmh))
+                        }
+                ) {
+                    Text(
+                        text = if (is25Mode) "25 码封顶" else "常规 (${state.maxScaleKmh.roundToInt()} km/h)",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        color = if (is25Mode) Color.White else MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
             CustomToggleRow(
                 title = "氮气加速特效",
                 checked = state.nitroEnabled,
                 onCheckedChange = { runtime.setNitroEnabled(it) }
             )
+            Spacer(Modifier.height(4.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "爆闪延迟",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f)
+                )
+                StatusPill(
+                    text = strobeBadge,
+                    tint = if (state.nitroEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                strobePresets.forEach { (label, presetValue) ->
+                    val isInfinitePreset = NitroBoostConfig.isInfiniteStrobeDelay(presetValue)
+                    val isSelected = state.nitroEnabled && if (isInfinitePreset) {
+                        NitroBoostConfig.isInfiniteStrobeDelay(displayDelaySec)
+                    } else {
+                        !NitroBoostConfig.isInfiniteStrobeDelay(displayDelaySec) && abs(displayDelaySec - presetValue) < 0.05
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(999.dp),
+                        color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(999.dp))
+                            .clickable {
+                                if (!state.nitroEnabled) {
+                                    runtime.setNitroEnabled(true)
+                                }
+                                runtime.setNitroStrobeDelaySec(presetValue)
+                            }
+                    ) {
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.padding(vertical = 7.dp, horizontal = 4.dp)
+                        ) {
+                            Text(
+                                text = label,
+                                fontSize = 11.sp,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(Modifier.height(10.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (!isZeeho) {
@@ -1684,15 +1786,49 @@ private fun SettingsTabContent(
             }
             Spacer(Modifier.height(8.dp))
             Text("表盘满量程 (km/h)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(60.0, 80.0, 100.0, 120.0, 160.0).forEach { scale ->
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                items(listOf(25.0, 60.0, 80.0, 100.0, 120.0, 160.0)) { scale ->
                     FilterChip(
                         selected = state.maxScaleKmh.roundToInt() == scale.roundToInt(),
-                        onClick = { runtime.setMaxScaleKmh(scale) },
-                        label = { Text("${scale.roundToInt()}", fontSize = 12.sp) },
-                        modifier = Modifier.weight(1f)
+                        onClick = {
+                            if (scale != 25.0) {
+                                customStore.rememberNon25MaxScaleKmh(scale)
+                            }
+                            runtime.setMaxScaleKmh(scale)
+                        },
+                        label = { Text("${scale.roundToInt()}", fontSize = 12.sp) }
                     )
                 }
+            }
+            if (state.nitroEnabled) {
+                val displayDelay = NitroBoostConfig.clampStrobeDelay(state.nitroStrobeDelaySec)
+                val delayLabel = when {
+                    NitroBoostConfig.isInfiniteStrobeDelay(displayDelay) -> "无限（仅爆闪）"
+                    displayDelay <= 0.01 -> "0.0s（立即进入）"
+                    else -> String.format(Locale.US, "%.1f 秒", displayDelay)
+                }
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                Spacer(Modifier.height(8.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("氮气爆闪延迟", fontSize = 14.sp, modifier = Modifier.weight(1f))
+                    Text(
+                        text = delayLabel,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Slider(
+                    value = displayDelay.toFloat(),
+                    onValueChange = { raw ->
+                        val snapped = NitroBoostConfig.clampStrobeDelay((raw * 10.0).roundToInt() / 10.0)
+                        runtime.setNitroStrobeDelaySec(snapped)
+                    },
+                    valueRange = NitroBoostConfig.MIN_STROBE_DELAY_SEC.toFloat()..NitroBoostConfig.MAX_STROBE_DELAY_SEC.toFloat(),
+                    steps = 30
+                )
             }
         }
 
