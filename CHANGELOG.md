@@ -2,6 +2,12 @@
 
 
 
+
+## [v1.7.2-custom.4] - 2026-12-20 (本地定制发版)
+
+- 基于上游 `v1.7.2` 递增定制发版 `v1.7.2-custom.4` (Build 39)。
+- 自动通过 `sync_themes.py`、`generate_xcodeproj.py`、`verify_fork_invariants.py` 与双端单测验收。
+
 ## [v1.7.2-custom.3] - 2026-12-20 (iOS 独立定制发版)
 
 - 基于 `v1.7.2-custom.2` 递增定制发版 `v1.7.2-custom.3` (Build 38)，仅发布 iOS 无签名 IPA。
