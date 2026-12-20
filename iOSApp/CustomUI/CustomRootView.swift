@@ -9,9 +9,9 @@ import UIKit
 import NinebotDashCore
 #endif
 
-/// 自有原生 4-Tab 根视图（仪表 / 导航 / 连接 / 设置）：
+/// 自有原生 4-Tab 根视图（仪表 / 骑行 / 导航 / 设置）：
 /// - 仪表渲染与全部主题 100% 复用上游 NinebotDashCore
-/// - 「连接」页集中管理九号原车蓝牙与彦阳 BMS 电池蓝牙（隐藏外接控制器，底层零删除，确保上游更新 0 冲突）
+/// - 「设备连接」集中管理九号原车蓝牙与彦阳 BMS 电池蓝牙，通过仪表顶部状态胶囊与设置页首项进入（隐藏外接控制器，底层零删除，确保上游更新 0 冲突）
 /// - 内置霍尔/GPS 速度校准弹窗与高清高德 / Apple Maps 切换
 struct CustomRootView: View {
     @StateObject private var controller = DashboardController()
@@ -41,28 +41,27 @@ struct CustomRootView: View {
                 CustomCockpitHomeView(
                     controller: controller,
                     customStore: customStore,
-                    dismissModalsToken: dismissModalsToken
+                    dismissModalsToken: dismissModalsToken,
+                    onOpenRidesTab: { selectedTab = 1 }
                 )
                 .tabItem {
                     Label("仪表", systemImage: "gauge.with.dots.needle.67percent")
                 }
                 .tag(0)
 
+                NavigationStack {
+                    TripHistoryView(customStore: customStore)
+                }
+                .tabItem {
+                    Label("骑行", systemImage: "point.topleft.down.to.point.bottomright.curvepath.fill")
+                }
+                .tag(1)
+
                 CustomNavigationTabView(controller: controller, customStore: customStore)
                     .tabItem {
                         Label("导航", systemImage: "location.north.line.fill")
                     }
-                    .tag(1)
-
-                CustomConnectTabView(
-                    controller: controller,
-                    customStore: customStore,
-                    dismissModalsToken: dismissModalsToken
-                )
-                .tabItem {
-                    Label("连接", systemImage: "antenna.radiowaves.left.and.right")
-                }
-                .tag(2)
+                    .tag(2)
 
                 CustomSettingsTabView(
                     controller: controller,
@@ -86,14 +85,14 @@ struct CustomRootView: View {
                 if controller.pendingOpenNavigationSheet {
                     controller.pendingOpenNavigationSheet = false
                     dismissModalsToken &+= 1
-                    selectedTab = 1
+                    selectedTab = 2
                 }
             }
             .onChange(of: controller.pendingOpenNavigationSheet) { shouldOpen in
                 if shouldOpen {
                     controller.pendingOpenNavigationSheet = false
                     dismissModalsToken &+= 1
-                    selectedTab = 1
+                    selectedTab = 2
                 }
             }
             .onOpenURL { url in
@@ -149,9 +148,11 @@ struct CustomCockpitHomeView: View {
     @ObservedObject var controller: DashboardController
     @ObservedObject var customStore: CustomFeatureStore
     var dismissModalsToken: Int = 0
+    var onOpenRidesTab: () -> Void = {}
     @State private var showFullScreenHUD = false
     @State private var showThemeGallery = false
     @State private var showBLESettings = false
+    @State private var showDeviceConnections = false
     @State private var confirmResetTrip = false
     @State private var draftPendingDiscard: RecoverableTripDraft?
 
@@ -194,6 +195,9 @@ struct CustomCockpitHomeView: View {
                         recoverableTripDraftBannerView(draft)
                     }
 
+                    // 0. 顶部设备连接状态胶囊（原车蓝牙 + 彦阳 BMS）
+                    deviceConnectionStatusCapsule
+
                     // 1. 实时仪表离屏渲染预览卡
                     hudPreviewCard
 
@@ -206,7 +210,7 @@ struct CustomCockpitHomeView: View {
                     // 4. 4 宫格状态与遥测总览
                     telemetryGridCard
 
-                    // 5. 骑行黑匣子记录入口卡
+                    // 5. 骑行黑匣子记录快捷入口卡（切换至「骑行」Tab）
                     tripBlackboxEntryCard
 
                     // 6. 快捷驾驶控制分组卡
@@ -221,10 +225,11 @@ struct CustomCockpitHomeView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        showBLESettings = true
+                        showDeviceConnections = true
                     } label: {
-                        Image(systemName: controller.bleState.isConnected ? "antenna.radiowaves.left.and.right" : "dot.radiowaves.left.and.right")
-                            .foregroundStyle(controller.bleState.isConnected ? .green : .secondary)
+                        let anyConnected = controller.bleState.isConnected || controller.bmsState.isConnected
+                        Image(systemName: anyConnected ? "antenna.radiowaves.left.and.right" : "dot.radiowaves.left.and.right")
+                            .foregroundStyle(anyConnected ? .green : .secondary)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
@@ -252,10 +257,26 @@ struct CustomCockpitHomeView: View {
             .sheet(isPresented: $showBLESettings) {
                 BLESettingsView(controller: controller, initialPage: .settings)
             }
+            .sheet(isPresented: $showDeviceConnections) {
+                NavigationStack {
+                    CustomConnectContentView(
+                        controller: controller,
+                        customStore: customStore,
+                        dismissModalsToken: dismissModalsToken
+                    )
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { showDeviceConnections = false }
+                                .fontWeight(.semibold)
+                        }
+                    }
+                }
+            }
             .onChange(of: dismissModalsToken) { _ in
                 showFullScreenHUD = false
                 showThemeGallery = false
                 showBLESettings = false
+                showDeviceConnections = false
                 confirmResetTrip = false
                 draftPendingDiscard = nil
             }
@@ -436,6 +457,62 @@ struct CustomCockpitHomeView: View {
             RoundedRectangle(cornerRadius: 14, style: .continuous)
                 .strokeBorder(Color.blue.opacity(0.35), lineWidth: 0.75)
         )
+    }
+
+    private var deviceConnectionStatusCapsule: some View {
+        let bleConnected = controller.bleState.isConnected
+        let bmsConnected = controller.bmsState.isConnected
+        let bmsLabel: String = {
+            guard bmsConnected else { return "彦阳 BMS 未连" }
+            if let soc = controller.bmsTelemetry.socPercent {
+                return "彦阳 BMS \(soc)%"
+            }
+            return "彦阳 BMS 在线"
+        }()
+
+        return Button {
+            showDeviceConnections = true
+        } label: {
+            HStack(spacing: 10) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(bleConnected ? Color.green : Color.secondary.opacity(0.45))
+                        .frame(width: 7, height: 7)
+                    Text(bleConnected ? "原车蓝牙已连" : "原车蓝牙未连")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(bleConnected ? .primary : .secondary)
+                        .lineLimit(1)
+                }
+
+                Divider()
+                    .frame(height: 12)
+
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(bmsConnected ? Color.green : Color.secondary.opacity(0.45))
+                        .frame(width: 7, height: 7)
+                    Text(bmsLabel)
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(bmsConnected ? .primary : .secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 3) {
+                    Text("设备连接")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.blue)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .customNativeCard(cornerRadius: 20)
+        }
+        .buttonStyle(.plain)
     }
 
     private var hudPreviewCard: some View {
@@ -634,8 +711,8 @@ struct CustomCockpitHomeView: View {
             ? String(format: "已保存 %d 趟 · 累计 %.1f km · 热力轨迹与 GPX/CSV 导出", count, totalKm)
             : "自动记录轨迹、能耗与压差极值，支持热力复盘与 GPX/CSV 导出"
 
-        return NavigationLink {
-            TripHistoryView(customStore: customStore)
+        return Button {
+            onOpenRidesTab()
         } label: {
             HStack(spacing: 12) {
                 Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
@@ -821,9 +898,25 @@ struct CustomNavigationTabView: View {
     }
 }
 
-// MARK: - 3. 连接 Tab（九号原车蓝牙 + 彦阳/智能 BMS 电池蓝牙）
+// MARK: - 3. 设备连接管理视图（九号原车蓝牙 + 彦阳/智能 BMS 电池蓝牙）
 
 struct CustomConnectTabView: View {
+    @ObservedObject var controller: DashboardController
+    @ObservedObject var customStore: CustomFeatureStore
+    var dismissModalsToken: Int = 0
+
+    var body: some View {
+        NavigationStack {
+            CustomConnectContentView(
+                controller: controller,
+                customStore: customStore,
+                dismissModalsToken: dismissModalsToken
+            )
+        }
+    }
+}
+
+struct CustomConnectContentView: View {
     @ObservedObject var controller: DashboardController
     @ObservedObject var customStore: CustomFeatureStore
     var dismissModalsToken: Int = 0
@@ -832,8 +925,7 @@ struct CustomConnectTabView: View {
     @State private var showBatterySettings = false
 
     var body: some View {
-        NavigationStack {
-            Form {
+        Form {
                 Section {
                     HStack {
                         Label("连接状态", systemImage: "antenna.radiowaves.left.and.right")
@@ -943,11 +1035,10 @@ struct CustomConnectTabView: View {
             .sheet(isPresented: $showBatterySettings) {
                 BatterySettingsView(controller: controller, lockedBMSKind: .yanyang)
             }
-            .onChange(of: dismissModalsToken) { _ in
-                showBLESettings = false
-                showBLEPairing = false
-                showBatterySettings = false
-            }
+        .onChange(of: dismissModalsToken) { _ in
+            showBLESettings = false
+            showBLEPairing = false
+            showBatterySettings = false
         }
     }
 
@@ -986,6 +1077,42 @@ struct CustomSettingsTabView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section("设备连接") {
+                    NavigationLink {
+                        CustomConnectContentView(
+                            controller: controller,
+                            customStore: customStore,
+                            dismissModalsToken: dismissModalsToken
+                        )
+                    } label: {
+                        let bleText = controller.bleState.isConnected ? "原车蓝牙已连" : "原车蓝牙未连"
+                        let bmsText: String = {
+                            guard controller.bmsState.isConnected else { return "彦阳 BMS 未连" }
+                            if let soc = controller.bmsTelemetry.socPercent {
+                                return "彦阳 BMS \(soc)%"
+                            }
+                            return "彦阳 BMS 在线"
+                        }()
+                        let anyConnected = controller.bleState.isConnected || controller.bmsState.isConnected
+                        HStack(spacing: 12) {
+                            Image(systemName: "antenna.radiowaves.left.and.right")
+                                .font(.title3.weight(.semibold))
+                                .foregroundStyle(anyConnected ? .green : .blue)
+                                .frame(width: 28)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("原车蓝牙与彦阳 BMS")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("\(bleText) · \(bmsText)")
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.vertical, 2)
+                    }
+                }
+
                 Section("外观与仪表") {
                     Picker("界面外观", selection: $colorSchemeRaw) {
                         ForEach(CustomColorSchemePreference.allCases) { pref in
