@@ -525,6 +525,9 @@ public final class DashboardRenderer {
             nitroFullyOpaque = desc.capabilities.nitroOpaqueTakeover && defaultNitroEffectIsFullyOpaque(nitroFX)
         }
 
+        let lightProxy: LightAppearanceDashCanvasProxy? = (effectiveLight && !desc.isLightAppearance)
+            ? LightAppearanceDashCanvasProxy(wrapping: canvas)
+            : nil
         let instance = store.executable(for: installId)
         if !nitroFullyOpaque {
             let needsZeehoViewport = (screenProfile.id == DashScreenProfile.zeehoSixTwoInch.id)
@@ -571,9 +574,7 @@ public final class DashboardRenderer {
                 canvas.screen = .fiveInch
             }
 
-            let activeCanvas: DashCanvas = (effectiveLight && !desc.isLightAppearance)
-                ? LightAppearanceDashCanvasProxy(wrapping: canvas)
-                : canvas
+            let activeCanvas: DashCanvas = lightProxy ?? canvas
             if let instance {
                 if let err = FluxRuntime.renderTheme(
                     instance: instance,
@@ -607,33 +608,34 @@ public final class DashboardRenderer {
             )
         }
 
+        let nitroCanvas: DashCanvas = lightProxy ?? canvas
         if let override = nitroEffectOverride {
             if isNitroOverlayFXVisible(nitroFX) {
                 let nitroCtx = makeNitroEffectContext(
-                    canvas: canvas,
+                    canvas: nitroCanvas,
                     nitroFX: nitroFX,
                     powerFX: powerFX,
                     reactiveFX: reactiveFX,
                     s: effectiveSnapshot,
-                    isLightTheme: desc.isLightAppearance
+                    isLightTheme: effectiveLight
                 )
-                override.draw(canvas, nitroCtx)
+                override.draw(nitroCanvas, nitroCtx)
             }
         } else if isNitroOverlayFXVisible(nitroFX) {
             let nitroCtx = makeNitroEffectContext(
-                canvas: canvas,
+                canvas: nitroCanvas,
                 nitroFX: nitroFX,
                 powerFX: powerFX,
                 reactiveFX: reactiveFX,
                 s: effectiveSnapshot,
-                isLightTheme: desc.isLightAppearance
+                isLightTheme: effectiveLight
             )
             if desc.capabilities.hasCustomNitroEffect, let instance {
-                if let err = FluxRuntime.renderNitro(instance: instance, installId: installId, canvas: canvas, ctx: nitroCtx) {
+                if let err = FluxRuntime.renderNitro(instance: instance, installId: installId, canvas: nitroCanvas, ctx: nitroCtx) {
                     store.recordRuntimeError(err.localizedDescription, for: installId)
                 }
             } else {
-                drawDefaultNitroEffect(canvas: canvas, ctx: nitroCtx)
+                drawDefaultNitroEffect(canvas: nitroCanvas, ctx: nitroCtx)
             }
         }
 
@@ -733,6 +735,9 @@ public final class DashboardRenderer {
         } else {
             nitroFullyOpaque = shouldSkipBaseThemeForNitro(theme: theme, nitroFX: nitroFX)
         }
+        let lightProxy: LightAppearanceDashCanvasProxy? = (effectiveLight && !theme.isLightAppearance)
+            ? LightAppearanceDashCanvasProxy(wrapping: canvas)
+            : nil
         if !nitroFullyOpaque {
             let needsZeehoViewport = (screenProfile.id == DashScreenProfile.zeehoSixTwoInch.id)
             let needsLegacyViewport = !needsZeehoViewport && !theme.capabilities.isReactiveLayout && (logicalW != Self.width || logicalH != Self.height)
@@ -782,9 +787,7 @@ public final class DashboardRenderer {
                 canvas.screen = .fiveInch
             }
 
-            let activeCanvas: DashCanvas = (effectiveLight && !theme.isLightAppearance)
-                ? LightAppearanceDashCanvasProxy(wrapping: canvas)
-                : canvas
+            let activeCanvas: DashCanvas = lightProxy ?? canvas
             dispatchRegisteredTheme(
                 theme: theme,
                 canvas: activeCanvas,
@@ -809,9 +812,7 @@ public final class DashboardRenderer {
         }
 
         // Full-bleed Nitro Boost dispatch: theme-declared `nitroEntry` (or explicit override) -> built-in default.
-        let nitroCanvas: DashCanvas = (effectiveLight && !theme.isLightAppearance)
-            ? LightAppearanceDashCanvasProxy(wrapping: canvas)
-            : canvas
+        let nitroCanvas: DashCanvas = lightProxy ?? canvas
         if let override = nitroEffectOverride {
             if isNitroOverlayFXVisible(nitroFX) {
                 let nitroCtx = makeNitroEffectContext(
@@ -1191,7 +1192,90 @@ public final class DashboardRenderer {
 
 // MARK: - CoreGraphics + CoreText Backend Adapter for DashCanvas
 
-private final class CoreGraphicsDashCanvas: DashCanvas {
+private final class CoreGraphicsDashCanvas: DashCanvas, DashCanvasLocalLuminanceSampling {
+    func sampleLocalBackdropLuminance(inLogicalRect rect: DashRect) -> LocalBackdropStats? {
+        let byteOrder = ctx.bitmapInfo.rawValue & CGBitmapInfo.byteOrderMask.rawValue
+        let isSupportedBGRA = ctx.bitsPerComponent == 8
+            && ctx.bitsPerPixel == 32
+            && byteOrder == CGBitmapInfo.byteOrder32Little.rawValue
+            && (ctx.alphaInfo == .premultipliedFirst || ctx.alphaInfo == .noneSkipFirst)
+        guard isSupportedBGRA,
+              let rawData = ctx.data,
+              ctx.width > 0,
+              ctx.height > 0,
+              ctx.bytesPerRow >= ctx.width * 4,
+              rect.x.isFinite, rect.y.isFinite, rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0.0, rect.height > 0.0 else {
+            return nil
+        }
+        let isOpaqueBGRX = (ctx.alphaInfo == .noneSkipFirst)
+        let ctm = ctx.ctm
+        let c0 = CGPoint(x: rect.x, y: rect.y).applying(ctm)
+        let c1 = CGPoint(x: rect.x + rect.width, y: rect.y).applying(ctm)
+        let c2 = CGPoint(x: rect.x, y: rect.y + rect.height).applying(ctm)
+        let c3 = CGPoint(x: rect.x + rect.width, y: rect.y + rect.height).applying(ctm)
+
+        let minXCG = min(min(c0.x, c1.x), min(c2.x, c3.x))
+        let maxXCG = max(max(c0.x, c1.x), max(c2.x, c3.x))
+        let minYCG = min(min(c0.y, c1.y), min(c2.y, c3.y))
+        let maxYCG = max(max(c0.y, c1.y), max(c2.y, c3.y))
+        guard minXCG.isFinite, maxXCG.isFinite, minYCG.isFinite, maxYCG.isFinite else {
+            return nil
+        }
+
+        let wF = CGFloat(ctx.width)
+        let hF = CGFloat(ctx.height)
+        let clampedMinX = max(0.0, min(wF, minXCG))
+        let clampedMaxX = max(0.0, min(wF, maxXCG))
+        let clampedTopY = max(0.0, min(hF, hF - maxYCG))
+        let clampedBotY = max(0.0, min(hF, hF - minYCG))
+        guard clampedMaxX > clampedMinX, clampedBotY > clampedTopY else {
+            return nil
+        }
+
+        let ptr = rawData.assumingMemoryBound(to: UInt8.self)
+        let bytesPerRow = ctx.bytesPerRow
+        let maxPx = ctx.width - 1
+        let maxPy = ctx.height - 1
+        let spanX = clampedMaxX - clampedMinX
+        let spanY = clampedBotY - clampedTopY
+        let fracs: [CGFloat] = [0.2, 0.5, 0.8]
+
+        var sumLuma = 0.0
+        var minLuma = 1.0
+        var maxLuma = 0.0
+        var count = 0
+
+        for fy in fracs {
+            let py = min(maxPy, max(0, Int((clampedTopY + spanY * fy).rounded(.down))))
+            let rowBase = py * bytesPerRow
+            for fx in fracs {
+                let px = min(maxPx, max(0, Int((clampedMinX + spanX * fx).rounded(.down))))
+                let offset = rowBase + px * 4
+                let bPremul = Int(ptr[offset])
+                let gPremul = Int(ptr[offset + 1])
+                let rPremul = Int(ptr[offset + 2])
+                let a = isOpaqueBGRX ? 255 : Int(ptr[offset + 3])
+                let invA = 255 - a
+                let r = Double(min(255, rPremul + invA)) / 255.0
+                let g = Double(min(255, gPremul + invA)) / 255.0
+                let b = Double(min(255, bPremul + invA)) / 255.0
+                let luma = 0.299 * r + 0.587 * g + 0.114 * b
+                sumLuma += luma
+                if luma < minLuma { minLuma = luma }
+                if luma > maxLuma { maxLuma = luma }
+                count += 1
+            }
+        }
+        guard count > 0 else { return nil }
+        return LocalBackdropStats(
+            meanLuma: sumLuma / Double(count),
+            minLuma: minLuma,
+            maxLuma: maxLuma,
+            sampleCount: count
+        )
+    }
+
     var screen: DashScreenProfile
     private let ctx: CGContext
     private let colorSpace: CGColorSpace

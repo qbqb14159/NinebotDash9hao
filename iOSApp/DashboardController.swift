@@ -103,6 +103,7 @@ private final class RenderPipeline {
     private var lastBLEDiagLogUptime: Double = 0
     private var lastNinebotYieldMode: Bool = false
     private var lastSentBmsMoving: Bool? = nil
+    private var lastHallCalibrationSourceWasVehicleBLE: Bool = false
     private var loggedXiaohaBgHold: Bool = false
     private var lastSnapshot: TelemetrySnapshot?
     private var wasStreamerReady: Bool = false
@@ -353,10 +354,6 @@ private final class RenderPipeline {
         let ctrl = externalControllerClient.telemetry
         let bmsTel = smartBMSClient.telemetry
         let calParams = CustomFeatureStore.shared.liveCalibrationParams()
-        let nbLeadDelta = CustomFeatureStore.shared.computeNinebotLeadDeltaKmh(
-            rawHallSpeedKmh: ble.speedKmh,
-            longitudinalG: baseSnap.longitudinalG
-        )
         let gpsSample = sensorProvider.latestGPSSampleMetadata
         let gpsAge = gpsSample?.ageSeconds(atUptime: now)
         let gpsValid = (gpsSample?.hasValidFix ?? false) && baseSnap.hasGPSFix
@@ -373,12 +370,20 @@ private final class RenderPipeline {
                 )
             }
 
-        // Prefer actual online connected device UUID (distinct from offline `preferredDeviceID`).
-        let stableUUID: String? = {
+        // Credible online BMS UUID ONLY (never falls back to vehicle BLE or offline preferred BMS).
+        let onlineBMSUUID: String? = {
             if bmsConnected,
                let liveBmsUUID = smartBMSClient.connectedDeviceID,
                CustomRideSessionHub.isValidStableDeviceUUID(liveBmsUUID) {
                 return liveBmsUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            }
+            return nil
+        }()
+
+        // Prefer actual online connected device UUID (distinct from offline `preferredDeviceID`).
+        let stableUUID: String? = {
+            if let onlineBMSUUID {
+                return onlineBMSUUID
             }
             if bleConnected,
                let liveBleUUID = bleTransport.connectedPeripheralID,
@@ -410,11 +415,12 @@ private final class RenderPipeline {
             bmsConnected: bmsConnected,
             bmsTelemetry: bmsTel,
             ninebotSpeedMultiplier: calParams.multiplier,
-            ninebotSpeedLeadDeltaKmh: nbLeadDelta,
+            ninebotSpeedLeadDeltaKmh: 0.0,
             gpsSpeedValid: gpsValid,
             gpsAgeSeconds: gpsAge,
             coordinateSample: coordSample,
             stableDeviceUUID: stableUUID,
+            onlineBMSDeviceUUID: onlineBMSUUID,
             configuredNominalVoltage: nil
         )
         _ = liveTelemetryScheduler.sampleAndIngest(raw)
@@ -502,6 +508,7 @@ private final class RenderPipeline {
         let stats = streamer.stats
 
         var snap: TelemetrySnapshot
+        var authoritativeSpeedKmh: Double = 0
         var rawBLESpeedForDiag: Double?
         var compensatedSpeedForDiag: Double?
         var diagRawGpsKmh: Double = 0
@@ -520,6 +527,10 @@ private final class RenderPipeline {
                 lastSentBmsMoving = nil
                 smartBMSClient.setVehicleMoving(nil)
             }
+            if lastHallCalibrationSourceWasVehicleBLE {
+                lastHallCalibrationSourceWasVehicleBLE = false
+                CustomFeatureStore.shared.resetCalibrationSamplingSession()
+            }
             snap = simulator.advance(
                 dt: dt,
                 dashboardConnected: stats.isConnected,
@@ -530,6 +541,7 @@ private final class RenderPipeline {
             )
             snap.maxScaleKmh = curMaxScale
             snap.isCharging = curChg
+            authoritativeSpeedKmh = snap.speedKmh
             resolvedBat = batteryResolver.resolve(
                 isDemoMode: true,
                 demoPercent: snap.vehicleBatteryPercent,
@@ -602,22 +614,37 @@ private final class RenderPipeline {
                 bmsUpdatedUptime: bmsTel.effectivePowerUpdatedUptime,
                 bmsMaxAgeSec: bmsMaxAge,
                 ninebotSpeedMultiplier: calParams.multiplier,
-                ninebotSpeedLeadDeltaKmh: nbLeadDelta,
+                ninebotSpeedLeadDeltaKmh: 0.0,
                 speedHistory: &bleSpeedHistory,
                 lastHistoryUptime: &lastBLEHistoryAt
             )
-            if !arb.controllerOwnsSpeedAndPower && bleConnected {
+            if let hallSample = HallGPSSpeedCalibrator.extractStrictVehicleBLEHallSample(
+                arbiterResult: arb,
+                ninebotConnected: bleConnected
+            ) {
+                lastHallCalibrationSourceWasVehicleBLE = true
                 CustomFeatureStore.shared.ingestLiveCalibrationSample(
                     uptime: now,
-                    rawHallSpeedKmh: arb.rawDirectSpeedForDiag,
-                    hallAgeSeconds: arb.directSpeedAgeSec,
+                    rawHallSpeedKmh: hallSample.rawHallSpeedKmh,
+                    hallAgeSeconds: hallSample.hallAgeSeconds,
                     baseGpsSnapshot: baseSnap,
                     gpsSample: sensorProvider.latestGPSSampleMetadata
                 )
+            } else if lastHallCalibrationSourceWasVehicleBLE {
+                lastHallCalibrationSourceWasVehicleBLE = false
+                CustomFeatureStore.shared.resetCalibrationSamplingSession()
             }
+            let speedSplit = HallGPSSpeedCalibrator.splitAuthoritativeAndDisplaySpeed(
+                authoritativeSnapshot: arb.snapshot,
+                ninebotLeadDeltaKmh: nbLeadDelta
+            )
+            authoritativeSpeedKmh = speedSplit.authoritativeSpeedKmh
             snap = arb.snapshot
+            snap.speedKmh = speedSplit.displaySpeedKmh
             rawBLESpeedForDiag = arb.rawDirectSpeedForDiag
-            compensatedSpeedForDiag = arb.compensatedDirectSpeedForDiag
+            compensatedSpeedForDiag = arb.snapshot.telemetrySource == .vehicleBLE
+                ? speedSplit.displaySpeedKmh
+                : arb.compensatedDirectSpeedForDiag
             bleSpeedAgeSec = arb.directSpeedAgeSec
             activeDirectSpeedHz = arb.activeDirectSpeedHz
             sourceSwitchReason = arb.sourceSwitchReason
@@ -627,7 +654,7 @@ private final class RenderPipeline {
                 bleClient.setExternalControllerYieldMode(arb.controllerOwnsSpeedAndPower)
             }
 
-            let nextBmsMoving: Bool? = bmsConnected ? (snap.speedKmh >= 2.0) : nil
+            let nextBmsMoving: Bool? = bmsConnected ? (authoritativeSpeedKmh >= 2.0) : nil
             if nextBmsMoving != lastSentBmsMoving {
                 lastSentBmsMoving = nextBmsMoving
                 smartBMSClient.setVehicleMoving(nextBmsMoving)
@@ -796,7 +823,7 @@ private final class RenderPipeline {
                 wgs84Point: wgsPt,
                 gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
                 headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
-                speedKmh: snap.speedKmh,
+                speedKmh: authoritativeSpeedKmh,
                 uptime: now,
                 tileAlignment: tileAlign,
                 fixUptime: liveCoord?.fixUptime,
@@ -816,7 +843,7 @@ private final class RenderPipeline {
                     wgs84Point: wgsPt,
                     gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
                     headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
-                    speedKmh: snap.speedKmh,
+                    speedKmh: authoritativeSpeedKmh,
                     uptime: now,
                     tileAlignment: fullScreenMap ? tileAlign : nil,
                     fixUptime: liveCoord?.fixUptime,
@@ -946,6 +973,11 @@ private final class RenderPipeline {
                 // Feed the engine's own per-frame CPU cost into the stream stats so the periodic
                 // summary reports render p50/p95 alongside frame-byte p50/p95.
                 streamer.noteRenderMs(renderer.lastRenderMs)
+                streamer.startupDiagnostics.recordRender(
+                    uptime: now,
+                    renderMs: renderer.lastRenderMs,
+                    spriteCacheEntries: renderer.spriteCacheEntryCount
+                )
                 streamer.submitFrame(pb)
             }
             if curForeground || needHTTPJPEG {
@@ -1947,6 +1979,39 @@ final class DashboardController: ObservableObject {
             pipeline.update(targetIP: targetIP)
         }
     }
+    @Published private(set) var activeStreamTargetIP: String? = nil
+
+    func applyTargetIPInput(_ raw: String) -> (ok: Bool, message: String) {
+        guard !isStreamingToNinebot else {
+            return (false, "投屏运行中已锁定目标 IP，请先停止投屏后再修改")
+        }
+        switch DashboardTargetIPPolicy.validateInput(raw, brand: dashboardModel.brand, defaultIP: dashboardModel.defaultIP) {
+        case .valid(let normalized):
+            let oldIP = targetIP
+            targetIP = normalized
+            let desc = normalized.isEmpty ? "自动发现" : normalized
+            if oldIP != normalized {
+                appendLog("目标仪表 IP 已更新为：\(desc)", category: "NINEBOT")
+            }
+            return (true, "已保存目标 IP：\(desc)")
+        case .emptyRequiresDefault(let defIP):
+            return (false, "九号仪表目标 IP 不能为空，请输入合法 IPv4 或点击恢复默认（\(defIP)）")
+        case .invalid(let msg):
+            return (false, msg)
+        }
+    }
+
+    @discardableResult
+    func restoreDefaultTargetIP() -> (ok: Bool, message: String) {
+        guard !isStreamingToNinebot else {
+            return (false, "投屏运行中已锁定目标 IP，请先停止投屏后再恢复默认")
+        }
+        let defIP = dashboardModel.defaultIP
+        targetIP = defIP
+        let desc = defIP.isEmpty ? "自动发现" : defIP
+        appendLog("目标仪表 IP 已恢复默认：\(desc)", category: "NINEBOT")
+        return (true, "已恢复默认 IP：\(desc)")
+    }
 
     @Published var dashboardModel: NinebotDashboardModel = .fiveInch {
         didSet {
@@ -1973,10 +2038,15 @@ final class DashboardController: ObservableObject {
             }
             syncTFTNaviThemeToBLEClient(forceSend: false)
             if isStreamingToNinebot {
-                let cleanedIP = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !cleanedIP.isEmpty || dashboardModel.brand == .zeeho {
+                if case .valid(let normalizedIP) = DashboardTargetIPPolicy.validateInput(
+                    targetIP,
+                    brand: dashboardModel.brand,
+                    defaultIP: dashboardModel.defaultIP
+                ) {
+                    activeStreamTargetIP = normalizedIP
+                    pipeline.update(targetIP: normalizedIP)
                     pipeline.resetFrameGate()
-                    activeStreamStartGen = streamer.start(targetIP: cleanedIP, model: dashboardModel, fps: targetFps)
+                    activeStreamStartGen = streamer.start(targetIP: normalizedIP, model: dashboardModel, fps: targetFps)
                 }
             }
         }
@@ -2647,11 +2717,11 @@ final class DashboardController: ObservableObject {
            let m = NinebotDashboardModel(rawValue: savedModel) {
             dashboardModel = m
         }
-        if let ip = d.string(forKey: "nd_target_ip"), !ip.isEmpty {
-            targetIP = ip
-        } else {
-            targetIP = dashboardModel.defaultIP
-        }
+        targetIP = DashboardTargetIPPolicy.sanitizePersistedIP(
+            d.string(forKey: "nd_target_ip"),
+            brand: dashboardModel.brand,
+            defaultIP: dashboardModel.defaultIP
+        )
         if d.object(forKey: "nd_http_port") != nil {
             httpPort = max(1024, min(65535, d.integer(forKey: "nd_http_port")))
         }
@@ -2923,9 +2993,15 @@ final class DashboardController: ObservableObject {
 
     func startNinebotStreaming(isAutoInitiated: Bool = false) {
         refreshLocalIP()
-        let cleanedIP = targetIP.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanedIP.isEmpty || dashboardModel.brand == .zeeho else {
-            appendLog("请先填写有效的仪表 IP 地址（默认 \(dashboardModel.defaultIP)）", category: "NINEBOT")
+        let normalizedIP: String
+        switch DashboardTargetIPPolicy.validateInput(targetIP, brand: dashboardModel.brand, defaultIP: dashboardModel.defaultIP) {
+        case .valid(let ip):
+            normalizedIP = ip
+        case .emptyRequiresDefault(let defIP):
+            appendLog("仪表目标 IP 不能为空，请先在设置中填写有效 IPv4 或恢复默认（\(defIP)）", category: "NINEBOT")
+            return
+        case .invalid(let msg):
+            appendLog("目标仪表 IP 无效（\(targetIP)）：\(msg)", category: "NINEBOT")
             return
         }
         cancelPendingAutoCastDelay()
@@ -2938,8 +3014,9 @@ final class DashboardController: ObservableObject {
         pendingAutoCastWiFiKey = nil
         wasStreamHeartbeatConnected = false
         logEnvironmentSnapshot(reason: "启动仪表投屏")
+        activeStreamTargetIP = normalizedIP
         pipeline.resetFrameGate()
-        pipeline.update(streaming: true, targetIP: cleanedIP)
+        pipeline.update(streaming: true, targetIP: normalizedIP)
         isStreamingToNinebot = true
         pipeline.startTimer(fps: effectiveRenderFps)
         sensorProvider.setBackgroundLocationEnabled(true)
@@ -2949,7 +3026,7 @@ final class DashboardController: ObservableObject {
             appendLog("后台静音保活：\(keepAlive.isRunning ? "已开启" : "开启失败")", category: "SYS")
         }
         streamer.setPowerSavingEnabled(powerSavingEnabled)
-        activeStreamStartGen = streamer.start(targetIP: cleanedIP, model: dashboardModel, fps: targetFps)
+        activeStreamStartGen = streamer.start(targetIP: normalizedIP, model: dashboardModel, fps: targetFps)
         syncBackgroundPowerState()
 
         // Permanent feature #2: When valid BLE credentials exist, auto-connect BLE alongside starting cast
@@ -2981,6 +3058,7 @@ final class DashboardController: ObservableObject {
         cancelPendingAutoCastDelay()
         lastManualStreamStartUptime = -.infinity
         wasStreamHeartbeatConnected = false
+        activeStreamTargetIP = nil
         pipeline.update(streaming: false)
         isStreamingToNinebot = false
         pipeline.startTimer(fps: effectiveRenderFps)

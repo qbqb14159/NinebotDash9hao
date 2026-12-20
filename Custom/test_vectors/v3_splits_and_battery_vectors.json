@@ -1,0 +1,818 @@
+{
+  "schemaVersion": 1,
+  "batch": "1C-2",
+  "description": "Cross-platform golden vectors for Phase 1C (1C-1 distance splits + 1C-2 basic battery analytics). Conservation and numeric tolerance < 1e-6; avgVoltageV/avgCellDeltaMv use time-weighted trapezoidal mean and P95 uses exact continuous-time piecewise-linear CDF.",
+  "constants": {
+    "splitLengthPresetsKm": [0.5, 1.0, 2.0, 5.0],
+    "defaultSplitLengthKm": 1.0,
+    "elevationHysteresisMeters": 1.5,
+    "minCoverageRatio": 0.85,
+    "minDistanceForEfficiencyKm": 0.10,
+    "maxContinuousGapSec": 5.0,
+    "maxPowerGapSec": 2.5,
+    "powerDeadbandWatts": 15.0,
+    "minValidVoltageV": 10.0,
+    "maxValidVoltageV": 150.0,
+    "maxValidCellDeltaMv": 5000,
+    "minConfirmedCapacityAh": 5.0,
+    "maxConfirmedCapacityAh": 300.0,
+    "maxTelemetryGapSec": 5.0,
+    "maxCurrentGapSec": 2.5,
+    "currentDeadbandAmps": 0.2,
+    "p95Method": "time_weighted_piecewise_linear_cdf"
+  },
+  "splitScenarios": [
+    {
+      "name": "exact_1km_splits_uniform_cruise",
+      "splitLengthKm": 1.0,
+      "points": [
+        { "t": 0.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 90 },
+        { "t": 2.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.75, "socPercent": 90 },
+        { "t": 5.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 11.5, "socPercent": 90 },
+        { "t": 7.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 12.25, "socPercent": 90 },
+        { "t": 10.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 13.0, "socPercent": 90 },
+        { "t": 12.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 13.75, "socPercent": 90 },
+        { "t": 15.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 14.5, "socPercent": 90 },
+        { "t": 17.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 15.25, "socPercent": 90 },
+        { "t": 20.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 16.0, "socPercent": 90 },
+        { "t": 22.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 16.75, "socPercent": 90 },
+        { "t": 25.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 17.5, "socPercent": 89 },
+        { "t": 27.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 18.25, "socPercent": 89 },
+        { "t": 30.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 19.0, "socPercent": 89 },
+        { "t": 32.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 19.75, "socPercent": 89 },
+        { "t": 35.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.5, "socPercent": 89 },
+        { "t": 37.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 21.25, "socPercent": 89 },
+        { "t": 40.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 22.0, "socPercent": 89 },
+        { "t": 42.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 22.75, "socPercent": 89 },
+        { "t": 45.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 23.5, "socPercent": 89 },
+        { "t": 47.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 24.25, "socPercent": 89 },
+        { "t": 50.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 52.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 55.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 57.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 60.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 62.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 65.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 67.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 70.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 72.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 88 },
+        { "t": 75.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 77.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 80.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 82.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 85.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 87.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 90.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 92.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 95.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 97.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 87 },
+        { "t": 100.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 25.0, "socPercent": 86 }
+      ],
+      "expected": {
+        "unavailableReason": null,
+        "segments": [
+          {
+            "index": 1, "actualDistanceKm": 1.0, "isPartialTail": false,
+            "validDurationSec": 50.0, "movingDurationSec": 50.0, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 20.0, "regenWh": 0.0, "netWh": 20.0, "whPerKm": 20.0,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": null,
+            "elevationGainMeters": 15.0, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 0, "startSocPercent": 90, "endSocPercent": 88, "socDeltaPercent": 2
+          },
+          {
+            "index": 2, "actualDistanceKm": 1.0, "isPartialTail": false,
+            "validDurationSec": 50.0, "movingDurationSec": 50.0, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 20.0, "regenWh": 0.0, "netWh": 20.0, "whPerKm": 20.0,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": null,
+            "elevationGainMeters": 0.0, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 0, "startSocPercent": 88, "endSocPercent": 86, "socDeltaPercent": 2
+          }
+        ]
+      }
+    },
+    {
+      "name": "cross_boundary_linear_split_and_zero_crossing_energy",
+      "splitLengthKm": 0.5,
+      "points": [
+        { "t": 0.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 2.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 4.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 6.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 8.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 10.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 12.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 14.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 16.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 18.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 20.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 22.0, "speedKmh": 72.0, "powerWatts": 900.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 24.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 26.5, "speedKmh": 72.0, "powerWatts": -700.0, "altitudeMeters": 15.0, "socPercent": 79 },
+        { "t": 28.5, "speedKmh": 72.0, "powerWatts": -700.0, "altitudeMeters": 15.0, "socPercent": 79 }
+      ],
+      "expected": {
+        "unavailableReason": null,
+        "segments": [
+          {
+            "index": 1, "actualDistanceKm": 0.5, "isPartialTail": false,
+            "validDurationSec": 25.0, "movingDurationSec": 25.0, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 6.6111111111, "regenWh": 0.0, "netWh": 6.6111111111, "whPerKm": 13.2222222222,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": null,
+            "elevationGainMeters": 2.0, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 0, "startSocPercent": 80, "endSocPercent": 80, "socDeltaPercent": 0
+          },
+          {
+            "index": 2, "actualDistanceKm": 0.07, "isPartialTail": true,
+            "validDurationSec": 3.5, "movingDurationSec": 3.5, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 0.0888888889, "regenWh": 0.4569444444, "netWh": -0.3680555556, "whPerKm": null,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": "insufficientDistance",
+            "elevationGainMeters": 3.0, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 0, "startSocPercent": 79, "endSocPercent": 79, "socDeltaPercent": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "exact_boundary_trailing_stationary_no_ghost_tail",
+      "splitLengthKm": 0.5,
+      "points": [
+        { "t": 0.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 2.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 5.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 7.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 10.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 12.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 15.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 17.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 20.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 22.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 24.5, "speedKmh": 54.0, "powerWatts": 720.0, "altitudeMeters": 10.0, "socPercent": 75 },
+        { "t": 26.5, "speedKmh": 0.0, "powerWatts": 72.0, "altitudeMeters": 10.0, "socPercent": 74 },
+        { "t": 27.5, "speedKmh": 0.0, "powerWatts": 72.0, "altitudeMeters": 10.0, "socPercent": 74 },
+        { "t": 28.5, "speedKmh": 0.0, "powerWatts": 72.0, "altitudeMeters": 10.0, "socPercent": 74 },
+        { "t": 29.5, "speedKmh": 0.0, "powerWatts": 72.0, "altitudeMeters": 10.0, "socPercent": 74 },
+        { "t": 30.5, "speedKmh": 0.0, "powerWatts": 72.0, "altitudeMeters": 10.0, "socPercent": 74 },
+        { "t": 31.5, "speedKmh": 0.0, "powerWatts": 72.0, "altitudeMeters": 10.0, "socPercent": 74 },
+        { "t": 32.5, "speedKmh": 0.0, "powerWatts": 72.0, "altitudeMeters": 10.0, "socPercent": 74 }
+      ],
+      "expected": {
+        "unavailableReason": null,
+        "segments": [
+          {
+            "index": 1, "actualDistanceKm": 0.5, "isPartialTail": false,
+            "validDurationSec": 32.5, "movingDurationSec": 26.5, "stoppedDurationSec": 6.0,
+            "avgSpeedKmh": 55.3846153846, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 9.94, "regenWh": 0.0, "netWh": 9.94, "whPerKm": 19.88,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": null,
+            "elevationGainMeters": 0.0, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 1, "startSocPercent": 75, "endSocPercent": 74, "socDeltaPercent": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "telemetry_gap_and_power_gap_isolation",
+      "splitLengthKm": 0.5,
+      "points": [
+        { "t": 0.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 10.0, "socPercent": 60 },
+        { "t": 2.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 10.0, "socPercent": 60 },
+        { "t": 4.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 10.0, "socPercent": 60 },
+        { "t": 6.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 10.0, "socPercent": 60 },
+        { "t": 8.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 10.0, "socPercent": 60 },
+        { "t": 10.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 10.0, "socPercent": 60 },
+        { "t": 14.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 10.0, "socPercent": 59 },
+        { "t": 22.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 30.0, "socPercent": 59 },
+        { "t": 24.0, "speedKmh": 72.0, "powerWatts": 1800.0, "altitudeMeters": 30.0, "socPercent": 58 }
+      ],
+      "expected": {
+        "unavailableReason": null,
+        "segments": [
+          {
+            "index": 1, "actualDistanceKm": 0.32, "isPartialTail": true,
+            "validDurationSec": 16.0, "movingDurationSec": 16.0, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 0.75,
+            "consumedWh": 6.0, "regenWh": 0.0, "netWh": 6.0, "whPerKm": null,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": "insufficientCoverage",
+            "elevationGainMeters": 0.0, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 0, "startSocPercent": 60, "endSocPercent": 58, "socDeltaPercent": 2
+          }
+        ]
+      }
+    },
+    {
+      "name": "stop_event_attribution_multi_split",
+      "splitLengthKm": 0.5,
+      "points": [
+        { "t": 0.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 2.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 5.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 7.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 10.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 12.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 14.5, "speedKmh": 54.0, "powerWatts": 360.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 16.5, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 17.5, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 18.5, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 19.5, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 20.5, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 21.5, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 22.5, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 24.5, "speedKmh": 54.0, "powerWatts": 720.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 26.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 50 },
+        { "t": 29.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 49 },
+        { "t": 31.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 49 },
+        { "t": 34.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 49 },
+        { "t": 36.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 49 },
+        { "t": 39.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 49 },
+        { "t": 41.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 49 },
+        { "t": 44.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 20.0, "socPercent": 49 },
+        { "t": 46.0, "speedKmh": 54.0, "powerWatts": 360.0, "altitudeMeters": 20.0, "socPercent": 49 },
+        { "t": 48.0, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 48 },
+        { "t": 49.0, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 48 },
+        { "t": 50.0, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 48 },
+        { "t": 51.0, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 48 },
+        { "t": 52.0, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 48 },
+        { "t": 53.0, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 48 },
+        { "t": 54.0, "speedKmh": 0.0, "powerWatts": 36.0, "altitudeMeters": 20.0, "socPercent": 48 }
+      ],
+      "expected": {
+        "unavailableReason": null,
+        "segments": [
+          {
+            "index": 1, "actualDistanceKm": 0.5, "isPartialTail": false,
+            "validDurationSec": 34.0, "movingDurationSec": 28.0, "stoppedDurationSec": 6.0,
+            "avgSpeedKmh": 52.9411764706, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 9.48, "regenWh": 0.0, "netWh": 9.48, "whPerKm": 18.96,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": null,
+            "elevationGainMeters": 0.0, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 1, "startSocPercent": 50, "endSocPercent": 49, "socDeltaPercent": 1
+          },
+          {
+            "index": 2, "actualDistanceKm": 0.25, "isPartialTail": true,
+            "validDurationSec": 20.0, "movingDurationSec": 14.0, "stoppedDurationSec": 6.0,
+            "avgSpeedKmh": 45.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 4.67, "regenWh": 0.0, "netWh": 4.67, "whPerKm": 18.68,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": null,
+            "elevationGainMeters": 0.0, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 1, "startSocPercent": 49, "endSocPercent": 48, "socDeltaPercent": 1
+          }
+        ]
+      }
+    },
+    {
+      "name": "missing_power_and_zero_elevation_unavailable_reasons",
+      "splitLengthKm": 0.5,
+      "points": [
+        { "t": 0.0, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 2.5, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 5.0, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 7.5, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 10.0, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 12.5, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 15.0, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 17.5, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 20.0, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 22.5, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 25.0, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 27.5, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null },
+        { "t": 30.0, "speedKmh": 72.0, "powerWatts": null, "altitudeMeters": 0.0, "socPercent": null }
+      ],
+      "expected": {
+        "unavailableReason": null,
+        "segments": [
+          {
+            "index": 1, "actualDistanceKm": 0.5, "isPartialTail": false,
+            "validDurationSec": 25.0, "movingDurationSec": 25.0, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 0.0,
+            "consumedWh": null, "regenWh": null, "netWh": null, "whPerKm": null,
+            "powerUnavailableReason": "noPowerData", "efficiencyUnavailableReason": "noPowerData",
+            "elevationGainMeters": null, "elevationLossMeters": null, "elevationUnavailableReason": "noElevationData",
+            "stopCount": 0, "startSocPercent": null, "endSocPercent": null, "socDeltaPercent": null
+          },
+          {
+            "index": 2, "actualDistanceKm": 0.1, "isPartialTail": true,
+            "validDurationSec": 5.0, "movingDurationSec": 5.0, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 0.0,
+            "consumedWh": null, "regenWh": null, "netWh": null, "whPerKm": null,
+            "powerUnavailableReason": "noPowerData", "efficiencyUnavailableReason": "noPowerData",
+            "elevationGainMeters": null, "elevationLossMeters": null, "elevationUnavailableReason": "noElevationData",
+            "stopCount": 0, "startSocPercent": null, "endSocPercent": null, "socDeltaPercent": null
+          }
+        ]
+      }
+    },
+    {
+      "name": "empty_or_all_invalid_track_unavailable",
+      "splitLengthKm": 1.0,
+      "points": [
+        { "t": 0.0, "speedKmh": 36.0, "powerWatts": 800.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 10.0, "speedKmh": 36.0, "powerWatts": 800.0, "altitudeMeters": 10.0, "socPercent": 79 }
+      ],
+      "expected": {
+        "unavailableReason": "noValidTrackIntervals",
+        "segments": []
+      }
+    },
+    {
+      "name": "cross_preset_elevation_hysteresis_invariance",
+      "splitLengthKm": 0.5,
+      "points": [
+        { "t": 0.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 2.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 4.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 6.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 8.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 10.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 12.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 14.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 16.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 18.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 20.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 22.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 23.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 },
+        { "t": 26.0, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 12.5, "socPercent": 80 },
+        { "t": 28.5, "speedKmh": 72.0, "powerWatts": 1440.0, "altitudeMeters": 10.0, "socPercent": 80 }
+      ],
+      "expected": {
+        "unavailableReason": null,
+        "segments": [
+          {
+            "index": 1, "actualDistanceKm": 0.5, "isPartialTail": false,
+            "validDurationSec": 25.0, "movingDurationSec": 25.0, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 10.0, "regenWh": 0.0, "netWh": 10.0, "whPerKm": 20.0,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": null,
+            "elevationGainMeters": 1.5, "elevationLossMeters": 0.0, "elevationUnavailableReason": null,
+            "stopCount": 0, "startSocPercent": 80, "endSocPercent": 80, "socDeltaPercent": 0
+          },
+          {
+            "index": 2, "actualDistanceKm": 0.07, "isPartialTail": true,
+            "validDurationSec": 3.5, "movingDurationSec": 3.5, "stoppedDurationSec": 0.0,
+            "avgSpeedKmh": 72.0, "maxSpeedKmh": 72.0, "powerCoverageRatio": 1.0,
+            "consumedWh": 1.4, "regenWh": 0.0, "netWh": 1.4, "whPerKm": null,
+            "powerUnavailableReason": null, "efficiencyUnavailableReason": "insufficientDistance",
+            "elevationGainMeters": 1.0, "elevationLossMeters": 2.5, "elevationUnavailableReason": null,
+            "stopCount": 0, "startSocPercent": 80, "endSocPercent": 80, "socDeltaPercent": 0
+          }
+        ]
+      }
+    }
+  ],
+  "batteryScenarios": [
+    {
+      "name": "nominal_full_coverage_voltage_celldelta_crate",
+      "confirmedCapacityAh": 40.0,
+      "summary": {
+        "durationSec": 20.0,
+        "startVoltageV": 72.0,
+        "endVoltageV": 70.0,
+        "maxCellDeltaMv": 60,
+        "peakDischargeCurrentA": 55.0
+      },
+      "points": [
+        { "t": 0.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": -20.0 },
+        { "t": 2.0, "voltageV": 71.5, "cellDeltaMv": 12, "currentA": -20.0 },
+        { "t": 4.0, "voltageV": 71.0, "cellDeltaMv": 15, "currentA": -20.0 },
+        { "t": 6.0, "voltageV": 70.2, "cellDeltaMv": 20, "currentA": -20.0 },
+        { "t": 8.0, "voltageV": 69.8, "cellDeltaMv": 25, "currentA": -20.0 },
+        { "t": 10.0, "voltageV": 70.0, "cellDeltaMv": 30, "currentA": -20.0 },
+        { "t": 12.0, "voltageV": 70.4, "cellDeltaMv": 35, "currentA": -20.0 },
+        { "t": 14.0, "voltageV": 70.6, "cellDeltaMv": 40, "currentA": -20.0 },
+        { "t": 16.0, "voltageV": 70.8, "cellDeltaMv": 45, "currentA": -20.0 },
+        { "t": 18.0, "voltageV": 70.5, "cellDeltaMv": 50, "currentA": -40.0 },
+        { "t": 20.0, "voltageV": 70.2, "cellDeltaMv": 100, "currentA": -20.0 }
+      ],
+      "expected": {
+        "referenceDurationSec": 20.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 11, "validDurationSec": 20.0, "coverageRatio": 1.0,
+          "minVoltageV": 69.8, "maxVoltageV": 72.0, "voltageSpanV": 2.2,
+          "minVoltageTimestamp": 8.0, "maxVoltageTimestamp": 0.0,
+          "avgVoltageV": 70.59, "startVoltageV": 72.0, "endVoltageV": 70.0, "voltageDropV": 2.0,
+          "extremesUnavailableReason": null, "avgUnavailableReason": null,
+          "voltageDropUnavailableReason": null, "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 11, "validDurationSec": 20.0, "coverageRatio": 1.0,
+          "minCellDeltaMv": 10, "maxCellDeltaMv": 100, "maxCellDeltaTimestamp": 20.0,
+          "summaryMaxCellDeltaMv": 60, "avgCellDeltaMv": 32.7, "p95CellDeltaMv": 75.0,
+          "distributionUnavailableReason": null, "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 40.0, "basis": "trackDerived",
+          "validCurrentDurationSec": 20.0, "dischargeCurrentDurationSec": 20.0, "currentCoverageRatio": 1.0,
+          "avgDischargeCurrentA": 22.0, "peakDischargeCurrentA": 40.0,
+          "avgDischargeCRate": 0.55, "peakDischargeCRate": 1.0,
+          "avgUnavailableReason": null, "peakUnavailableReason": null
+        }
+      }
+    },
+    {
+      "name": "real_zero_balanced_cell_delta_vs_missing_current",
+      "confirmedCapacityAh": 30.0,
+      "summary": {
+        "durationSec": 10.0,
+        "startVoltageV": null,
+        "endVoltageV": null,
+        "maxCellDeltaMv": 0,
+        "peakDischargeCurrentA": null
+      },
+      "points": [
+        { "t": 0.0, "voltageV": 72.0, "cellDeltaMv": 0, "currentA": null },
+        { "t": 2.0, "voltageV": 72.0, "cellDeltaMv": 0, "currentA": null },
+        { "t": 4.0, "voltageV": 72.0, "cellDeltaMv": 0, "currentA": null },
+        { "t": 6.0, "voltageV": 72.0, "cellDeltaMv": 0, "currentA": null },
+        { "t": 8.0, "voltageV": 72.0, "cellDeltaMv": 0, "currentA": null },
+        { "t": 10.0, "voltageV": 72.0, "cellDeltaMv": 0, "currentA": null }
+      ],
+      "expected": {
+        "referenceDurationSec": 10.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 6, "validDurationSec": 10.0, "coverageRatio": 1.0,
+          "minVoltageV": 72.0, "maxVoltageV": 72.0, "voltageSpanV": 0.0,
+          "minVoltageTimestamp": 0.0, "maxVoltageTimestamp": 0.0,
+          "avgVoltageV": 72.0, "startVoltageV": 72.0, "endVoltageV": 72.0, "voltageDropV": 0.0,
+          "extremesUnavailableReason": null, "avgUnavailableReason": null,
+          "voltageDropUnavailableReason": null, "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 6, "validDurationSec": 10.0, "coverageRatio": 1.0,
+          "minCellDeltaMv": 0, "maxCellDeltaMv": 0, "maxCellDeltaTimestamp": 0.0,
+          "summaryMaxCellDeltaMv": 0, "avgCellDeltaMv": 0.0, "p95CellDeltaMv": 0.0,
+          "distributionUnavailableReason": null, "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 30.0, "basis": null,
+          "validCurrentDurationSec": 0.0, "dischargeCurrentDurationSec": 0.0, "currentCoverageRatio": 0.0,
+          "avgDischargeCurrentA": null, "peakDischargeCurrentA": null,
+          "avgDischargeCRate": null, "peakDischargeCRate": null,
+          "avgUnavailableReason": "noCurrentData", "peakUnavailableReason": "noCurrentData"
+        }
+      }
+    },
+    {
+      "name": "unconfirmed_capacity_blocks_crate_keeps_current_diagnostics",
+      "confirmedCapacityAh": null,
+      "summary": {
+        "durationSec": 10.0,
+        "startVoltageV": null,
+        "endVoltageV": null,
+        "maxCellDeltaMv": null,
+        "peakDischargeCurrentA": null
+      },
+      "points": [
+        { "t": 0.0, "voltageV": 70.0, "cellDeltaMv": 15, "currentA": -30.0 },
+        { "t": 2.0, "voltageV": 70.0, "cellDeltaMv": 15, "currentA": -30.0 },
+        { "t": 4.0, "voltageV": 70.0, "cellDeltaMv": 15, "currentA": -30.0 },
+        { "t": 6.0, "voltageV": 70.0, "cellDeltaMv": 15, "currentA": -30.0 },
+        { "t": 8.0, "voltageV": 70.0, "cellDeltaMv": 15, "currentA": -30.0 },
+        { "t": 10.0, "voltageV": 70.0, "cellDeltaMv": 15, "currentA": -30.0 }
+      ],
+      "expected": {
+        "referenceDurationSec": 10.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 6, "validDurationSec": 10.0, "coverageRatio": 1.0,
+          "minVoltageV": 70.0, "maxVoltageV": 70.0, "voltageSpanV": 0.0,
+          "minVoltageTimestamp": 0.0, "maxVoltageTimestamp": 0.0,
+          "avgVoltageV": 70.0, "startVoltageV": 70.0, "endVoltageV": 70.0, "voltageDropV": 0.0,
+          "extremesUnavailableReason": null, "avgUnavailableReason": null,
+          "voltageDropUnavailableReason": null, "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 6, "validDurationSec": 10.0, "coverageRatio": 1.0,
+          "minCellDeltaMv": 15, "maxCellDeltaMv": 15, "maxCellDeltaTimestamp": 0.0,
+          "summaryMaxCellDeltaMv": null, "avgCellDeltaMv": 15.0, "p95CellDeltaMv": 15.0,
+          "distributionUnavailableReason": null, "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": null, "basis": "trackDerived",
+          "validCurrentDurationSec": 10.0, "dischargeCurrentDurationSec": 10.0, "currentCoverageRatio": 1.0,
+          "avgDischargeCurrentA": 30.0, "peakDischargeCurrentA": 30.0,
+          "avgDischargeCRate": null, "peakDischargeCRate": null,
+          "avgUnavailableReason": "noConfirmedCapacity", "peakUnavailableReason": "noConfirmedCapacity"
+        }
+      }
+    },
+    {
+      "name": "low_coverage_gates_averages_and_p95_preserves_observed_extremes",
+      "confirmedCapacityAh": 50.0,
+      "summary": {
+        "durationSec": 20.0,
+        "startVoltageV": null,
+        "endVoltageV": null,
+        "maxCellDeltaMv": null,
+        "peakDischargeCurrentA": null
+      },
+      "points": [
+        { "t": 0.0, "voltageV": 72.0, "cellDeltaMv": 12, "currentA": -25.0 },
+        { "t": 2.0, "voltageV": 70.0, "cellDeltaMv": 28, "currentA": -50.0 },
+        { "t": 4.0, "voltageV": 71.0, "cellDeltaMv": 18, "currentA": -25.0 },
+        { "t": 14.0, "voltageV": 69.0, "cellDeltaMv": 40, "currentA": -20.0 },
+        { "t": 16.0, "voltageV": 70.0, "cellDeltaMv": 20, "currentA": -20.0 },
+        { "t": 20.0, "voltageV": null, "cellDeltaMv": null, "currentA": null }
+      ],
+      "expected": {
+        "referenceDurationSec": 20.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 5, "validDurationSec": 6.0, "coverageRatio": 0.3,
+          "minVoltageV": 69.0, "maxVoltageV": 72.0, "voltageSpanV": 3.0,
+          "minVoltageTimestamp": 14.0, "maxVoltageTimestamp": 0.0,
+          "avgVoltageV": null, "startVoltageV": null, "endVoltageV": null, "voltageDropV": null,
+          "extremesUnavailableReason": null, "avgUnavailableReason": "insufficientCoverage",
+          "voltageDropUnavailableReason": "insufficientCoverage", "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 5, "validDurationSec": 6.0, "coverageRatio": 0.3,
+          "minCellDeltaMv": 12, "maxCellDeltaMv": 40, "maxCellDeltaTimestamp": 14.0,
+          "summaryMaxCellDeltaMv": null, "avgCellDeltaMv": null, "p95CellDeltaMv": null,
+          "distributionUnavailableReason": "insufficientCoverage", "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 50.0, "basis": "trackDerived",
+          "validCurrentDurationSec": 6.0, "dischargeCurrentDurationSec": 6.0, "currentCoverageRatio": 0.3,
+          "avgDischargeCurrentA": 31.6666666667, "peakDischargeCurrentA": 50.0,
+          "avgDischargeCRate": null, "peakDischargeCRate": 1.0,
+          "avgUnavailableReason": "insufficientCoverage", "peakUnavailableReason": null
+        }
+      }
+    },
+    {
+      "name": "summary_only_fallback_no_fabricated_track_extremes_or_p95",
+      "confirmedCapacityAh": 40.0,
+      "summary": {
+        "durationSec": 60.0,
+        "startVoltageV": 74.5,
+        "endVoltageV": 71.0,
+        "maxCellDeltaMv": 48,
+        "peakDischargeCurrentA": 60.0
+      },
+      "points": [
+        { "t": 0.0, "voltageV": null, "cellDeltaMv": null, "currentA": null },
+        { "t": 30.0, "voltageV": null, "cellDeltaMv": null, "currentA": null },
+        { "t": 60.0, "voltageV": null, "cellDeltaMv": null, "currentA": null }
+      ],
+      "expected": {
+        "referenceDurationSec": 60.0,
+        "voltage": {
+          "basis": "summaryFallback", "sampleCount": 0, "validDurationSec": 0.0, "coverageRatio": 0.0,
+          "minVoltageV": null, "maxVoltageV": null, "voltageSpanV": null,
+          "minVoltageTimestamp": null, "maxVoltageTimestamp": null,
+          "avgVoltageV": null, "startVoltageV": 74.5, "endVoltageV": 71.0, "voltageDropV": 3.5,
+          "extremesUnavailableReason": "noVoltageData", "avgUnavailableReason": "noVoltageData",
+          "voltageDropUnavailableReason": null, "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "summaryFallback", "sampleCount": 0, "validDurationSec": 0.0, "coverageRatio": 0.0,
+          "minCellDeltaMv": null, "maxCellDeltaMv": 48, "maxCellDeltaTimestamp": null,
+          "summaryMaxCellDeltaMv": 48, "avgCellDeltaMv": null, "p95CellDeltaMv": null,
+          "distributionUnavailableReason": "noCellDeltaData", "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 40.0, "basis": "summaryFallback",
+          "validCurrentDurationSec": 0.0, "dischargeCurrentDurationSec": 0.0, "currentCoverageRatio": 0.0,
+          "avgDischargeCurrentA": null, "peakDischargeCurrentA": 60.0,
+          "avgDischargeCRate": null, "peakDischargeCRate": 1.5,
+          "avgUnavailableReason": "noCurrentData", "peakUnavailableReason": null
+        }
+      }
+    },
+    {
+      "name": "regen_only_downhill_no_discharge_current",
+      "confirmedCapacityAh": 30.0,
+      "summary": {
+        "durationSec": 10.0,
+        "startVoltageV": null,
+        "endVoltageV": null,
+        "maxCellDeltaMv": null,
+        "peakDischargeCurrentA": null
+      },
+      "points": [
+        { "t": 0.0, "voltageV": 71.0, "cellDeltaMv": 8, "currentA": 15.0 },
+        { "t": 2.0, "voltageV": 71.0, "cellDeltaMv": 8, "currentA": 15.0 },
+        { "t": 4.0, "voltageV": 71.0, "cellDeltaMv": 8, "currentA": 15.0 },
+        { "t": 6.0, "voltageV": 71.0, "cellDeltaMv": 8, "currentA": 15.0 },
+        { "t": 8.0, "voltageV": 71.0, "cellDeltaMv": 8, "currentA": 15.0 },
+        { "t": 10.0, "voltageV": 71.0, "cellDeltaMv": 8, "currentA": 15.0 }
+      ],
+      "expected": {
+        "referenceDurationSec": 10.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 6, "validDurationSec": 10.0, "coverageRatio": 1.0,
+          "minVoltageV": 71.0, "maxVoltageV": 71.0, "voltageSpanV": 0.0,
+          "minVoltageTimestamp": 0.0, "maxVoltageTimestamp": 0.0,
+          "avgVoltageV": 71.0, "startVoltageV": 71.0, "endVoltageV": 71.0, "voltageDropV": 0.0,
+          "extremesUnavailableReason": null, "avgUnavailableReason": null,
+          "voltageDropUnavailableReason": null, "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 6, "validDurationSec": 10.0, "coverageRatio": 1.0,
+          "minCellDeltaMv": 8, "maxCellDeltaMv": 8, "maxCellDeltaTimestamp": 0.0,
+          "summaryMaxCellDeltaMv": null, "avgCellDeltaMv": 8.0, "p95CellDeltaMv": 8.0,
+          "distributionUnavailableReason": null, "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 30.0, "basis": "trackDerived",
+          "validCurrentDurationSec": 10.0, "dischargeCurrentDurationSec": 0.0, "currentCoverageRatio": 1.0,
+          "avgDischargeCurrentA": null, "peakDischargeCurrentA": null,
+          "avgDischargeCRate": null, "peakDischargeCRate": null,
+          "avgUnavailableReason": "noDischargeCurrent", "peakUnavailableReason": "noDischargeCurrent"
+        }
+      }
+    },
+    {
+      "name": "invalid_telemetry_filtering_and_zero_crossing_current_split",
+      "confirmedCapacityAh": 20.0,
+      "summary": {
+        "durationSec": 4.0,
+        "startVoltageV": null,
+        "endVoltageV": null,
+        "maxCellDeltaMv": null,
+        "peakDischargeCurrentA": null
+      },
+      "points": [
+        { "t": 0.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": -10.0 },
+        { "t": 2.0, "voltageV": 0.0, "cellDeltaMv": -5, "currentA": 10.0 },
+        { "t": 4.0, "voltageV": 71.0, "cellDeltaMv": 20, "currentA": 10.0 }
+      ],
+      "expected": {
+        "referenceDurationSec": 4.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 2, "validDurationSec": 0.0, "coverageRatio": 0.0,
+          "minVoltageV": 71.0, "maxVoltageV": 72.0, "voltageSpanV": 1.0,
+          "minVoltageTimestamp": 4.0, "maxVoltageTimestamp": 0.0,
+          "avgVoltageV": null, "startVoltageV": null, "endVoltageV": null, "voltageDropV": null,
+          "extremesUnavailableReason": null, "avgUnavailableReason": "insufficientCoverage",
+          "voltageDropUnavailableReason": "insufficientCoverage", "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 2, "validDurationSec": 0.0, "coverageRatio": 0.0,
+          "minCellDeltaMv": 10, "maxCellDeltaMv": 20, "maxCellDeltaTimestamp": 4.0,
+          "summaryMaxCellDeltaMv": null, "avgCellDeltaMv": null, "p95CellDeltaMv": null,
+          "distributionUnavailableReason": "insufficientCoverage", "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 20.0, "basis": "trackDerived",
+          "validCurrentDurationSec": 4.0, "dischargeCurrentDurationSec": 1.0, "currentCoverageRatio": 1.0,
+          "avgDischargeCurrentA": 5.0, "peakDischargeCurrentA": 10.0,
+          "avgDischargeCRate": 0.25, "peakDischargeCRate": 0.5,
+          "avgUnavailableReason": null, "peakUnavailableReason": null
+        }
+      }
+    },
+    {
+      "name": "sparse_3s_current_and_isolated_spike_preserve_peak_crate",
+      "confirmedCapacityAh": 40.0,
+      "summary": {
+        "durationSec": 10.0,
+        "startVoltageV": null,
+        "endVoltageV": null,
+        "maxCellDeltaMv": null,
+        "peakDischargeCurrentA": null
+      },
+      "points": [
+        { "t": 0.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": -20.0 },
+        { "t": 1.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": -20.0 },
+        { "t": 2.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": -20.0 },
+        { "t": 5.0, "voltageV": 68.0, "cellDeltaMv": 30, "currentA": -95.0 },
+        { "t": 8.0, "voltageV": 71.0, "cellDeltaMv": 12, "currentA": -20.0 },
+        { "t": 9.0, "voltageV": 71.0, "cellDeltaMv": 12, "currentA": -20.0 },
+        { "t": 10.0, "voltageV": 71.0, "cellDeltaMv": 12, "currentA": -20.0 }
+      ],
+      "expected": {
+        "referenceDurationSec": 10.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 7, "validDurationSec": 10.0, "coverageRatio": 1.0,
+          "minVoltageV": 68.0, "maxVoltageV": 72.0, "voltageSpanV": 4.0,
+          "minVoltageTimestamp": 5.0, "maxVoltageTimestamp": 0.0,
+          "avgVoltageV": 70.45, "startVoltageV": 72.0, "endVoltageV": 71.0, "voltageDropV": 1.0,
+          "extremesUnavailableReason": null, "avgUnavailableReason": null,
+          "voltageDropUnavailableReason": null, "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 7, "validDurationSec": 10.0, "coverageRatio": 1.0,
+          "minCellDeltaMv": 10, "maxCellDeltaMv": 30, "maxCellDeltaTimestamp": 5.0,
+          "summaryMaxCellDeltaMv": null, "avgCellDeltaMv": 16.7, "p95CellDeltaMv": 28.4210526316,
+          "distributionUnavailableReason": null, "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 40.0, "basis": "trackDerived",
+          "validCurrentDurationSec": 4.0, "dischargeCurrentDurationSec": 4.0, "currentCoverageRatio": 0.4,
+          "avgDischargeCurrentA": 20.0, "peakDischargeCurrentA": 95.0,
+          "avgDischargeCRate": null, "peakDischargeCRate": 2.375,
+          "avgUnavailableReason": "insufficientCoverage", "peakUnavailableReason": null
+        }
+      }
+    },
+    {
+      "name": "low_coverage_mid_ride_track_uses_authoritative_summary_voltage_drop",
+      "confirmedCapacityAh": 40.0,
+      "summary": {
+        "durationSec": 600.0,
+        "startVoltageV": 82.0,
+        "endVoltageV": 70.0,
+        "maxCellDeltaMv": null,
+        "peakDischargeCurrentA": null
+      },
+      "points": [
+        { "t": 300.0, "voltageV": 74.0, "cellDeltaMv": 15, "currentA": null },
+        { "t": 302.0, "voltageV": 73.8, "cellDeltaMv": 18, "currentA": null }
+      ],
+      "expected": {
+        "referenceDurationSec": 600.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 2, "validDurationSec": 2.0, "coverageRatio": 0.0033333333,
+          "minVoltageV": 73.8, "maxVoltageV": 74.0, "voltageSpanV": 0.2,
+          "minVoltageTimestamp": 302.0, "maxVoltageTimestamp": 300.0,
+          "avgVoltageV": null, "startVoltageV": 82.0, "endVoltageV": 70.0, "voltageDropV": 12.0,
+          "extremesUnavailableReason": null, "avgUnavailableReason": "insufficientCoverage",
+          "voltageDropUnavailableReason": null, "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 2, "validDurationSec": 2.0, "coverageRatio": 0.0033333333,
+          "minCellDeltaMv": 15, "maxCellDeltaMv": 18, "maxCellDeltaTimestamp": 302.0,
+          "summaryMaxCellDeltaMv": null, "avgCellDeltaMv": null, "p95CellDeltaMv": null,
+          "distributionUnavailableReason": "insufficientCoverage", "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 40.0, "basis": null,
+          "validCurrentDurationSec": 0.0, "dischargeCurrentDurationSec": 0.0, "currentCoverageRatio": 0.0,
+          "avgDischargeCurrentA": null, "peakDischargeCurrentA": null,
+          "avgDischargeCRate": null, "peakDischargeCRate": null,
+          "avgUnavailableReason": "noCurrentData", "peakUnavailableReason": "noCurrentData"
+        }
+      }
+    },
+    {
+      "name": "non_uniform_1hz_4hz_sampling_time_weighted_mean_and_p95",
+      "confirmedCapacityAh": 40.0,
+      "summary": {
+        "durationSec": 60.0,
+        "startVoltageV": null,
+        "endVoltageV": null,
+        "maxCellDeltaMv": null,
+        "peakDischargeCurrentA": null
+      },
+      "points": [
+        { "t": 0.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 5.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 10.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 15.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 20.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 25.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 30.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 35.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 40.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 45.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 50.0, "voltageV": 72.0, "cellDeltaMv": 10, "currentA": null },
+        { "t": 50.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 51.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 51.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 52.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 52.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 53.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 53.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 54.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 54.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 55.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 55.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 56.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 56.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 57.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 57.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 58.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 58.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 59.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 59.5, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null },
+        { "t": 60.0, "voltageV": 66.0, "cellDeltaMv": 80, "currentA": null }
+      ],
+      "expected": {
+        "referenceDurationSec": 60.0,
+        "voltage": {
+          "basis": "trackDerived", "sampleCount": 31, "validDurationSec": 60.0, "coverageRatio": 1.0,
+          "minVoltageV": 66.0, "maxVoltageV": 72.0, "voltageSpanV": 6.0,
+          "minVoltageTimestamp": 50.5, "maxVoltageTimestamp": 0.0,
+          "avgVoltageV": 71.025, "startVoltageV": 72.0, "endVoltageV": 66.0, "voltageDropV": 6.0,
+          "extremesUnavailableReason": null, "avgUnavailableReason": null,
+          "voltageDropUnavailableReason": null, "unavailableReason": null
+        },
+        "cellDelta": {
+          "basis": "trackDerived", "sampleCount": 31, "validDurationSec": 60.0, "coverageRatio": 1.0,
+          "minCellDeltaMv": 10, "maxCellDeltaMv": 80, "maxCellDeltaTimestamp": 50.5,
+          "summaryMaxCellDeltaMv": null, "avgCellDeltaMv": 21.375, "p95CellDeltaMv": 80.0,
+          "distributionUnavailableReason": null, "unavailableReason": null
+        },
+        "cRate": {
+          "confirmedCapacityAh": 40.0, "basis": null,
+          "validCurrentDurationSec": 0.0, "dischargeCurrentDurationSec": 0.0, "currentCoverageRatio": 0.0,
+          "avgDischargeCurrentA": null, "peakDischargeCurrentA": null,
+          "avgDischargeCRate": null, "peakDischargeCRate": null,
+          "avgUnavailableReason": "noCurrentData", "peakUnavailableReason": "noCurrentData"
+        }
+      }
+    }
+  ]
+}

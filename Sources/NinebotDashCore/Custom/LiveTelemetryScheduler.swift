@@ -61,6 +61,8 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
         public var gpsAgeSeconds: TimeInterval?
         public var coordinateSample: LiveTrackCoordinateSample?
         public var stableDeviceUUID: String?
+        /// Credible online BMS device UUID only (never vehicle BLE or offline preferred fallback).
+        public var onlineBMSDeviceUUID: String?
         public var configuredNominalVoltage: Double?
 
         public init(
@@ -90,6 +92,7 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
             gpsAgeSeconds: TimeInterval? = nil,
             coordinateSample: LiveTrackCoordinateSample? = nil,
             stableDeviceUUID: String? = nil,
+            onlineBMSDeviceUUID: String? = nil,
             configuredNominalVoltage: Double? = nil
         ) {
             self.baseGpsSnapshot = baseGpsSnapshot
@@ -118,6 +121,7 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
             self.gpsAgeSeconds = gpsAgeSeconds
             self.coordinateSample = coordinateSample
             self.stableDeviceUUID = stableDeviceUUID
+            self.onlineBMSDeviceUUID = onlineBMSDeviceUUID
             self.configuredNominalVoltage = configuredNominalVoltage
         }
     }
@@ -222,7 +226,9 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
                 bmsUpdatedUptime: bmsPowerUpdatedAt,
                 bmsMaxAgeSec: bmsMaxAge,
                 ninebotSpeedMultiplier: raw.ninebotSpeedMultiplier,
-                ninebotSpeedLeadDeltaKmh: raw.ninebotSpeedLeadDeltaKmh,
+                // Unified statistics anti-bypass contract (SPEED-03):
+                // Ride statistics & blackbox MUST always use calibrated Hall speed WITHOUT display lead prediction.
+                ninebotSpeedLeadDeltaKmh: 0.0,
                 speedHistory: &_speedHistory,
                 lastHistoryUptime: &_lastHistoryUptime
             )
@@ -258,6 +264,8 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
                 gpsSpeedValid: raw.gpsSpeedValid,
                 gpsAgeSeconds: raw.gpsAgeSeconds,
                 deviceId: raw.stableDeviceUUID,
+                bmsConnected: raw.bmsConnected,
+                onlineBMSDeviceUUID: raw.onlineBMSDeviceUUID,
                 configuredNominalVoltage: raw.configuredNominalVoltage,
                 powerSource: finalArb.powerSource,
                 powerAgeSeconds: finalArb.powerAgeSec,

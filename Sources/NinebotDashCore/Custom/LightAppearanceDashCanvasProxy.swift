@@ -17,6 +17,51 @@ public enum GlobalDashboardLightMode {
     }
 }
 
+/// Local luminance statistics sampled from pixels already rendered beneath a text region.
+public struct LocalBackdropStats: Equatable, Sendable {
+    public let meanLuma: Double
+    public let minLuma: Double
+    public let maxLuma: Double
+    public let sampleCount: Int
+
+    public init(meanLuma: Double, minLuma: Double, maxLuma: Double, sampleCount: Int) {
+        self.meanLuma = min(1.0, max(0.0, meanLuma.isFinite ? meanLuma : 0.5))
+        self.minLuma = min(1.0, max(0.0, minLuma.isFinite ? minLuma : self.meanLuma))
+        self.maxLuma = min(1.0, max(self.minLuma, maxLuma.isFinite ? maxLuma : self.meanLuma))
+        self.sampleCount = max(0, sampleCount)
+    }
+
+    public var lumaRange: Double {
+        max(0.0, maxLuma - minLuma)
+    }
+}
+
+/// Optional capability implemented by raster-backed `DashCanvas` implementations to sample
+/// local pixel luminance beneath text without modifying the upstream `DashCanvas` protocol.
+public protocol DashCanvasLocalLuminanceSampling: AnyObject {
+    func sampleLocalBackdropLuminance(inLogicalRect rect: DashRect) -> LocalBackdropStats?
+}
+
+/// Resolved text styling after local-contrast adaptation over an image/pattern backdrop.
+public struct ResolvedBackdropTextStyle: Equatable, Sendable {
+    public let color: DashColor
+    public let strokeColor: DashColor?
+    public let strokeWidthPercent: Double
+    public let glowColor: DashColor?
+
+    public init(
+        color: DashColor,
+        strokeColor: DashColor?,
+        strokeWidthPercent: Double,
+        glowColor: DashColor?
+    ) {
+        self.color = color
+        self.strokeColor = strokeColor
+        self.strokeWidthPercent = strokeWidthPercent
+        self.glowColor = glowColor
+    }
+}
+
 /// Maps dark-cockpit `DashColor` (0...255 RGB, 0...1 alpha) into crisp daytime
 /// white-background equivalents while preserving vivid brand/telemetry hues.
 public enum LightAppearanceColorMapper {
@@ -93,6 +138,178 @@ public enum LightAppearanceColorMapper {
         }
     }
 
+    /// Adapts text fill, stroke, and glow to the local luminance directly behind the text rect
+    /// (prioritizing local legibility over whole-image average brightness).
+    public static func resolveTextAppearanceOverBackdrop(
+        color: DashColor,
+        strokeColor: DashColor?,
+        strokeWidthPercent: Double,
+        glowColor: DashColor?,
+        backdrop: LocalBackdropStats
+    ) -> ResolvedBackdropTextStyle {
+        let nr = clamp01(color.r / 255.0)
+        let ng = clamp01(color.g / 255.0)
+        let nb = clamp01(color.b / 255.0)
+        let a = clamp01(color.a)
+
+        let maxC = max(nr, max(ng, nb))
+        let minC = min(nr, min(ng, nb))
+        let chroma = maxC - minC
+        let luma = 0.299 * nr + 0.587 * ng + 0.114 * nb
+        let isNeutral = chroma < 0.12
+
+        let bgLuma = clamp01(backdrop.meanLuma)
+        let isBusyPattern = backdrop.lumaRange >= 0.35
+        let isMidToneBand = bgLuma >= 0.44 && bgLuma <= 0.56
+        let callerHasStroke = strokeColor != nil && strokeWidthPercent != 0.0
+
+        let outColor: DashColor
+        let textIsLight: Bool
+
+        if isNeutral {
+            if bgLuma < 0.44 {
+                outColor = DashColor(r: 247.0, g: 250.0, b: 255.0, a: a)
+                textIsLight = true
+            } else if bgLuma > 0.56 {
+                outColor = DashColor(r: 16.0, g: 21.0, b: 28.0, a: a)
+                textIsLight = false
+            } else if bgLuma < 0.50 {
+                outColor = DashColor(r: 247.0, g: 250.0, b: 255.0, a: a)
+                textIsLight = true
+            } else {
+                outColor = DashColor(r: 16.0, g: 21.0, b: 28.0, a: a)
+                textIsLight = false
+            }
+        } else {
+            if bgLuma >= 0.48 {
+                outColor = mapColor(color, role: .foreground)
+                textIsLight = false
+            } else {
+                // Keep vivid accent bright on dark image regions; gently lift overly dark accents.
+                if luma < 0.34, luma > 0.001 {
+                    let lift = min(1.85, 0.42 / luma)
+                    outColor = DashColor(
+                        r: clamp01(nr * lift) * 255.0,
+                        g: clamp01(ng * lift) * 255.0,
+                        b: clamp01(nb * lift) * 255.0,
+                        a: a
+                    )
+                } else {
+                    outColor = DashColor(r: nr * 255.0, g: ng * 255.0, b: nb * 255.0, a: a)
+                }
+                let outLuma = (0.299 * outColor.r + 0.587 * outColor.g + 0.114 * outColor.b) / 255.0
+                textIsLight = outLuma >= 0.45
+            }
+        }
+
+        let outStrokeColor: DashColor?
+        let outStrokeWidth: Double
+        if callerHasStroke, let existingStroke = strokeColor {
+            outStrokeWidth = strokeWidthPercent
+            let sAlpha = clamp01(existingStroke.a)
+            outStrokeColor = textIsLight
+                ? DashColor(r: 12.0, g: 16.0, b: 24.0, a: max(0.70, sAlpha))
+                : DashColor(r: 248.0, g: 251.0, b: 255.0, a: max(0.75, sAlpha))
+        } else if isMidToneBand || isBusyPattern {
+            outStrokeWidth = isNeutral ? -4.0 : -3.5
+            outStrokeColor = textIsLight
+                ? DashColor(r: 12.0, g: 16.0, b: 24.0, a: 0.78 * a)
+                : DashColor(r: 250.0, g: 252.0, b: 255.0, a: 0.82 * a)
+        } else {
+            outStrokeColor = nil
+            outStrokeWidth = 0.0
+        }
+
+        let outGlow: DashColor? = glowColor.map { glow in
+            if bgLuma < 0.48 {
+                return DashColor(
+                    r: clamp01(glow.r / 255.0) * 255.0,
+                    g: clamp01(glow.g / 255.0) * 255.0,
+                    b: clamp01(glow.b / 255.0) * 255.0,
+                    a: clamp01(glow.a) * 0.45
+                )
+            }
+            return mapColor(glow, role: .glow)
+        }
+
+        return ResolvedBackdropTextStyle(
+            color: outColor,
+            strokeColor: outStrokeColor,
+            strokeWidthPercent: outStrokeWidth,
+            glowColor: outGlow
+        )
+    }
+
+    /// Adapts gradient text stops and glow over an image/pattern backdrop.
+    public static func resolveGradientTextOverBackdrop(
+        colors: [DashColor],
+        glowColor: DashColor,
+        backdrop: LocalBackdropStats
+    ) -> (colors: [DashColor], glowColor: DashColor) {
+        let bgLuma = clamp01(backdrop.meanLuma)
+        if bgLuma < 0.46 {
+            let adapted = colors.map { c -> DashColor in
+                let nr = clamp01(c.r / 255.0)
+                let ng = clamp01(c.g / 255.0)
+                let nb = clamp01(c.b / 255.0)
+                let a = clamp01(c.a)
+                let chroma = max(nr, max(ng, nb)) - min(nr, min(ng, nb))
+                let luma = 0.299 * nr + 0.587 * ng + 0.114 * nb
+                if chroma < 0.12 {
+                    // Map neutral gradient stops monotonically into a bright high-contrast band [0.76, 0.98]
+                    // over dark backdrops, preserving stop gradation and alpha.
+                    let v = 0.76 + luma * 0.22
+                    return DashColor(
+                        r: v * 255.0,
+                        g: min(1.0, v + 0.008) * 255.0,
+                        b: min(1.0, v + 0.02) * 255.0,
+                        a: a
+                    )
+                }
+                if luma < 0.34, luma > 0.001 {
+                    let lift = min(1.85, 0.42 / luma)
+                    return DashColor(
+                        r: clamp01(nr * lift) * 255.0,
+                        g: clamp01(ng * lift) * 255.0,
+                        b: clamp01(nb * lift) * 255.0,
+                        a: a
+                    )
+                }
+                return DashColor(r: nr * 255.0, g: ng * 255.0, b: nb * 255.0, a: a)
+            }
+            let adaptedGlow = DashColor(
+                r: clamp01(glowColor.r / 255.0) * 255.0,
+                g: clamp01(glowColor.g / 255.0) * 255.0,
+                b: clamp01(glowColor.b / 255.0) * 255.0,
+                a: clamp01(glowColor.a) * 0.45
+            )
+            return (adapted, adaptedGlow)
+        }
+
+        // Bright backdrop (bgLuma >= 0.46): neutral gradient stops (including dark grays / black)
+        // must stay in a dark high-contrast band [0.06, 0.28] instead of inverting to light gray
+        // via `mapColor(.foreground)`'s dark-track branch.
+        let adapted = colors.map { c -> DashColor in
+            let nr = clamp01(c.r / 255.0)
+            let ng = clamp01(c.g / 255.0)
+            let nb = clamp01(c.b / 255.0)
+            let a = clamp01(c.a)
+            let chroma = max(nr, max(ng, nb)) - min(nr, min(ng, nb))
+            let luma = 0.299 * nr + 0.587 * ng + 0.114 * nb
+            if chroma < 0.12 {
+                let v = 0.06 + luma * 0.22
+                return DashColor(
+                    r: v * 255.0,
+                    g: v * 255.0,
+                    b: min(1.0, v + 0.015) * 255.0,
+                    a: a
+                )
+            }
+            return mapColor(c, role: .foreground)
+        }
+        return (adapted, mapColor(glowColor, role: .glow))
+    }
+
     private static func darkenBrightAccent(
         nr: Double,
         ng: Double,
@@ -120,8 +337,10 @@ public enum LightAppearanceColorMapper {
 
 /// Zero-conflict `DashCanvas` proxy that converts any dark-appearance theme into
 /// a high-contrast daytime white-background cockpit on the fly.
+/// Instantiated fresh per frame, ensuring zero cross-frame or theme-switch cache contamination.
 public final class LightAppearanceDashCanvasProxy: DashCanvas {
     private let base: DashCanvas
+    private var hasDrawnImageBackdrop: Bool = false
 
     public init(wrapping base: DashCanvas) {
         self.base = base
@@ -272,6 +491,28 @@ public final class LightAppearanceDashCanvasProxy: DashCanvas {
         )
     }
 
+    private func estimatedLogicalTextRect(
+        text: String,
+        x: Double,
+        y: Double,
+        size: Double,
+        align: DashTextAlign,
+        kern: Double
+    ) -> DashRect? {
+        guard !text.isEmpty, x.isFinite, y.isFinite, size.isFinite, size > 0.0 else { return nil }
+        let safeKern = kern.isFinite ? kern : 0.0
+        let count = max(1, text.count)
+        let estimatedW = max(size * 0.65, Double(count) * size * 0.62 + max(0.0, Double(count - 1) * safeKern))
+        let estimatedH = size * 1.1
+        let originX: Double
+        switch align {
+        case .left: originX = x
+        case .center: originX = x - estimatedW * 0.5
+        case .right: originX = x - estimatedW
+        }
+        return DashRect(x: originX, y: y - estimatedH * 0.5, width: estimatedW, height: estimatedH)
+    }
+
     public func drawText(
         text: String,
         x: Double,
@@ -287,6 +528,30 @@ public final class LightAppearanceDashCanvasProxy: DashCanvas {
         strokeColor: DashColor?,
         strokeWidthPercent: Double
     ) {
+        if hasDrawnImageBackdrop,
+           let sampler = base as? DashCanvasLocalLuminanceSampling,
+           let rect = estimatedLogicalTextRect(text: text, x: x, y: y, size: size, align: align, kern: kern),
+           let stats = sampler.sampleLocalBackdropLuminance(inLogicalRect: rect),
+           stats.sampleCount > 0 {
+            let resolved = LightAppearanceColorMapper.resolveTextAppearanceOverBackdrop(
+                color: color,
+                strokeColor: strokeColor,
+                strokeWidthPercent: strokeWidthPercent,
+                glowColor: glowColor,
+                backdrop: stats
+            )
+            base.drawText(
+                text: text, x: x, y: y, size: size, weight: weight,
+                color: resolved.color,
+                align: align, monoDigits: monoDigits,
+                glowColor: resolved.glowColor,
+                skew: skew, kern: kern,
+                strokeColor: resolved.strokeColor,
+                strokeWidthPercent: resolved.strokeWidthPercent
+            )
+            return
+        }
+
         base.drawText(
             text: text, x: x, y: y, size: size, weight: weight,
             color: LightAppearanceColorMapper.mapColor(color, role: .foreground),
@@ -310,6 +575,25 @@ public final class LightAppearanceDashCanvasProxy: DashCanvas {
         kern: Double,
         horizontal: Bool
     ) {
+        if hasDrawnImageBackdrop,
+           let sampler = base as? DashCanvasLocalLuminanceSampling,
+           let rect = estimatedLogicalTextRect(text: text, x: x, y: y, size: size, align: align, kern: kern),
+           let stats = sampler.sampleLocalBackdropLuminance(inLogicalRect: rect),
+           stats.sampleCount > 0 {
+            let resolved = LightAppearanceColorMapper.resolveGradientTextOverBackdrop(
+                colors: colors,
+                glowColor: glowColor,
+                backdrop: stats
+            )
+            base.drawGradientText(
+                text: text, x: x, y: y, size: size,
+                colors: resolved.colors,
+                glowColor: resolved.glowColor,
+                skew: skew, align: align, kern: kern, horizontal: horizontal
+            )
+            return
+        }
+
         base.drawGradientText(
             text: text, x: x, y: y, size: size,
             colors: colors.map { LightAppearanceColorMapper.mapColor($0, role: .foreground) },
@@ -332,6 +616,9 @@ public final class LightAppearanceDashCanvasProxy: DashCanvas {
         alpha: Double,
         additive: Bool
     ) {
+        if alpha > 0.004 && width.isFinite && height.isFinite && width > 0.0 && height > 0.0 {
+            hasDrawnImageBackdrop = true
+        }
         base.drawImage(
             name: name, cx: cx, cy: cy, width: width, height: height,
             anchorX: anchorX, anchorY: anchorY, rotationDeg: rotationDeg,
@@ -345,6 +632,9 @@ public final class LightAppearanceDashCanvasProxy: DashCanvas {
     }
 
     public func drawCustomWallpaper(rect: DashRect) {
+        if base.hasCustomWallpaper && rect.width.isFinite && rect.height.isFinite && rect.width > 0.0 && rect.height > 0.0 {
+            hasDrawnImageBackdrop = true
+        }
         base.drawCustomWallpaper(rect: rect)
     }
 }

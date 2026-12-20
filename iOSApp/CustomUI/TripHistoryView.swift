@@ -9,11 +9,21 @@ import UniformTypeIdentifiers
 import NinebotDashCore
 #endif
 
-/// 功能 #6：骑行黑匣子行程列表页（含方案 B iCloud 文件夹自动同步 + 导入/导出备份）
+private enum TripHistoryMainTab: String, CaseIterable, Identifiable {
+    case history = "历史行程"
+    case stats = "数据统计"
+    case extensions = "车辆与扩展"
+    var id: String { rawValue }
+}
+
+/// 功能 #6（V3 升级）：骑行黑匣子主页面（历史行程 | 数据统计 | 车辆与扩展 + 方案 B iCloud 文件夹同步 + 导入/导出备份）
 struct TripHistoryView: View {
     @ObservedObject var customStore: CustomFeatureStore
     @ObservedObject private var cloudFolderManager = TripCloudFolderManager.shared
+    @ObservedObject private var extStore = RideV3ExtensionStore.shared
 
+    @State private var selectedTab: TripHistoryMainTab = .history
+    @State private var selectedTagFilter: String = ""
     @State private var tripPendingDelete: RecordedTrip?
     @State private var draftPendingDiscard: RecoverableTripDraft?
     @State private var liveDistanceKm: Double = 0
@@ -33,6 +43,13 @@ struct TripHistoryView: View {
         return types
     }
 
+    private var filteredTrips: [RecordedTrip] {
+        guard !selectedTagFilter.isEmpty else { return customStore.recordedTrips }
+        return customStore.recordedTrips.filter { trip in
+            extStore.metadata(for: trip.id).tags.contains(selectedTagFilter)
+        }
+    }
+
     private var totalDistanceKm: Double {
         customStore.recordedTrips.reduce(0) { $0 + $1.summary.distanceKm }
     }
@@ -42,8 +59,11 @@ struct TripHistoryView: View {
     }
 
     private var overallAvgWhPerKm: Double? {
-        let validKm = customStore.recordedTrips.reduce(0.0) { $0 + $1.summary.distanceKm }
-        let netWh = customStore.recordedTrips.reduce(0.0) { $0 + max(0.0, $1.summary.consumedWh - $1.summary.regenWh) }
+        let energyValid = customStore.recordedTrips.filter {
+            $0.summary.distanceKm >= 0.1 && ($0.summary.consumedWh > 0.01 || $0.summary.regenWh > 0.01)
+        }
+        let validKm = energyValid.reduce(0.0) { $0 + $1.summary.distanceKm }
+        let netWh = energyValid.reduce(0.0) { $0 + ($1.summary.consumedWh - $1.summary.regenWh) }
         guard validKm >= 0.1, netWh > 0.01 else { return nil }
         return netWh / validKm
     }
@@ -51,50 +71,20 @@ struct TripHistoryView: View {
     var body: some View {
         ScrollView {
             VStack(spacing: 16) {
-                summaryOverviewCard
-                cloudSyncCard
-
-                if let errorText = customStore.tripPersistenceErrorBanner {
-                    persistenceErrorBanner(errorText)
-                }
-
-                if !customStore.pendingFailedTrips.isEmpty {
-                    pendingRetryListCard
-                }
-
-                if !customStore.recoverableTripDrafts.isEmpty {
-                    recoverableDraftsCard
-                }
-
-                if liveDistanceKm >= TripRecorderStore.defaultMinimumDistanceKm {
-                    activeSessionBanner
-                }
-
-                if customStore.recordedTrips.isEmpty {
-                    emptyStateCard
-                } else {
-                    LazyVStack(spacing: 12) {
-                        ForEach(customStore.recordedTrips) { trip in
-                            NavigationLink {
-                                TripDetailView(trip: trip, customStore: customStore)
-                            } label: {
-                                tripRowCard(trip)
-                            }
-                            .buttonStyle(.plain)
-                            .contextMenu {
-                                Button {
-                                    exportSingleTripJSON(trip)
-                                } label: {
-                                    Label("导出单条 JSON", systemImage: "square.and.arrow.up")
-                                }
-                                Button(role: .destructive) {
-                                    tripPendingDelete = trip
-                                } label: {
-                                    Label("删除行程", systemImage: "trash")
-                                }
-                            }
-                        }
+                Picker("视图", selection: $selectedTab) {
+                    ForEach(TripHistoryMainTab.allCases) { tab in
+                        Text(tab.rawValue).tag(tab)
                     }
+                }
+                .pickerStyle(.segmented)
+
+                switch selectedTab {
+                case .history:
+                    historyTabContent
+                case .stats:
+                    TripHistoryStatsView(customStore: customStore, extStore: extStore)
+                case .extensions:
+                    TripVehicleExtensionsView(customStore: customStore, extStore: extStore)
                 }
             }
             .padding(.horizontal, 16)
@@ -255,6 +245,82 @@ struct TripHistoryView: View {
         } message: {
             Text("放弃后将永久删除该草稿记录且无法恢复；若草稿正被待重试行程依赖，系统将自动阻止单独删除。")
         }
+    }
+
+    @ViewBuilder
+    private var historyTabContent: some View {
+        summaryOverviewCard
+        cloudSyncCard
+
+        if let errorText = customStore.tripPersistenceErrorBanner {
+            persistenceErrorBanner(errorText)
+        }
+
+        if !customStore.pendingFailedTrips.isEmpty {
+            pendingRetryListCard
+        }
+
+        if !customStore.recoverableTripDrafts.isEmpty {
+            recoverableDraftsCard
+        }
+
+        if liveDistanceKm >= TripRecorderStore.defaultMinimumDistanceKm {
+            activeSessionBanner
+        }
+
+        if !customStore.recordedTrips.isEmpty {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    tagFilterChip(title: "全部 (\(customStore.recordedTrips.count))", selected: selectedTagFilter.isEmpty) {
+                        selectedTagFilter = ""
+                    }
+                    ForEach(extStore.allKnownTags, id: \.self) { tag in
+                        tagFilterChip(title: "#\(tag)", selected: selectedTagFilter == tag) {
+                            selectedTagFilter = (selectedTagFilter == tag) ? "" : tag
+                        }
+                    }
+                }
+            }
+        }
+
+        if filteredTrips.isEmpty {
+            emptyStateCard
+        } else {
+            LazyVStack(spacing: 12) {
+                ForEach(filteredTrips) { trip in
+                    NavigationLink {
+                        TripDetailView(trip: trip, customStore: customStore)
+                    } label: {
+                        tripRowCard(trip)
+                    }
+                    .buttonStyle(.plain)
+                    .contextMenu {
+                        Button {
+                            exportSingleTripJSON(trip)
+                        } label: {
+                            Label("导出单条 JSON", systemImage: "square.and.arrow.up")
+                        }
+                        Button(role: .destructive) {
+                            tripPendingDelete = trip
+                        } label: {
+                            Label("删除行程", systemImage: "trash")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func tagFilterChip(title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Text(title)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(selected ? Color.blue : Color.secondary.opacity(0.14), in: Capsule())
+                .foregroundStyle(selected ? .white : .primary)
+        }
+        .buttonStyle(.plain)
     }
 
     private var cloudSyncCard: some View {
@@ -575,7 +641,7 @@ struct TripHistoryView: View {
             Image(systemName: "map.circle")
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
-            Text("暂无骑行记录")
+            Text(selectedTagFilter.isEmpty ? "暂无骑行记录" : "该标签下暂无骑行记录")
                 .font(.headline)
             Text("开始投屏或持续车速超过 3 km/h 将自动开启记录；熄火/断连 5 秒或手动归档时自动保存（短于 100 米的挪车会自动过滤）。")
                 .font(.caption)
@@ -590,6 +656,7 @@ struct TripHistoryView: View {
 
     private func tripRowCard(_ trip: RecordedTrip) -> some View {
         let s = trip.summary
+        let tags = extStore.metadata(for: trip.id).tags
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(Self.formatDateHeader(s.startedAt))
@@ -598,7 +665,7 @@ struct TripHistoryView: View {
                 Spacer()
                 HStack(spacing: 6) {
                     if !trip.trackPoints.isEmpty {
-                        Text("\(trip.trackPoints.count) 轨迹点")
+                        Text("\(trip.trackPoints.count) 点")
                             .font(.caption2.monospacedDigit())
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
@@ -625,6 +692,19 @@ struct TripHistoryView: View {
                     title: "能耗",
                     value: s.avgWhPerKm.map { String(format: "%.0f Wh/km", $0) } ?? "--"
                 )
+            }
+
+            if !tags.isEmpty {
+                HStack(spacing: 4) {
+                    ForEach(tags.prefix(4), id: \.self) { tag in
+                        Text("#\(tag)")
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.pink.opacity(0.12), in: Capsule())
+                            .foregroundStyle(.pink)
+                    }
+                }
             }
 
             if let note = s.note, !note.isEmpty {

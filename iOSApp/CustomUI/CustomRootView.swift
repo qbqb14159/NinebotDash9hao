@@ -159,14 +159,16 @@ struct CustomCockpitHomeView: View {
         CGFloat(controller.dashboardModel.width) / CGFloat(max(1, controller.dashboardModel.height))
     }
 
-    private var quickThemes: [DashboardTheme] {
-        let favs = DashboardTheme.allCases.filter { controller.favoriteThemes.contains($0) }
+    private var quickThemes: [AnyThemeDescriptor] {
+        let all = controller.allThemeDescriptors
+        let favs = all.filter { controller.isFavorite(id: $0.id) }
         if favs.count >= 4 {
             return Array(favs.prefix(8))
         }
         var result = favs
-        for theme in DashboardTheme.allCases where !result.contains(theme) {
-            result.append(theme)
+        let favIds = Set(favs.map(\.id))
+        for desc in all where !favIds.contains(desc.id) {
+            result.append(desc)
             if result.count >= 8 { break }
         }
         return result
@@ -176,6 +178,10 @@ struct CustomCockpitHomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 16) {
+                    if controller.isStreamingToNinebot && controller.streamStats.unsupportedDashboardDetected {
+                        unsupportedDashboardBanner
+                    }
+
                     if controller.isStreamingToNinebot && controller.streamStats.portConflictDetected {
                         portConflictBanner
                     }
@@ -285,6 +291,37 @@ struct CustomCockpitHomeView: View {
         }
     }
 
+    private var unsupportedDashboardBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "display.trianglebadge.exclamationmark")
+                .font(.title3)
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("仪表尺寸与当前型号不匹配")
+                    .font(.subheadline.weight(.semibold))
+                Text(controller.streamStats.unsupportedDashboardMessage ?? "当前所选仪表型号与车机回应不一致，请切换到对应尺寸型号。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            if let suggested = controller.streamStats.suggestedDashboardModel {
+                Button("切至 \(suggested.shortBadge)") {
+                    controller.switchDashboardModel(suggested)
+                }
+                .font(.caption.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.small)
+            }
+        }
+        .padding(14)
+        .background(Color.red.opacity(0.10), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.red.opacity(0.35), lineWidth: 0.75)
+        )
+    }
+
     private var portConflictBanner: some View {
         HStack(spacing: 12) {
             Image(systemName: "exclamationmark.triangle.fill")
@@ -298,6 +335,13 @@ struct CustomCockpitHomeView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Button("重新接管") {
+                controller.retryExclusivePortRebind()
+            }
+            .font(.caption.weight(.semibold))
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
         }
         .padding(14)
         .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
@@ -473,20 +517,26 @@ struct CustomCockpitHomeView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
-                    ForEach(quickThemes, id: \.self) { theme in
-                        let selected = controller.selectedTheme == theme
+                    ForEach(quickThemes) { desc in
+                        let selected = controller.activeThemeSelection == desc.selection
                         Button {
-                            controller.selectedTheme = theme
+                            controller.selectThemeSelection(desc.selection)
                         } label: {
-                            Text(theme.displayName)
-                                .font(.caption.weight(selected ? .semibold : .medium))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .background(
-                                    selected ? Color.accentColor : Color(uiColor: .tertiarySystemGroupedBackground),
-                                    in: Capsule()
-                                )
-                                .foregroundStyle(selected ? .white : .primary)
+                            HStack(spacing: 4) {
+                                if desc.isHotLoaded {
+                                    Image(systemName: "sparkles")
+                                        .font(.caption2.weight(.semibold))
+                                }
+                                Text(desc.displayName)
+                                    .font(.caption.weight(selected ? .semibold : .medium))
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(
+                                selected ? Color.accentColor : Color(uiColor: .tertiarySystemGroupedBackground),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(selected ? .white : .primary)
                         }
                         .buttonStyle(.plain)
                     }
@@ -929,6 +979,9 @@ struct CustomSettingsTabView: View {
     @State private var copiedLogHint = false
     @State private var batterySavedHint = false
     @State private var exportedShareItem: CustomShareableURL?
+    @State private var targetIPDraft: String = ""
+    @State private var targetIPFeedback: String? = nil
+    @State private var targetIPFeedbackIsError: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -1066,6 +1119,28 @@ struct CustomSettingsTabView: View {
                 }
 
                 Section {
+                    Toggle("IMU 惯导加速融合（Smith Predictor）", isOn: $controller.imuFusionEnabled)
+                    if controller.imuFusionEnabled {
+                        Picker("GPS 内部延迟补偿", selection: Binding<Double>(
+                            get: {
+                                let presets: [Double] = [0.8, 1.4, 2.0]
+                                let current = controller.gpsLagCompensationSec
+                                return presets.min(by: { abs($0 - current) < abs($1 - current) }) ?? 1.4
+                            },
+                            set: { controller.gpsLagCompensationSec = $0 }
+                        )) {
+                            Text("0.8 秒（轻度）").tag(0.8)
+                            Text("1.4 秒（标准）").tag(1.4)
+                            Text("2.0 秒（激进）").tag(2.0)
+                        }
+                    }
+                } header: {
+                    Text("GPS + IMU 备用测速（未连蓝牙时生效）")
+                } footer: {
+                    Text("仅在未连接原车蓝牙或未启用蓝牙测速时，对上游 GPS+IMU 备用测速链路生效；与上方霍尔倍率校准及超前补偿相互独立。")
+                }
+
+                Section {
                     Picker("电池化学体系", selection: $customStore.batteryConfigChemistry) {
                         ForEach(BatteryChemistry.allCases) { chem in
                             Text(chem.displayName).tag(chem)
@@ -1180,6 +1255,65 @@ struct CustomSettingsTabView: View {
                 }
 
                 Section("投屏与原车蓝牙") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("目标仪表 IP")
+                            Spacer()
+                            TextField(
+                                controller.dashboardModel.defaultIP.isEmpty ? "留空自动发现" : controller.dashboardModel.defaultIP,
+                                text: $targetIPDraft
+                            )
+                            .multilineTextAlignment(.trailing)
+                            .font(.body.monospacedDigit())
+                            .keyboardType(.numbersAndPunctuation)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                            .disabled(controller.isStreamingToNinebot)
+                            .foregroundStyle(controller.isStreamingToNinebot ? .secondary : .primary)
+                        }
+                        if controller.isStreamingToNinebot {
+                            let activeIP = controller.activeStreamTargetIP ?? controller.targetIP
+                            Text("投屏运行中已锁定（当前目标：\(activeIP.isEmpty ? "自动发现" : activeIP)），停止投屏后可修改")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        } else {
+                            HStack(spacing: 10) {
+                                Button("保存 IP") {
+                                    let res = controller.applyTargetIPInput(targetIPDraft)
+                                    targetIPFeedback = res.message
+                                    targetIPFeedbackIsError = !res.ok
+                                    if res.ok {
+                                        targetIPDraft = controller.targetIP
+                                    }
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+
+                                Button("恢复默认") {
+                                    let res = controller.restoreDefaultTargetIP()
+                                    targetIPFeedback = res.message
+                                    targetIPFeedbackIsError = !res.ok
+                                    if res.ok {
+                                        targetIPDraft = controller.targetIP
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        if let fb = targetIPFeedback {
+                            Text(fb)
+                                .font(.caption2)
+                                .foregroundStyle(targetIPFeedbackIsError ? .red : .green)
+                        }
+                    }
+
+                    Picker("目标帧率", selection: $controller.targetFps) {
+                        ForEach(controller.dashboardModel.availableFpsOptions, id: \.self) { fps in
+                            Text("\(fps) FPS").tag(fps)
+                        }
+                    }
+
                     Button {
                         showBLESettings = true
                     } label: {
@@ -1324,11 +1458,22 @@ struct CustomSettingsTabView: View {
             }
             .navigationTitle("设置")
             .onAppear {
+                targetIPDraft = controller.targetIP
                 customStore.syncBatteryProfileTarget(
                     onlineBMSDeviceUUID: controller.connectedBMSDeviceUUID,
                     onlineVehicleBLEDeviceUUID: controller.connectedVehicleBLEDeviceUUID,
                     preferredBMSDeviceUUID: controller.bmsConfig.preferredDeviceID
                 )
+            }
+            .onChange(of: controller.targetIP) { newValue in
+                if !controller.isStreamingToNinebot {
+                    targetIPDraft = newValue
+                }
+            }
+            .onChange(of: controller.dashboardModel) { _ in
+                targetIPDraft = controller.targetIP
+                targetIPFeedback = nil
+                targetIPFeedbackIsError = false
             }
             .onChange(of: resolvedBatteryProfileTarget) { _ in
                 customStore.syncBatteryProfileTarget(

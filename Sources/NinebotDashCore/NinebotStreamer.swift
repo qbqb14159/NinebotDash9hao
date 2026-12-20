@@ -153,6 +153,7 @@ public final class NinebotStreamer {
     public var onLog: ((String) -> Void)?
     public var onVideoDemandChanged: ((Bool) -> Void)?
     public var onFatalStartFailure: ((UInt64, String) -> Void)?
+    public let startupDiagnostics = CastStartupDiagnostics()
 
     public init() {
         zeehoStreamer.onStats = { [weak self] stats in
@@ -214,6 +215,9 @@ public final class NinebotStreamer {
         queue.async { [weak self] in
             guard let self, self.lock.withLock({ self.active && !self.usingZeeho }) else { return }
             let now = ProcessInfo.processInfo.systemUptime
+            if let diagLine = self.startupDiagnostics.recordWakeAck(uptime: now) {
+                self.emitLog(diagLine)
+            }
             self.fiveInchGraceUntil = max(self.fiveInchGraceUntil, now + 4.0)
             self.lastKeyframeTime = -.infinity
             self.framesSinceLastKeyframe = 0
@@ -497,6 +501,10 @@ public final class NinebotStreamer {
             zeehoStreamer.submitFrame(pixelBuffer)
             return
         }
+        if startupDiagnostics.needsFirstFrameProbe,
+           let ratio = CastStartupDiagnostics.computeNonWhitePixelRatio(pixelBuffer: pixelBuffer) {
+            startupDiagnostics.recordFirstFrameNonWhiteRatio(ratio)
+        }
         let shouldDispatch: Bool = lock.withLock {
             guard active && _acceptsVideoFrames else { return false }
             if isProcessingFrame {
@@ -654,6 +662,7 @@ public final class NinebotStreamer {
 
             let now = ProcessInfo.processInfo.systemUptime
             startedAt = now
+            startupDiagnostics.beginSession(modelBadge: model.shortBadge, uptime: now)
             fiveInchGraceUntil = now + Self.fiveInchStartupGraceSec
             // Match CarWithin: 4.3-inch JPEG heartbeat starts counter at 0 (UInt32.max &+ 1 == 0)
             heartbeatCounter = (model.codec == .jpegUDP) ? .max : 0
@@ -1276,6 +1285,9 @@ public final class NinebotStreamer {
             lock.withLock { currentStats.currentRttMs = smoothedRttMs }
         }
         if !wasConnected {
+            if let diagLine = startupDiagnostics.recordHeartbeatReply(uptime: now) {
+                emitLog(diagLine)
+            }
             let rttNote = measuredRttMs.map { String(format: "，RTT %.1fms", $0) } ?? ""
             if isFourThreeJpeg {
                 lastJpegSendTime = -.infinity
@@ -1705,6 +1717,9 @@ public final class NinebotStreamer {
                 let hasPPS = AnnexBConverter.containsNALType(8, in: encoded.annexB)
                 emitLog("首帧 7 寸 H.264/KCP 已入队：\(activeModel.width)×\(activeModel.height)，\(encoded.annexB.count) 字节，\(packets.count) 个 RTP 包，SPS=\(hasSPS)，PPS=\(hasPPS)")
             }
+            if let diagLine = startupDiagnostics.recordFrameSent(isKeyframe: encoded.isKeyframe, uptime: now) {
+                emitLog(diagLine)
+            }
             recordSentFrameMetricsOnQueue(packetCount: packets.count, frameBytes: frameBytes, now: now)
             return
         }
@@ -1734,6 +1749,9 @@ public final class NinebotStreamer {
                 let hasSPS = AnnexBConverter.containsNALType(7, in: encoded.annexB)
                 let hasPPS = AnnexBConverter.containsNALType(8, in: encoded.annexB)
                 emitLog("首帧 H.264 已发出：\(activeModel.width)×\(activeModel.height)，\(encoded.annexB.count) 字节，\(packets.count) 个 UDP 包，关键帧=\(encoded.isKeyframe)，SPS=\(hasSPS)，PPS=\(hasPPS)")
+            }
+            if let diagLine = startupDiagnostics.recordFrameSent(isKeyframe: encoded.isKeyframe, uptime: now) {
+                emitLog(diagLine)
             }
             recordSentFrameMetricsOnQueue(packetCount: packets.count, frameBytes: frameBytes, now: now)
         } catch let err as NinebotUDPError where err.isLinkBroken {
@@ -1819,6 +1837,9 @@ public final class NinebotStreamer {
             if !loggedFirstFrame {
                 loggedFirstFrame = true
                 emitLog("首帧 4.3 寸 JPEG 已发出：\(activeModel.width)×\(activeModel.height)，q\(Int((jpegQuality * 100.0).rounded()))，\(jpeg.count) 字节，\(packets.count) 个 UDP 包 (SSRC=0x\(String(format: "%08X", jpegPacketizer.ssrc)))")
+            }
+            if let diagLine = startupDiagnostics.recordFrameSent(isKeyframe: true, uptime: now) {
+                emitLog(diagLine)
             }
             recordSentFrameMetricsOnQueue(packetCount: packets.count, frameBytes: frameBytes, now: now)
         } catch let err as NinebotUDPError where err.isLinkBroken {

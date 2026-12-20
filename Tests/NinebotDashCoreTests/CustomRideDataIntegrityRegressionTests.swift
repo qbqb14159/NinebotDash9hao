@@ -1854,6 +1854,105 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
         XCTAssertEqual(trip2?.summary.peakPowerWatts ?? 0, 720.0, accuracy: 1.0)
         XCTAssertEqual(trip2?.summary.consumedWh ?? 0, 3.0, accuracy: 0.05)
     }
+
+    // MARK: - 23. SPEED-03: Unified anti-bypass guard strips Hall lead delta from blackbox & ride stats
+
+    func testLiveTelemetrySchedulerStripsHallLeadDeltaFromBlackboxStatsAndTrack() {
+        func runRide(leadDeltaKmh: Double) -> RecordedTrip {
+            let hub = CustomRideSessionHub(
+                config: CustomRideSessionConfig(minimumArchiveDistanceKm: 0.05)
+            )
+            let scheduler = LiveTelemetryScheduler(
+                config: .init(activeHz: 10.0, backgroundHz: 1.0, bmsMaxAgeSec: 5.0),
+                sessionHub: hub
+            )
+            for sec in 0...20 {
+                let mono = 500.0 + Double(sec)
+                let wall = 1_700_000_000.0 + mono
+                var baseGps = TelemetrySnapshot()
+                baseGps.hasGPSFix = true
+                var nb = VehicleBLETelemetry()
+                nb.speedKmh = 40.0
+                nb.lastSpeedUpdatedUptime = mono
+                nb.powerWatts = 1080.0
+                nb.lastPowerUpdatedUptime = mono
+                _ = scheduler.sampleAndIngest(
+                    LiveTelemetryScheduler.RawSampleInput(
+                        baseGpsSnapshot: baseGps,
+                        monotonicUptimeSec: mono,
+                        wallTimestampSec: wall,
+                        isStreaming: true,
+                        ninebotConnected: true,
+                        ninebotTelemetry: nb,
+                        ninebotSpeedMultiplier: 0.900, // 40.0 * 0.900 = 36.0 km/h
+                        ninebotSpeedLeadDeltaKmh: leadDeltaKmh,
+                        coordinateSample: LiveTrackCoordinateSample(
+                            latitude: 31.2300 + Double(sec) * 0.0001,
+                            longitude: 121.4700,
+                            altitudeMeters: 10.0,
+                            fixUptimeSec: mono,
+                            sampleTimestampSec: wall,
+                            isValidFix: true
+                        )
+                    )
+                )
+            }
+            return hub.finalizeAndArchiveRecordedTrip(at: 1_700_000_520.0, reason: "manual")!
+        }
+
+        let baseline = runRide(leadDeltaKmh: 0.0)
+        let withLead = runRide(leadDeltaKmh: 5.5)
+
+        XCTAssertEqual(baseline.summary.distanceKm, 0.20, accuracy: 0.005)
+        XCTAssertEqual(withLead.summary.distanceKm, baseline.summary.distanceKm, accuracy: 1e-9)
+        XCTAssertEqual(withLead.summary.maxSpeedKmh, baseline.summary.maxSpeedKmh, accuracy: 1e-9)
+        XCTAssertEqual(withLead.summary.avgSpeedKmh, baseline.summary.avgSpeedKmh, accuracy: 1e-9)
+        XCTAssertEqual(withLead.summary.maxSpeedKmh, 36.0, accuracy: 0.01)
+        XCTAssertEqual(withLead.trackPoints.count, baseline.trackPoints.count)
+        for (lhs, rhs) in zip(withLead.trackPoints, baseline.trackPoints) {
+            XCTAssertEqual(lhs.speedKmh, rhs.speedKmh, accuracy: 1e-9)
+            XCTAssertEqual(lhs.speedKmh, 36.0, accuracy: 0.01)
+        }
+    }
+
+    func testCustomRideSessionHubDirectIngestStripsAnnotatedHallLeadDelta() {
+        let hub = CustomRideSessionHub(
+            config: CustomRideSessionConfig(minimumArchiveDistanceKm: 0.05)
+        )
+        for sec in 0...20 {
+            let mono = 600.0 + Double(sec)
+            let wall = 1_700_000_000.0 + mono
+            var snap = TelemetrySnapshot()
+            snap.telemetrySource = .vehicleBLE
+            snap.bleConnected = true
+            snap.hasGPSFix = true
+            // Display speed 41.0 km/h = 36.0 km/h calibrated + 5.0 km/h lead prediction
+            snap.speedKmh = 41.0
+            snap.vehiclePowerWatts = 1080.0
+            _ = hub.ingestTelemetry(
+                LiveRideTelemetryInput(
+                    snapshot: snap,
+                    monotonicUptimeSec: mono,
+                    wallTimestampSec: wall,
+                    isStreaming: true,
+                    coordinateSample: LiveTrackCoordinateSample(
+                        latitude: 31.2300 + Double(sec) * 0.0001,
+                        longitude: 121.4700,
+                        altitudeMeters: 10.0,
+                        fixUptimeSec: mono,
+                        sampleTimestampSec: wall,
+                        isValidFix: true
+                    ),
+                    hallSpeedLeadDeltaKmh: 5.0
+                )
+            )
+        }
+        let trip = hub.finalizeAndArchiveRecordedTrip(at: 1_700_000_620.0, reason: "manual")
+        XCTAssertNotNil(trip)
+        XCTAssertEqual(trip?.summary.distanceKm ?? 0, 0.20, accuracy: 0.005)
+        XCTAssertEqual(trip?.summary.maxSpeedKmh ?? 0, 36.0, accuracy: 0.01)
+        XCTAssertFalse(trip?.trackPoints.contains(where: { $0.speedKmh > 36.5 }) ?? true)
+    }
 }
 
 private final class NullMockDashCanvas: DashCanvas {

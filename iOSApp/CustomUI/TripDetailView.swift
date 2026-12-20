@@ -10,32 +10,77 @@ import UIKit
 import NinebotDashCore
 #endif
 
-/// 热力着色模式（车速 / 功率）
+/// 热力着色模式（车速 / 功率 / 电压 / 压差 / 海拔）
 enum TripHeatmapMode: String, CaseIterable, Identifiable {
     case speed
     case power
+    case voltage
+    case cellDelta
+    case altitude
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
-        case .speed: return "车速着色"
-        case .power: return "功率着色"
+        case .speed: return "车速"
+        case .power: return "功率"
+        case .voltage: return "电压"
+        case .cellDelta: return "压差"
+        case .altitude: return "海拔"
         }
     }
 }
 
-/// 功能 #6：骑行黑匣子行程详情页（热力轨迹复盘 + Schema v2 扩展维度 + 备注编辑 + 一键导出 GPX/CSV/JSON）
+private struct TripV3AnalyticsBundle: Sendable {
+    let behavior: RideBehaviorAnalysis
+    let powerEnergy: RidePowerEnergyReport
+    let battery: RideBatteryReport
+    let splits: RideSplitReport
+    let pro: RideProAnalyticsReport
+    let dataQuality: RideDataQualityReport
+    let timeline: [RideTimelineEvent]
+}
+
+/// 功能 #6（V3 全面升级）：骑行黑匣子单次行程复盘页
+/// 支持离线异步分析、5 种热力轨迹 + 游标/事件/分段双向联动、多指标双轴曲线、骑行行为/能耗电费/电池/分段/进阶分析/时间轴/数据质量/标签快照、离线回放与脱敏海报。
 struct TripDetailView: View {
     let trip: RecordedTrip
     @ObservedObject var customStore: CustomFeatureStore
+    @ObservedObject private var extStore = RideV3ExtensionStore.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var currentTrip: RecordedTrip
     @State private var noteDraft: String
     @State private var isSavingNote = false
     @State private var noteSavedFeedback = false
+
     @State private var heatmapMode: TripHeatmapMode = .speed
+    @State private var splitPreset: RideSplitLengthPreset = .km1
+    @State private var selectedTimestamp: TimeInterval?
+    @State private var highlightRange: ClosedRange<TimeInterval>?
+
+    @State private var analytics: TripV3AnalyticsBundle?
+    @State private var isAnalyzing = true
+
+    @State private var showPlaybackSheet = false
+    @State private var showPosterSheet = false
+    @State private var showSaveRouteAlert = false
+    @State private var routeNameDraft = ""
+
+    @State private var vehicleDraft = ""
+    @State private var batteryDraft = ""
+    @State private var modTagDraft = ""
+    @State private var customTagDraft = ""
+
+    @State private var expandBehavior = true
+    @State private var expandPowerEnergy = true
+    @State private var expandBattery = true
+    @State private var expandSplits = true
+    @State private var expandPro = false
+    @State private var expandTimeline = false
+    @State private var expandQuality = false
+    @State private var expandTagsSnapshot = false
+
     @State private var shareItem: CustomShareableURL?
     @State private var exportErrorMessage: String?
     @State private var confirmDelete = false
@@ -52,64 +97,54 @@ struct TripDetailView: View {
         currentTrip.trackPoints.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
     }
 
-    private var extendedV2Items: [(title: String, value: String)] {
-        var items: [(String, String)] = []
-        if let movingSec = summary.movingDurationSec, movingSec > 0 {
-            items.append(("移动时长", TripHistoryView.formatDuration(movingSec)))
+    private var selectedCoordinate: CLLocationCoordinate2D? {
+        guard let ts = selectedTimestamp,
+              let pt = validTrackPoints.min(by: { abs($0.timestamp - ts) < abs($1.timestamp - ts) }) else {
+            return nil
         }
-        if let movingAvg = summary.movingAvgSpeedKmh, movingAvg > 0 {
-            items.append(("移动均速", String(format: "%.1f km/h", movingAvg)))
-        }
-        if summary.elevationGainMeters != nil || summary.elevationLossMeters != nil {
-            let gain = summary.elevationGainMeters.map { String(format: "+%.0f m", $0) } ?? "--"
-            let loss = summary.elevationLossMeters.map { String(format: "-%.0f m", $0) } ?? "--"
-            items.append(("累计爬升 / 下降", "\(gain) / \(loss)"))
-        }
-        if summary.startSocPercent != nil || summary.endSocPercent != nil {
-            let s = summary.startSocPercent.map { "\($0)%" } ?? "--"
-            let e = summary.endSocPercent.map { "\($0)%" } ?? "--"
-            items.append(("起止电量 (SOC)", "\(s) → \(e)"))
-        }
-        if summary.startVoltageV != nil || summary.endVoltageV != nil {
-            let s = summary.startVoltageV.map { String(format: "%.1fV", $0) } ?? "--"
-            let e = summary.endVoltageV.map { String(format: "%.1fV", $0) } ?? "--"
-            items.append(("起止电压", "\(s) → \(e)"))
-        }
-        if summary.peakDischargeCurrentA != nil || summary.peakChargeCurrentA != nil {
-            let d = summary.peakDischargeCurrentA.map { String(format: "%.1fA", $0) } ?? "--"
-            let c = summary.peakChargeCurrentA.map { String(format: "%.1fA", $0) } ?? "--"
-            items.append(("峰值放电 / 回充电流", "\(d) / \(c)"))
-        }
-        if summary.minFrontTireBar != nil || summary.minRearTireBar != nil {
-            let f = summary.minFrontTireBar.map { String(format: "%.2f", $0) } ?? "--"
-            let r = summary.minRearTireBar.map { String(format: "%.2f", $0) } ?? "--"
-            items.append(("最低胎压 前/后", "\(f) / \(r) Bar"))
-        }
-        if let ah = summary.bmsConsumedAhDelta {
-            items.append(("BMS 库仑计消耗", String(format: "%.2f Ah", ah)))
-        }
-        if summary.weatherText != nil || summary.ambientTempC != nil {
-            let w = summary.weatherText ?? ""
-            let t = summary.ambientTempC.map { String(format: "%.0f℃", $0) } ?? ""
-            let combined = [w, t].filter { !$0.isEmpty }.joined(separator: " ")
-            if !combined.isEmpty {
-                items.append(("天气 / 气温", combined))
-            }
-        }
-        return items
+        return CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
+    }
+
+    private var tripMeta: RideTripSidecarMetadata {
+        extStore.metadata(for: currentTrip.id)
+    }
+
+    private var analyticsTaskKey: String {
+        let meta = tripMeta
+        return "\(currentTrip.id)-\(splitPreset.rawValue)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.electricityCostEnabled)-\(meta.batteryDeviceUUID ?? "")-\(meta.batterySnapshotLabel ?? "")-\(meta.batteryCapacityAh ?? -1)-\(meta.batteryNominalVoltageV ?? -1)-\(meta.batteryNominalWh ?? -1)"
     }
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 16) {
+            VStack(spacing: 14) {
+                quickActionBar
                 heatmapCard
-                exportActionCard
                 coreRideStatsCard
-                if !extendedV2Items.isEmpty {
-                    extendedV2StatsCard
+                interactiveChartCard
+
+                if let bundle = analytics {
+                    behaviorSection(bundle.behavior)
+                    powerEnergySection(bundle.powerEnergy)
+                    batterySection(bundle.battery)
+                    splitsSection(bundle.splits)
+                    proSection(bundle.pro)
+                    timelineSection(bundle.timeline)
+                    dataQualitySection(bundle.dataQuality)
+                } else if isAnalyzing {
+                    HStack(spacing: 10) {
+                        ProgressView()
+                        Text("正在离线计算 V3 深度分析…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(16)
+                    .customNativeCard()
                 }
-                energyAndBatteryStatsCard
+
+                tagsAndSnapshotSection
                 noteEditorCard
+                exportActionCard
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -118,7 +153,12 @@ struct TripDetailView: View {
         .navigationTitle("行程复盘")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
-            ToolbarItem(placement: .topBarTrailing) {
+            ToolbarItemGroup(placement: .topBarTrailing) {
+                Button {
+                    showPosterSheet = true
+                } label: {
+                    Image(systemName: "photo.on.rectangle.angled")
+                }
                 Button(role: .destructive) {
                     confirmDelete = true
                 } label: {
@@ -127,8 +167,33 @@ struct TripDetailView: View {
                 }
             }
         }
+        .task(id: analyticsTaskKey) {
+            await runOffMainThreadAnalytics()
+        }
+        .onAppear {
+            let meta = extStore.metadata(for: currentTrip.id)
+            vehicleDraft = meta.vehicleSnapshotName ?? ""
+            batteryDraft = meta.batterySnapshotLabel ?? ""
+            modTagDraft = meta.modTag ?? ""
+        }
+        .sheet(isPresented: $showPlaybackSheet) {
+            TripPlaybackView(trip: currentTrip, timelineEvents: analytics?.timeline ?? [])
+        }
+        .sheet(isPresented: $showPosterSheet) {
+            TripSharePosterView(trip: currentTrip, metadata: tripMeta)
+        }
         .sheet(item: $shareItem) { item in
             CustomActivityShareSheet(items: [item.url])
+        }
+        .alert("设为常用路线", isPresented: $showSaveRouteAlert) {
+            TextField("路线名称（如：早高峰通勤）", text: $routeNameDraft)
+            Button("保存") {
+                extStore.addManualRoute(name: routeNameDraft, representativeTripId: currentTrip.id)
+                routeNameDraft = ""
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("将本趟轨迹设为常用路线基准，系统会自动聚合匹配所有同路线历史记录。")
         }
         .alert("导出失败", isPresented: Binding(
             get: { exportErrorMessage != nil },
@@ -147,18 +212,84 @@ struct TripDetailView: View {
         }
     }
 
-    // MARK: - 1. 热力着色轨迹图
+    // MARK: - Off-Main-Thread Analytics Runner
+
+    private func runOffMainThreadAnalytics() async {
+        isAnalyzing = true
+        let targetTrip = currentTrip
+        let powerCfg = extStore.powerEnergyConfig()
+        let splitCfg = RideSplitConfig(splitLengthKm: splitPreset.rawValue, powerEnergyConfig: powerCfg)
+        // V3-03 Rev 2: Strictly use this trip's own historical bound battery snapshot (never fall back to current battery config).
+        let histCap = RideBatterySnapshotResolver.resolvedHistoricalCapacity(for: extStore.metadata(for: targetTrip.id))
+        let batCfg = RideBatteryConfig(confirmedCapacityAh: histCap?.capacityAh)
+        let nominalPackWh: Double? = histCap?.nominalWh
+
+        let bundle = await Task.detached(priority: .userInitiated) { () -> TripV3AnalyticsBundle in
+            let beh = RideBehaviorAnalyzer.analyze(trip: targetTrip)
+            let pwr = RidePowerEnergyAnalyzer.analyze(trip: targetTrip, config: powerCfg)
+            let bat = RideBatteryAnalyzer.analyze(trip: targetTrip, config: batCfg)
+            let spl = RideSplitAnalyzer.analyze(trip: targetTrip, config: splitCfg)
+            let pro = RideProAnalyzer.analyze(trip: targetTrip, nominalPackWh: nominalPackWh)
+            let dq = RideDataQualityAnalyzer.analyze(trip: targetTrip, powerReport: pwr, batteryReport: bat)
+            let tl = RideEventTimelineBuilder.build(trip: targetTrip, behavior: beh, power: pwr, battery: bat, pro: pro)
+            return TripV3AnalyticsBundle(
+                behavior: beh, powerEnergy: pwr, battery: bat, splits: spl, pro: pro, dataQuality: dq, timeline: tl
+            )
+        }.value
+
+        self.analytics = bundle
+        self.isAnalyzing = false
+    }
+
+    // MARK: - Quick Actions (Playback / Poster / Manual Route)
+
+    private var quickActionBar: some View {
+        HStack(spacing: 8) {
+            Button {
+                showPlaybackSheet = true
+            } label: {
+                Label("离线回放", systemImage: "play.circle.fill")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(currentTrip.trackPoints.count < 2)
+
+            Button {
+                showPosterSheet = true
+            } label: {
+                Label("分享海报", systemImage: "sparkles.rectangle.stack")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+            }
+            .buttonStyle(.bordered)
+
+            Button {
+                routeNameDraft = tripMeta.tags.first.map { "\($0)路线" } ?? "常用路线"
+                showSaveRouteAlert = true
+            } label: {
+                Label("设为常用", systemImage: "point.3.connected.trianglepath.dotted")
+                    .font(.caption.weight(.semibold))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 8)
+            }
+            .buttonStyle(.bordered)
+            .disabled(validTrackPoints.count < 4)
+        }
+    }
+
+    // MARK: - 1. 热力着色轨迹图（5 模式 + 游标/事件/分段联动）
 
     private var heatmapCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                CustomCardHeader(
-                    title: "热力轨迹复盘",
-                    systemImage: "map.fill",
-                    trailingText: "\(validTrackPoints.count) 点",
-                    tint: .blue
-                )
-            }
+        VStack(alignment: .leading, spacing: 10) {
+            CustomCardHeader(
+                title: "热力轨迹复盘",
+                systemImage: "map.fill",
+                trailingText: analytics.map { "质量 \($0.dataQuality.grade.rawValue) · \(validTrackPoints.count) 点" } ?? "\(validTrackPoints.count) 点",
+                tint: .blue
+            )
 
             Picker("着色模式", selection: $heatmapMode) {
                 ForEach(TripHeatmapMode.allCases) { mode in
@@ -172,7 +303,10 @@ struct TripDetailView: View {
                     points: validTrackPoints,
                     mode: heatmapMode,
                     maxSpeedKmh: max(20.0, summary.maxSpeedKmh),
-                    peakPowerWatts: max(1200.0, summary.peakPowerWatts)
+                    peakPowerWatts: max(1200.0, summary.peakPowerWatts),
+                    cursorCoordinate: selectedCoordinate,
+                    highlightRange: highlightRange,
+                    stopEvents: analytics?.behavior.stopEvents ?? []
                 )
                 .frame(height: 260)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -189,7 +323,7 @@ struct TripDetailView: View {
                         .multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.vertical, 36)
+                .padding(.vertical, 30)
                 .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             }
         }
@@ -198,104 +332,37 @@ struct TripDetailView: View {
     }
 
     private var heatmapLegendBar: some View {
-        HStack(spacing: 8) {
-            Text(heatmapMode == .speed ? "0 km/h" : "回充")
-                .font(.caption2.monospacedDigit())
-                .foregroundStyle(.secondary)
-
-            LinearGradient(
-                colors: heatmapMode == .speed
-                    ? [.blue, .cyan, .green, .yellow, .orange, .red]
-                    : [.green, .cyan, .blue, .orange, .red],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(height: 7)
-            .clipShape(Capsule())
-
-            Text(
-                heatmapMode == .speed
-                    ? String(format: "%.0f km/h", max(20.0, summary.maxSpeedKmh))
-                    : String(format: "%.0f W", max(1200.0, summary.peakPowerWatts))
-            )
-            .font(.caption2.monospacedDigit())
-            .foregroundStyle(.secondary)
-        }
-    }
-
-    // MARK: - 2. 一键导出 GPX / CSV / JSON
-
-    private var exportActionCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            CustomCardHeader(
-                title: "导出数据（支持视频 HUD / 跨端备份）",
-                systemImage: "square.and.arrow.up",
-                tint: .indigo
-            )
-
-            Text("导出标准 GPX 1.1、CSV 或完整 JSON（支持导入到另一台 iOS / Android 设备）。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-
-            HStack(spacing: 8) {
-                Button {
-                    exportTrip(format: .gpx)
-                } label: {
-                    Label("GPX", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.borderedProminent)
-
-                Button {
-                    exportTrip(format: .csv)
-                } label: {
-                    Label("CSV", systemImage: "tablecells")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.bordered)
-
-                Button {
-                    exportTrip(format: .json)
-                } label: {
-                    Label("JSON", systemImage: "doc.text")
-                        .font(.caption.weight(.semibold))
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.bordered)
+        let (leftText, rightText, colors): (String, String, [Color]) = {
+            switch heatmapMode {
+            case .speed:
+                return ("0 km/h", String(format: "%.0f km/h", max(20.0, summary.maxSpeedKmh)), [.blue, .cyan, .green, .yellow, .orange, .red])
+            case .power:
+                return ("回充", String(format: "%.0f W", max(1200.0, summary.peakPowerWatts)), [.green, .cyan, .blue, .orange, .red])
+            case .voltage:
+                let lo = analytics?.battery.voltage.minVoltageV.map { String(format: "%.1fV", $0) } ?? "低压"
+                let hi = analytics?.battery.voltage.maxVoltageV.map { String(format: "%.1fV", $0) } ?? "高压"
+                return (lo, hi, [.red, .orange, .yellow, .green, .blue])
+            case .cellDelta:
+                let hi = analytics?.battery.cellDelta.maxCellDeltaMv.map { "\($0) mV" } ?? "高压差"
+                return ("0 mV", hi, [.green, .yellow, .orange, .red])
+            case .altitude:
+                return ("低海拔", "高海拔", [.teal, .green, .yellow, .orange])
             }
-        }
-        .padding(14)
-        .customNativeCard()
-    }
+        }()
 
-    private enum ExportFormat { case gpx, csv, json }
-
-    private func exportTrip(format: ExportFormat) {
-        do {
-            let url: URL
-            switch format {
-            case .gpx:
-                url = try TripRecorderStore.shared.exportGPXFile(for: currentTrip)
-            case .csv:
-                url = try TripRecorderStore.shared.exportCSVFile(for: currentTrip)
-            case .json:
-                url = try TripArchiveTransfer.exportSingleTripFile(currentTrip)
-            }
-            shareItem = CustomShareableURL(url: url)
-        } catch {
-            exportErrorMessage = error.localizedDescription
+        return HStack(spacing: 8) {
+            Text(leftText).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
+            LinearGradient(colors: colors, startPoint: .leading, endPoint: .trailing)
+                .frame(height: 7)
+                .clipShape(Capsule())
+            Text(rightText).font(.caption2.monospacedDigit()).foregroundStyle(.secondary)
         }
     }
 
-    // MARK: - 3. 核心骑行统计
+    // MARK: - 2. 核心骑行统计
 
     private var coreRideStatsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             CustomCardHeader(
                 title: "行程概览",
                 systemImage: "speedometer",
@@ -303,37 +370,18 @@ struct TripDetailView: View {
                 tint: .blue
             )
 
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                spacing: 10
-            ) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
                 statCell(title: "校准总里程", value: String(format: "%.2f km", summary.distanceKm))
-                statCell(title: "骑行时长", value: TripHistoryView.formatDuration(summary.durationSec))
-                statCell(title: "平均车速", value: String(format: "%.1f km/h", summary.avgSpeedKmh))
-                statCell(title: "最高极速", value: String(format: "%.1f km/h", summary.maxSpeedKmh))
-            }
-        }
-        .padding(14)
-        .customNativeCard()
-    }
-
-    // MARK: - 3.5 Schema v2 扩展维度
-
-    private var extendedV2StatsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            CustomCardHeader(
-                title: "进阶维度分析",
-                systemImage: "chart.bar.doc.horizontal.fill",
-                trailingText: "v\(currentTrip.schemaVersion)",
-                tint: .teal
-            )
-
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                spacing: 10
-            ) {
-                ForEach(Array(extendedV2Items.enumerated()), id: \.offset) { _, item in
-                    statCell(title: item.title, value: item.value)
+                statCell(title: "骑行总时长", value: TripHistoryView.formatDuration(summary.durationSec))
+                statCell(title: "平均 / 最高车速", value: String(format: "%.1f / %.1f km/h", summary.avgSpeedKmh, summary.maxSpeedKmh))
+                statCell(title: "平均能耗", value: summary.avgWhPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
+                if let s = summary.startSocPercent, let e = summary.endSocPercent {
+                    statCell(title: "起止电量 (SOC)", value: "\(s)% → \(e)%")
+                }
+                if summary.elevationGainMeters != nil || summary.elevationLossMeters != nil {
+                    let g = summary.elevationGainMeters.map { String(format: "+%.0fm", $0) } ?? "--"
+                    let l = summary.elevationLossMeters.map { String(format: "-%.0fm", $0) } ?? "--"
+                    statCell(title: "累计爬升 / 下降", value: "\(g) / \(l)")
                 }
             }
         }
@@ -341,51 +389,383 @@ struct TripDetailView: View {
         .customNativeCard()
     }
 
-    // MARK: - 4. 能耗与电池极值统计
+    // MARK: - 3. 多指标双轴交互曲线
 
-    private var energyAndBatteryStatsCard: some View {
-        VStack(alignment: .leading, spacing: 12) {
+    private var interactiveChartCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
             CustomCardHeader(
-                title: "能耗与电池极值",
-                systemImage: "bolt.batteryblock.fill",
-                tint: .orange
+                title: "多指标遥测曲线",
+                systemImage: "waveform.path.ecg",
+                trailingText: "拖动联动地图",
+                tint: .indigo
             )
-
-            LazyVGrid(
-                columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
-                spacing: 10
-            ) {
-                statCell(
-                    title: "平均能耗",
-                    value: summary.avgWhPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--"
-                )
-                statCell(
-                    title: "消耗 / 回收电量",
-                    value: String(format: "%.1f / %.1f Wh", summary.consumedWh, summary.regenWh)
-                )
-                statCell(
-                    title: "峰值输出功率",
-                    value: "\(Int(summary.peakPowerWatts.rounded())) W"
-                )
-                statCell(
-                    title: "峰值回充功率",
-                    value: "\(Int(summary.peakRegenWatts.rounded())) W"
-                )
-                statCell(
-                    title: "最高电芯压差",
-                    value: summary.maxCellDeltaMv.map { "\($0) mV" } ?? "--"
-                )
-                statCell(
-                    title: "最高电芯 / MOS 温",
-                    value: formatTempPair(cell: summary.maxCellTempC, mos: summary.maxMosTempC)
-                )
-            }
+            TripAnalyticsChartsView(
+                points: currentTrip.trackPoints,
+                selectedTimestamp: $selectedTimestamp,
+                highlightRange: $highlightRange
+            )
         }
         .padding(14)
         .customNativeCard()
     }
 
-    // MARK: - 5. 行程备注编辑
+    // MARK: - 4. 骑行行为与停车分析 (Phase 1A)
+
+    private func behaviorSection(_ beh: RideBehaviorAnalysis) -> some View {
+        collapsibleCard(
+            title: "骑行行为与速度分布",
+            icon: "figure.outdoor.cycle",
+            trailing: "\(beh.stopCount) 次停车 · 置信 \(beh.confidence.rawValue.uppercased())",
+            tint: .teal,
+            isExpanded: $expandBehavior
+        ) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                statCell(title: "移动 / 停车 / 未知", value: "\(TripHistoryView.formatDuration(beh.effectiveMovingDurationSec)) / \(TripHistoryView.formatDuration(beh.effectiveStoppedDurationSec)) / \(TripHistoryView.formatDuration(beh.unknownDurationSec))")
+                statCell(title: "移动占比", value: beh.movingRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "--")
+                statCell(title: "速度 P50 / P85 / P95", value: formatSpeedPercentiles(beh))
+                statCell(title: "最长连续骑行", value: String(format: "%.2f km · %@", beh.longestContinuousRideDistanceKm, TripHistoryView.formatDuration(beh.longestContinuousRideDurationSec)))
+                statCell(title: "确认停车 / 均停", value: "\(beh.stopCount) 次 · \(beh.averageStopDurationSec.map { String(format: "%.0fs", $0) } ?? "--")")
+                statCell(title: "每公里停车", value: beh.stopsPerKm.map { String(format: "%.1f 次/km", $0) } ?? "--")
+            }
+
+            let activeZones = beh.speedZones.filter { $0.durationSec > 0.5 }
+            if !activeZones.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("速度区间分布").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    ForEach(activeZones, id: \.zone) { z in
+                        HStack(spacing: 8) {
+                            Text(speedZoneLabel(z.zone))
+                                .font(.caption2.monospacedDigit())
+                                .frame(width: 64, alignment: .leading)
+                            GeometryReader { geo in
+                                Capsule()
+                                    .fill(Color.teal.opacity(0.75))
+                                    .frame(width: max(4, geo.size.width * CGFloat(z.timeRatio)))
+                            }
+                            .frame(height: 8)
+                            Text(String(format: "%.0f%%", z.timeRatio * 100))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                                .frame(width: 34, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 5. 功率、能耗与电费分析 (Phase 1B)
+
+    private func powerEnergySection(_ pe: RidePowerEnergyReport) -> some View {
+        collapsibleCard(
+            title: "功率、能耗与电费",
+            icon: "bolt.fill",
+            trailing: pe.electricityCost.gridSideCost.map { String(format: "约 ¥%.2f", $0) } ?? nil,
+            tint: .orange,
+            isExpanded: $expandPowerEnergy
+        ) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                statCell(title: "平均放电 / 净功率", value: "\(pe.power.avgDischargePowerWatts.map { "\(Int($0.rounded()))W" } ?? "--") / \(pe.power.avgNetPowerWatts.map { "\(Int($0.rounded()))W" } ?? "--")")
+                statCell(title: "峰值输出 / 回充", value: "\(pe.power.peakDischargePowerWatts.map { "\(Int($0.rounded()))W" } ?? "--") / \(pe.power.peakRegenPowerWatts.map { "\(Int($0.rounded()))W" } ?? "--")")
+                statCell(title: "百公里电耗 / Ah/km", value: "\(pe.energy.kwhPer100Km.map { String(format: "%.2f kWh", $0) } ?? "--") · \(pe.energy.ahPerKm.map { String(format: "%.2f", $0) } ?? "--")")
+                statCell(title: "回收率 / 等效续航", value: "\(pe.energy.regenRatio.map { String(format: "%.1f%%", $0 * 100) } ?? "--") · \(pe.energy.regenEquivalentDistanceKm.map { String(format: "+%.2fkm", $0) } ?? "--")")
+                statCell(title: "高功率 (>2kW) 时长", value: "\(TripHistoryView.formatDuration(pe.power.highPowerDurationSec)) (\(pe.power.highPowerRatio.map { String(format: "%.0f%%", $0 * 100) } ?? "--"))")
+                if pe.electricityCost.enabled {
+                    statCell(
+                        title: "电费估算（电池 / 电网）",
+                        value: "\(pe.electricityCost.batterySideCost.map { String(format: "¥%.2f", $0) } ?? "--") / \(pe.electricityCost.gridSideCost.map { String(format: "¥%.2f", $0) } ?? "--")"
+                    )
+                }
+            }
+
+            let peaks = pe.power.sustainedPeaks.filter { $0.averageWatts != nil }
+            if !peaks.isEmpty {
+                HStack(spacing: 6) {
+                    ForEach(peaks, id: \.windowSec) { pk in
+                        Button {
+                            if let s = pk.startTimestamp, let e = pk.endTimestamp {
+                                highlightRange = s...e
+                                selectedTimestamp = s
+                            }
+                        } label: {
+                            VStack(spacing: 2) {
+                                Text("\(Int(pk.windowSec))s 峰值").font(.system(size: 9)).foregroundStyle(.secondary)
+                                Text("\(Int((pk.averageWatts ?? 0).rounded()))W").font(.caption.weight(.bold).monospacedDigit()).foregroundStyle(.orange)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - 6. 电池状态分析 (Phase 1C-2)
+
+    private func batterySection(_ bat: RideBatteryReport) -> some View {
+        collapsibleCard(
+            title: "电池与电芯状态",
+            icon: "battery.75percent",
+            trailing: bat.cellDelta.maxCellDeltaMv.map { "最大压差 \($0) mV" } ?? nil,
+            tint: .green,
+            isExpanded: $expandBattery
+        ) {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 8) {
+                statCell(
+                    title: "电压 最小 / 最大 / 均值",
+                    value: "\(bat.voltage.minVoltageV.map { String(format: "%.1f", $0) } ?? "--") / \(bat.voltage.maxVoltageV.map { String(format: "%.1f", $0) } ?? "--") / \(bat.voltage.avgVoltageV.map { String(format: "%.1fV", $0) } ?? "--")"
+                )
+                statCell(
+                    title: "起止压降 / 跨度",
+                    value: "\(bat.voltage.voltageDropV.map { String(format: "%.1fV", $0) } ?? "--") / \(bat.voltage.voltageSpanV.map { String(format: "%.1fV", $0) } ?? "--")"
+                )
+                statCell(
+                    title: "电芯压差 均值 / P95 / 峰",
+                    value: "\(bat.cellDelta.avgCellDeltaMv.map { String(format: "%.0f", $0) } ?? "--") / \(bat.cellDelta.p95CellDeltaMv.map { String(format: "%.0f", $0) } ?? "--") / \(bat.cellDelta.maxCellDeltaMv.map { "\($0)mV" } ?? "--")"
+                )
+                statCell(
+                    title: "放电倍率 均值 / 峰值",
+                    value: bat.cRate.peakDischargeCRate != nil
+                        ? "\(bat.cRate.avgDischargeCRate.map { String(format: "%.2fC", $0) } ?? "--") / \(bat.cRate.peakDischargeCRate.map { String(format: "%.2fC", $0) } ?? "--")"
+                        : (bat.cRate.peakUnavailableReason == .noConfirmedCapacity ? "需确认电池容量" : "--")
+                )
+            }
+        }
+    }
+
+    // MARK: - 7. 里程分段表 (Phase 1C-1)
+
+    private func splitsSection(_ splits: RideSplitReport) -> some View {
+        collapsibleCard(
+            title: "里程分段分析",
+            icon: "ruler.fill",
+            trailing: "\(splits.segments.count) 段",
+            tint: .blue,
+            isExpanded: $expandSplits
+        ) {
+            Picker("分段步长", selection: $splitPreset) {
+                Text("0.5 km").tag(RideSplitLengthPreset.m500)
+                Text("1 km").tag(RideSplitLengthPreset.km1)
+                Text("2 km").tag(RideSplitLengthPreset.km2)
+                Text("5 km").tag(RideSplitLengthPreset.km5)
+            }
+            .pickerStyle(.segmented)
+
+            if splits.segments.isEmpty {
+                Text("暂无有效分段数据。").font(.caption).foregroundStyle(.secondary)
+            } else {
+                ForEach(splits.segments, id: \.index) { seg in
+                    let isSelected = highlightRange == (seg.startTimestamp...seg.endTimestamp)
+                    Button {
+                        if isSelected {
+                            highlightRange = nil
+                        } else {
+                            highlightRange = seg.startTimestamp...seg.endTimestamp
+                            selectedTimestamp = seg.startTimestamp
+                        }
+                    } label: {
+                        HStack(spacing: 8) {
+                            Text("#\(seg.index)\(seg.isPartialTail ? "*" : "")")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .frame(width: 28, alignment: .leading)
+                            Text(String(format: "%.2fkm", seg.actualDistanceKm))
+                                .font(.caption2.monospacedDigit())
+                                .frame(width: 48, alignment: .leading)
+                            Text(seg.avgSpeedKmh.map { String(format: "%.1fkm/h", $0) } ?? "--")
+                                .font(.caption2.monospacedDigit())
+                                .frame(width: 60, alignment: .leading)
+                            Spacer()
+                            Text(seg.whPerKm.map { String(format: "%.0f Wh/km", $0) } ?? "--")
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(.orange)
+                            if let gain = seg.elevationGainMeters, gain > 0 {
+                                Text(String(format: "+%.0fm", gain))
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.teal)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(
+                            isSelected ? Color.blue.opacity(0.16) : Color(uiColor: .tertiarySystemGroupedBackground),
+                            in: RoundedRectangle(cornerRadius: 8)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - 8. 进阶专业分析 (Phase 5)
+
+    private func proSection(_ pro: RideProAnalyticsReport) -> some View {
+        collapsibleCard(
+            title: "进阶分析（加速 / 巡航 / 压降内阻）",
+            icon: "gauge.with.dots.needle.67percent",
+            trailing: "\(pro.harshEvents.count) 次急加/急刹",
+            tint: .purple,
+            isExpanded: $expandPro
+        ) {
+            // Acceleration splits
+            VStack(alignment: .leading, spacing: 6) {
+                Text("自然加速分段（仅高频连续段）").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    ForEach(pro.accelerationSplits) { sp in
+                        statCell(
+                            title: "\(sp.id) km/h",
+                            value: sp.bestTimeSec.map { String(format: "%.2f s", $0) } ?? "样本不足"
+                        )
+                    }
+                }
+            }
+
+            // Cruise & Range forecast
+            VStack(alignment: .leading, spacing: 6) {
+                Text("稳态巡航与续航估算").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                    statCell(title: "稳态巡航能耗", value: pro.cruiseRange.stableCruiseWhPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
+                    statCell(title: "每 1% SOC 里程", value: pro.cruiseRange.kmPerOnePercentSoc.map { String(format: "%.2f km", $0) } ?? "--")
+                    statCell(title: "满电估算续航", value: pro.cruiseRange.fullChargeRangeEstimateKm.map { String(format: "%.0f km", $0) } ?? "--")
+                    statCell(
+                        title: "估算内阻 / 最大压降",
+                        value: pro.internalResistance.estimatedResistanceMilliOhm.map { String(format: "%.0f mΩ · %.1fV", $0, pro.internalResistance.maxTransientSagV ?? 0) } ?? "样本不足"
+                    )
+                }
+                Text(pro.cruiseRange.limitationsNote)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Text(pro.internalResistance.disclaimer)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - 9. 行程事件时间轴 (Phase 7)
+
+    private func timelineSection(_ events: [RideTimelineEvent]) -> some View {
+        collapsibleCard(
+            title: "行程事件时间轴",
+            icon: "list.bullet.indent",
+            trailing: "\(events.count) 项",
+            tint: .indigo,
+            isExpanded: $expandTimeline
+        ) {
+            ForEach(events) { ev in
+                Button {
+                    selectedTimestamp = ev.timestamp
+                    highlightRange = nil
+                } label: {
+                    HStack(spacing: 10) {
+                        Text(TripHistoryView.formatDuration(ev.elapsedSec))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(width: 44, alignment: .leading)
+                        Text(ev.title)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        Text(ev.detail)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - 10. 数据质量诊断 (Phase 7)
+
+    private func dataQualitySection(_ dq: RideDataQualityReport) -> some View {
+        collapsibleCard(
+            title: "数据质量报告",
+            icon: "checkmark.shield.fill",
+            trailing: dq.grade.label,
+            tint: dq.grade == .a ? .green : (dq.grade == .b ? .blue : .orange),
+            isExpanded: $expandQuality
+        ) {
+            LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                statCell(title: "GPS / 功率覆盖", value: String(format: "%.0f%% / %.0f%%", dq.validGpsRatio * 100, dq.powerCoverageRatio * 100))
+                statCell(title: "电压 / 压差覆盖", value: String(format: "%.0f%% / %.0f%%", dq.voltageCoverageRatio * 100, dq.cellDeltaCoverageRatio * 100))
+                statCell(title: "采样中位 / P95", value: "\(dq.medianIntervalSec.map { String(format: "%.2fs", $0) } ?? "--") / \(dq.p95IntervalSec.map { String(format: "%.2fs", $0) } ?? "--")")
+                statCell(title: "断连缺口 (>5s)", value: "\(dq.telemetryGapCount) 处")
+            }
+            ForEach(dq.notes, id: \.self) { note in
+                Text("• \(note)").font(.caption2).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - 11. 标签与车辆/改装快照 (Sidecar)
+
+    private var tagsAndSnapshotSection: some View {
+        collapsibleCard(
+            title: "标签与车辆配置快照",
+            icon: "tag.fill",
+            trailing: tripMeta.tags.isEmpty ? nil : tripMeta.tags.joined(separator: "·"),
+            tint: .pink,
+            isExpanded: $expandTagsSnapshot
+        ) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(extStore.allKnownTags, id: \.self) { tag in
+                        let selected = tripMeta.tags.contains(tag)
+                        Button {
+                            extStore.toggleTag(tag, for: currentTrip.id)
+                        } label: {
+                            Text("#\(tag)")
+                                .font(.caption2.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(selected ? Color.pink : Color.secondary.opacity(0.14), in: Capsule())
+                                .foregroundStyle(selected ? .white : .primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            HStack(spacing: 8) {
+                TextField("自定义标签", text: $customTagDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                Button("添加") {
+                    extStore.toggleTag(customTagDraft, for: currentTrip.id)
+                    customTagDraft = ""
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            VStack(spacing: 8) {
+                TextField("车辆快照（如：九号 M95c）", text: $vehicleDraft).textFieldStyle(.roundedBorder).font(.caption)
+                TextField("电池快照（如：72V50Ah 磷酸铁锂）", text: $batteryDraft).textFieldStyle(.roundedBorder).font(.caption)
+                TextField("改装对照标签（如：半热熔胎 / 原厂控）", text: $modTagDraft).textFieldStyle(.roundedBorder).font(.caption)
+                HStack {
+                    Spacer()
+                    Button("保存快照") {
+                        extStore.updateMetadata(for: currentTrip.id) { meta in
+                            meta.vehicleSnapshotName = vehicleDraft.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                            meta.batterySnapshotLabel = batteryDraft.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                            meta.modTag = modTagDraft.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+        }
+    }
+
+    // MARK: - 12. 行程备注编辑 & 导出
 
     private var noteEditorCard: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -413,8 +793,7 @@ struct TripDetailView: View {
                     saveNote()
                 } label: {
                     if isSavingNote {
-                        ProgressView()
-                            .controlSize(.small)
+                        ProgressView().controlSize(.small)
                     } else {
                         Label("保存备注", systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.semibold))
@@ -427,6 +806,48 @@ struct TripDetailView: View {
         }
         .padding(14)
         .customNativeCard()
+    }
+
+    private var exportActionCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            CustomCardHeader(title: "导出数据（支持视频 HUD / 跨端备份）", systemImage: "square.and.arrow.up", tint: .indigo)
+            HStack(spacing: 8) {
+                Button { exportTrip(format: .gpx) } label: {
+                    Label("GPX", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
+                }.buttonStyle(.borderedProminent)
+
+                Button { exportTrip(format: .csv) } label: {
+                    Label("CSV", systemImage: "tablecells")
+                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
+                }.buttonStyle(.bordered)
+
+                Button { exportTrip(format: .json) } label: {
+                    Label("JSON", systemImage: "doc.text")
+                        .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
+                }.buttonStyle(.bordered)
+            }
+        }
+        .padding(14)
+        .customNativeCard()
+    }
+
+    // MARK: - Helpers
+
+    private enum ExportFormat { case gpx, csv, json }
+
+    private func exportTrip(format: ExportFormat) {
+        do {
+            let url: URL
+            switch format {
+            case .gpx: url = try TripRecorderStore.shared.exportGPXFile(for: currentTrip)
+            case .csv: url = try TripRecorderStore.shared.exportCSVFile(for: currentTrip)
+            case .json: url = try TripArchiveTransfer.exportSingleTripFile(currentTrip)
+            }
+            shareItem = CustomShareableURL(url: url)
+        } catch {
+            exportErrorMessage = error.localizedDescription
+        }
     }
 
     private func saveNote() {
@@ -442,39 +863,78 @@ struct TripDetailView: View {
         }
     }
 
+    private func collapsibleCard<Content: View>(
+        title: String, icon: String, trailing: String?, tint: Color, isExpanded: Binding<Bool>,
+        @ViewBuilder content: () -> Content
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) { isExpanded.wrappedValue.toggle() }
+            } label: {
+                HStack {
+                    CustomCardHeader(title: title, systemImage: icon, trailingText: trailing, tint: tint)
+                    Image(systemName: isExpanded.wrappedValue ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded.wrappedValue {
+                content()
+            }
+        }
+        .padding(14)
+        .customNativeCard()
+    }
+
     private func statCell(title: String, value: String) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.subheadline.weight(.semibold).monospacedDigit())
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title).font(.caption2).foregroundStyle(.secondary)
+            Text(value).font(.subheadline.weight(.semibold).monospacedDigit()).lineLimit(1).minimumScaleFactor(0.72)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(10)
+        .padding(9)
         .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
-    private func formatTempPair(cell: Double?, mos: Double?) -> String {
-        let c = cell.map { String(format: "%.0f℃", $0) } ?? "--"
-        let m = mos.map { String(format: "%.0f℃", $0) } ?? "--"
-        return "\(c) / \(m)"
+    private func formatSpeedPercentiles(_ beh: RideBehaviorAnalysis) -> String {
+        let p50 = beh.speedP50Kmh.map { String(format: "%.0f", $0) } ?? "--"
+        let p85 = beh.speedP85Kmh.map { String(format: "%.0f", $0) } ?? "--"
+        let p95 = beh.speedP95Kmh.map { String(format: "%.0f", $0) } ?? "--"
+        return "\(p50) / \(p85) / \(p95) km/h"
+    }
+
+    private func speedZoneLabel(_ z: RideSpeedZone) -> String {
+        switch z {
+        case .stationary: return "静止"
+        case .kmh0to10: return "2-10 km/h"
+        case .kmh10to20: return "10-20"
+        case .kmh20to30: return "20-30"
+        case .kmh30to40: return "30-40"
+        case .kmh40to50: return "40-50"
+        case .kmh50to60: return "50-60"
+        case .kmh60Plus: return "60+"
+        }
     }
 }
 
-// MARK: - MapKit 分段热力着色渲染器
+private extension String {
+    var nilIfEmpty: String? { isEmpty ? nil : self }
+}
+
+// MARK: - MapKit 分段热力着色渲染器（支持 5 模式 + 游标点 + 停车点 + 分段高亮）
 
 private struct TripHeatmapMapView: UIViewRepresentable {
     let points: [TripTrackPoint]
     let mode: TripHeatmapMode
     let maxSpeedKmh: Double
     let peakPowerWatts: Double
+    let cursorCoordinate: CLLocationCoordinate2D?
+    let highlightRange: ClosedRange<TimeInterval>?
+    let stopEvents: [RideStopEvent]
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator()
-    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> MKMapView {
         let mapView = MKMapView(frame: .zero)
@@ -488,52 +948,74 @@ private struct TripHeatmapMapView: UIViewRepresentable {
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
         let needsRefit = context.coordinator.lastPointCount != points.count
+        let routeChanged = needsRefit || context.coordinator.lastMode != mode || context.coordinator.lastHighlight != highlightRange
         context.coordinator.lastPointCount = points.count
+        context.coordinator.lastMode = mode
+        context.coordinator.lastHighlight = highlightRange
 
-        mapView.removeOverlays(mapView.overlays)
-        mapView.removeAnnotations(mapView.annotations)
+        if routeChanged {
+            mapView.removeOverlays(mapView.overlays)
+            let nonCursor = mapView.annotations.filter { !($0 is TripCursorAnnotation) }
+            mapView.removeAnnotations(nonCursor)
 
-        guard points.count >= 2 else { return }
+            guard points.count >= 2 else { return }
 
-        let overlay = TripHeatmapOverlay(
-            points: points,
-            mode: mode,
-            maxSpeedKmh: maxSpeedKmh,
-            peakPowerWatts: peakPowerWatts
-        )
-        mapView.addOverlay(overlay, level: .aboveRoads)
-
-        if let first = points.first {
-            let startPin = TripEndpointAnnotation(
-                coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude),
-                title: "起点",
-                isStart: true
+            let overlay = TripHeatmapOverlay(
+                points: points, mode: mode, maxSpeedKmh: maxSpeedKmh,
+                peakPowerWatts: peakPowerWatts, highlightRange: highlightRange
             )
-            mapView.addAnnotation(startPin)
-        }
-        if let last = points.last {
-            let endPin = TripEndpointAnnotation(
-                coordinate: CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude),
-                title: "终点",
-                isStart: false
-            )
-            mapView.addAnnotation(endPin)
-        }
+            mapView.addOverlay(overlay, level: .aboveRoads)
 
-        if needsRefit {
-            let rect = overlay.boundingMapRect
-            if !rect.isNull && !rect.isEmpty {
-                let padded = mapView.mapRectThatFits(
-                    rect,
-                    edgePadding: UIEdgeInsets(top: 32, left: 32, bottom: 32, right: 32)
-                )
-                mapView.setVisibleMapRect(padded, animated: false)
+            if let first = points.first {
+                mapView.addAnnotation(TripEndpointAnnotation(
+                    coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude),
+                    title: "起点", kind: .start
+                ))
             }
+            if let last = points.last {
+                mapView.addAnnotation(TripEndpointAnnotation(
+                    coordinate: CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude),
+                    title: "终点", kind: .end
+                ))
+            }
+            for (idx, stop) in stopEvents.prefix(12).enumerated() {
+                if let lat = stop.latitude, let lon = stop.longitude {
+                    mapView.addAnnotation(TripEndpointAnnotation(
+                        coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                        title: "停车 #\(idx + 1) (\(Int(stop.durationSec.rounded()))s)", kind: .stop
+                    ))
+                }
+            }
+
+            if needsRefit {
+                let rect = overlay.boundingMapRect
+                if !rect.isNull && !rect.isEmpty {
+                    let padded = mapView.mapRectThatFits(rect, edgePadding: UIEdgeInsets(top: 32, left: 32, bottom: 32, right: 32))
+                    mapView.setVisibleMapRect(padded, animated: false)
+                }
+            }
+        }
+
+        // Update interactive cursor annotation without redrawing full polyline
+        if let cursorCoordinate {
+            if let existing = context.coordinator.cursorAnnotation {
+                existing.coordinate = cursorCoordinate
+            } else {
+                let pin = TripCursorAnnotation(coordinate: cursorCoordinate)
+                context.coordinator.cursorAnnotation = pin
+                mapView.addAnnotation(pin)
+            }
+        } else if let existing = context.coordinator.cursorAnnotation {
+            mapView.removeAnnotation(existing)
+            context.coordinator.cursorAnnotation = nil
         }
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
         var lastPointCount: Int = 0
+        var lastMode: TripHeatmapMode?
+        var lastHighlight: ClosedRange<TimeInterval>?
+        var cursorAnnotation: TripCursorAnnotation?
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let heatmap = overlay as? TripHeatmapOverlay {
@@ -543,28 +1025,53 @@ private struct TripHeatmapMapView: UIViewRepresentable {
         }
 
         func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
+            if let cursor = annotation as? TripCursorAnnotation {
+                let id = "trip_cursor_pin"
+                let v = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView
+                    ?? MKMarkerAnnotationView(annotation: cursor, reuseIdentifier: id)
+                v.annotation = cursor
+                v.markerTintColor = .systemIndigo
+                v.glyphImage = UIImage(systemName: "scope")
+                v.displayPriority = .required
+                return v
+            }
             guard let pin = annotation as? TripEndpointAnnotation else { return nil }
-            let reuseId = pin.isStart ? "trip_start_pin" : "trip_end_pin"
-            let view = mapView.dequeueReusableAnnotationView(withIdentifier: reuseId) as? MKMarkerAnnotationView
-                ?? MKMarkerAnnotationView(annotation: pin, reuseIdentifier: reuseId)
+            let id = "trip_pin_\(pin.kind.rawValue)"
+            let view = mapView.dequeueReusableAnnotationView(withIdentifier: id) as? MKMarkerAnnotationView
+                ?? MKMarkerAnnotationView(annotation: pin, reuseIdentifier: id)
             view.annotation = pin
-            view.markerTintColor = pin.isStart ? .systemGreen : .systemRed
-            view.glyphImage = UIImage(systemName: pin.isStart ? "play.fill" : "flag.checkered")
-            view.displayPriority = .required
+            switch pin.kind {
+            case .start:
+                view.markerTintColor = .systemGreen
+                view.glyphImage = UIImage(systemName: "play.fill")
+                view.displayPriority = .required
+            case .end:
+                view.markerTintColor = .systemRed
+                view.glyphImage = UIImage(systemName: "flag.checkered")
+                view.displayPriority = .required
+            case .stop:
+                view.markerTintColor = .systemOrange
+                view.glyphImage = UIImage(systemName: "pause.fill")
+                view.displayPriority = .defaultLow
+            }
             return view
         }
     }
 }
 
+private final class TripCursorAnnotation: NSObject, MKAnnotation {
+    dynamic var coordinate: CLLocationCoordinate2D
+    var title: String? { "当前游标" }
+    init(coordinate: CLLocationCoordinate2D) { self.coordinate = coordinate }
+}
+
 private final class TripEndpointAnnotation: NSObject, MKAnnotation {
+    enum Kind: String { case start, end, stop }
     let coordinate: CLLocationCoordinate2D
     let title: String?
-    let isStart: Bool
-
-    init(coordinate: CLLocationCoordinate2D, title: String, isStart: Bool) {
-        self.coordinate = coordinate
-        self.title = title
-        self.isStart = isStart
+    let kind: Kind
+    init(coordinate: CLLocationCoordinate2D, title: String, kind: Kind) {
+        self.coordinate = coordinate; self.title = title; self.kind = kind
     }
 }
 
@@ -573,41 +1080,48 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
     let mode: TripHeatmapMode
     let maxSpeedKmh: Double
     let peakPowerWatts: Double
+    let highlightRange: ClosedRange<TimeInterval>?
+    let minVoltage: Double, maxVoltage: Double
+    let maxCellDelta: Double
+    let minAltitude: Double, maxAltitude: Double
     let mapPoints: [MKMapPoint]
     let boundingMapRect: MKMapRect
     let coordinate: CLLocationCoordinate2D
 
-    init(points: [TripTrackPoint], mode: TripHeatmapMode, maxSpeedKmh: Double, peakPowerWatts: Double) {
+    init(
+        points: [TripTrackPoint], mode: TripHeatmapMode, maxSpeedKmh: Double,
+        peakPowerWatts: Double, highlightRange: ClosedRange<TimeInterval>?
+    ) {
         self.points = points
         self.mode = mode
         self.maxSpeedKmh = max(10.0, maxSpeedKmh)
         self.peakPowerWatts = max(500.0, peakPowerWatts)
+        self.highlightRange = highlightRange
 
-        let mps = points.map {
-            MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude))
-        }
+        let volts = points.compactMap(\.voltageV).filter { $0 >= 10 && $0.isFinite }
+        self.minVoltage = volts.min() ?? 60.0
+        self.maxVoltage = max(self.minVoltage + 1.0, volts.max() ?? 84.0)
+        self.maxCellDelta = Double(max(30, points.compactMap(\.cellDeltaMv).max() ?? 60))
+        let alts = points.map(\.altitudeMeters).filter { $0 != 0 && $0.isFinite }
+        self.minAltitude = alts.min() ?? 0.0
+        self.maxAltitude = max(self.minAltitude + 1.0, alts.max() ?? 50.0)
+
+        let mps = points.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
         self.mapPoints = mps
 
-        var minX = Double.greatestFiniteMagnitude
-        var minY = Double.greatestFiniteMagnitude
-        var maxX = -Double.greatestFiniteMagnitude
-        var maxY = -Double.greatestFiniteMagnitude
+        var minX = Double.greatestFiniteMagnitude, minY = Double.greatestFiniteMagnitude
+        var maxX = -Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
         for mp in mps {
-            minX = min(minX, mp.x)
-            minY = min(minY, mp.y)
-            maxX = max(maxX, mp.x)
-            maxY = max(maxY, mp.y)
+            minX = min(minX, mp.x); minY = min(minY, mp.y)
+            maxX = max(maxX, mp.x); maxY = max(maxY, mp.y)
         }
-        let width = max(400.0, maxX - minX)
-        let height = max(400.0, maxY - minY)
-        self.boundingMapRect = MKMapRect(x: minX, y: minY, width: width, height: height)
+        self.boundingMapRect = MKMapRect(x: minX, y: minY, width: max(400.0, maxX - minX), height: max(400.0, maxY - minY))
         self.coordinate = MKMapPoint(x: (minX + maxX) / 2.0, y: (minY + maxY) / 2.0).coordinate
     }
 }
 
 private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
     private let heatmapOverlay: TripHeatmapOverlay
-
     init(heatmapOverlay: TripHeatmapOverlay) {
         self.heatmapOverlay = heatmapOverlay
         super.init(overlay: heatmapOverlay)
@@ -623,9 +1137,9 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
         context.setLineCap(.round)
         context.setLineJoin(.round)
 
-        // Subtle dark casing underneath for daylight/dark map contrast
+        // Subtle dark casing underneath
         context.setLineWidth(baseLineWidth * 1.45)
-        context.setStrokeColor(UIColor.black.withAlphaComponent(0.35).cgColor)
+        context.setStrokeColor(UIColor.black.withAlphaComponent(0.30).cgColor)
         context.beginPath()
         for (idx, mp) in mps.enumerated() {
             let p = point(for: mp)
@@ -633,79 +1147,63 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
         }
         context.strokePath()
 
-        // Per-segment thermal color pass
-        context.setLineWidth(baseLineWidth)
         for i in 0..<(mps.count - 1) {
-            let p0 = point(for: mps[i])
-            let p1 = point(for: mps[i + 1])
-            let color = segmentColor(for: pts[i], next: pts[i + 1])
+            let a = pts[i], b = pts[i + 1]
+            let inHighlight: Bool = {
+                guard let hr = heatmapOverlay.highlightRange else { return true }
+                return b.timestamp >= hr.lowerBound && a.timestamp <= hr.upperBound
+            }()
+            let color = segmentColor(for: a, next: b).withAlphaComponent(inHighlight ? 1.0 : 0.22)
+            context.setLineWidth(inHighlight ? baseLineWidth : baseLineWidth * 0.75)
             context.setStrokeColor(color.cgColor)
             context.beginPath()
-            context.move(to: p0)
-            context.addLine(to: p1)
+            context.move(to: point(for: mps[i]))
+            context.addLine(to: point(for: mps[i + 1]))
             context.strokePath()
         }
-
         context.restoreGState()
     }
 
     private func segmentColor(for a: TripTrackPoint, next b: TripTrackPoint) -> UIColor {
         switch heatmapOverlay.mode {
         case .speed:
-            let avgSpeed = (a.speedKmh + b.speedKmh) * 0.5
-            let t = min(1.0, max(0.0, avgSpeed / heatmapOverlay.maxSpeedKmh))
-            return speedThermalColor(t: t)
+            let t = min(1.0, max(0.0, ((a.speedKmh + b.speedKmh) * 0.5) / heatmapOverlay.maxSpeedKmh))
+            return interpolateStops(t: t, stops: [
+                (0.00, 0.15, 0.45, 0.98), (0.30, 0.08, 0.78, 0.88),
+                (0.55, 0.16, 0.82, 0.38), (0.80, 0.98, 0.68, 0.10), (1.00, 0.95, 0.22, 0.22)
+            ])
         case .power:
-            let pA = a.powerWatts ?? 0.0
-            let pB = b.powerWatts ?? pA
-            let avgP = (pA + pB) * 0.5
-            return powerThermalColor(watts: avgP, peakWatts: heatmapOverlay.peakPowerWatts)
+            let avgP = ((a.powerWatts ?? 0) + (b.powerWatts ?? (a.powerWatts ?? 0))) * 0.5
+            if avgP < -50.0 { return UIColor(red: 0.12, green: 0.82, blue: 0.45, alpha: 1.0) }
+            let t = min(1.0, max(0.0, avgP / heatmapOverlay.peakPowerWatts))
+            return interpolateStops(t: t, stops: [
+                (0.00, 0.16, 0.72, 0.96), (0.45, 0.22, 0.46, 0.96),
+                (0.75, 0.98, 0.58, 0.12), (1.00, 0.95, 0.18, 0.24)
+            ])
+        case .voltage:
+            guard let v = a.voltageV ?? b.voltageV else { return .systemGray }
+            let t = min(1.0, max(0.0, (v - heatmapOverlay.minVoltage) / max(1e-6, heatmapOverlay.maxVoltage - heatmapOverlay.minVoltage)))
+            return interpolateStops(t: t, stops: [(0.0, 0.95, 0.22, 0.22), (0.5, 0.98, 0.72, 0.10), (1.0, 0.15, 0.78, 0.42)])
+        case .cellDelta:
+            guard let d = a.cellDeltaMv ?? b.cellDeltaMv else { return .systemGray }
+            let t = min(1.0, max(0.0, Double(d) / heatmapOverlay.maxCellDelta))
+            return interpolateStops(t: t, stops: [(0.0, 0.15, 0.78, 0.42), (0.5, 0.98, 0.72, 0.10), (1.0, 0.95, 0.22, 0.22)])
+        case .altitude:
+            let avgAlt = (a.altitudeMeters + b.altitudeMeters) * 0.5
+            let t = min(1.0, max(0.0, (avgAlt - heatmapOverlay.minAltitude) / max(1e-6, heatmapOverlay.maxAltitude - heatmapOverlay.minAltitude)))
+            return interpolateStops(t: t, stops: [(0.0, 0.10, 0.68, 0.78), (0.5, 0.20, 0.80, 0.40), (1.0, 0.96, 0.54, 0.14)])
         }
     }
 
-    private func speedThermalColor(t: Double) -> UIColor {
-        // 0.0 blue -> 0.35 cyan/green -> 0.70 amber -> 1.0 red
-        let stops: [(Double, CGFloat, CGFloat, CGFloat)] = [
-            (0.00, 0.15, 0.45, 0.98),
-            (0.30, 0.08, 0.78, 0.88),
-            (0.55, 0.16, 0.82, 0.38),
-            (0.80, 0.98, 0.68, 0.10),
-            (1.00, 0.95, 0.22, 0.22),
-        ]
-        return interpolateStops(t: t, stops: stops)
-    }
-
-    private func powerThermalColor(watts: Double, peakWatts: Double) -> UIColor {
-        if watts < -50.0 {
-            // Regen braking -> emerald green
-            return UIColor(red: 0.12, green: 0.82, blue: 0.45, alpha: 1.0)
-        }
-        let t = min(1.0, max(0.0, watts / peakWatts))
-        let stops: [(Double, CGFloat, CGFloat, CGFloat)] = [
-            (0.00, 0.16, 0.72, 0.96),
-            (0.45, 0.22, 0.46, 0.96),
-            (0.75, 0.98, 0.58, 0.12),
-            (1.00, 0.95, 0.18, 0.24),
-        ]
-        return interpolateStops(t: t, stops: stops)
-    }
-
-    private func interpolateStops(
-        t: Double,
-        stops: [(Double, CGFloat, CGFloat, CGFloat)]
-    ) -> UIColor {
+    private func interpolateStops(t: Double, stops: [(Double, CGFloat, CGFloat, CGFloat)]) -> UIColor {
         guard let first = stops.first, let last = stops.last else { return .systemBlue }
         if t <= first.0 { return UIColor(red: first.1, green: first.2, blue: first.3, alpha: 1.0) }
         if t >= last.0 { return UIColor(red: last.1, green: last.2, blue: last.3, alpha: 1.0) }
         for i in 0..<(stops.count - 1) {
-            let s0 = stops[i]
-            let s1 = stops[i + 1]
+            let s0 = stops[i], s1 = stops[i + 1]
             if t >= s0.0 && t <= s1.0 {
                 let frac = CGFloat((t - s0.0) / max(1e-6, s1.0 - s0.0))
-                let r = s0.1 + (s1.1 - s0.1) * frac
-                let g = s0.2 + (s1.2 - s0.2) * frac
-                let b = s0.3 + (s1.3 - s0.3) * frac
-                return UIColor(red: r, green: g, blue: b, alpha: 1.0)
+                return UIColor(red: s0.1 + (s1.1 - s0.1) * frac, green: s0.2 + (s1.2 - s0.2) * frac, blue: s0.3 + (s1.3 - s0.3) * frac, alpha: 1.0)
             }
         }
         return .systemBlue

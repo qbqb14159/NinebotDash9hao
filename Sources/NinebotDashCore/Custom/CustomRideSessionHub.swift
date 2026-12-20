@@ -238,6 +238,14 @@ public struct LiveRideTelemetryInput: Sendable {
     public let powerAgeSeconds: TimeInterval?
     /// Optional freshness-stamped GPS coordinate sample (prevents stale coordinate replay after GPS loss).
     public let coordinateSample: LiveTrackCoordinateSample?
+    /// Explicit BMS connection state observed on this live telemetry tick (`nil` for legacy callers that do not report BMS state).
+    public let bmsConnected: Bool?
+    /// Credible online BMS device UUID observed on this live telemetry tick (never vehicle BLE fallback).
+    public let onlineBMSDeviceUUID: String?
+    /// Optional display-only Hall lead prediction delta already added into `snapshot.speedKmh` (km/h).
+    /// If a caller ever supplies a display snapshot, `CustomRideSessionHub` strips this delta before
+    /// distance, max-speed, average-speed, and track-point recording (SPEED-03 anti-bypass guard).
+    public let hallSpeedLeadDeltaKmh: Double
 
     public init(
         snapshot: TelemetrySnapshot,
@@ -248,10 +256,13 @@ public struct LiveRideTelemetryInput: Sendable {
         gpsSpeedValid: Bool = true,
         gpsAgeSeconds: TimeInterval? = nil,
         deviceId: String? = nil,
+        bmsConnected: Bool? = nil,
+        onlineBMSDeviceUUID: String? = nil,
         configuredNominalVoltage: Double? = nil,
         powerSource: TelemetryPowerSource? = nil,
         powerAgeSeconds: TimeInterval? = nil,
-        coordinateSample: LiveTrackCoordinateSample? = nil
+        coordinateSample: LiveTrackCoordinateSample? = nil,
+        hallSpeedLeadDeltaKmh: Double = 0.0
     ) {
         self.snapshot = snapshot
         self.monotonicUptimeSec = monotonicUptimeSec
@@ -261,10 +272,13 @@ public struct LiveRideTelemetryInput: Sendable {
         self.gpsSpeedValid = gpsSpeedValid
         self.gpsAgeSeconds = gpsAgeSeconds
         self.deviceId = deviceId
+        self.bmsConnected = bmsConnected
+        self.onlineBMSDeviceUUID = onlineBMSDeviceUUID
         self.configuredNominalVoltage = configuredNominalVoltage
         self.powerSource = powerSource
         self.powerAgeSeconds = powerAgeSeconds
         self.coordinateSample = coordinateSample
+        self.hallSpeedLeadDeltaKmh = hallSpeedLeadDeltaKmh.isFinite ? hallSpeedLeadDeltaKmh : 0.0
     }
 }
 
@@ -621,6 +635,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var _bmsConnected: Bool = false
     private var _bmsUpdatedAt: TimeInterval?
     private var _bmsUpdatedMonotonicUptime: TimeInterval?
+    /// Last explicit monotonic uptime observed on `updateBMSTelemetry` (never polluted by wall-clock fallback).
+    private var _bmsLastExplicitMonotonicUptime: TimeInterval?
+    /// Last explicit sample capture wall-clock timestamp observed on `updateBMSTelemetry` (never mixed with delivery `at:`).
+    private var _bmsLastCaptureWallTimestamp: TimeInterval?
+    /// Last capture-time BMS connection generation observed on `updateBMSTelemetry` (never minted at delivery).
+    private var _bmsLastConnectionGeneration: UInt64?
     private var _bmsPowerUpdatedMonotonicUptime: TimeInterval?
     /// Monotonic uptime of the last BMS power frame present when the previous session was reset/archived.
     /// Prevents a previous trip's still-cached BMS power frame from bleeding into a new session's integration or peaks
@@ -707,8 +727,16 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var _onSessionDirty: ((String, Int) -> Void)?
     private var _onShortSessionDiscarded: ((String) -> Void)?
 
-    public init(config: CustomRideSessionConfig = CustomRideSessionConfig()) {
+    /// Single authoritative session-scoped historical battery snapshot coordinator.
+    /// Strict lock order: `hub.lock -> batterySnapshotCoordinator.lock` (never reverse).
+    public let batterySnapshotCoordinator: RideSessionBatterySnapshotCoordinator
+
+    public init(
+        config: CustomRideSessionConfig = CustomRideSessionConfig(),
+        batterySnapshotCoordinator: RideSessionBatterySnapshotCoordinator = RideSessionBatterySnapshotCoordinator()
+    ) {
         self._config = config
+        self.batterySnapshotCoordinator = batterySnapshotCoordinator
     }
 
     public var config: CustomRideSessionConfig {
@@ -792,7 +820,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     @discardableResult
     public func setUserConfirmedBatteryProfile(
         _ profile: CustomBatteryPackProfile?,
-        forDeviceUUID deviceUUID: String
+        forDeviceUUID deviceUUID: String,
+        allowActiveSessionBackfill: Bool = true
     ) -> Bool {
         guard Self.isValidStableDeviceUUID(deviceUUID) else { return false }
         let normKey = deviceUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -807,6 +836,16 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     _persistedNominalVoltageByDevice[normKey] = v
                 } else {
                     _persistedNominalVoltageByDevice.removeValue(forKey: normKey)
+                }
+                // V3-03e: Backfill active session ONLY when the save target represents an online BMS
+                // (`allowActiveSessionBackfill == true`) AND the session coordinator confirms live
+                // backfill eligibility for `normKey` (never relying on stale `_bmsConnected` cache).
+                if allowActiveSessionBackfill, sessionActive, let sid = sessionId {
+                    batterySnapshotCoordinator.updateConfirmedProfileIfObserved(
+                        sessionId: sid,
+                        deviceUUID: normKey,
+                        profile: profile
+                    )
                 }
             } else {
                 _persistedBatteryProfilesByUUID.removeValue(forKey: normKey)
@@ -1038,9 +1077,15 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     }
 
     /// Resets rolling energy metrics and active session accumulators (e.g. manual trip reset).
+    /// Only discards unfrozen battery snapshot state for the active session; previously frozen
+    /// snapshots awaiting async archive/retry are preserved.
     public func resetSession() {
         lock.withLock {
+            let activeSid = sessionActive ? sessionId : nil
             resetSessionLocked()
+            if let sid = activeSid {
+                batterySnapshotCoordinator.discardUnfrozenSession(sessionId: sid)
+            }
         }
     }
 
@@ -1049,32 +1094,197 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     /// - Parameters:
     ///   - telemetry: Latest parsed `BMSTelemetry`.
     ///   - connected: Whether BMS BLE transport is currently connected.
-    ///   - timestamp: Wall-clock timestamp (seconds since 1970).
-    ///   - monotonicUptime: Monotonic uptime when the BMS sample was received. Falls back to `telemetry.lastUpdatedUptime`
-    ///     or `timestamp` when omitted (e.g. legacy tests).
+    ///   - timestamp: Notification delivery / observation wall-clock timestamp (seconds since 1970).
+    ///   - monotonicUptime: Monotonic uptime when the BMS sample was captured (when `connected == true`)
+    ///     or when the disconnect event occurred (when `connected == false`).
+    ///   - captureWallTimestamp: Optional sample capture wall-clock timestamp comparable against wall-only
+    ///     revocations. When `monotonicUptime` is present and `captureWallTimestamp` is `nil`, delivery
+    ///     `timestamp` is NOT treated as capture wall clock for revocation recovery.
+    ///   - connectionGeneration: Optional capture-time monotonic connection generation assigned by the
+    ///     event source when the connection event or sample was acquired (never assigned at late delivery).
     ///   - deviceId: Optional BMS device identifier used to persist reliable cell-count nominal voltage.
     public func updateBMSTelemetry(
         _ telemetry: BMSTelemetry,
         connected: Bool,
         at timestamp: TimeInterval = Date().timeIntervalSince1970,
         monotonicUptime: TimeInterval? = nil,
+        captureWallTimestamp: TimeInterval? = nil,
+        connectionGeneration: UInt64? = nil,
         deviceId: String? = nil
     ) {
         lock.withLock {
-            _bmsConnected = connected
+            let hasInvalidExplicitMono: Bool = {
+                if let m = monotonicUptime, !m.isFinite { return true }
+                if monotonicUptime == nil, let tm = telemetry.lastUpdatedUptime, !tm.isFinite { return true }
+                return false
+            }()
+            let explicitMono: TimeInterval? = {
+                guard !hasInvalidExplicitMono else { return nil }
+                let candidate = monotonicUptime ?? telemetry.lastUpdatedUptime
+                if let c = candidate, c.isFinite { return c }
+                return nil
+            }()
+            let hasInvalidCaptureWall = captureWallTimestamp.map { !$0.isFinite } ?? false
+            let validCaptureWall: TimeInterval? = hasInvalidCaptureWall ? nil : captureWallTimestamp
+            let validWall: TimeInterval? = timestamp.isFinite ? timestamp : nil
+
+            let hasValidDeviceUUID = Self.isValidStableDeviceUUID(deviceId)
+            let isRevocationEvent = !connected || !hasValidDeviceUUID
+
+            // Cross-session isolation BEFORE any state mutation:
+            // - Valid online (`!isRevocationEvent`): explicitMono > validCaptureWall > validWall.
+            // - Revocation (`!connected` or missing/invalid UUID): ONLY reject as prior-session when
+            //   explicit capture evidence (`explicitMono` or `validCaptureWall`) is present; never drop
+            //   a delivery-wall-only compatibility revocation due to backward system wall-clock jumps.
+            let membershipWallTimestamp: TimeInterval = isRevocationEvent
+                ? (validCaptureWall ?? .nan)
+                : (validCaptureWall ?? validWall ?? .nan)
+            let canCheckMembership = !isRevocationEvent || explicitMono != nil || validCaptureWall != nil
+            if sessionActive,
+               canCheckMembership,
+               !isBMSEventBelongingToCurrentSessionLocked(
+                   eventMonotonicUptime: explicitMono,
+                   eventWallTimestamp: membershipWallTimestamp
+               ) {
+                return
+            }
+
+            // Keep connection generation, monotonic, explicit capture wall, and delivery-only wall clocks
+            // strictly separated for same-session out-of-order rejection (strict `<`, preserving equal semantics).
+            let isOlderThanLatestBMS: Bool = {
+                if let evGen = connectionGeneration, let lastGen = _bmsLastConnectionGeneration {
+                    if evGen < lastGen { return true }
+                    if evGen > lastGen { return false }
+                }
+                if let evMono = explicitMono {
+                    if let lastMono = _bmsLastExplicitMonotonicUptime, lastMono.isFinite, evMono < lastMono {
+                        return true
+                    }
+                    return false
+                }
+                if let captureWall = validCaptureWall {
+                    if let lastCaptureWall = _bmsLastCaptureWallTimestamp, lastCaptureWall.isFinite, captureWall < lastCaptureWall {
+                        return true
+                    }
+                    return false
+                }
+                if let wall = validWall, let lastWall = _bmsUpdatedAt, lastWall.isFinite, wall < lastWall {
+                    return true
+                }
+                return false
+            }()
+
+            // A same-session revocation can ONLY be proven stale by a strictly older connection generation
+            // (`evGen < lastGen`) or a comparable strictly older monotonic clock (`evMono < lastMono`).
+            // Equal generation (`evGen == lastGen`) without `explicitMono` MUST NOT rely on non-monotonic
+            // wall clock comparison to discard a rollback revocation.
+            let isStrictlyOlderRevocation: Bool = {
+                if let evGen = connectionGeneration, let lastGen = _bmsLastConnectionGeneration {
+                    if evGen < lastGen { return true }
+                    if evGen > lastGen { return false }
+                }
+                if let evMono = explicitMono, let lastMono = _bmsLastExplicitMonotonicUptime, lastMono.isFinite {
+                    return evMono < lastMono
+                }
+                return false
+            }()
+
             if connected {
-                if Self.isValidStableDeviceUUID(deviceId),
+                if hasInvalidExplicitMono || validWall == nil || hasInvalidCaptureWall {
+                    // Reject non-finite timestamps without polluting watermarks, while still reporting any
+                    // valid BMS UUID belonging to the current session for multi-battery conflict detection.
+                    if sessionActive, let sid = sessionId,
+                       hasValidDeviceUUID,
+                       let normId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+                        batterySnapshotCoordinator.recordObservedTarget(
+                            sessionId: sid,
+                            target: .onlineBMS(normId),
+                            confirmedProfile: nil,
+                            eventUptime: monotonicUptime ?? telemetry.lastUpdatedUptime,
+                            wallTimestamp: hasInvalidCaptureWall ? captureWallTimestamp : timestamp
+                        )
+                    }
+                    return
+                }
+                if isOlderThanLatestBMS {
+                    if hasValidDeviceUUID {
+                        // Do not overwrite newer live BMS telemetry/watermarks, but still preserve same-session
+                        // multi-battery conflict detection without allowing snapshot capture or eligibility restore.
+                        if sessionActive, let sid = sessionId,
+                           let normId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+                            batterySnapshotCoordinator.recordObservedTarget(
+                                sessionId: sid,
+                                target: .onlineBMS(normId),
+                                confirmedProfile: nil,
+                                eventUptime: explicitMono,
+                                wallTimestamp: (explicitMono != nil) ? validCaptureWall : (validCaptureWall ?? validWall),
+                                allowSnapshotCapture: false
+                            )
+                        }
+                        return
+                    }
+                    // Identity-invalidation revocation (`connected == true` with missing/invalid UUID):
+                    // reject as same-session out-of-order ONLY when strictly older generation or monotonic
+                    // clock proves it predates the latest accepted BMS state. Same-generation or generationless
+                    // monotonic-less revocations (including wall-clock rollbacks) MUST conservatively clear
+                    // `_bmsDeviceId` and revoke coordinator backfill eligibility without corrupting newer
+                    // telemetry watermarks.
+                    if isStrictlyOlderRevocation {
+                        return
+                    }
+                    if _bmsDeviceId != nil {
+                        _bmsDeviceId = nil
+                        sessionLockedTransientNominalV = nil
+                    }
+                    if let evGen = connectionGeneration {
+                        _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?? evGen, evGen)
+                    }
+                    if sessionActive, let sid = sessionId {
+                        batterySnapshotCoordinator.revokeBackfillEligibility(
+                            sessionId: sid,
+                            eventUptime: nil,
+                            wallTimestamp: validCaptureWall ?? validWall,
+                            isWallTimestampExplicitCapture: validCaptureWall != nil,
+                            connectionGeneration: connectionGeneration
+                        )
+                    }
+                    return
+                }
+                _bmsConnected = true
+                if hasValidDeviceUUID,
                    let normId = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
                     if _bmsDeviceId != normId {
                         sessionLockedTransientNominalV = nil
                     }
                     _bmsDeviceId = normId
+                } else if _bmsDeviceId != nil {
+                    // Connected without a valid BMS UUID: clear any stale previous BMS UUID.
+                    _bmsDeviceId = nil
+                    sessionLockedTransientNominalV = nil
                 }
+                // If captureWallTimestamp > delivery timestamp (`at:`), a backward wall-clock jump
+                // occurred between sample capture and delivery, so captureWallTimestamp belongs to a
+                // pre-rollback wall-clock epoch and cannot prove ordering against a post-rollback
+                // wall-only revocation (nor should it advance `_bmsLastCaptureWallTimestamp`).
+                let isCaptureWallComparableToDelivery: Bool = {
+                    guard let captureWall = validCaptureWall else { return false }
+                    guard let deliveryWall = validWall else { return true }
+                    return captureWall <= deliveryWall
+                }()
                 _bmsTelemetry = telemetry
                 _bmsUpdatedAt = timestamp
-                let generalUptime = monotonicUptime ?? telemetry.lastUpdatedUptime ?? timestamp
+                let generalUptime = explicitMono ?? validCaptureWall ?? timestamp
                 _bmsUpdatedMonotonicUptime = generalUptime
-                if let explicitPowerUptime = telemetry.powerUpdatedUptime {
+                if let evMono = explicitMono {
+                    _bmsLastExplicitMonotonicUptime = evMono
+                }
+                if isCaptureWallComparableToDelivery, let captureWall = validCaptureWall {
+                    _bmsLastCaptureWallTimestamp = captureWall
+                }
+                if let evGen = connectionGeneration {
+                    _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?? evGen, evGen)
+                }
+                if let explicitPowerUptime = telemetry.powerUpdatedUptime, explicitPowerUptime.isFinite {
                     _bmsPowerUpdatedMonotonicUptime = explicitPowerUptime
                 } else if telemetry.dischargePowerWatts != nil {
                     _bmsPowerUpdatedMonotonicUptime = generalUptime
@@ -1084,16 +1294,75 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 if sessionActive {
                     let powerFresh = isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptime: generalUptime)
                     updateSessionBMSExtremesLocked(telemetry, includePowerExtremes: powerFresh)
+                    // V3-03d / V3-03g: Any credible online BMS telemetry adopted into the active session's stats
+                    // must also be recorded in the session snapshot coordinator under hub.lock -> coordinator.lock.
+                    if let sid = sessionId {
+                        // When a monotonic capture time is supplied, `at:` is notification delivery time,
+                        // NOT capture wall clock, so only an explicit `captureWallTimestamp` comparable to
+                        // delivery time can prove ordering against a wall-only revocation. Similarly, when
+                        // `captureWallTimestamp > deliveryWall`, a backward clock jump separates capture and
+                        // delivery, so neither wall clock may be used to clear a post-rollback revocation.
+                        let coordinatorWallTimestamp: TimeInterval? = {
+                            if explicitMono != nil {
+                                return isCaptureWallComparableToDelivery ? validCaptureWall : nil
+                            }
+                            if let captureWall = validCaptureWall {
+                                return isCaptureWallComparableToDelivery ? captureWall : nil
+                            }
+                            return validWall
+                        }()
+                        if let normId = _bmsDeviceId {
+                            batterySnapshotCoordinator.recordObservedTarget(
+                                sessionId: sid,
+                                target: .onlineBMS(normId),
+                                confirmedProfile: _persistedBatteryProfilesByUUID[normId],
+                                eventUptime: explicitMono,
+                                wallTimestamp: coordinatorWallTimestamp,
+                                connectionGeneration: connectionGeneration,
+                                isAuthoritativeLiveSample: false
+                            )
+                        } else {
+                            batterySnapshotCoordinator.revokeBackfillEligibility(
+                                sessionId: sid,
+                                eventUptime: explicitMono,
+                                wallTimestamp: validCaptureWall ?? validWall,
+                                isWallTimestampExplicitCapture: validCaptureWall != nil,
+                                connectionGeneration: connectionGeneration
+                            )
+                        }
+                    }
                 }
                 // NOTE: Unconfirmed BMS voltage/chemistry inferences are NEVER auto-persisted.
             } else {
+                // Only reject a same-session out-of-order disconnect when strictly older connection generation
+                // or monotonic clock (`explicitMono`) proves it predates the latest accepted BMS state.
+                // Same-generation or generationless monotonic-less wall-clock disconnects (delivery-only OR
+                // explicit capture wall rollback) must NOT be dropped on backward system wall-clock jumps.
+                if isStrictlyOlderRevocation {
+                    return
+                }
+                _bmsConnected = false
                 _bmsTelemetry = nil
                 _bmsUpdatedAt = nil
                 _bmsUpdatedMonotonicUptime = nil
+                _bmsLastExplicitMonotonicUptime = nil
+                _bmsLastCaptureWallTimestamp = nil
                 _bmsPowerUpdatedMonotonicUptime = nil
                 lastResetBMSPowerMonotonicUptime = nil
                 _bmsDeviceId = nil
                 sessionLockedTransientNominalV = nil
+                if let evGen = connectionGeneration {
+                    _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?? evGen, evGen)
+                }
+                if sessionActive, let sid = sessionId {
+                    batterySnapshotCoordinator.revokeBackfillEligibility(
+                        sessionId: sid,
+                        eventUptime: explicitMono,
+                        wallTimestamp: validCaptureWall ?? validWall,
+                        isWallTimestampExplicitCapture: validCaptureWall != nil,
+                        connectionGeneration: connectionGeneration
+                    )
+                }
             }
         }
     }
@@ -1192,11 +1461,56 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                         bms,
                         includePowerExtremes: isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptime: mono)
                     )
+                    // V3-03d / V3-03f: Record cached BMS identity adopted into the new session's extremes
+                    // strictly for multi-battery conflict detection (never capturing a snapshot or granting
+                    // backfill eligibility from a pre-session cache).
+                    if let sid = sessionId,
+                       let cachedBMS = _bmsDeviceId,
+                       Self.isValidStableDeviceUUID(cachedBMS) {
+                        batterySnapshotCoordinator.recordObservedTarget(
+                            sessionId: sid,
+                            target: .onlineBMS(cachedBMS),
+                            confirmedProfile: nil,
+                            eventUptime: nil,
+                            allowSnapshotCapture: false
+                        )
+                    }
                 }
             }
 
             if let inputDeviceId = input.deviceId, !inputDeviceId.isEmpty {
                 sessionDeviceId = inputDeviceId
+            }
+            // V3-03c / V3-03e: Capture credible online BMS identity on every active session frame
+            // (including the session-creation first frame) and immediately revoke backfill eligibility
+            // when live sampling explicitly sees BMS disconnect or missing/invalid UUID.
+            if let sid = sessionId {
+                let validWall: TimeInterval? = wallTs.isFinite ? wallTs : nil
+                if input.bmsConnected == false {
+                    batterySnapshotCoordinator.revokeBackfillEligibility(
+                        sessionId: sid,
+                        eventUptime: mono,
+                        wallTimestamp: validWall
+                    )
+                } else if let rawBMS = input.onlineBMSDeviceUUID,
+                          Self.isValidStableDeviceUUID(rawBMS) {
+                    let normBMS = rawBMS.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let profile = _persistedBatteryProfilesByUUID[normBMS]
+                    batterySnapshotCoordinator.recordObservedTarget(
+                        sessionId: sid,
+                        target: .onlineBMS(normBMS),
+                        confirmedProfile: profile,
+                        eventUptime: mono,
+                        wallTimestamp: validWall,
+                        isAuthoritativeLiveSample: true
+                    )
+                } else if input.bmsConnected == true {
+                    batterySnapshotCoordinator.revokeBackfillEligibility(
+                        sessionId: sid,
+                        eventUptime: mono,
+                        wallTimestamp: validWall
+                    )
+                }
             }
             if wallTs.isFinite && wallTs > 0 {
                 sessionLastActiveWallTimestamp = max(sessionLastActiveWallTimestamp ?? wallTs, wallTs)
@@ -1752,6 +2066,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         let packet: FrozenTripArchivePacket?
         let discardedId: String?
         if let summary {
+            batterySnapshotCoordinator.freezeSession(sessionId: sid)
             archivedTripsHistory.insert(summary, at: 0)
             if archivedTripsHistory.count > 50 {
                 archivedTripsHistory.removeLast(archivedTripsHistory.count - 50)
@@ -1767,11 +2082,28 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             )
             discardedId = nil
         } else {
+            batterySnapshotCoordinator.discardUnfrozenSession(sessionId: sid)
             packet = nil
             discardedId = sid
         }
         resetSessionLocked()
         return (packet, discardedId)
+    }
+
+    /// Validates whether a BMS event belongs to the active session without mixing monotonic and wall clocks.
+    private func isBMSEventBelongingToCurrentSessionLocked(
+        eventMonotonicUptime: TimeInterval?,
+        eventWallTimestamp: TimeInterval
+    ) -> Bool {
+        if let evMono = eventMonotonicUptime, evMono.isFinite,
+           let startMono = sessionStartedMonotonicUptime, startMono.isFinite {
+            return evMono >= startMono
+        }
+        if eventWallTimestamp.isFinite,
+           let startWall = sessionStartedAt, startWall.isFinite {
+            return eventWallTimestamp >= startWall
+        }
+        return true
     }
 
     private func isBMSFreshLocked(atMonotonicUptime now: TimeInterval) -> Bool {
@@ -1823,8 +2155,11 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private func resolveDistanceSpeedKmhLocked(input: LiveRideTelemetryInput) -> Double? {
         let s = input.snapshot
         guard s.speedKmh.isFinite, s.speedKmh >= 0 else { return nil }
-        // Primary: calibrated Hall / external controller speed
+        // Primary: calibrated Hall / external controller speed (strictly stripped of any display lead delta)
         if s.telemetrySource.isDirectBLE {
+            if s.telemetrySource == .vehicleBLE && abs(input.hallSpeedLeadDeltaKmh) > 0 {
+                return max(0.0, s.speedKmh - input.hallSpeedLeadDeltaKmh)
+            }
             return s.speedKmh
         }
         // Fallback: valid and fresh GPS speed

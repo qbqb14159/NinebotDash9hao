@@ -61,7 +61,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             }
             UserDefaults.standard.set(clamped, forKey: Keys.hallMultiplier)
             syncLockedParams()
-            calibrator.resetWindow()
+            lock.withLock { calibrator.resetWindow() }
         }
     }
 
@@ -70,7 +70,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             UserDefaults.standard.set(hallAutoCalibrateEnabled, forKey: Keys.hallAutoCalibrate)
             syncLockedParams()
             if !hallAutoCalibrateEnabled {
-                calibrator.resetWindow()
+                lock.withLock { calibrator.resetWindow() }
             }
         }
     }
@@ -338,6 +338,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         coordinator.setOnTripSaved { [weak self] savedTrip in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.consumeCapturedBatterySnapshotIfEligible(forTripId: savedTrip.id)
                 self.lastAutoArchivedTrip = savedTrip.summary
                 self.reloadRecordedTrips()
             }
@@ -414,11 +415,12 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                     onlineVehicleBLEDeviceUUID: controller?.connectedVehicleBLEDeviceUUID,
                     preferredBMSDeviceUUID: controller?.bmsConfig.preferredDeviceID
                 )
+                let nowUptime = ProcessInfo.processInfo.systemUptime
                 CustomRideSessionHub.shared.updateBMSTelemetry(
                     telemetry,
                     connected: state.isConnected,
                     at: Date().timeIntervalSince1970,
-                    monotonicUptime: telemetry.lastUpdatedUptime ?? ProcessInfo.processInfo.systemUptime,
+                    monotonicUptime: state.isConnected ? (telemetry.lastUpdatedUptime ?? nowUptime) : nowUptime,
                     deviceId: onlineUUID
                 )
             }
@@ -505,6 +507,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                     guard let self else { return }
                     switch result {
                     case .success(let saved):
+                        self.consumeCapturedBatterySnapshotIfEligible(forTripId: saved.id)
                         self.lastAutoArchivedTrip = saved.summary
                         self.reloadRecordedTrips()
                     case .failure(let error):
@@ -529,7 +532,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     switch result {
-                    case .success:
+                    case .success(let saved):
+                        self.consumeCapturedBatterySnapshotIfEligible(forTripId: saved.id)
                         self.reloadRecordedTrips()
                     case .failure(let error):
                         self.tripPersistenceErrorBanner = error.userFacingMessage
@@ -551,7 +555,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 DispatchQueue.main.async {
                     guard let self else { return }
                     switch result {
-                    case .success:
+                    case .success(let saved):
+                        self.consumeCapturedBatterySnapshotIfEligible(forTripId: saved.id)
                         self.reloadRecordedTrips()
                     case .failure(let error):
                         self.tripPersistenceErrorBanner = error.userFacingMessage
@@ -559,6 +564,14 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 }
             }
         }
+    }
+
+    /// V3-03a/c: Consumes ONLY `tripId`'s own Hub-frozen snapshot on archive success (never reads live config).
+    private func consumeCapturedBatterySnapshotIfEligible(forTripId tripId: String) {
+        _ = RideV3ExtensionStore.shared.consumeSessionBatterySnapshot(
+            sessionId: tripId,
+            from: CustomRideSessionHub.shared.batterySnapshotCoordinator
+        )
     }
 
     func reloadRecordedTrips() {
@@ -580,6 +593,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 guard let self else { return }
                 switch result {
                 case .success(let saved):
+                    self.consumeCapturedBatterySnapshotIfEligible(forTripId: saved.id)
                     self.lastAutoArchivedTrip = saved.summary
                     self.reloadRecordedTrips()
                 case .failure(let error):
@@ -680,6 +694,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 guard let self else { return }
                 switch result {
                 case .success(let saved):
+                    self.consumeCapturedBatterySnapshotIfEligible(forTripId: saved.id)
                     self.lastAutoArchivedTrip = saved.summary
                     self.reloadRecordedTrips()
                 case .failure(let error):
@@ -690,6 +705,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
     }
 
     func discardDraft(sessionId: String, forceDiscardWholeTrip: Bool = false) {
+        CustomRideSessionHub.shared.batterySnapshotCoordinator.discardSession(sessionId: sessionId)
         TripDraftCoordinator.shared.discardDraftAsync(
             sessionId: sessionId,
             forceDiscardWholeTrip: forceDiscardWholeTrip
@@ -712,6 +728,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 guard let self else { return }
                 switch result {
                 case .success(let saved):
+                    self.consumeCapturedBatterySnapshotIfEligible(forTripId: saved.id)
                     self.lastAutoArchivedTrip = saved.summary
                     self.reloadRecordedTrips()
                 case .failure(let error):
@@ -751,7 +768,13 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
     /// 供高频遥测线程计算可选的 IMU 加速超前补偿（km/h）
     func computeNinebotLeadDeltaKmh(rawHallSpeedKmh: Double?, longitudinalG: Double) -> Double {
         let p = liveCalibrationParams()
-        guard p.leadEnabled, let raw = rawHallSpeedKmh else { return 0.0 }
+        guard p.leadEnabled,
+              let raw = rawHallSpeedKmh,
+              raw.isFinite,
+              raw >= 0,
+              longitudinalG.isFinite else {
+            return 0.0
+        }
         let calWithLead = HallGPSSpeedCalibrator.calibratedDisplaySpeed(
             rawHallSpeedKmh: raw,
             multiplier: p.multiplier,
@@ -761,7 +784,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             leadSeconds: p.leadSeconds
         )
         let base = max(0.0, raw) * p.multiplier
-        return calWithLead - base
+        let delta = calWithLead - base
+        return delta.isFinite ? delta : 0.0
     }
 
     /// 绑定上游 `DarkMapTileProcessor`，注入高清高德 / Apple Maps 切换器
@@ -871,7 +895,17 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         if let targetUUID = target.deviceUUID, CustomRideSessionHub.isValidStableDeviceUUID(targetUUID) {
             let normUUID = targetUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             activeBatteryProfileDeviceUUID = normUUID
-            _ = CustomRideSessionHub.shared.setUserConfirmedBatteryProfile(profile, forDeviceUUID: normUUID)
+            let isOnlineBMSTarget: Bool
+            if case .onlineBMS = target {
+                isOnlineBMSTarget = true
+            } else {
+                isOnlineBMSTarget = false
+            }
+            _ = CustomRideSessionHub.shared.setUserConfirmedBatteryProfile(
+                profile,
+                forDeviceUUID: normUUID,
+                allowActiveSessionBackfill: isOnlineBMSTarget
+            )
             return profile
         }
 
@@ -893,53 +927,19 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
     /// - 仅当无目标设备 UUID 时，才保存为全局默认确认规格。
     @discardableResult
     func saveUserConfirmedBatteryProfile(forDeviceUUID deviceUUID: String? = nil) -> CustomBatteryPackProfile {
-        let targetUUID = deviceUUID ?? activeBatteryProfileTarget.deviceUUID
-        if let targetUUID, CustomRideSessionHub.isValidStableDeviceUUID(targetUUID) {
-            return saveUserConfirmedBatteryProfile(forTarget: .onlineBMS(targetUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()))
+        if let deviceUUID, CustomRideSessionHub.isValidStableDeviceUUID(deviceUUID) {
+            let normUUID = deviceUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if case .onlineBMS(let activeOnline) = activeBatteryProfileTarget, activeOnline == normUUID {
+                return saveUserConfirmedBatteryProfile(forTarget: .onlineBMS(normUUID))
+            }
+            return saveUserConfirmedBatteryProfile(forTarget: .offlinePreferredBMS(normUUID))
         }
-        return saveUserConfirmedBatteryProfile(forTarget: .globalDefault)
+        return saveUserConfirmedBatteryProfile(forTarget: activeBatteryProfileTarget)
     }
 
-    /// 统一遥测输入网关（完全独立于仪表渲染器）：
-    /// 仅接受真实骑行遥测并喂入 `CustomRideSessionHub.shared`，模拟骑行、主题画廊与 HTTP 只读查询绝不进入。
-    func ingestLiveTelemetry(
-        snapshot: TelemetrySnapshot,
-        monotonicUptimeSec: TimeInterval,
-        wallTimestampSec: TimeInterval = Date().timeIntervalSince1970,
-        isStreaming: Bool,
-        isDemoMode: Bool,
-        gpsSample: LocationMotionProvider.LatestGPSSampleMetadata?,
-        stableDeviceUUID: String?,
-        configuredNominalVoltage: Double? = nil,
-        powerSource: TelemetryPowerSource? = nil,
-        powerAgeSeconds: TimeInterval? = nil,
-        coordinateSample: LiveTrackCoordinateSample? = nil
-    ) {
-        guard !isDemoMode, !snapshot.isSimulated, snapshot.telemetrySource != .demo else {
-            return
-        }
-        let gpsAge = gpsSample?.ageSeconds(atUptime: monotonicUptimeSec)
-        let gpsValid = (gpsSample?.hasValidFix ?? false) && snapshot.hasGPSFix
-        let validatedUUID = CustomRideSessionHub.isValidStableDeviceUUID(stableDeviceUUID) ? stableDeviceUUID : nil
-        let input = LiveRideTelemetryInput(
-            snapshot: snapshot,
-            monotonicUptimeSec: monotonicUptimeSec,
-            wallTimestampSec: wallTimestampSec,
-            isStreaming: isStreaming,
-            isLiveSession: true,
-            gpsSpeedValid: gpsValid,
-            gpsAgeSeconds: gpsAge,
-            deviceId: validatedUUID,
-            configuredNominalVoltage: configuredNominalVoltage,
-            powerSource: powerSource,
-            powerAgeSeconds: powerAgeSeconds,
-            coordinateSample: coordinateSample
-        )
-        _ = CustomRideSessionHub.shared.ingestTelemetry(input)
-    }
 
-    /// 喂入实车原车霍尔车速 + GPS 车速配对样本，检测稳态偏差并弹窗建议校准
-    /// 严格传递真实 GPS 采样时间戳、真实年龄、速度精度与定位精度，禁止硬编码与重复消费。
+    /// 喂入实车原车霍尔车速 + 原始 GPS 车速配对样本，检测稳态偏差并弹窗建议校准
+    /// 严格传递真实原始 GPS 速度、采样时间戳、真实年龄、速度精度与定位精度，禁止回退至融合车速、硬编码或重复消费。
     func ingestLiveCalibrationSample(
         uptime: TimeInterval,
         rawHallSpeedKmh: Double?,
@@ -948,20 +948,26 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         gpsSample: LocationMotionProvider.LatestGPSSampleMetadata?
     ) {
         let p = liveCalibrationParams()
-        guard p.autoEnabled,
-              let rawHall = rawHallSpeedKmh,
-              let hallAge = hallAgeSeconds,
-              let gpsSample,
+        guard p.autoEnabled else { return }
+        if let rawHall = rawHallSpeedKmh, let hallAge = hallAgeSeconds {
+            lock.withLock {
+                calibrator.recordRawHallSpeed(
+                    uptime: uptime,
+                    rawHallSpeedKmh: rawHall,
+                    hallAgeSeconds: hallAge
+                )
+            }
+        }
+        guard let gpsSample,
               gpsSample.hasValidFix else {
             return
         }
         let trueGpsAge = gpsSample.ageSeconds(atUptime: uptime)
-        let gpsSpeedKmh = gpsSample.speedKmh ?? baseGpsSnapshot.speedKmh
-        let sample = HallGPSSpeedCalibrator.PairedSample(
+        guard let sample = HallGPSSpeedCalibrator.makeRawGPSPairedSample(
             uptime: uptime,
-            rawHallSpeedKmh: rawHall,
-            hallAgeSeconds: hallAge,
-            gpsSpeedKmh: gpsSpeedKmh,
+            rawHallSpeedKmh: rawHallSpeedKmh,
+            hallAgeSeconds: hallAgeSeconds,
+            rawGPSSpeedKmh: gpsSample.speedKmh,
             gpsLocked: gpsSample.hasValidFix && baseGpsSnapshot.hasGPSFix,
             gpsHorizontalAccuracy: gpsSample.horizontalAccuracyMeters > 0 ? gpsSample.horizontalAccuracyMeters : nil,
             gpsSpeedAccuracy: gpsSample.speedAccuracyMps,
@@ -969,7 +975,9 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             gpsSampleTimestamp: gpsSample.sampleTimestampSec,
             longitudinalG: baseGpsSnapshot.longitudinalG,
             bumpIntensity: 0
-        )
+        ) else {
+            return
+        }
         let suggestion = lock.withLock {
             calibrator.ingest(sample, currentMultiplier: p.multiplier)
         }
@@ -1004,6 +1012,10 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             }
         }
         pendingCalibrationSuggestion = nil
+    }
+
+    func resetCalibrationSamplingSession() {
+        lock.withLock { calibrator.resetSamplingSession() }
     }
 
     func resetCalibrationMultiplier() {
