@@ -8,6 +8,8 @@ import com.zyfzsi.ninebotdash.core.bms.BMSTelemetry
 import com.zyfzsi.ninebotdash.core.controller.TelemetryPowerSource
 import com.zyfzsi.ninebotdash.core.custom.CoulombCrossCheckResult
 import com.zyfzsi.ninebotdash.core.custom.EnergyCredibilityPolicy
+import com.zyfzsi.ninebotdash.core.custom.RideBatteryProfileTarget
+import com.zyfzsi.ninebotdash.core.custom.RideSessionBatterySnapshotCoordinator
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import java.util.Locale
@@ -166,10 +168,13 @@ data class LiveRideTelemetryInput(
     val gpsSpeedValid: Boolean = true,
     val gpsAgeSeconds: Double? = null,
     val deviceId: String? = null,
+    val bmsConnected: Boolean? = null,
+    val onlineBMSDeviceUUID: String? = null,
     val configuredNominalVoltage: Double? = null,
     val powerSource: TelemetryPowerSource? = null,
     val powerAgeSeconds: Double? = null,
-    val coordinateSample: LiveTrackCoordinateSample? = null
+    val coordinateSample: LiveTrackCoordinateSample? = null,
+    val hallSpeedLeadDeltaKmh: Double = 0.0
 )
 
 /** Reason why the 5-second debounced power-off auto-stop triggered. */
@@ -373,7 +378,9 @@ data class CachedBMSState(
  */
 class CustomRideSessionHub(
     config: CustomRideSessionConfig = CustomRideSessionConfig(),
-    private val clockSec: () -> Double = { AndroidTelemetryClock.nowUptimeSec() }
+    private val clockSec: () -> Double = { AndroidTelemetryClock.nowUptimeSec() },
+    /** Strict lock order: `hub.lock -> batterySnapshotCoordinator.lock` (never reverse). */
+    val batterySnapshotCoordinator: RideSessionBatterySnapshotCoordinator = RideSessionBatterySnapshotCoordinator()
 ) {
     private data class EnergyWindowSample(
         val cumKm: Double,
@@ -391,6 +398,9 @@ class CustomRideSessionHub(
     private var _bmsConnected: Boolean = false
     private var _bmsUpdatedAt: Double? = null
     private var _bmsUpdatedMonotonicUptime: Double? = null
+    private var _bmsLastExplicitMonotonicUptime: Double? = null
+    private var _bmsLastCaptureWallTimestamp: Double? = null
+    private var _bmsLastConnectionGeneration: Long? = null
     private var _bmsPowerUpdatedMonotonicUptime: Double? = null
     private var lastResetBMSPowerMonotonicUptime: Double? = null
     private var _bmsDeviceId: String? = null
@@ -527,7 +537,8 @@ class CustomRideSessionHub(
 
     fun setUserConfirmedBatteryProfile(
         profile: CustomBatteryPackProfile?,
-        forDeviceId: String
+        forDeviceId: String,
+        allowActiveSessionBackfill: Boolean = true
     ): Boolean {
         if (!isValidStableDeviceId(forDeviceId)) return false
         val normKey = forDeviceId.trim().uppercase(Locale.US)
@@ -541,6 +552,19 @@ class CustomRideSessionHub(
                     _persistedNominalVoltageByDevice[normKey] = v
                 } else {
                     _persistedNominalVoltageByDevice.remove(normKey)
+                }
+                // V3-03e: Backfill active session ONLY when the save target represents an online BMS
+                // (`allowActiveSessionBackfill == true`) AND the session coordinator confirms live
+                // backfill eligibility for `normKey`.
+                if (allowActiveSessionBackfill && sessionActive) {
+                    val sid = sessionId
+                    if (sid != null) {
+                        batterySnapshotCoordinator.updateConfirmedProfileIfObserved(
+                            sessionId = sid,
+                            deviceUUID = normKey,
+                            profile = profile.toCoreProfile()
+                        )
+                    }
                 }
             } else {
                 _persistedBatteryProfilesById.remove(normKey)
@@ -764,49 +788,241 @@ class CustomRideSessionHub(
     /** Resets rolling energy metrics and active session accumulators (e.g. manual trip reset). */
     fun resetSession() {
         synchronized(lock) {
+            val activeSid = if (sessionActive) sessionId else null
             resetSessionLocked()
+            if (activeSid != null) {
+                batterySnapshotCoordinator.discardUnfrozenSession(activeSid)
+            }
         }
     }
 
-    /** Updates the latest YYBMS telemetry observed from the telemetry layer (read-only, zero upstream intrusion). */
+    /**
+     * Updates the latest YYBMS telemetry observed from the telemetry layer (1:1 Rev 4-7 parity with Swift).
+     */
     fun updateBMSTelemetry(
         telemetry: BMSTelemetry,
         connected: Boolean,
         atTimestampSec: Double = System.currentTimeMillis() / 1000.0,
         monotonicUptimeSec: Double? = null,
-        deviceId: String? = null
+        deviceId: String? = null,
+        captureWallTimestampSec: Double? = null,
+        connectionGeneration: Long? = null
     ) {
         synchronized(lock) {
-            _bmsConnected = connected
+            val hasInvalidExplicitMono = when {
+                monotonicUptimeSec != null && !monotonicUptimeSec.isFinite() -> true
+                monotonicUptimeSec == null && telemetry.lastUpdatedUptimeSec != null && !telemetry.lastUpdatedUptimeSec!!.isFinite() -> true
+                else -> false
+            }
+            val explicitMono: Double? = if (hasInvalidExplicitMono) {
+                null
+            } else {
+                (monotonicUptimeSec ?: telemetry.lastUpdatedUptimeSec)?.takeIf { it.isFinite() }
+            }
+            val hasInvalidCaptureWall = captureWallTimestampSec != null && !captureWallTimestampSec.isFinite()
+            val validCaptureWall: Double? = if (hasInvalidCaptureWall) null else captureWallTimestampSec
+            val validWall: Double? = atTimestampSec.takeIf { it.isFinite() }
+
+            val hasValidDeviceUUID = isValidStableDeviceId(deviceId)
+            val isRevocationEvent = !connected || !hasValidDeviceUUID
+
+            // Cross-session isolation BEFORE any state mutation.
+            val membershipWallTimestamp: Double = if (isRevocationEvent) {
+                validCaptureWall ?: Double.NaN
+            } else {
+                validCaptureWall ?: validWall ?: Double.NaN
+            }
+            val canCheckMembership = !isRevocationEvent || explicitMono != null || validCaptureWall != null
+            if (sessionActive &&
+                canCheckMembership &&
+                !isBMSEventBelongingToCurrentSessionLocked(
+                    eventMonotonicUptime = explicitMono,
+                    eventWallTimestamp = membershipWallTimestamp
+                )
+            ) {
+                return@synchronized
+            }
+
+            // Strict clock/generation separation for same-session out-of-order rejection.
+            val isOlderThanLatestBMS: Boolean = run {
+                val lastGen = _bmsLastConnectionGeneration
+                if (connectionGeneration != null && lastGen != null) {
+                    if (connectionGeneration < lastGen) return@run true
+                    if (connectionGeneration > lastGen) return@run false
+                }
+                if (explicitMono != null) {
+                    val lastMono = _bmsLastExplicitMonotonicUptime
+                    if (lastMono != null && lastMono.isFinite() && explicitMono < lastMono) return@run true
+                    return@run false
+                }
+                if (validCaptureWall != null) {
+                    val lastCaptureWall = _bmsLastCaptureWallTimestamp
+                    if (lastCaptureWall != null && lastCaptureWall.isFinite() && validCaptureWall < lastCaptureWall) return@run true
+                    return@run false
+                }
+                if (validWall != null) {
+                    val lastWall = _bmsUpdatedAt
+                    if (lastWall != null && lastWall.isFinite() && validWall < lastWall) return@run true
+                }
+                false
+            }
+
+            val isStrictlyOlderRevocation: Boolean = run {
+                val lastGen = _bmsLastConnectionGeneration
+                if (connectionGeneration != null && lastGen != null) {
+                    if (connectionGeneration < lastGen) return@run true
+                    if (connectionGeneration > lastGen) return@run false
+                }
+                val lastMono = _bmsLastExplicitMonotonicUptime
+                if (explicitMono != null && lastMono != null && lastMono.isFinite()) {
+                    return@run explicitMono < lastMono
+                }
+                false
+            }
+
             if (connected) {
-                if (isValidStableDeviceId(deviceId)) {
+                if (hasInvalidExplicitMono || validWall == null || hasInvalidCaptureWall) {
+                    val sid = sessionId
+                    if (sessionActive && sid != null && hasValidDeviceUUID) {
+                        val normId = deviceId!!.trim().uppercase(Locale.US)
+                        batterySnapshotCoordinator.recordObservedTarget(
+                            sessionId = sid,
+                            target = RideBatteryProfileTarget.OnlineBMS(normId),
+                            confirmedProfile = null,
+                            eventUptime = monotonicUptimeSec ?: telemetry.lastUpdatedUptimeSec,
+                            wallTimestamp = if (hasInvalidCaptureWall) captureWallTimestampSec else atTimestampSec
+                        )
+                    }
+                    return@synchronized
+                }
+                if (isOlderThanLatestBMS) {
+                    if (hasValidDeviceUUID) {
+                        val sid = sessionId
+                        if (sessionActive && sid != null) {
+                            val normId = deviceId!!.trim().uppercase(Locale.US)
+                            batterySnapshotCoordinator.recordObservedTarget(
+                                sessionId = sid,
+                                target = RideBatteryProfileTarget.OnlineBMS(normId),
+                                confirmedProfile = null,
+                                eventUptime = explicitMono,
+                                wallTimestamp = if (explicitMono != null) validCaptureWall else (validCaptureWall ?: validWall),
+                                allowSnapshotCapture = false
+                            )
+                        }
+                        return@synchronized
+                    }
+                    if (isStrictlyOlderRevocation) {
+                        return@synchronized
+                    }
+                    if (_bmsDeviceId != null) {
+                        _bmsDeviceId = null
+                        sessionLockedTransientNominalV = null
+                    }
+                    if (connectionGeneration != null) {
+                        _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?: connectionGeneration, connectionGeneration)
+                    }
+                    val sid = sessionId
+                    if (sessionActive && sid != null) {
+                        batterySnapshotCoordinator.revokeBackfillEligibility(
+                            sessionId = sid,
+                            eventUptime = null,
+                            wallTimestamp = validCaptureWall ?: validWall,
+                            isWallTimestampExplicitCapture = validCaptureWall != null,
+                            connectionGeneration = connectionGeneration
+                        )
+                    }
+                    return@synchronized
+                }
+                _bmsConnected = true
+                if (hasValidDeviceUUID) {
                     val normId = deviceId!!.trim().uppercase(Locale.US)
                     if (_bmsDeviceId != normId) {
                         sessionLockedTransientNominalV = null
                     }
                     _bmsDeviceId = normId
+                } else if (_bmsDeviceId != null) {
+                    _bmsDeviceId = null
+                    sessionLockedTransientNominalV = null
                 }
+                val isCaptureWallComparableToDelivery = validCaptureWall != null && validCaptureWall <= validWall
                 _bmsTelemetry = telemetry
                 _bmsUpdatedAt = atTimestampSec
-                val generalUptime = monotonicUptimeSec ?: telemetry.lastUpdatedUptimeSec ?: atTimestampSec
+                val generalUptime = explicitMono ?: validCaptureWall ?: atTimestampSec
                 _bmsUpdatedMonotonicUptime = generalUptime
+                if (explicitMono != null) {
+                    _bmsLastExplicitMonotonicUptime = explicitMono
+                }
+                if (isCaptureWallComparableToDelivery && validCaptureWall != null) {
+                    _bmsLastCaptureWallTimestamp = validCaptureWall
+                }
+                if (connectionGeneration != null) {
+                    _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?: connectionGeneration, connectionGeneration)
+                }
+                val explicitPowerUptime = telemetry.powerUpdatedUptimeSec
                 _bmsPowerUpdatedMonotonicUptime = when {
-                    telemetry.powerUpdatedUptimeSec != null -> telemetry.powerUpdatedUptimeSec
+                    explicitPowerUptime != null && explicitPowerUptime.isFinite() -> explicitPowerUptime
                     telemetry.dischargePowerWatts != null -> generalUptime
                     else -> null
                 }
                 if (sessionActive) {
                     val powerFresh = isBMSPowerEligibleForCurrentSessionLocked(generalUptime)
                     updateSessionBMSExtremesLocked(telemetry, includePowerExtremes = powerFresh)
+                    val sid = sessionId
+                    if (sid != null) {
+                        val coordinatorWallTimestamp: Double? = when {
+                            explicitMono != null -> if (isCaptureWallComparableToDelivery) validCaptureWall else null
+                            validCaptureWall != null -> if (isCaptureWallComparableToDelivery) validCaptureWall else null
+                            else -> validWall
+                        }
+                        val normId = _bmsDeviceId
+                        if (normId != null) {
+                            batterySnapshotCoordinator.recordObservedTarget(
+                                sessionId = sid,
+                                target = RideBatteryProfileTarget.OnlineBMS(normId),
+                                confirmedProfile = _persistedBatteryProfilesById[normId]?.toCoreProfile(),
+                                eventUptime = explicitMono,
+                                wallTimestamp = coordinatorWallTimestamp,
+                                connectionGeneration = connectionGeneration,
+                                isAuthoritativeLiveSample = false
+                            )
+                        } else {
+                            batterySnapshotCoordinator.revokeBackfillEligibility(
+                                sessionId = sid,
+                                eventUptime = explicitMono,
+                                wallTimestamp = validCaptureWall ?: validWall,
+                                isWallTimestampExplicitCapture = validCaptureWall != null,
+                                connectionGeneration = connectionGeneration
+                            )
+                        }
+                    }
                 }
             } else {
+                if (isStrictlyOlderRevocation) {
+                    return@synchronized
+                }
+                _bmsConnected = false
                 _bmsTelemetry = null
                 _bmsUpdatedAt = null
                 _bmsUpdatedMonotonicUptime = null
+                _bmsLastExplicitMonotonicUptime = null
+                _bmsLastCaptureWallTimestamp = null
                 _bmsPowerUpdatedMonotonicUptime = null
                 lastResetBMSPowerMonotonicUptime = null
                 _bmsDeviceId = null
                 sessionLockedTransientNominalV = null
+                if (connectionGeneration != null) {
+                    _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?: connectionGeneration, connectionGeneration)
+                }
+                val sid = sessionId
+                if (sessionActive && sid != null) {
+                    batterySnapshotCoordinator.revokeBackfillEligibility(
+                        sessionId = sid,
+                        eventUptime = explicitMono,
+                        wallTimestamp = validCaptureWall ?: validWall,
+                        isWallTimestampExplicitCapture = validCaptureWall != null,
+                        connectionGeneration = connectionGeneration
+                    )
+                }
             }
         }
     }
@@ -896,11 +1112,53 @@ class CustomRideSessionHub(
                         bms,
                         includePowerExtremes = isBMSPowerEligibleForCurrentSessionLocked(mono)
                     )
+                    val sid = sessionId
+                    val cachedBMS = _bmsDeviceId
+                    if (sid != null && cachedBMS != null && isValidStableDeviceId(cachedBMS)) {
+                        batterySnapshotCoordinator.recordObservedTarget(
+                            sessionId = sid,
+                            target = RideBatteryProfileTarget.OnlineBMS(cachedBMS),
+                            confirmedProfile = null,
+                            eventUptime = null,
+                            allowSnapshotCapture = false
+                        )
+                    }
                 }
             }
 
             if (!input.deviceId.isNullOrEmpty()) {
                 sessionDeviceId = input.deviceId
+            }
+            val activeSid = sessionId
+            if (activeSid != null) {
+                val validWall: Double? = if (wallTs.isFinite()) wallTs else null
+                if (input.bmsConnected == false) {
+                    batterySnapshotCoordinator.revokeBackfillEligibility(
+                        sessionId = activeSid,
+                        eventUptime = mono,
+                        wallTimestamp = validWall
+                    )
+                } else {
+                    val rawBMS = input.onlineBMSDeviceUUID
+                    if (rawBMS != null && isValidStableDeviceId(rawBMS)) {
+                        val normBMS = rawBMS.trim().uppercase(Locale.US)
+                        val profile = _persistedBatteryProfilesById[normBMS]?.toCoreProfile()
+                        batterySnapshotCoordinator.recordObservedTarget(
+                            sessionId = activeSid,
+                            target = RideBatteryProfileTarget.OnlineBMS(normBMS),
+                            confirmedProfile = profile,
+                            eventUptime = mono,
+                            wallTimestamp = validWall,
+                            isAuthoritativeLiveSample = true
+                        )
+                    } else if (input.bmsConnected == true) {
+                        batterySnapshotCoordinator.revokeBackfillEligibility(
+                            sessionId = activeSid,
+                            eventUptime = mono,
+                            wallTimestamp = validWall
+                        )
+                    }
+                }
             }
             if (wallTs.isFinite() && wallTs > 0.0) {
                 sessionLastActiveWallTimestamp = max(sessionLastActiveWallTimestamp ?: wallTs, wallTs)
@@ -1413,6 +1671,7 @@ class CustomRideSessionHub(
         val packet: FrozenTripArchivePacket?
         val discardedId: String?
         if (summary != null) {
+            batterySnapshotCoordinator.freezeSession(sid)
             archivedTripsHistory.add(0, summary)
             if (archivedTripsHistory.size > 50) {
                 archivedTripsHistory.subList(50, archivedTripsHistory.size).clear()
@@ -1428,11 +1687,29 @@ class CustomRideSessionHub(
             )
             discardedId = null
         } else {
+            batterySnapshotCoordinator.discardUnfrozenSession(sid)
             packet = null
             discardedId = sid
         }
         resetSessionLocked()
         return Pair(packet, discardedId)
+    }
+
+    private fun isBMSEventBelongingToCurrentSessionLocked(
+        eventMonotonicUptime: Double?,
+        eventWallTimestamp: Double
+    ): Boolean {
+        val startMono = sessionStartedMonotonicUptime
+        if (eventMonotonicUptime != null && eventMonotonicUptime.isFinite() &&
+            startMono != null && startMono.isFinite()
+        ) {
+            return eventMonotonicUptime >= startMono
+        }
+        val startWall = sessionStartedAt
+        if (eventWallTimestamp.isFinite() && startWall != null && startWall.isFinite()) {
+            return eventWallTimestamp >= startWall
+        }
+        return true
     }
 
     private fun isBMSFreshLocked(atMonotonicUptimeSec: Double): Boolean {
@@ -1478,6 +1755,10 @@ class CustomRideSessionHub(
         val s = input.snapshot
         if (!s.speedKmh.isFinite() || s.speedKmh < 0.0) return null
         if (s.telemetrySource.isDirectBLE) {
+            val leadDelta = if (input.hallSpeedLeadDeltaKmh.isFinite()) input.hallSpeedLeadDeltaKmh else 0.0
+            if (s.telemetrySource == TelemetrySource.VEHICLE_BLE && abs(leadDelta) > 0.0) {
+                return max(0.0, s.speedKmh - leadDelta)
+            }
             return s.speedKmh
         }
         if (s.telemetrySource == TelemetrySource.GPS_IMU) {

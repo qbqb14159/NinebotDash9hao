@@ -50,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -110,9 +111,16 @@ fun TripDetailScreen(
     var heatmapMode by remember { mutableStateOf(TripHeatmapMode.SPEED) }
     var exportError by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
+    var showSharePoster by remember { mutableStateOf(false) }
     var noteDraft by remember(trip.id) { mutableStateOf(trip.summary.note.orEmpty()) }
     var isSavingNote by remember(trip.id) { mutableStateOf(false) }
     var noteFeedback by remember(trip.id) { mutableStateOf<String?>(null) }
+    var v3Bundle by remember(trip.id) { mutableStateOf<RideV3TripDetailBundle?>(null) }
+
+    LaunchedEffect(currentTrip.id, currentTrip.trackPoints.size) {
+        val sidecarMeta = customStore.rideSidecarStore.metadata(currentTrip.id)
+        v3Bundle = computeRideV3TripDetailBundle(currentTrip, sidecarMeta)
+    }
 
     val v2Cells = remember(summary) { buildExtendedV2Cells(summary) }
 
@@ -127,6 +135,12 @@ fun TripDetailScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showSharePoster = true }) {
+                        Icon(
+                            Icons.Default.Share,
+                            contentDescription = "隐私脱敏分享卡片"
+                        )
+                    }
                     IconButton(onClick = { confirmDelete = true }) {
                         Icon(
                             Icons.Default.Delete,
@@ -355,6 +369,14 @@ fun TripDetailScreen(
                 }
             }
 
+            // 5.5 Ride V3 双曲线图表、深度分析面板与独立时钟离线数值回放
+            val activeV3 = v3Bundle
+            if (activeV3 != null) {
+                RideV3DualCurveCard(rows = activeV3.chartRows)
+                RideV3AnalyticsTabsCard(bundle = activeV3)
+                RideV3OfflinePlaybackCard(coreTrip = activeV3.coreTrip)
+            }
+
             // 6. 行程备注编辑与保存
             DetailSectionCard {
                 Row(
@@ -428,6 +450,14 @@ fun TripDetailScreen(
             confirmButton = {
                 TextButton(onClick = { exportError = null }) { Text("确定") }
             }
+        )
+    }
+
+    val shareV3 = v3Bundle
+    if (showSharePoster && shareV3 != null) {
+        RideV3SharePosterDialog(
+            coreTrip = shareV3.coreTrip,
+            onDismiss = { showSharePoster = false }
         )
     }
 

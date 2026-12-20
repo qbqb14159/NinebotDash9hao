@@ -14,6 +14,7 @@ import android.graphics.RectF
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import com.zyfzsi.ninebotdash.core.custom.CastStartupDiagnostics
 import com.zyfzsi.ninebotdash.core.custom.FirstConnectRecoveryPolicy
 import com.zyfzsi.ninebotdash.core.custom.FirstConnectWiFiRecoveryState
 import com.zyfzsi.ninebotdash.core.stream.AnnexBHelper
@@ -220,6 +221,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
     private var jpegPacketizer = NinebotJPEGPacketizer()
     private val congestionGovernor = NinebotCongestionGovernor(baseBitrate = 900_000)
     private val heartbeatPacer = NinebotHeartbeatPacer()
+    private val startupDiagnostics = CastStartupDiagnostics()
 
     private var videoSocket: NinebotUdpSocket? = null
     private var controlSocket: NinebotUdpSocket? = null
@@ -373,10 +375,34 @@ class AndroidNinebotStreamer(private val appContext: Context) {
     val acceptsVideoFrames: Boolean
         get() = if (usingZeeho) zeehoStreamer.acceptsVideoFrames else acceptsFrames
 
+    /** CAST-01: 是否需要采集首帧稀疏非白像素占比（仅首次有效渲染采集一次，不保存图像）。 */
+    val needsFirstFrameProbe: Boolean
+        get() = !usingZeeho && startupDiagnostics.needsFirstFrameProbe
+
+    fun noteRenderForStartupDiag(uptime: Double, renderMs: Double, spriteCacheEntries: Int) {
+        if (usingZeeho) return
+        startupDiagnostics.recordRender(uptime, renderMs, spriteCacheEntries)
+    }
+
+    fun probeFirstFrameBitmapIfNeeded(bitmap: Bitmap) {
+        if (!needsFirstFrameProbe) return
+        val ratio = CastStartupDiagnostics.computeNonWhitePixelRatio(
+            width = bitmap.width,
+            height = bitmap.height,
+            premultiplied = false
+        ) { x, y -> bitmap.getPixel(x, y) }
+        if (ratio != null) {
+            startupDiagnostics.recordFirstFrameNonWhiteRatio(ratio)
+        }
+    }
+
+    fun startupDiagnosticsSnapshot(): CastStartupDiagnostics.Snapshot = startupDiagnostics.snapshot()
+
     fun notifyExternalWakeTrigger() {
         worker.execute {
             if (!synchronized(lock) { active && !usingZeeho }) return@execute
             val now = uptimeSec()
+            startupDiagnostics.recordWakeAck(now)?.let { emitLog(it) }
             fiveInchGraceUntil = max(fiveInchGraceUntil, now + 4.0)
             lastKeyframeTime = Double.NEGATIVE_INFINITY
             framesSinceLastKeyframe = 0
@@ -907,6 +933,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
 
             val now = uptimeSec()
             startedAtSec = now
+            startupDiagnostics.beginSession(model.shortBadge, now)
             fiveInchGraceUntil = now + FIVE_INCH_STARTUP_GRACE_SEC
             // Match CarWithin: 4.3-inch JPEG heartbeat starts counter at 0
             heartbeatCounter = if (model.codec == NinebotTransportCodec.JPEG_UDP) 0xFFFF_FFFFL else 0L
@@ -1601,6 +1628,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
         } else {
             lastHeartbeatReply = now
         }
+        startupDiagnostics.recordHeartbeatReply(now)?.let { emitLog(it) }
         var measuredRttMs: Double? = null
         var replyDecision: NinebotHeartbeatPacer.ReplyDecision? = null
         matchedSentAt?.let { sentAt ->
@@ -2098,6 +2126,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
                     val hasPps = AnnexBHelper.containsNalType(8, encoded.annexB)
                     emitLog("首帧 7 寸 H.264/KCP 已入队：${activeModel.width}×${activeModel.height}，${encoded.annexB.size} 字节，${packets.size} 个 RTP 包，SPS=$hasSps，PPS=$hasPps")
                 }
+                startupDiagnostics.recordFrameSent(encoded.isKeyframe, frameNow)?.let { emitLog(it) }
                 recordSentFrameMetricsOnWorker(packets.size, frameBytes, frameNow)
                 continue
             }
@@ -2131,6 +2160,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
                     val hasPps = AnnexBHelper.containsNalType(8, encoded.annexB)
                     emitLog("首帧 H.264 已发出：${activeModel.width}×${activeModel.height}，${encoded.annexB.size} 字节，${packets.size} 个 UDP 包，关键帧=${encoded.isKeyframe}，SPS=$hasSps，PPS=$hasPps")
                 }
+                startupDiagnostics.recordFrameSent(encoded.isKeyframe, frameNow)?.let { emitLog(it) }
                 recordSentFrameMetricsOnWorker(packets.size, frameBytes, frameNow)
             } catch (t: Throwable) {
                 if (NinebotUdpSocket.isLinkBrokenError(t)) {
@@ -2230,6 +2260,7 @@ class AndroidNinebotStreamer(private val appContext: Context) {
                     )
                 )
             }
+            startupDiagnostics.recordFrameSent(true, now)?.let { emitLog(it) }
             recordSentFrameMetricsOnWorker(packets.size, frameBytes, now)
         } catch (t: Throwable) {
             if (NinebotUdpSocket.isLinkBrokenError(t)) {

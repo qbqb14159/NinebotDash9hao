@@ -63,6 +63,9 @@ import com.zyfzsi.ninebotdash.core.controller.ExternalControllerConfig
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerConnectionState
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerKind
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerRegistry
+import com.zyfzsi.ninebotdash.core.custom.DashboardTargetIPPolicy
+import com.zyfzsi.ninebotdash.core.custom.DashboardTargetIPValidationResult
+import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerTelemetry
 import com.zyfzsi.ninebotdash.core.controller.TelemetrySourceArbiter
 import com.zyfzsi.ninebotdash.custom.CustomRideSessionHub
@@ -219,6 +222,7 @@ data class DashboardUiState(
     val linkMode: LinkMode = LinkMode.WIFI_DIRECT_P2P,
     val dashboardModel: NinebotDashboardModel = NinebotDashboardModel.FIVE_INCH,
     val manualTargetIp: String = "192.168.1.1",
+    val activeStreamTargetIP: String? = null,
     val httpPort: Int = 9888,
     val activeHttpPort: Int = 9888,
     val targetFps: Int = 15,
@@ -801,7 +805,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         )
         val linkMode = LinkMode.fromId(prefs.getString("nd_link_mode", LinkMode.WIFI_DIRECT_P2P.id))
         val dashboardModel = NinebotDashboardModel.fromRaw(prefs.getString("nd_dashboard_model", NinebotDashboardModel.FIVE_INCH.rawValue))
-        val targetIp = prefs.getString("nd_target_ip", null)?.takeIf { it.isNotBlank() } ?: dashboardModel.defaultIp
+        val targetIp = DashboardTargetIPPolicy.sanitizePersistedIP(
+            persisted = prefs.getString("nd_target_ip", null),
+            brand = dashboardModel.brand,
+            defaultIP = dashboardModel.defaultIp
+        )
         val httpPort = prefs.getInt("nd_http_port", 9888).coerceIn(1024, 65535)
         val maxSelectableFps = dashboardModel.availableFpsOptions.last()
         val fps = prefs.getInt("nd_fps", 15).coerceIn(12, maxSelectableFps)
@@ -1954,6 +1962,23 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         _uiState.update { it.copy(manualTargetIp = ip.trim()) }
     }
 
+    /** QA-F1-04: 校验并保存目标仪表 IP（不合法输入拒绝持久化，投屏运行中忽略覆盖）。 */
+    fun applyTargetIPInput(raw: String): DashboardTargetIPValidationResult {
+        val cur = _uiState.value
+        val result = DashboardTargetIPPolicy.validateInput(raw, cur.dashboardModel.brand, cur.dashboardModel.defaultIp)
+        if (result is DashboardTargetIPValidationResult.Valid && !cur.isStreamingToNinebot) {
+            linkManager.setManualTargetIp(result.normalizedIP)
+            _uiState.update { it.copy(manualTargetIp = result.normalizedIP) }
+        }
+        return result
+    }
+
+    fun restoreDefaultTargetIP() {
+        val defaultIp = _uiState.value.dashboardModel.defaultIp
+        linkManager.setManualTargetIp(defaultIp)
+        _uiState.update { it.copy(manualTargetIp = defaultIp) }
+    }
+
     fun setDashboardModel(model: NinebotDashboardModel) {
         val current = _uiState.value
         if (current.dashboardModel == model) return
@@ -1967,9 +1992,14 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             startRenderTimer(clamped)
             clamped
         }
-        if (NinebotDashboardModel.isKnownDefaultIp(current.manualTargetIp) && current.manualTargetIp != model.defaultIp) {
-            linkManager.setManualTargetIp(model.defaultIp)
-            _uiState.update { it.copy(dashboardModel = model, manualTargetIp = model.defaultIp, targetFps = adjustedFps) }
+        val nextIp = if (NinebotDashboardModel.isKnownDefaultIp(current.manualTargetIp) && current.manualTargetIp != model.defaultIp) {
+            model.defaultIp
+        } else {
+            DashboardTargetIPPolicy.sanitizePersistedIP(current.manualTargetIp, model.brand, model.defaultIp)
+        }
+        if (nextIp != current.manualTargetIp) {
+            linkManager.setManualTargetIp(nextIp)
+            _uiState.update { it.copy(dashboardModel = model, manualTargetIp = nextIp, targetFps = adjustedFps) }
         } else {
             _uiState.update { it.copy(dashboardModel = model, targetFps = adjustedFps) }
         }
@@ -2462,7 +2492,19 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
         setPendingStreamAfterP2p(false)
         val targetIp = zeehoRoute?.targetIp ?: endpoint.targetIp.trim()
-        if (targetIp.isEmpty() && model.brand != DashboardBrand.ZEEHO) {
+        if (endpoint.mode == LinkMode.WIFI_MANUAL_IP) {
+            when (val ipValidation = DashboardTargetIPPolicy.validateInput(targetIp, model.brand, model.defaultIp)) {
+                is DashboardTargetIPValidationResult.Valid -> Unit
+                is DashboardTargetIPValidationResult.EmptyRequiresDefault -> {
+                    appendLog("请先填写有效的仪表 IP 地址（默认 ${ipValidation.defaultIP}）", "NINEBOT")
+                    return
+                }
+                is DashboardTargetIPValidationResult.Invalid -> {
+                    appendLog(ipValidation.message, "NINEBOT")
+                    return
+                }
+            }
+        } else if (targetIp.isEmpty() && model.brand != DashboardBrand.ZEEHO) {
             appendLog("请先填写有效的仪表 IP 地址（默认 ${model.defaultIp}）", "NINEBOT")
             return
         }
@@ -2494,7 +2536,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         synchronized(streamLifecycleLock) {
             startGen = streamStartGenCounter.incrementAndGet()
             activeStreamStartGen = startGen
-            _uiState.update { it.copy(isStreamingToNinebot = true) }
+            _uiState.update {
+                it.copy(
+                    isStreamingToNinebot = true,
+                    activeStreamTargetIP = targetIp.ifEmpty { null }
+                )
+            }
             if (_uiState.value.keepAliveEnabled) {
                 val fgsStarted = DashboardForegroundService.start(appContext, "NinebotDash 正在投屏到${model.shortActionTitle}")
                 fgsRejectedInBg = !fgsStarted && !appForeground
@@ -2573,7 +2620,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 linkManager.p2pManager.cancelPendingReconnect(statusText = "已停止投屏")
             }
             activeStreamStartGen = streamStartGenCounter.incrementAndGet()
-            _uiState.update { it.copy(isStreamingToNinebot = false) }
+            _uiState.update { it.copy(isStreamingToNinebot = false, activeStreamTargetIP = null) }
             startRenderTimer(effectiveRenderFps())
             streamer.stop()
             DashboardForegroundService.stop(appContext)
@@ -3710,10 +3757,6 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
         val customStore = CustomFeatureStore.get(appContext)
         val calParams = customStore.liveCalibrationParams()
-        val nbLeadDelta = customStore.computeNinebotLeadDeltaKmh(
-            rawHallSpeedKmh = ble.speedKmh,
-            longitudinalG = baseSnap.longitudinalG
-        )
         val freshCoordPair = sensorProvider.freshCoordinate(now)
         val gpsSampleMeta = sensorProvider.latestGpsSampleMetadata
         val coordSample = freshCoordPair?.let { (coord, _) ->
@@ -3726,6 +3769,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 isValidFix = true
             )
         }
+        // QA-F1-02: 统计与轨迹入口严格固定零超前预测量，严禁把展示层超前量注入权威车速。
         liveTelemetryScheduler.sampleAndIngest(
             LiveTelemetryScheduler.RawSampleInput(
                 baseGpsSnapshot = baseSnap,
@@ -3748,8 +3792,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 bmsUsePowerFallback = state.bmsConfig.usePowerFallbackWhenNoVehicleOrController,
                 bmsConnected = bmsConnected,
                 bmsTelemetry = bmsTel,
+                onlineBmsDeviceId = if (bmsConnected) connectedBmsDeviceId else null,
                 ninebotSpeedMultiplier = calParams.multiplier,
-                ninebotSpeedLeadDeltaKmh = nbLeadDelta,
+                ninebotSpeedLeadDeltaKmh = 0.0,
                 gpsSpeedValid = baseSnap.hasGPSFix,
                 gpsAgeSeconds = gpsSampleMeta?.ageSeconds(now),
                 coordinateSample = coordSample,
@@ -3847,7 +3892,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         var switchReason: String? = null
 
         val resolvedBat: ResolvedBatteryState
+        var liveLeadDeltaForDisplay = 0.0
         if (state.isDemoMode) {
+            CustomFeatureStore.get(appContext).resetCalibrationSamplingSession()
             if (lastNinebotYieldMode) {
                 lastNinebotYieldMode = false
                 bleClient.setExternalControllerYieldMode(false)
@@ -3912,7 +3959,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 rawHallSpeedKmh = ble.speedKmh,
                 longitudinalG = snap.longitudinalG
             )
+            liveLeadDeltaForDisplay = nbLeadDelta
             val baseGpsSnap = snap
+            // QA-F1-02: 仲裁层固定零超前量，确保权威速度、maxSpeedKmh、BMS 运动判定与导航均不被超前量污染。
             val arb = TelemetrySourceArbiter.merge(
                 baseGpsSnapshot = baseGpsSnap,
                 nowUptimeSec = now,
@@ -3933,18 +3982,30 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 bmsUpdatedUptimeSec = bmsTel.effectivePowerUpdatedUptimeSec,
                 bmsMaxAgeSec = CustomRideSessionHub.shared.config.bmsMaxAgeSec,
                 ninebotSpeedMultiplier = calParams.multiplier,
-                ninebotSpeedLeadDeltaKmh = nbLeadDelta,
+                ninebotSpeedLeadDeltaKmh = 0.0,
                 speedHistory = bleSpeedHistory,
                 lastHistoryUptimeSec = lastBleHistoryUptime
             )
-            if (!arb.controllerOwnsSpeedAndPower && bleConnected) {
+            // QA-F1-01: 严格仅允许在线且新鲜的 .vehicleBLE 原始霍尔样本进入校准历史与窗口。
+            val strictHall = HallGPSSpeedCalibrator.extractStrictVehicleBLEHallSample(
+                arbiterResult = arb,
+                ninebotConnected = bleConnected
+            )
+            if (strictHall != null) {
+                customStore.recordRawHallSpeed(
+                    uptimeSec = now,
+                    rawHallSpeedKmh = strictHall.rawHallSpeedKmh,
+                    hallAgeSeconds = strictHall.hallAgeSeconds
+                )
                 customStore.ingestLiveCalibrationSample(
                     uptimeSec = now,
-                    rawHallSpeedKmh = arb.rawDirectSpeedForDiag,
-                    hallAgeSeconds = arb.directSpeedAgeSec,
+                    rawHallSpeedKmh = strictHall.rawHallSpeedKmh,
+                    hallAgeSeconds = strictHall.hallAgeSeconds,
                     baseGpsSnapshot = baseGpsSnap,
                     gpsSample = sensorProvider.latestGpsSampleMetadata
                 )
+            } else {
+                customStore.resetCalibrationSamplingSession()
             }
             snap = arb.snapshot
             rawBleSpeed = arb.rawDirectSpeedForDiag
@@ -4073,16 +4134,21 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             }
         }
 
-        snap = displayAnimator.step(snap, dt)
+        val authoritativeSpeedKmh = snap.speedKmh
+        val displaySnap = if (!state.isDemoMode) {
+            val split = HallGPSSpeedCalibrator.splitAuthoritativeAndDisplaySpeed(snap, liveLeadDeltaForDisplay)
+            snap.copy(speedKmh = split.displaySpeedKmh)
+        } else {
+            snap
+        }
+        snap = displayAnimator.step(displaySnap, dt)
 
         // Inject live Amap cycling navigation state + dark street backdrop ONLY outside Demo mode
         // (Demo mode and live guidance are strictly mutually exclusive).
         if (!state.isDemoMode) {
             val liveCoord = sensorProvider.latestCoordinate
             val wgsPt = liveCoord?.let { NavigationGeoPoint(it.latitude, it.longitude) }
-            val tileQueryGcj = wgsPt?.let { GeoCoordMath.wgs84ToGcj02(it) } ?: navEngine.currentRoute?.origin
             val curKey = storedAmapKey
-            var tileAlign: NavigationTileAlignment? = null
             val navStatusNow = navEngine.currentStatus
             val navSessionActive = navStatusNow == NavigationStatus.PLANNING ||
                 navStatusNow == NavigationStatus.NAVIGATING ||
@@ -4091,45 +4157,51 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val effectiveSimpleNav = state.navSimpleModeEnabled && !fullScreenMap
             val wantsMapTiles = state.activeThemeDescriptor.capabilities.usesMapBackdrop &&
                 (fullScreenMap || (navSessionActive && !effectiveSimpleNav && state.navDarkMapBackdropEnabled))
-            if (wantsMapTiles && tileQueryGcj != null && (curKey.isNotEmpty() || darkMapTiles.allowKeylessCustomTile)) {
-                val tileStyle = if (fullScreenMap && state.activeThemeDescriptor.isLightAppearance) {
-                    AndroidDarkMapTileManager.StyleMode.ORIGINAL_DAYLIGHT
-                } else {
-                    AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT
-                }
-                val tile = darkMapTiles.resolveTile(
-                    gcjPoint = tileQueryGcj,
-                    apiKey = curKey,
-                    enabled = true,
-                    uptimeSec = now,
-                    styleMode = tileStyle,
-                    fullScreenCoverage = fullScreenMap
-                )
-                renderer.setDynamicMapBackdrop(tile?.bitmap)
-                if (tile != null) {
-                    tileAlign = NavigationTileAlignment(
-                        zoom = tile.cell.zoom,
-                        centerWorldPx = tile.cell.centerWorldPx,
-                        token = tile.token,
-                        tileSizePx = tile.tileSizePx
-                    )
-                }
-            } else {
-                renderer.setDynamicMapBackdrop(null)
-            }
             val navSessionBeforeUpdate = navSessionId.get()
+            var tileAlign: NavigationTileAlignment? = null
+            var resolvedTileBitmap: android.graphics.Bitmap? = null
             val navOut = navEngine.update(
                 wgs84Point = wgsPt,
                 gpsAccuracyMeters = liveCoord?.accuracyMeters ?: snap.gpsAccuracyMeters,
                 headingDegrees = liveCoord?.bearingDegrees ?: snap.headingDegrees,
-                speedKmh = snap.speedKmh,
+                speedKmh = authoritativeSpeedKmh,
                 uptime = now,
-                tileAlignment = tileAlign,
+                tileZoom = AndroidDarkMapTileManager.TILE_ZOOM,
                 fixUptime = liveCoord?.fixUptimeSec,
                 simpleMode = effectiveSimpleNav,
                 hasValidCourse = liveCoord?.bearingDegrees != null,
-                northUp = state.navNorthUp
+                northUp = state.navNorthUp,
+                resolveTileAlignment = { query ->
+                    if (!wantsMapTiles || !darkMapTiles.canResolveTiles(curKey)) {
+                        null
+                    } else {
+                        val tileStyle = if (fullScreenMap && state.activeThemeDescriptor.isLightAppearance) {
+                            AndroidDarkMapTileManager.StyleMode.ORIGINAL_DAYLIGHT
+                        } else {
+                            AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT
+                        }
+                        val tile = darkMapTiles.resolveTile(
+                            gcjPoint = query.gcjPoint,
+                            apiKey = curKey,
+                            enabled = true,
+                            uptimeSec = now,
+                            styleMode = tileStyle,
+                            fullScreenCoverage = fullScreenMap,
+                            effectiveScale = query.effectiveScale
+                        )
+                        resolvedTileBitmap = tile?.bitmap
+                        tile?.let {
+                            NavigationTileAlignment(
+                                zoom = it.cell.zoom,
+                                centerWorldPx = it.cell.centerWorldPx,
+                                token = it.token,
+                                tileSizePx = it.tileSizePx
+                            ).also { align -> tileAlign = align }
+                        }
+                    }
+                }
             )
+            renderer.setDynamicMapBackdrop(resolvedTileBitmap)
             if (navOut.hudState.status == NavigationStatus.ARRIVED) {
                 val arrivedDestination = navOut.hudState.destinationName
                 val travelMode = navOut.hudState.travelMode
@@ -4138,19 +4210,66 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     expectedSessionId = navSessionBeforeUpdate,
                     keepMapBackdrop = fullScreenMap
                 )
-                val idleHud = navEngine.update(
-                    wgs84Point = wgsPt,
-                    gpsAccuracyMeters = liveCoord?.accuracyMeters ?: snap.gpsAccuracyMeters,
-                    headingDegrees = liveCoord?.bearingDegrees ?: snap.headingDegrees,
-                    speedKmh = snap.speedKmh,
-                    uptime = now,
-                    tileAlignment = if (fullScreenMap) tileAlign else null,
-                    fixUptime = liveCoord?.fixUptimeSec,
-                    simpleMode = effectiveSimpleNav,
-                    hasValidCourse = liveCoord?.bearingDegrees != null,
-                    northUp = state.navNorthUp
-                ).hudState
-                snap = snap.copy(navigation = if (fullScreenMap) idleHud else NavigationHUDState(travelMode = travelMode))
+                if (fullScreenMap) {
+                    var idleTileBitmap: android.graphics.Bitmap? = null
+                    val idleHud = navEngine.update(
+                        wgs84Point = wgsPt,
+                        gpsAccuracyMeters = liveCoord?.accuracyMeters ?: snap.gpsAccuracyMeters,
+                        headingDegrees = liveCoord?.bearingDegrees ?: snap.headingDegrees,
+                        speedKmh = authoritativeSpeedKmh,
+                        uptime = now,
+                        tileZoom = AndroidDarkMapTileManager.TILE_ZOOM,
+                        fixUptime = liveCoord?.fixUptimeSec,
+                        simpleMode = effectiveSimpleNav,
+                        hasValidCourse = liveCoord?.bearingDegrees != null,
+                        northUp = state.navNorthUp,
+                        resolveTileAlignment = { query ->
+                            if (!wantsMapTiles || !darkMapTiles.canResolveTiles(curKey)) {
+                                null
+                            } else {
+                                val tileStyle = if (state.activeThemeDescriptor.isLightAppearance) {
+                                    AndroidDarkMapTileManager.StyleMode.ORIGINAL_DAYLIGHT
+                                } else {
+                                    AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT
+                                }
+                                val tile = darkMapTiles.resolveTile(
+                                    gcjPoint = query.gcjPoint,
+                                    apiKey = curKey,
+                                    enabled = true,
+                                    uptimeSec = now,
+                                    styleMode = tileStyle,
+                                    fullScreenCoverage = true,
+                                    effectiveScale = query.effectiveScale
+                                )
+                                idleTileBitmap = tile?.bitmap
+                                tile?.let {
+                                    NavigationTileAlignment(
+                                        zoom = it.cell.zoom,
+                                        centerWorldPx = it.cell.centerWorldPx,
+                                        token = it.token,
+                                        tileSizePx = it.tileSizePx
+                                    )
+                                }
+                            }
+                        }
+                    ).hudState
+                    renderer.setDynamicMapBackdrop(idleTileBitmap)
+                    snap = snap.copy(navigation = idleHud)
+                } else {
+                    navEngine.update(
+                        wgs84Point = wgsPt,
+                        gpsAccuracyMeters = liveCoord?.accuracyMeters ?: snap.gpsAccuracyMeters,
+                        headingDegrees = liveCoord?.bearingDegrees ?: snap.headingDegrees,
+                        speedKmh = authoritativeSpeedKmh,
+                        uptime = now,
+                        tileAlignment = null,
+                        fixUptime = liveCoord?.fixUptimeSec,
+                        simpleMode = effectiveSimpleNav,
+                        hasValidCourse = liveCoord?.bearingDegrees != null,
+                        northUp = state.navNorthUp
+                    )
+                    snap = snap.copy(navigation = NavigationHUDState(travelMode = travelMode))
+                }
                 lastReportedNavStatus = NavigationStatus.IDLE
                 lastReportedNavUptime = now
                 frameGate.reset()
@@ -4284,6 +4403,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     // Feed the engine's own per-frame CPU cost into the stream stats so the periodic
                     // summary reports render p50/p95 alongside frame-byte p50/p95.
                     streamer.noteRenderMs(renderer.lastRenderMs)
+                    streamer.noteRenderForStartupDiag(now, renderer.lastRenderMs, renderer.spriteCacheEntryCount)
+                    streamer.probeFirstFrameBitmapIfNeeded(bmp)
                     streamer.submitFrame(bmp)
                 }
                 if (appForeground) {

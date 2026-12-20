@@ -20,9 +20,48 @@ public struct NavigationTileAlignment: Equatable, Sendable {
     }
 }
 
+/// 单帧底图解析查询上下文，携带同一帧路线匹配与缩放平滑后的相机坐标与有效缩放比例。
+public struct NavigationTileQuery: Equatable, Sendable {
+    public let gcjPoint: NavigationGeoPoint
+    public let effectiveScale: Double
+    public let zoom: Int
+
+    public init(gcjPoint: NavigationGeoPoint, effectiveScale: Double, zoom: Int = 16) {
+        self.gcjPoint = gcjPoint
+        self.effectiveScale = effectiveScale
+        self.zoom = zoom
+    }
+}
+
 /// Real-time cycling turn-by-turn matcher, step progressor, off-route detector, and unified Mercator projector.
 /// Zero third-party dependencies; algorithmic twin of Kotlin `CyclingNavigationEngine.kt`.
 public final class CyclingNavigationEngine {
+    private struct FramePreparation {
+        let status: NavigationStatus
+        let travelMode: NavigationTravelMode
+        let destinationName: String
+        let maneuver: NavigationManeuver
+        let nextTurnDistanceMeters: Double
+        let nextRoadName: String
+        let instructionText: String
+        let remainingDistanceMeters: Double
+        let remainingDurationSeconds: Double
+        let routeProgress: Double
+        let offRouteMeters: Double
+        let mapHeadingDeg: Double
+        let riderHeadingDeg: Double
+        let isNorthUp: Bool
+        let mapScaleMetersPerPx: Double
+        let upcomingPoints: [NavigationMapPoint]
+        let passedPoints: [NavigationMapPoint]
+        let turnPt: NavigationMapPoint?
+        let destPt: NavigationMapPoint?
+        let simpleMode: Bool
+        let shouldRequestReroute: Bool
+        let currentGcj02: NavigationGeoPoint?
+        let tileQuery: NavigationTileQuery?
+        let cameraWorld: GeoCoordMath.MercatorPixel?
+    }
     public struct UpdateOutput: Sendable {
         public let hudState: NavigationHUDState
         public let shouldRequestReroute: Bool
@@ -233,11 +272,46 @@ public final class CyclingNavigationEngine {
         hasValidCourse: Bool = true,
         northUp: Bool = false
     ) -> UpdateOutput {
-        return lock.withLock {
-            let dt = lastUpdateUptime.isFinite && uptime > lastUpdateUptime
-                ? min(max(uptime - lastUpdateUptime, 0.005), 1.0)
-                : 0.05
-            lastUpdateUptime = uptime
+        return update(
+            wgs84Point: wgs84Point,
+            gpsAccuracyMeters: gpsAccuracyMeters,
+            headingDegrees: headingDegrees,
+            speedKmh: speedKmh,
+            uptime: uptime,
+            tileZoom: tileAlignment?.zoom ?? DarkMapTileProcessor.tileZoom,
+            fixUptime: fixUptime,
+            simpleMode: simpleMode,
+            hasValidCourse: hasValidCourse,
+            northUp: northUp,
+            resolveTileAlignment: { _ in tileAlignment }
+        )
+    }
+
+    /// 统一单帧管线：锁内先完成本帧 GPS 路线匹配、距转弯距离、缩放平滑与相机中心计算，
+    /// 释放内部锁后再调用 `resolveTileAlignment` 解析本帧底图，最后使用同一帧的坐标与缩放完成底图投影。
+    public func update(
+        wgs84Point: NavigationGeoPoint?,
+        gpsAccuracyMeters: Double,
+        headingDegrees: Double,
+        speedKmh: Double,
+        uptime: Double,
+        tileZoom: Int = DarkMapTileProcessor.tileZoom,
+        fixUptime: Double? = nil,
+        simpleMode: Bool = false,
+        hasValidCourse: Bool = true,
+        northUp: Bool = false,
+        resolveTileAlignment: (NavigationTileQuery) -> NavigationTileAlignment?
+    ) -> UpdateOutput {
+        let prep: FramePreparation = lock.withLock {
+            let dt: Double
+            if !lastUpdateUptime.isFinite {
+                dt = 0.05
+            } else if uptime > lastUpdateUptime {
+                dt = min(max(uptime - lastUpdateUptime, 0.005), 1.0)
+            } else {
+                dt = 0.0
+            }
+            lastUpdateUptime = max(lastUpdateUptime, uptime)
 
             let gcjPoint: NavigationGeoPoint?
             let isFreshFix: Bool
@@ -294,31 +368,29 @@ public final class CyclingNavigationEngine {
             // Planning before first route arrives (no fake route!)
             let effectiveNorthUp = northUp || northUpEnabled
             if status == .planning && (activeRoute == nil || flattened.isEmpty) {
-                let hud = makeIdleOrFreeRideHUDLocked(
+                return prepareIdleOrFreeRideFrameLocked(
                     gcjPoint: gcjPoint,
                     speedKmh: speedKmh,
                     dt: dt,
-                    tileAlignment: simpleMode ? nil : tileAlignment,
+                    tileZoom: tileZoom,
                     overrideStatus: .planning,
                     destinationName: pendingDestinationName,
                     simpleMode: simpleMode,
                     northUp: effectiveNorthUp
                 )
-                return UpdateOutput(hudState: hud, shouldRequestReroute: false, currentGcj02: gcjPoint)
             }
 
             guard let route = activeRoute, !flattened.isEmpty else {
-                let hud = makeIdleOrFreeRideHUDLocked(
+                return prepareIdleOrFreeRideFrameLocked(
                     gcjPoint: gcjPoint,
                     speedKmh: speedKmh,
                     dt: dt,
-                    tileAlignment: simpleMode ? nil : tileAlignment,
+                    tileZoom: tileZoom,
                     overrideStatus: status == .error ? .error : .idle,
                     destinationName: "",
                     simpleMode: simpleMode,
                     northUp: effectiveNorthUp
                 )
-                return UpdateOutput(hudState: hud, shouldRequestReroute: false, currentGcj02: gcjPoint)
             }
 
             let riderGcj = gcjPoint ?? route.origin
@@ -574,7 +646,11 @@ public final class CyclingNavigationEngine {
             }
 
             // 6. Smooth dynamic zoom & unified Web Mercator projection for BOTH tile raster and vector route
-            let targetMpp = selectHudMetersPerPx(speedKmh: speedKmh, distToTurnMeters: distToTurn)
+            // 到达终点帧将切回自由骑行 HUD：直接使用自由骑行缩放与无贴路 GPS 相机，确保选图相机与最终渲染相机完全同源。
+            let isArrivedFrame = (status == .arrived)
+            let targetMpp = isArrivedFrame
+                ? (speedKmh >= 35.0 ? 2.1 : 1.6)
+                : selectHudMetersPerPx(speedKmh: speedKmh, distToTurnMeters: distToTurn)
             if !hasZoomInit {
                 smoothedMetersPerPx = targetMpp
                 hasZoomInit = true
@@ -612,7 +688,7 @@ public final class CyclingNavigationEngine {
                 let snapAlpha = 1.0 - exp(-dt / 0.35)
                 smoothedSnapWeight += (targetSnapWeight - smoothedSnapWeight) * snapAlpha
             }
-            let snapW = min(1.0, max(0.0, smoothedSnapWeight))
+            let snapW = isArrivedFrame ? 0.0 : min(1.0, max(0.0, smoothedSnapWeight))
             let cameraGcj: NavigationGeoPoint
             if snapW <= 1e-4 {
                 cameraGcj = riderGcj
@@ -628,9 +704,13 @@ public final class CyclingNavigationEngine {
                 )
             }
 
-            let projZoom = tileAlignment?.zoom ?? 16
+            let projZoom = tileZoom
             let tileMpp = GeoCoordMath.metersPerPixel(latitude: cameraGcj.latitude, zoom: projZoom)
-            let effectiveScale = min(2.2, max(0.65, tileMpp / max(0.5, smoothedMetersPerPx)))
+            let effectiveScale = Self.computeEffectiveScale(
+                latitude: cameraGcj.latitude,
+                zoom: projZoom,
+                metersPerPx: smoothedMetersPerPx
+            )
             let effectiveMpp = tileMpp / effectiveScale
             let cameraWorld = GeoCoordMath.latLngToWorldPx(cameraGcj, zoom: projZoom)
 
@@ -652,11 +732,6 @@ public final class CyclingNavigationEngine {
                 effectiveScale: effectiveScale,
                 cameraHeadingDeg: cameraHeading
             )
-            let isFullScreenTile = (tileAlignment?.tileSizePx ?? 512) >= 900
-            let turnBoundX = isFullScreenTile ? 460.0 : 135.0
-            let turnBoundY = isFullScreenTile ? 420.0 : 185.0
-            let hasTurnPt = abs(turnPt.x) <= turnBoundX && abs(turnPt.y) <= turnBoundY && status != .arrived
-
             let destPt = projectMercatorPoint(
                 route.destination,
                 cameraWorld: cameraWorld,
@@ -664,18 +739,14 @@ public final class CyclingNavigationEngine {
                 effectiveScale: effectiveScale,
                 cameraHeadingDeg: cameraHeading
             )
-            let hasDestPt = abs(destPt.x) <= turnBoundX && abs(destPt.y) <= turnBoundY
 
-            let tileProj = simpleMode
-                ? (hasTile: false, offX: 0.0, offY: 0.0, scale: 1.0, tilePx: 512.0, token: 0)
-                : computeTileProjection(
-                    cameraWorld: cameraWorld,
-                    effectiveScale: effectiveScale,
-                    tileAlignment: tileAlignment
-                )
-
-            let hud = NavigationHUDState(
-                status: status,
+            let emittedStatus = status
+            // Emit one-shot `.arrived` event for callers, then immediately clear active route & stop navigation.
+            if status == .arrived {
+                stopNavigationLocked()
+            }
+            return FramePreparation(
+                status: emittedStatus,
                 travelMode: route.travelMode,
                 destinationName: route.destinationName,
                 maneuver: displayManeuver,
@@ -686,33 +757,106 @@ public final class CyclingNavigationEngine {
                 remainingDurationSeconds: remDur.isFinite ? max(0.0, remDur) : 0.0,
                 routeProgress: progress,
                 offRouteMeters: bestDist.isFinite ? bestDist : 0.0,
-                hasMapBackdrop: tileProj.hasTile,
-                mapBackdropOffsetX: tileProj.offX,
-                mapBackdropOffsetY: tileProj.offY,
-                mapBackdropScale: tileProj.scale,
-                mapBackdropTilePx: tileProj.tilePx,
-                mapBackdropToken: tileProj.token,
                 mapHeadingDeg: cameraHeading,
                 riderHeadingDeg: riderHeading,
                 isNorthUp: effectiveNorthUp,
                 mapScaleMetersPerPx: effectiveMpp,
                 upcomingPoints: upcomingPts,
                 passedPoints: passedPts,
-                hasNextTurnPoint: hasTurnPt,
-                nextTurnX: turnPt.x,
-                nextTurnY: turnPt.y,
-                hasDestPoint: hasDestPt,
-                destX: destPt.x,
-                destY: destPt.y,
-                isDemoRoute: false,
-                simpleMode: simpleMode
+                turnPt: turnPt,
+                destPt: destPt,
+                simpleMode: simpleMode,
+                shouldRequestReroute: shouldReroute,
+                currentGcj02: gcjPoint,
+                tileQuery: simpleMode ? nil : NavigationTileQuery(
+                    gcjPoint: cameraGcj,
+                    effectiveScale: effectiveScale,
+                    zoom: projZoom
+                ),
+                cameraWorld: simpleMode ? nil : cameraWorld
             )
-            // Emit one-shot `.arrived` event for callers, then immediately clear active route & stop navigation.
-            if status == .arrived {
-                stopNavigationLocked()
-            }
-            return UpdateOutput(hudState: hud, shouldRequestReroute: shouldReroute, currentGcj02: gcjPoint)
         }
+
+        // 释放内部锁后再解析本帧底图并完成纯函数投影，避免任何锁顺序反转或死锁。
+        let tileAlignment: NavigationTileAlignment?
+        if !prep.simpleMode, let query = prep.tileQuery {
+            tileAlignment = resolveTileAlignment(query)
+        } else {
+            tileAlignment = nil
+        }
+        let tileProj: (hasTile: Bool, offX: Double, offY: Double, scale: Double, tilePx: Double, token: Int)
+        if !prep.simpleMode, let camWorld = prep.cameraWorld, let query = prep.tileQuery {
+            tileProj = Self.computeTileProjection(
+                cameraWorld: camWorld,
+                effectiveScale: query.effectiveScale,
+                tileAlignment: tileAlignment
+            )
+        } else {
+            tileProj = (false, 0.0, 0.0, 1.0, 512.0, 0)
+        }
+
+        let isFullScreenTile = (tileAlignment?.tileSizePx ?? 512) >= 900
+        let turnBoundX = isFullScreenTile ? 460.0 : 135.0
+        let turnBoundY = isFullScreenTile ? 420.0 : 185.0
+        let hasTurnPt: Bool
+        let nextTurnX: Double
+        let nextTurnY: Double
+        if let tp = prep.turnPt {
+            hasTurnPt = abs(tp.x) <= turnBoundX && abs(tp.y) <= turnBoundY && prep.status != .arrived
+            nextTurnX = tp.x
+            nextTurnY = tp.y
+        } else {
+            hasTurnPt = false
+            nextTurnX = 0.0
+            nextTurnY = 0.0
+        }
+        let hasDestPt: Bool
+        let destX: Double
+        let destY: Double
+        if let dp = prep.destPt {
+            hasDestPt = abs(dp.x) <= turnBoundX && abs(dp.y) <= turnBoundY
+            destX = dp.x
+            destY = dp.y
+        } else {
+            hasDestPt = false
+            destX = 0.0
+            destY = 0.0
+        }
+
+        let hud = NavigationHUDState(
+            status: prep.status,
+            travelMode: prep.travelMode,
+            destinationName: prep.destinationName,
+            maneuver: prep.maneuver,
+            nextTurnDistanceMeters: prep.nextTurnDistanceMeters,
+            nextRoadName: prep.nextRoadName,
+            instructionText: prep.instructionText,
+            remainingDistanceMeters: prep.remainingDistanceMeters,
+            remainingDurationSeconds: prep.remainingDurationSeconds,
+            routeProgress: prep.routeProgress,
+            offRouteMeters: prep.offRouteMeters,
+            hasMapBackdrop: tileProj.hasTile,
+            mapBackdropOffsetX: tileProj.offX,
+            mapBackdropOffsetY: tileProj.offY,
+            mapBackdropScale: tileProj.scale,
+            mapBackdropTilePx: tileProj.tilePx,
+            mapBackdropToken: tileProj.token,
+            mapHeadingDeg: prep.mapHeadingDeg,
+            riderHeadingDeg: prep.riderHeadingDeg,
+            isNorthUp: prep.isNorthUp,
+            mapScaleMetersPerPx: prep.mapScaleMetersPerPx,
+            upcomingPoints: prep.upcomingPoints,
+            passedPoints: prep.passedPoints,
+            hasNextTurnPoint: hasTurnPt,
+            nextTurnX: nextTurnX,
+            nextTurnY: nextTurnY,
+            hasDestPoint: hasDestPt,
+            destX: destX,
+            destY: destY,
+            isDemoRoute: false,
+            simpleMode: prep.simpleMode
+        )
+        return UpdateOutput(hudState: hud, shouldRequestReroute: prep.shouldRequestReroute, currentGcj02: prep.currentGcj02)
     }
 
     // MARK: - Demo Preview Helper
@@ -1050,7 +1194,52 @@ public final class CyclingNavigationEngine {
         return (passed, upcoming)
     }
 
-    private func computeTileProjection(
+    /// 统一计算导航底图当前有效缩放比例，供 HUD 投影与瓦片保留判定共用，避免公式漂移。
+    public static func computeEffectiveScale(
+        latitude: Double,
+        zoom: Int = DarkMapTileProcessor.tileZoom,
+        metersPerPx: Double
+    ) -> Double {
+        let safeMpp = (metersPerPx.isFinite && metersPerPx > 0.5) ? metersPerPx : 0.5
+        let tileMpp = GeoCoordMath.metersPerPixel(latitude: latitude, zoom: zoom)
+        guard tileMpp.isFinite else { return 0.65 }
+        return min(2.2, max(0.65, tileMpp / safeMpp))
+    }
+
+    /// 获取引擎当前应使用的地图瓦片有效缩放比例（已初始化时使用平滑后的 metersPerPx，否则按当前速度与导航状态推算）。
+    public func currentEffectiveMapScale(
+        latitude: Double,
+        zoom: Int = DarkMapTileProcessor.tileZoom,
+        speedKmh: Double? = nil
+    ) -> Double {
+        let currentMpp: Double = lock.withLock {
+            if hasZoomInit {
+                return smoothedMetersPerPx
+            }
+            if let speed = speedKmh {
+                if activeRoute != nil && !flattened.isEmpty {
+                    return selectHudMetersPerPx(speedKmh: speed, distToTurnMeters: 0.0)
+                }
+                return speed >= 35.0 ? 2.1 : 1.6
+            }
+            return smoothedMetersPerPx
+        }
+        return Self.computeEffectiveScale(latitude: latitude, zoom: zoom, metersPerPx: currentMpp)
+    }
+
+    /// 统一计算导航底图在不放宽裁切阈值前提下允许的最大相机偏移像素。
+    public static func maxSafeTileOffsetPx(
+        tileSizePx: Int,
+        effectiveScale: Double
+    ) -> Double {
+        let safeTilePx = Double(max(256, tileSizePx))
+        let halfTilePx = safeTilePx * 0.5
+        // Check rotated viewport reach from rider anchor against tile half-size (256 px for 512x512, 512 px for 1024x1024)
+        let maxReachSrcPx = (safeTilePx >= 900.0 ? 340.0 : 198.0) / max(0.65, effectiveScale)
+        return max(96.0, halfTilePx - maxReachSrcPx * 0.55)
+    }
+
+    private static func computeTileProjection(
         cameraWorld: GeoCoordMath.MercatorPixel,
         effectiveScale: Double,
         tileAlignment: NavigationTileAlignment?
@@ -1059,28 +1248,25 @@ public final class CyclingNavigationEngine {
             return (false, 0.0, 0.0, 1.0, 512.0, 0)
         }
         let safeTilePx = Double(max(256, tile.tileSizePx))
-        let halfTilePx = safeTilePx * 0.5
         let offX = cameraWorld.x - tile.centerWorldPx.x
         let offY = cameraWorld.y - tile.centerWorldPx.y
-        // Check rotated viewport reach from rider anchor against tile half-size (256 px for 512x512, 512 px for 1024x1024)
-        let maxReachSrcPx = (safeTilePx >= 900.0 ? 340.0 : 198.0) / max(0.65, effectiveScale)
-        let maxAllowedOffset = max(96.0, halfTilePx - maxReachSrcPx * 0.55)
+        let maxAllowedOffset = Self.maxSafeTileOffsetPx(tileSizePx: tile.tileSizePx, effectiveScale: effectiveScale)
         if abs(offX) > maxAllowedOffset || abs(offY) > maxAllowedOffset {
             return (false, 0.0, 0.0, 1.0, safeTilePx, 0)
         }
         return (true, offX, offY, effectiveScale, safeTilePx, tile.token)
     }
 
-    private func makeIdleOrFreeRideHUDLocked(
+    private func prepareIdleOrFreeRideFrameLocked(
         gcjPoint: NavigationGeoPoint?,
         speedKmh: Double,
         dt: Double,
-        tileAlignment: NavigationTileAlignment?,
+        tileZoom: Int,
         overrideStatus: NavigationStatus,
         destinationName: String,
         simpleMode: Bool,
         northUp: Bool
-    ) -> NavigationHUDState {
+    ) -> FramePreparation {
         let targetMpp = speedKmh >= 35.0 ? 2.1 : 1.6
         if !hasZoomInit {
             smoothedMetersPerPx = targetMpp
@@ -1088,20 +1274,26 @@ public final class CyclingNavigationEngine {
         } else {
             smoothedMetersPerPx += (targetMpp - smoothedMetersPerPx) * (1.0 - exp(-dt / 0.45))
         }
-        let tileProj: (hasTile: Bool, offX: Double, offY: Double, scale: Double, tilePx: Double, token: Int)
         let effectiveMpp: Double
+        let tileQuery: NavigationTileQuery?
+        let camWorld: GeoCoordMath.MercatorPixel?
         if !simpleMode, let gcj = gcjPoint {
-            let projZoom = tileAlignment?.zoom ?? 16
+            let projZoom = tileZoom
             let tileMpp = GeoCoordMath.metersPerPixel(latitude: gcj.latitude, zoom: projZoom)
-            let effScale = min(2.2, max(0.65, tileMpp / max(0.5, smoothedMetersPerPx)))
+            let effScale = Self.computeEffectiveScale(
+                latitude: gcj.latitude,
+                zoom: projZoom,
+                metersPerPx: smoothedMetersPerPx
+            )
             effectiveMpp = tileMpp / effScale
-            let camWorld = GeoCoordMath.latLngToWorldPx(gcj, zoom: projZoom)
-            tileProj = computeTileProjection(cameraWorld: camWorld, effectiveScale: effScale, tileAlignment: tileAlignment)
+            camWorld = GeoCoordMath.latLngToWorldPx(gcj, zoom: projZoom)
+            tileQuery = NavigationTileQuery(gcjPoint: gcj, effectiveScale: effScale, zoom: projZoom)
         } else {
             effectiveMpp = smoothedMetersPerPx
-            tileProj = (false, 0.0, 0.0, 1.0, 512.0, 0)
+            camWorld = nil
+            tileQuery = nil
         }
-        return NavigationHUDState(
+        return FramePreparation(
             status: overrideStatus,
             travelMode: travelMode,
             destinationName: destinationName,
@@ -1113,26 +1305,19 @@ public final class CyclingNavigationEngine {
             remainingDurationSeconds: 0.0,
             routeProgress: 0.0,
             offRouteMeters: 0.0,
-            hasMapBackdrop: tileProj.hasTile,
-            mapBackdropOffsetX: tileProj.offX,
-            mapBackdropOffsetY: tileProj.offY,
-            mapBackdropScale: tileProj.scale,
-            mapBackdropTilePx: tileProj.tilePx,
-            mapBackdropToken: tileProj.token,
             mapHeadingDeg: northUp ? 0.0 : smoothedHeadingDeg,
             riderHeadingDeg: smoothedHeadingDeg,
             isNorthUp: northUp,
             mapScaleMetersPerPx: effectiveMpp,
             upcomingPoints: [],
             passedPoints: [],
-            hasNextTurnPoint: false,
-            nextTurnX: 0.0,
-            nextTurnY: 0.0,
-            hasDestPoint: false,
-            destX: 0.0,
-            destY: 0.0,
-            isDemoRoute: false,
-            simpleMode: simpleMode
+            turnPt: nil,
+            destPt: nil,
+            simpleMode: simpleMode,
+            shouldRequestReroute: false,
+            currentGcj02: gcjPoint,
+            tileQuery: tileQuery,
+            cameraWorld: camWorld
         )
     }
 }

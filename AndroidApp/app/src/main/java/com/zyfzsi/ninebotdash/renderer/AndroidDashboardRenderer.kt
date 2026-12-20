@@ -340,8 +340,14 @@ class AndroidDashboardRenderer(
             newCanvas = rawCanvas,
             newScreen = screenProfile,
             wallpaperBitmap = boundWp?.bitmap,
-            wallpaperConfig = boundWp?.config
+            wallpaperConfig = boundWp?.config,
+            backingBitmap = bitmap
         )
+        val lightProxy: LightAppearanceDashCanvasProxy? = if (effectiveLight && !theme.isLightAppearance) {
+            LightAppearanceDashCanvasProxy(dashCanvas)
+        } else {
+            null
+        }
 
         stepNitroOverlayFX(nitroFX, wallpaperSnapshot, theme.rawValue)
         val override = nitroEffectOverride
@@ -394,11 +400,7 @@ class AndroidDashboardRenderer(
                 dashCanvas.screen = DashScreenProfile.FIVE_INCH
             }
 
-            val activeCanvas: DashCanvas = if (effectiveLight && !theme.isLightAppearance) {
-                LightAppearanceDashCanvasProxy(dashCanvas)
-            } else {
-                dashCanvas
-            }
+            val activeCanvas: DashCanvas = lightProxy ?: dashCanvas
             dispatchGeneratedTheme(theme, activeCanvas, powerFX, reactiveFX, effectiveSnapshot)
             // Shared rain alert strip on top of every theme (Spec §3.4).
             drawWeatherAlertBanner(activeCanvas, effectiveSnapshot)
@@ -417,12 +419,8 @@ class AndroidDashboardRenderer(
             )
         }
 
-        // Full-bleed Nitro Boost dispatch: theme-declared `nitroEntry` (or explicit override) -> built-in default.
-        val nitroCanvas: DashCanvas = if (effectiveLight && !theme.isLightAppearance) {
-            LightAppearanceDashCanvasProxy(dashCanvas)
-        } else {
-            dashCanvas
-        }
+        // Full-bleed Nitro Boost dispatch: share single per-frame lightProxy for consistent backdrop state.
+        val nitroCanvas: DashCanvas = lightProxy ?: dashCanvas
         if (override != null) {
             if (isNitroOverlayFXVisible(nitroFX)) {
                 val nitroCtx = makeNitroEffectContext(
@@ -518,8 +516,14 @@ class AndroidDashboardRenderer(
             newCanvas = rawCanvas,
             newScreen = screenProfile,
             wallpaperBitmap = boundWp?.bitmap,
-            wallpaperConfig = boundWp?.config
+            wallpaperConfig = boundWp?.config,
+            backingBitmap = bitmap
         )
+        val lightProxy: LightAppearanceDashCanvasProxy? = if (effectiveLight && !desc.isLightAppearance) {
+            LightAppearanceDashCanvasProxy(dashCanvas)
+        } else {
+            null
+        }
 
         stepNitroOverlayFX(nitroFX, wallpaperSnapshot, installId)
         val override = nitroEffectOverride
@@ -563,11 +567,7 @@ class AndroidDashboardRenderer(
                 dashCanvas.screen = DashScreenProfile.FIVE_INCH
             }
 
-            val activeCanvas: DashCanvas = if (effectiveLight && !desc.isLightAppearance) {
-                LightAppearanceDashCanvasProxy(dashCanvas)
-            } else {
-                dashCanvas
-            }
+            val activeCanvas: DashCanvas = lightProxy ?: dashCanvas
             if (instance != null) {
                 val err = FluxRuntime.renderTheme(instance, installId, activeCanvas, powerFX, reactiveFX, effectiveSnapshot)
                 if (err != null) store.recordRuntimeError(installId, err.message)
@@ -590,18 +590,19 @@ class AndroidDashboardRenderer(
             )
         }
 
+        val nitroCanvas: DashCanvas = lightProxy ?: dashCanvas
         if (override != null) {
             if (isNitroOverlayFXVisible(nitroFX)) {
-                val nitroCtx = makeNitroEffectContext(dashCanvas, nitroFX, powerFX, reactiveFX, effectiveSnapshot, desc.isLightAppearance)
-                override.draw(dashCanvas, nitroCtx)
+                val nitroCtx = makeNitroEffectContext(nitroCanvas, nitroFX, powerFX, reactiveFX, effectiveSnapshot, effectiveLight)
+                override.draw(nitroCanvas, nitroCtx)
             }
         } else if (isNitroOverlayFXVisible(nitroFX)) {
-            val nitroCtx = makeNitroEffectContext(dashCanvas, nitroFX, powerFX, reactiveFX, effectiveSnapshot, desc.isLightAppearance)
+            val nitroCtx = makeNitroEffectContext(nitroCanvas, nitroFX, powerFX, reactiveFX, effectiveSnapshot, effectiveLight)
             if (desc.capabilities.hasCustomNitroEffect && instance != null) {
-                val err = FluxRuntime.renderNitro(instance, installId, dashCanvas, nitroCtx)
+                val err = FluxRuntime.renderNitro(instance, installId, nitroCanvas, nitroCtx)
                 if (err != null) store.recordRuntimeError(installId, err.message)
             } else {
-                drawDefaultNitroEffect(dashCanvas, nitroCtx)
+                drawDefaultNitroEffect(nitroCanvas, nitroCtx)
             }
         }
 

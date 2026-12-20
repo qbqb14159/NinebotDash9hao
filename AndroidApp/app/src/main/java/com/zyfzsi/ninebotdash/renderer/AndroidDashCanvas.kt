@@ -9,6 +9,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.DashPathEffect
 import android.graphics.LinearGradient
+import android.graphics.Matrix
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PorterDuff
@@ -20,9 +21,12 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.Build
 import com.zyfzsi.ninebotdash.core.telemetry.CustomWallpaperConfig
+import com.zyfzsi.ninebotdash.custom.DashCanvasLocalLuminanceSampling
+import com.zyfzsi.ninebotdash.custom.LocalBackdropStats
 import java.util.EnumMap
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -37,25 +41,111 @@ class AndroidDashCanvas(
     override var screen: DashScreenProfile = DashScreenProfile.FIVE_INCH,
     private val imageProvider: ((String) -> Bitmap?)? = null,
     private val typefaceProvider: ((DashFontDesign) -> Typeface?)? = null
-) : DashCanvas {
+) : DashCanvas, DashCanvasLocalLuminanceSampling {
 
+    private var backingBitmap: Bitmap? = null
     private var customWallpaperBitmap: Bitmap? = null
     private var customWallpaperConfig: CustomWallpaperConfig? = null
+    private val sampleMatrix = Matrix()
+    private val sampleCorners = FloatArray(8)
 
     fun bind(
         newCanvas: Canvas,
         newScreen: DashScreenProfile,
         wallpaperBitmap: Bitmap? = null,
-        wallpaperConfig: CustomWallpaperConfig? = null
+        wallpaperConfig: CustomWallpaperConfig? = null,
+        backingBitmap: Bitmap? = null
     ) {
         canvas = newCanvas
         screen = newScreen
+        this.backingBitmap = backingBitmap
         customWallpaperBitmap = wallpaperBitmap
         customWallpaperConfig = wallpaperConfig
         shadowStack.clear()
         currentShadow = null
         fontDesignStack.clear()
         currentFontDesign = DashFontDesign.STANDARD
+    }
+
+    override fun sampleLocalBackdropLuminance(inLogicalRect: DashRect): LocalBackdropStats? {
+        val bmp = backingBitmap ?: return null
+        if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0 || bmp.config != Bitmap.Config.ARGB_8888) {
+            return null
+        }
+        if (!inLogicalRect.x.isFinite() || !inLogicalRect.y.isFinite() ||
+            !inLogicalRect.width.isFinite() || !inLogicalRect.height.isFinite() ||
+            inLogicalRect.width <= 0.0 || inLogicalRect.height <= 0.0
+        ) {
+            return null
+        }
+        @Suppress("DEPRECATION")
+        canvas.getMatrix(sampleMatrix)
+        sampleCorners[0] = inLogicalRect.minX.toFloat()
+        sampleCorners[1] = inLogicalRect.minY.toFloat()
+        sampleCorners[2] = inLogicalRect.maxX.toFloat()
+        sampleCorners[3] = inLogicalRect.minY.toFloat()
+        sampleCorners[4] = inLogicalRect.minX.toFloat()
+        sampleCorners[5] = inLogicalRect.maxY.toFloat()
+        sampleCorners[6] = inLogicalRect.maxX.toFloat()
+        sampleCorners[7] = inLogicalRect.maxY.toFloat()
+        sampleMatrix.mapPoints(sampleCorners)
+
+        var minPx = Float.POSITIVE_INFINITY
+        var maxPx = Float.NEGATIVE_INFINITY
+        var minPy = Float.POSITIVE_INFINITY
+        var maxPy = Float.NEGATIVE_INFINITY
+        var i = 0
+        while (i < 8) {
+            val px = sampleCorners[i]
+            val py = sampleCorners[i + 1]
+            if (!px.isFinite() || !py.isFinite()) return null
+            if (px < minPx) minPx = px
+            if (px > maxPx) maxPx = px
+            if (py < minPy) minPy = py
+            if (py > maxPy) maxPy = py
+            i += 2
+        }
+        val maxW = (bmp.width - 1).toDouble()
+        val maxH = (bmp.height - 1).toDouble()
+        val x0 = min(maxW, max(0.0, minPx.toDouble()))
+        val x1 = min(maxW, max(0.0, maxPx.toDouble()))
+        val y0 = min(maxH, max(0.0, minPy.toDouble()))
+        val y1 = min(maxH, max(0.0, maxPy.toDouble()))
+        val spanX = max(0.0, x1 - x0)
+        val spanY = max(0.0, y1 - y0)
+
+        val fracs = doubleArrayOf(0.2, 0.5, 0.8)
+        var sumLuma = 0.0
+        var minL = 1.0
+        var maxL = 0.0
+        var count = 0
+        for (fy in fracs) {
+            val py = (y0 + spanY * fy).roundToInt().coerceIn(0, bmp.height - 1)
+            for (fx in fracs) {
+                val px = (x0 + spanX * fx).roundToInt().coerceIn(0, bmp.width - 1)
+                val argb = bmp.getPixel(px, py)
+                val a = (argb ushr 24) and 0xFF
+                val r = (argb ushr 16) and 0xFF
+                val g = (argb ushr 8) and 0xFF
+                val b = argb and 0xFF
+                val invA = 255 - a
+                val rOut = (r * a + 255 * invA) / (255.0 * 255.0)
+                val gOut = (g * a + 255 * invA) / (255.0 * 255.0)
+                val bOut = (b * a + 255 * invA) / (255.0 * 255.0)
+                val luma = 0.299 * rOut + 0.587 * gOut + 0.114 * bOut
+                sumLuma += luma
+                if (luma < minL) minL = luma
+                if (luma > maxL) maxL = luma
+                count += 1
+            }
+        }
+        if (count == 0) return null
+        return LocalBackdropStats(
+            meanLuma = sumLuma / count.toDouble(),
+            minLuma = minL,
+            maxLuma = maxL,
+            sampleCount = count
+        )
     }
 
     override val hasCustomWallpaper: Boolean

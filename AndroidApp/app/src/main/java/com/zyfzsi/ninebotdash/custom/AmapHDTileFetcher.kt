@@ -12,11 +12,14 @@ import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
 import com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath
+import com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
 import java.net.URL
 import java.util.concurrent.Callable
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
@@ -41,6 +44,14 @@ enum class MapTileProviderMode(val rawValue: String, val title: String, val shor
  */
 class AmapHDTileFetcher(private val appContext: Context) {
 
+    /** 骑行分享海报底图及 1:1 对齐后的轨迹像素点 */
+    data class PosterMapBackdrop(
+        val bitmap: Bitmap,
+        val widthPx: Int,
+        val heightPx: Int,
+        val alignedPoints: List<Pair<Float, Float>>
+    )
+
     private val cacheLock = Any()
     private val tileCache = LinkedHashMap<String, Bitmap>(64, 0.75f, true)
     private val tileExecutor = Executors.newFixedThreadPool(4) { r ->
@@ -49,6 +60,7 @@ class AmapHDTileFetcher(private val appContext: Context) {
 
     /**
      * 拉取并拼接覆盖 `cell` 的高清 2x 瓦片图（逻辑覆盖 `sizePx` 个 Web Mercator 像素，输出像素为 `sizePx * 2`）。
+     * 严格要求覆盖范围内的所有子瓦片全部成功，任何缺片均返回 null（避免将残图永久缓存为完整命中）。
      */
     fun fetchHDTile(
         cell: GeoCoordMath.QuantizedTileCell,
@@ -64,62 +76,100 @@ class AmapHDTileFetcher(private val appContext: Context) {
         val minWorldY = centerY - halfLogic
         val maxWorldY = centerY + halfLogic
 
-        val maxTileIndex = (1 shl z) - 1
-        val txMin = max(0, floor(minWorldX / 256.0).toInt())
-        val txMax = min(maxTileIndex, floor(maxWorldX / 256.0).toInt())
-        val tyMin = max(0, floor(minWorldY / 256.0).toInt())
-        val tyMax = min(maxTileIndex, floor(maxWorldY / 256.0).toInt())
-        if (txMin > txMax || tyMin > tyMax) return null
+        val coords = computeCoveredTileCoords(
+            minWorldX = minWorldX,
+            maxWorldX = maxWorldX,
+            minWorldY = minWorldY,
+            maxWorldY = maxWorldY,
+            zoom = z
+        )
+        if (coords.isEmpty()) return null
 
-        val coords = ArrayList<Pair<Int, Int>>()
-        for (ty in tyMin..tyMax) {
-            for (tx in txMin..txMax) {
-                coords.add(tx to ty)
-            }
-        }
-
-        val futures = coords.map { (tx, ty) ->
-            tileExecutor.submit(Callable<Triple<Int, Int, Bitmap>?> {
-                if (Thread.currentThread().isInterrupted) return@Callable null
-                val bmp = fetchSingleScale2Tile(tx, ty, z, styleMode) ?: return@Callable null
-                Triple(tx, ty, bmp)
-            })
-        }
-
-        val fetched = ArrayList<Triple<Int, Int, Bitmap>>(coords.size)
-        for (f in futures) {
-            if (Thread.currentThread().isInterrupted) {
-                futures.forEach { it.cancel(true) }
-                return null
-            }
-            val item = runCatching { f.get() }.getOrNull()
-            if (item != null) fetched.add(item)
-        }
-        if (fetched.isEmpty()) return null
+        val fetched = collectCompleteTilesOrNull(
+            coords = coords,
+            executor = tileExecutor,
+            isUsable = { !it.isRecycled },
+            fetchOne = { tx, ty -> fetchSingleScale2Tile(tx, ty, z, styleMode) }
+        ) ?: return null
 
         val renderScale = 2.0
         val outPx = sizePx * 2
-        val outBmp = Bitmap.createBitmap(outPx, outPx, Bitmap.Config.ARGB_8888)
-        val canvas = Canvas(outBmp)
-        if (styleMode == AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT) {
-            canvas.drawColor(Color.rgb(9, 13, 20))
-        } else {
-            canvas.drawColor(Color.rgb(240, 242, 245))
-        }
+        val outBmp = runCatching {
+            Bitmap.createBitmap(outPx, outPx, Bitmap.Config.ARGB_8888)
+        }.getOrNull() ?: return null
+        return try {
+            val canvas = Canvas(outBmp)
+            if (styleMode == AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT) {
+                canvas.drawColor(Color.rgb(9, 13, 20))
+            } else {
+                canvas.drawColor(Color.rgb(240, 242, 245))
+            }
 
-        val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-        val tileDrawSize = (256.0 * renderScale).toFloat()
-        for ((tx, ty, tileBmp) in fetched) {
-            if (tileBmp.isRecycled) continue
-            val worldLeft = tx * 256.0
-            val worldTop = ty * 256.0
-            val drawX = ((worldLeft - minWorldX) * renderScale).toFloat()
-            val drawY = ((worldTop - minWorldY) * renderScale).toFloat()
-            val src = Rect(0, 0, tileBmp.width, tileBmp.height)
-            val dst = RectF(drawX, drawY, drawX + tileDrawSize, drawY + tileDrawSize)
-            canvas.drawBitmap(tileBmp, src, dst, paint)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val tileDrawSize = (256.0 * renderScale).toFloat()
+            for ((tx, ty, tileBmp) in fetched) {
+                if (tileBmp.isRecycled) {
+                    if (!outBmp.isRecycled) outBmp.recycle()
+                    return null
+                }
+                val worldLeft = tx * 256.0
+                val worldTop = ty * 256.0
+                val drawX = ((worldLeft - minWorldX) * renderScale).toFloat()
+                val drawY = ((worldTop - minWorldY) * renderScale).toFloat()
+                val src = Rect(0, 0, tileBmp.width, tileBmp.height)
+                val dst = RectF(drawX, drawY, drawX + tileDrawSize, drawY + tileDrawSize)
+                canvas.drawBitmap(tileBmp, src, dst, paint)
+            }
+            outBmp
+        } catch (_: Throwable) {
+            if (!outBmp.isRecycled) outBmp.recycle()
+            null
         }
-        return outBmp
+    }
+
+    /**
+     * 拉取并拼接骑行分享海报暗色路网底图（基于已脱敏 WGS-84 轨迹包围盒，输出 1:1 道路对齐像素点）。
+     * 离线、超长轨迹无法完整覆盖、或任一子瓦片缺失时返回 null，由调用方平滑回退纯色暗底矢量轨迹。
+     */
+    fun fetchPosterDarkMapBackdrop(
+        wgsCoords: List<Pair<Double, Double>>,
+        widthPx: Int = 640,
+        heightPx: Int = 360
+    ): PosterMapBackdrop? {
+        val plan = computePosterBackdropPlan(wgsCoords, widthPx, heightPx) ?: return null
+        val fetched = collectCompleteTilesOrNull(
+            coords = plan.tileCoords,
+            executor = tileExecutor,
+            isUsable = { !it.isRecycled },
+            fetchOne = { tx, ty ->
+                fetchSingleScale2Tile(tx, ty, plan.zoom, AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT)
+            }
+        ) ?: return null
+
+        val outBmp = runCatching {
+            Bitmap.createBitmap(plan.widthPx, plan.heightPx, Bitmap.Config.ARGB_8888)
+        }.getOrNull() ?: return null
+        return try {
+            val canvas = Canvas(outBmp)
+            canvas.drawColor(Color.rgb(9, 13, 20))
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val tileDrawSize = (256.0 * plan.renderScale).toFloat()
+            for ((tx, ty, tileBmp) in fetched) {
+                if (tileBmp.isRecycled) {
+                    if (!outBmp.isRecycled) outBmp.recycle()
+                    return null
+                }
+                val drawX = ((tx * 256.0 - plan.minWorldX) * plan.renderScale).toFloat()
+                val drawY = ((ty * 256.0 - plan.minWorldY) * plan.renderScale).toFloat()
+                val src = Rect(0, 0, tileBmp.width, tileBmp.height)
+                val dst = RectF(drawX, drawY, drawX + tileDrawSize, drawY + tileDrawSize)
+                canvas.drawBitmap(tileBmp, src, dst, paint)
+            }
+            PosterMapBackdrop(outBmp, plan.widthPx, plan.heightPx, plan.alignedPoints)
+        } catch (_: Throwable) {
+            if (!outBmp.isRecycled) outBmp.recycle()
+            null
+        }
     }
 
     private fun fetchSingleScale2Tile(
@@ -190,6 +240,192 @@ class AmapHDTileFetcher(private val appContext: Context) {
 
     companion object {
         private const val MAX_TILE_CACHE = 64
+        internal const val MAX_POSTER_BACKDROP_DIM = 2048
+        internal const val MAX_POSTER_BACKDROP_PIXELS = 4_194_304L
+        internal const val MAX_POSTER_TILES = 16
+        internal const val POSTER_RENDER_SCALE = 2.0
+        internal const val POSTER_FIT_FILL_RATIO = 0.78
+        internal const val POSTER_MIN_ZOOM = 3
+        internal const val POSTER_MAX_ZOOM = 17
+
+        internal data class PosterBackdropPlan(
+            val zoom: Int,
+            val widthPx: Int,
+            val heightPx: Int,
+            val renderScale: Double,
+            val minWorldX: Double,
+            val minWorldY: Double,
+            val tileCoords: List<Pair<Int, Int>>,
+            val alignedPoints: List<Pair<Float, Float>>
+        )
+
+        /**
+         * 半开区间 `[minWorldX, maxWorldX) x [minWorldY, maxWorldY)` 的精确瓦片索引覆盖计算。
+         * 当 `maxWorldX` / `maxWorldY` 恰好落在 `256.0` 整数倍时，不会多拉画布外的一列/一行瓦片。
+         */
+        internal fun computeCoveredTileCoords(
+            minWorldX: Double,
+            maxWorldX: Double,
+            minWorldY: Double,
+            maxWorldY: Double,
+            zoom: Int
+        ): List<Pair<Int, Int>> {
+            if (zoom < 0 || zoom > 22) return emptyList()
+            if (!minWorldX.isFinite() || !maxWorldX.isFinite() || !minWorldY.isFinite() || !maxWorldY.isFinite()) {
+                return emptyList()
+            }
+            if (maxWorldX <= minWorldX || maxWorldY <= minWorldY) return emptyList()
+
+            val maxTileIndex = (1 shl zoom) - 1
+            val txMin = max(0, floor(minWorldX / 256.0).toInt())
+            val txMax = min(maxTileIndex, ceil(maxWorldX / 256.0).toInt() - 1)
+            val tyMin = max(0, floor(minWorldY / 256.0).toInt())
+            val tyMax = min(maxTileIndex, ceil(maxWorldY / 256.0).toInt() - 1)
+            if (txMin > txMax || tyMin > tyMax) return emptyList()
+
+            val coords = ArrayList<Pair<Int, Int>>((txMax - txMin + 1) * (tyMax - tyMin + 1))
+            for (ty in tyMin..tyMax) {
+                for (tx in txMin..txMax) {
+                    coords.add(tx to ty)
+                }
+            }
+            return coords
+        }
+
+        /**
+         * 并发拉取所有必需子瓦片；只有全部瓦片均成功且可用时才返回完整列表，否则立即取消其余任务并返回 null。
+         */
+        internal fun <T : Any> collectCompleteTilesOrNull(
+            coords: List<Pair<Int, Int>>,
+            executor: ExecutorService,
+            isUsable: (T) -> Boolean = { true },
+            fetchOne: (Int, Int) -> T?
+        ): List<Triple<Int, Int, T>>? {
+            if (coords.isEmpty()) return null
+            val futures = try {
+                coords.map { (tx, ty) ->
+                    executor.submit(Callable<Triple<Int, Int, T>?> {
+                        if (Thread.currentThread().isInterrupted) return@Callable null
+                        val item = fetchOne(tx, ty) ?: return@Callable null
+                        if (!isUsable(item)) return@Callable null
+                        Triple(tx, ty, item)
+                    })
+                }
+            } catch (_: Throwable) {
+                return null
+            }
+
+            val fetched = ArrayList<Triple<Int, Int, T>>(coords.size)
+            for (f in futures) {
+                if (Thread.currentThread().isInterrupted) {
+                    futures.forEach { it.cancel(true) }
+                    return null
+                }
+                val item = runCatching { f.get() }.getOrNull()
+                if (item == null || !isUsable(item.third)) {
+                    futures.forEach { it.cancel(true) }
+                    return null
+                }
+                fetched.add(item)
+            }
+            return if (fetched.size == coords.size) fetched else null
+        }
+
+        /**
+         * 纯数学投影计划（无网络/Android 依赖，供单测直接验证 WGS-84 -> GCJ-02 与 2x Web Mercator 1:1 对齐）。
+         * 动态向下搜索至 [POSTER_MIN_ZOOM] 以完整覆盖长途骑行轨迹；若即使降到最低缩放级别或受最大瓦片数/世界边界限制
+         * 仍无法将整段脱敏轨迹完整放入画布内，返回 null 由调用方回退纯色矢量轨迹（绝不裁切轨迹）。
+         */
+        internal fun computePosterBackdropPlan(
+            wgsCoords: List<Pair<Double, Double>>,
+            widthPx: Int = 640,
+            heightPx: Int = 360
+        ): PosterBackdropPlan? {
+            if (wgsCoords.size < 2 || widthPx <= 0 || heightPx <= 0) return null
+            if (widthPx > MAX_POSTER_BACKDROP_DIM || heightPx > MAX_POSTER_BACKDROP_DIM) return null
+            if (widthPx.toLong() * heightPx.toLong() > MAX_POSTER_BACKDROP_PIXELS) return null
+            val gcjPts = wgsCoords.map { (lat, lon) ->
+                if (!lat.isFinite() || !lon.isFinite()) return null
+                GeoCoordMath.wgs84ToGcj02(NavigationGeoPoint(lat, lon))
+            }
+            val renderScale = POSTER_RENDER_SCALE
+            val logicalW = widthPx / renderScale
+            val logicalH = heightPx / renderScale
+            val maxFitW = logicalW * POSTER_FIT_FILL_RATIO
+            val maxFitH = logicalH * POSTER_FIT_FILL_RATIO
+
+            for (z in POSTER_MAX_ZOOM downTo POSTER_MIN_ZOOM) {
+                val worldSize = (1 shl z) * 256.0
+                if (logicalW > worldSize || logicalH > worldSize) continue
+
+                val pts = gcjPts.map { GeoCoordMath.latLngToWorldPx(it, z) }
+                val loX = pts.minOf { it.x }
+                val hiX = pts.maxOf { it.x }
+                val loY = pts.minOf { it.y }
+                val hiY = pts.maxOf { it.y }
+                if ((hiX - loX) > maxFitW || (hiY - loY) > maxFitH) {
+                    continue
+                }
+
+                val centerX = (loX + hiX) * 0.5
+                val centerY = (loY + hiY) * 0.5
+                val minWorldX = centerX - logicalW * 0.5
+                val maxWorldX = centerX + logicalW * 0.5
+                val minWorldY = centerY - logicalH * 0.5
+                val maxWorldY = centerY + logicalH * 0.5
+                if (minWorldX < 0.0 || maxWorldX > worldSize || minWorldY < 0.0 || maxWorldY > worldSize) {
+                    continue
+                }
+
+                val tileCoords = computeCoveredTileCoords(
+                    minWorldX = minWorldX,
+                    maxWorldX = maxWorldX,
+                    minWorldY = minWorldY,
+                    maxWorldY = maxWorldY,
+                    zoom = z
+                )
+                if (tileCoords.isEmpty() || tileCoords.size > MAX_POSTER_TILES) {
+                    continue
+                }
+
+                val aligned = pts.map { pt ->
+                    ((pt.x - minWorldX) * renderScale).toFloat() to ((pt.y - minWorldY) * renderScale).toFloat()
+                }
+                val allInCanvas = aligned.all { (px, py) ->
+                    px.isFinite() && py.isFinite() && px in 0f..widthPx.toFloat() && py in 0f..heightPx.toFloat()
+                }
+                if (!allInCanvas) continue
+
+                return PosterBackdropPlan(
+                    zoom = z,
+                    widthPx = widthPx,
+                    heightPx = heightPx,
+                    renderScale = renderScale,
+                    minWorldX = minWorldX,
+                    minWorldY = minWorldY,
+                    tileCoords = tileCoords,
+                    alignedPoints = aligned
+                )
+            }
+            return null
+        }
+
+        @Volatile
+        private var sharedPosterFetcher: AmapHDTileFetcher? = null
+
+        fun fetchPosterDarkMapBackdrop(
+            context: Context,
+            wgsCoords: List<Pair<Double, Double>>,
+            widthPx: Int = 640,
+            heightPx: Int = 360
+        ): PosterMapBackdrop? {
+            val fetcher = sharedPosterFetcher ?: synchronized(this) {
+                sharedPosterFetcher ?: AmapHDTileFetcher(context.applicationContext).also {
+                    sharedPosterFetcher = it
+                }
+            }
+            return fetcher.fetchPosterDarkMapBackdrop(wgsCoords, widthPx, heightPx)
+        }
 
         /**
          * 语义级暗黑路网重着色（与 iOS `AmapHDTileFetcher.stylizeDarkCockpit` 1:1 对齐，主干道/次干道/水体/绿地清晰分层）

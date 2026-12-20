@@ -1155,3 +1155,115 @@ public struct RideMaintenanceReminder: Codable, Sendable, Equatable, Identifiabl
         RideMaintenanceReminder(id: "maint-battery", title: "电池均衡与插头巡检", intervalKm: 1500, notes: "关注满电静置压差与大电流插头温升")
     ]
 }
+
+// MARK: - 骑行分享海报底图状态机（纯内存状态协调，不涉及持久化 Schema）
+
+/// 骑行分享海报底图加载与导出门控状态机：
+/// - 通过单调递增 `requestID` 隔离并发与取消，防止过期快照或旧任务取消覆盖新状态；
+/// - 严格遵守隐私脱敏门控（脱敏后不足 2 点绝不触发底图拉取）；
+/// - 禁止在「显示地图底图」开启且底图仍在加载或失败时静默导出无底图 PNG。
+public struct TripSharePosterBackdropStateMachine: Equatable, Sendable {
+    public enum Phase: Equatable, Sendable {
+        case disabled
+        case insufficientTrack
+        case loading(requestID: UInt64)
+        case ready(requestID: UInt64)
+        case failed(requestID: UInt64, message: String)
+    }
+
+    public enum ExportReadiness: Equatable, Sendable {
+        case readyWithMap
+        case readyVectorOnly
+        case loadingMap
+        case mapFailed(message: String)
+    }
+
+    public private(set) var activeRequestID: UInt64 = 0
+    public private(set) var phase: Phase = .disabled
+
+    public init() {}
+
+    public var isLoading: Bool {
+        if case .loading = phase { return true }
+        return false
+    }
+
+    public var failureMessage: String? {
+        if case .failed(_, let msg) = phase { return msg }
+        return nil
+    }
+
+    public var canDisplayMapBackdrop: Bool {
+        if case .ready(let id) = phase, id == activeRequestID {
+            return true
+        }
+        return false
+    }
+
+    public var exportReadiness: ExportReadiness {
+        switch phase {
+        case .disabled, .insufficientTrack:
+            return .readyVectorOnly
+        case .loading:
+            return .loadingMap
+        case .ready:
+            return .readyWithMap
+        case .failed(_, let message):
+            return .mapFailed(message: message)
+        }
+    }
+
+    /// 发起一次新的底图状态切换或拉取请求。
+    /// - Returns: 需要真正发起底图拉取时返回唯一 `requestID`；关闭底图或脱敏后轨迹不足 2 点时返回 `nil`。
+    @discardableResult
+    public mutating func beginRequest(showMapBackdrop: Bool, maskedCoordCount: Int) -> UInt64? {
+        activeRequestID &+= 1
+        let reqID = activeRequestID
+        guard showMapBackdrop else {
+            phase = .disabled
+            return nil
+        }
+        guard maskedCoordCount >= 2 else {
+            phase = .insufficientTrack
+            return nil
+        }
+        phase = .loading(requestID: reqID)
+        return reqID
+    }
+
+    /// 记录指定请求的成功结果；过期请求直接忽略并返回 `false`。
+    @discardableResult
+    public mutating func completeSuccess(requestID: UInt64) -> Bool {
+        guard requestID == activeRequestID,
+              case .loading(let loadingID) = phase,
+              loadingID == requestID else {
+            return false
+        }
+        phase = .ready(requestID: requestID)
+        return true
+    }
+
+    /// 记录指定请求的失败结果；过期请求直接忽略并返回 `false`。
+    @discardableResult
+    public mutating func completeFailure(requestID: UInt64, message: String) -> Bool {
+        guard requestID == activeRequestID,
+              case .loading(let loadingID) = phase,
+              loadingID == requestID else {
+            return false
+        }
+        let clean = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        phase = .failed(requestID: requestID, message: clean.isEmpty ? "地图底图加载失败" : clean)
+        return true
+    }
+
+    /// 处理任务取消；旧请求的取消绝不会清空或覆盖新请求的加载/就绪状态。
+    public mutating func handleCancellation(requestID: UInt64) {
+        guard requestID == activeRequestID,
+              case .loading(let loadingID) = phase,
+              loadingID == requestID else {
+            return
+        }
+        phase = .failed(requestID: requestID, message: "底图加载已取消")
+    }
+}
+

@@ -785,8 +785,6 @@ private final class RenderPipeline {
         if !curDemo {
             let liveCoord = sensorProvider.latestCoordinate
             let wgsPt = liveCoord.map { NavigationGeoPoint(latitude: $0.latitude, longitude: $0.longitude) }
-            let tileQueryGcj = wgsPt.map { GeoCoordMath.wgs84ToGcj02($0) } ?? navEngine.currentRoute?.origin
-            var tileAlign: NavigationTileAlignment?
             let navStatusNow = navEngine.currentStatus
             let navSessionActive = navStatusNow == .planning
                 || navStatusNow == .navigating
@@ -795,63 +793,108 @@ private final class RenderPipeline {
             let effectiveSimpleNav = curSimpleNav && !fullScreenMap
             let wantsMapTiles = curThemeDesc.capabilities.usesMapBackdrop
                 && (fullScreenMap || (navSessionActive && !effectiveSimpleNav && curDarkMap))
-            if wantsMapTiles, let tileGcj = tileQueryGcj, !curAmapKey.isEmpty {
-                let tileStyle: MapTileStyleMode = (fullScreenMap && curThemeDesc.isLightAppearance)
-                    ? .originalDaylight
-                    : .darkCockpit
-                let tile = tileProcessor.resolveTile(
-                    for: tileGcj,
-                    apiKey: curAmapKey,
-                    enabled: true,
-                    uptime: now,
-                    styleMode: tileStyle,
-                    fullScreenCoverage: fullScreenMap
-                )
-                renderer.setDynamicMapBackdrop(tile?.image)
-                if let tile {
-                    tileAlign = NavigationTileAlignment(
-                        zoom: tile.cell.zoom,
-                        centerWorldPx: tile.cell.centerWorldPx,
-                        token: tile.token,
-                        tileSizePx: tile.tileSizePx
-                    )
-                }
-            } else {
-                renderer.setDynamicMapBackdrop(nil)
-            }
+            var tileAlign: NavigationTileAlignment?
+            var resolvedTileImage: CGImage?
             let navOut = navEngine.update(
                 wgs84Point: wgsPt,
                 gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
                 headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
                 speedKmh: authoritativeSpeedKmh,
                 uptime: now,
-                tileAlignment: tileAlign,
+                tileZoom: DarkMapTileProcessor.tileZoom,
                 fixUptime: liveCoord?.fixUptime,
                 simpleMode: effectiveSimpleNav,
                 hasValidCourse: liveCoord?.courseDegrees != nil,
                 northUp: curNorthUp
-            )
+            ) { query in
+                guard wantsMapTiles, tileProcessor.canResolveTiles(apiKey: curAmapKey) else {
+                    return nil
+                }
+                let tileStyle: MapTileStyleMode = (fullScreenMap && curThemeDesc.isLightAppearance)
+                    ? .originalDaylight
+                    : .darkCockpit
+                let tile = tileProcessor.resolveTile(
+                    for: query.gcjPoint,
+                    apiKey: curAmapKey,
+                    enabled: true,
+                    uptime: now,
+                    styleMode: tileStyle,
+                    fullScreenCoverage: fullScreenMap,
+                    effectiveScale: query.effectiveScale
+                )
+                resolvedTileImage = tile?.image
+                guard let tile else { return nil }
+                let align = NavigationTileAlignment(
+                    zoom: tile.cell.zoom,
+                    centerWorldPx: tile.cell.centerWorldPx,
+                    token: tile.token,
+                    tileSizePx: tile.tileSizePx
+                )
+                tileAlign = align
+                return align
+            }
+            renderer.setDynamicMapBackdrop(resolvedTileImage)
             if navOut.hudState.status == .arrived {
                 let arrivedDestination = navOut.hudState.destinationName
                 let travelMode = navOut.hudState.travelMode
                 navEngine.stopNavigation()
-                if !fullScreenMap {
+                if fullScreenMap {
+                    var idleTileImage: CGImage?
+                    let idleHud = navEngine.update(
+                        wgs84Point: wgsPt,
+                        gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
+                        headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
+                        speedKmh: authoritativeSpeedKmh,
+                        uptime: now,
+                        tileZoom: DarkMapTileProcessor.tileZoom,
+                        fixUptime: liveCoord?.fixUptime,
+                        simpleMode: effectiveSimpleNav,
+                        hasValidCourse: liveCoord?.courseDegrees != nil,
+                        northUp: curNorthUp
+                    ) { query in
+                        guard wantsMapTiles, tileProcessor.canResolveTiles(apiKey: curAmapKey) else {
+                            return nil
+                        }
+                        let tileStyle: MapTileStyleMode = curThemeDesc.isLightAppearance
+                            ? .originalDaylight
+                            : .darkCockpit
+                        let tile = tileProcessor.resolveTile(
+                            for: query.gcjPoint,
+                            apiKey: curAmapKey,
+                            enabled: true,
+                            uptime: now,
+                            styleMode: tileStyle,
+                            fullScreenCoverage: true,
+                            effectiveScale: query.effectiveScale
+                        )
+                        idleTileImage = tile?.image
+                        guard let tile else { return nil }
+                        return NavigationTileAlignment(
+                            zoom: tile.cell.zoom,
+                            centerWorldPx: tile.cell.centerWorldPx,
+                            token: tile.token,
+                            tileSizePx: tile.tileSizePx
+                        )
+                    }.hudState
+                    renderer.setDynamicMapBackdrop(idleTileImage)
+                    snap.navigation = idleHud
+                } else {
                     tileProcessor.clearCache()
                     renderer.setDynamicMapBackdrop(nil)
+                    _ = navEngine.update(
+                        wgs84Point: wgsPt,
+                        gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
+                        headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
+                        speedKmh: authoritativeSpeedKmh,
+                        uptime: now,
+                        tileAlignment: nil,
+                        fixUptime: liveCoord?.fixUptime,
+                        simpleMode: effectiveSimpleNav,
+                        hasValidCourse: liveCoord?.courseDegrees != nil,
+                        northUp: curNorthUp
+                    )
+                    snap.navigation = NavigationHUDState(travelMode: travelMode)
                 }
-                let idleHud = navEngine.update(
-                    wgs84Point: wgsPt,
-                    gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
-                    headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
-                    speedKmh: authoritativeSpeedKmh,
-                    uptime: now,
-                    tileAlignment: fullScreenMap ? tileAlign : nil,
-                    fixUptime: liveCoord?.fixUptime,
-                    simpleMode: effectiveSimpleNav,
-                    hasValidCourse: liveCoord?.courseDegrees != nil,
-                    northUp: curNorthUp
-                ).hudState
-                snap.navigation = fullScreenMap ? idleHud : NavigationHUDState(travelMode: travelMode)
                 lastReportedNavStatus = .idle
                 lastReportedNavUptime = now
                 frameGate.reset()
@@ -1200,68 +1243,111 @@ private final class RenderPipeline {
             if navStatusNow != .idle || fullScreenMap {
                 let liveCoord = sensorProvider.latestCoordinate
                 let wgsPt = liveCoord.map { NavigationGeoPoint(latitude: $0.latitude, longitude: $0.longitude) }
-                let tileQueryGcj = wgsPt.map { GeoCoordMath.wgs84ToGcj02($0) } ?? navEngine.currentRoute?.origin
                 let effectiveSimpleNav = curSimpleNav && !fullScreenMap
                 let wantsMapTiles = curThemeDesc.capabilities.usesMapBackdrop
                     && (fullScreenMap || (navSessionActive && !effectiveSimpleNav && curDarkMap))
                 var tileAlign: NavigationTileAlignment?
-                if wantsMapTiles, let tileGcj = tileQueryGcj, !curAmapKey.isEmpty {
-                    let tileStyle: MapTileStyleMode = (fullScreenMap && curThemeDesc.isLightAppearance)
-                        ? .originalDaylight
-                        : .darkCockpit
-                    let tile = tileProcessor.resolveTile(
-                        for: tileGcj,
-                        apiKey: curAmapKey,
-                        enabled: true,
-                        uptime: now,
-                        styleMode: tileStyle,
-                        fullScreenCoverage: fullScreenMap
-                    )
-                    renderer.setDynamicMapBackdrop(tile?.image)
-                    if let tile {
-                        tileAlign = NavigationTileAlignment(
-                            zoom: tile.cell.zoom,
-                            centerWorldPx: tile.cell.centerWorldPx,
-                            token: tile.token,
-                            tileSizePx: tile.tileSizePx
-                        )
-                    }
-                } else {
-                    renderer.setDynamicMapBackdrop(nil)
-                }
+                var resolvedTileImage: CGImage?
                 let navOut = navEngine.update(
                     wgs84Point: wgsPt,
                     gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
                     headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
                     speedKmh: snap.speedKmh,
                     uptime: now,
-                    tileAlignment: tileAlign,
+                    tileZoom: DarkMapTileProcessor.tileZoom,
                     fixUptime: liveCoord?.fixUptime,
                     simpleMode: effectiveSimpleNav,
                     hasValidCourse: liveCoord?.courseDegrees != nil,
                     northUp: curNorthUp
-                )
+                ) { query in
+                    guard wantsMapTiles, tileProcessor.canResolveTiles(apiKey: curAmapKey) else {
+                        return nil
+                    }
+                    let tileStyle: MapTileStyleMode = (fullScreenMap && curThemeDesc.isLightAppearance)
+                        ? .originalDaylight
+                        : .darkCockpit
+                    let tile = tileProcessor.resolveTile(
+                        for: query.gcjPoint,
+                        apiKey: curAmapKey,
+                        enabled: true,
+                        uptime: now,
+                        styleMode: tileStyle,
+                        fullScreenCoverage: fullScreenMap,
+                        effectiveScale: query.effectiveScale
+                    )
+                    resolvedTileImage = tile?.image
+                    guard let tile else { return nil }
+                    let align = NavigationTileAlignment(
+                        zoom: tile.cell.zoom,
+                        centerWorldPx: tile.cell.centerWorldPx,
+                        token: tile.token,
+                        tileSizePx: tile.tileSizePx
+                    )
+                    tileAlign = align
+                    return align
+                }
+                renderer.setDynamicMapBackdrop(resolvedTileImage)
                 if navOut.hudState.status == .arrived {
                     let arrivedDestination = navOut.hudState.destinationName
                     let travelMode = navOut.hudState.travelMode
                     navEngine.stopNavigation()
-                    if !fullScreenMap {
+                    if fullScreenMap {
+                        var idleTileImage: CGImage?
+                        let idleHud = navEngine.update(
+                            wgs84Point: wgsPt,
+                            gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
+                            headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
+                            speedKmh: snap.speedKmh,
+                            uptime: now,
+                            tileZoom: DarkMapTileProcessor.tileZoom,
+                            fixUptime: liveCoord?.fixUptime,
+                            simpleMode: effectiveSimpleNav,
+                            hasValidCourse: liveCoord?.courseDegrees != nil,
+                            northUp: curNorthUp
+                        ) { query in
+                            guard wantsMapTiles, tileProcessor.canResolveTiles(apiKey: curAmapKey) else {
+                                return nil
+                            }
+                            let tileStyle: MapTileStyleMode = curThemeDesc.isLightAppearance
+                                ? .originalDaylight
+                                : .darkCockpit
+                            let tile = tileProcessor.resolveTile(
+                                for: query.gcjPoint,
+                                apiKey: curAmapKey,
+                                enabled: true,
+                                uptime: now,
+                                styleMode: tileStyle,
+                                fullScreenCoverage: true,
+                                effectiveScale: query.effectiveScale
+                            )
+                            idleTileImage = tile?.image
+                            guard let tile else { return nil }
+                            return NavigationTileAlignment(
+                                zoom: tile.cell.zoom,
+                                centerWorldPx: tile.cell.centerWorldPx,
+                                token: tile.token,
+                                tileSizePx: tile.tileSizePx
+                            )
+                        }.hudState
+                        renderer.setDynamicMapBackdrop(idleTileImage)
+                        snap.navigation = idleHud
+                    } else {
                         tileProcessor.clearCache()
                         renderer.setDynamicMapBackdrop(nil)
+                        _ = navEngine.update(
+                            wgs84Point: wgsPt,
+                            gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
+                            headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
+                            speedKmh: snap.speedKmh,
+                            uptime: now,
+                            tileAlignment: nil,
+                            fixUptime: liveCoord?.fixUptime,
+                            simpleMode: effectiveSimpleNav,
+                            hasValidCourse: liveCoord?.courseDegrees != nil,
+                            northUp: curNorthUp
+                        )
+                        snap.navigation = NavigationHUDState(travelMode: travelMode)
                     }
-                    let idleHud = navEngine.update(
-                        wgs84Point: wgsPt,
-                        gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
-                        headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
-                        speedKmh: snap.speedKmh,
-                        uptime: now,
-                        tileAlignment: fullScreenMap ? tileAlign : nil,
-                        fixUptime: liveCoord?.fixUptime,
-                        simpleMode: effectiveSimpleNav,
-                        hasValidCourse: liveCoord?.courseDegrees != nil,
-                        northUp: curNorthUp
-                    ).hudState
-                    snap.navigation = fullScreenMap ? idleHud : NavigationHUDState(travelMode: travelMode)
                     lastReportedNavStatus = .idle
                     lastReportedNavUptime = now
                     frameGate.reset()

@@ -27,10 +27,40 @@ object GlobalDashboardLightMode {
     var isEnabled: Boolean = false
 }
 
+/** Local luminance statistics sampled from pixels already rendered beneath a text region. */
+data class LocalBackdropStats(
+    val meanLuma: Double,
+    val minLuma: Double,
+    val maxLuma: Double,
+    val sampleCount: Int
+) {
+    val safeMeanLuma: Double = min(1.0, max(0.0, if (meanLuma.isFinite()) meanLuma else 0.5))
+    val safeMinLuma: Double = min(1.0, max(0.0, if (minLuma.isFinite()) minLuma else safeMeanLuma))
+    val safeMaxLuma: Double = min(1.0, max(safeMinLuma, if (maxLuma.isFinite()) maxLuma else safeMeanLuma))
+    val safeSampleCount: Int = max(0, sampleCount)
+    val lumaRange: Double get() = max(0.0, safeMaxLuma - safeMinLuma)
+}
+
+/**
+ * Optional capability implemented by raster-backed [DashCanvas] implementations to sample
+ * local pixel luminance beneath text without modifying the upstream `DashCanvas` interface.
+ */
+interface DashCanvasLocalLuminanceSampling {
+    fun sampleLocalBackdropLuminance(inLogicalRect: DashRect): LocalBackdropStats?
+}
+
+/** Resolved text styling after local-contrast adaptation over an image/pattern backdrop. */
+data class ResolvedBackdropTextStyle(
+    val color: DashColor,
+    val strokeColor: DashColor?,
+    val strokeWidthPercent: Double,
+    val glowColor: DashColor?
+)
+
 /**
  * Maps dark-cockpit [DashColor] (0..255 RGB, 0..1 alpha) into crisp daytime
  * white-background equivalents while preserving vivid brand/telemetry hues.
- * Exact 1:1 port of iOS `LightAppearanceColorMapper`.
+ * Exact 1:1 port of iOS `LightAppearanceColorMapper` (including THEME-01 & QA-F1-03).
  */
 object LightAppearanceColorMapper {
     enum class Role {
@@ -56,7 +86,6 @@ object LightAppearanceColorMapper {
                 if (isNeutral) {
                     when {
                         luma < 0.28 -> {
-                            // Pure black -> crisp white (#FBFDFE); dark cards -> subtle cool light-gray cards
                             val t = luma / 0.28
                             val v = 0.988 - t * 0.088
                             DashColor(
@@ -82,7 +111,6 @@ object LightAppearanceColorMapper {
                         }
                     }
                 } else {
-                    // Very dark tinted backdrops (deep navy / dark crimson) -> airy tinted white surface
                     if (luma < 0.16 && maxC < 0.32) {
                         val tintMix = 0.10
                         val base = 0.96
@@ -101,7 +129,6 @@ object LightAppearanceColorMapper {
                 if (isNeutral) {
                     when {
                         luma > 0.58 -> {
-                            // White / light-gray text & ticks -> crisp charcoal black / dark slate
                             val v = (1.0 - luma) * 0.45 + 0.06
                             DashColor(
                                 r = v * 255.0,
@@ -111,7 +138,6 @@ object LightAppearanceColorMapper {
                             )
                         }
                         luma < 0.25 -> {
-                            // Dark inactive gauge tracks -> clean light-gray tracks on white
                             val v = 0.86 - luma * 0.36
                             DashColor(
                                 r = v * 255.0,
@@ -132,7 +158,6 @@ object LightAppearanceColorMapper {
                         }
                     }
                 } else {
-                    // Keep vivid red/orange/blue/green/cyan hue intact, gently deepen neon colors for daylight legibility
                     darkenBrightAccent(nr, ng, nb, luma, a, maxLuma = 0.50)
                 }
             }
@@ -142,6 +167,184 @@ object LightAppearanceColorMapper {
                 DashColor(r = mapped.r, g = mapped.g, b = mapped.b, a = mapped.a * 0.26)
             }
         }
+    }
+
+    /**
+     * Adapts text fill, stroke, and glow to the local luminance directly behind the text rect
+     * (prioritizing local legibility over whole-image average brightness).
+     */
+    fun resolveTextAppearanceOverBackdrop(
+        color: DashColor,
+        strokeColor: DashColor?,
+        strokeWidthPercent: Double,
+        glowColor: DashColor?,
+        backdrop: LocalBackdropStats
+    ): ResolvedBackdropTextStyle {
+        val nr = clamp01(color.r / 255.0)
+        val ng = clamp01(color.g / 255.0)
+        val nb = clamp01(color.b / 255.0)
+        val a = clamp01(color.a)
+
+        val maxC = max(nr, max(ng, nb))
+        val minC = min(nr, min(ng, nb))
+        val chroma = maxC - minC
+        val luma = 0.299 * nr + 0.587 * ng + 0.114 * nb
+        val isNeutral = chroma < 0.12
+
+        val bgLuma = backdrop.safeMeanLuma
+        val isBusyPattern = backdrop.lumaRange >= 0.35
+        val isMidToneBand = bgLuma in 0.44..0.56
+        val callerHasStroke = strokeColor != null && strokeWidthPercent != 0.0
+
+        val outColor: DashColor
+        val textIsLight: Boolean
+
+        if (isNeutral) {
+            if (bgLuma < 0.44) {
+                outColor = DashColor(r = 247.0, g = 250.0, b = 255.0, a = a)
+                textIsLight = true
+            } else if (bgLuma > 0.56) {
+                outColor = DashColor(r = 16.0, g = 21.0, b = 28.0, a = a)
+                textIsLight = false
+            } else if (bgLuma < 0.50) {
+                outColor = DashColor(r = 247.0, g = 250.0, b = 255.0, a = a)
+                textIsLight = true
+            } else {
+                outColor = DashColor(r = 16.0, g = 21.0, b = 28.0, a = a)
+                textIsLight = false
+            }
+        } else {
+            if (bgLuma >= 0.48) {
+                outColor = mapColor(color, Role.FOREGROUND)
+                textIsLight = false
+            } else {
+                outColor = if (luma < 0.34 && luma > 0.001) {
+                    val lift = min(1.85, 0.42 / luma)
+                    DashColor(
+                        r = clamp01(nr * lift) * 255.0,
+                        g = clamp01(ng * lift) * 255.0,
+                        b = clamp01(nb * lift) * 255.0,
+                        a = a
+                    )
+                } else {
+                    DashColor(r = nr * 255.0, g = ng * 255.0, b = nb * 255.0, a = a)
+                }
+                val outLuma = (0.299 * outColor.r + 0.587 * outColor.g + 0.114 * outColor.b) / 255.0
+                textIsLight = outLuma >= 0.45
+            }
+        }
+
+        val outStrokeColor: DashColor?
+        val outStrokeWidth: Double
+        if (callerHasStroke && strokeColor != null) {
+            outStrokeWidth = strokeWidthPercent
+            val sAlpha = clamp01(strokeColor.a)
+            outStrokeColor = if (textIsLight) {
+                DashColor(r = 12.0, g = 16.0, b = 24.0, a = max(0.70, sAlpha))
+            } else {
+                DashColor(r = 248.0, g = 251.0, b = 255.0, a = max(0.75, sAlpha))
+            }
+        } else if (isMidToneBand || isBusyPattern) {
+            outStrokeWidth = if (isNeutral) -4.0 else -3.5
+            outStrokeColor = if (textIsLight) {
+                DashColor(r = 12.0, g = 16.0, b = 24.0, a = 0.78 * a)
+            } else {
+                DashColor(r = 250.0, g = 252.0, b = 255.0, a = 0.82 * a)
+            }
+        } else {
+            outStrokeColor = null
+            outStrokeWidth = 0.0
+        }
+
+        val outGlow = glowColor?.let { glow ->
+            if (bgLuma < 0.48) {
+                DashColor(
+                    r = clamp01(glow.r / 255.0) * 255.0,
+                    g = clamp01(glow.g / 255.0) * 255.0,
+                    b = clamp01(glow.b / 255.0) * 255.0,
+                    a = clamp01(glow.a) * 0.45
+                )
+            } else {
+                mapColor(glow, Role.GLOW)
+            }
+        }
+
+        return ResolvedBackdropTextStyle(
+            color = outColor,
+            strokeColor = outStrokeColor,
+            strokeWidthPercent = outStrokeWidth,
+            glowColor = outGlow
+        )
+    }
+
+    /**
+     * Adapts gradient text stops and glow over an image/pattern backdrop (THEME-01 + QA-F1-03).
+     */
+    fun resolveGradientTextOverBackdrop(
+        colors: List<DashColor>,
+        glowColor: DashColor,
+        backdrop: LocalBackdropStats
+    ): Pair<List<DashColor>, DashColor> {
+        val bgLuma = backdrop.safeMeanLuma
+        if (bgLuma < 0.46) {
+            val adapted = colors.map { c ->
+                val nr = clamp01(c.r / 255.0)
+                val ng = clamp01(c.g / 255.0)
+                val nb = clamp01(c.b / 255.0)
+                val a = clamp01(c.a)
+                val chroma = max(nr, max(ng, nb)) - min(nr, min(ng, nb))
+                val luma = 0.299 * nr + 0.587 * ng + 0.114 * nb
+                if (chroma < 0.12) {
+                    val v = 0.76 + luma * 0.22
+                    DashColor(
+                        r = v * 255.0,
+                        g = min(1.0, v + 0.008) * 255.0,
+                        b = min(1.0, v + 0.02) * 255.0,
+                        a = a
+                    )
+                } else if (luma < 0.34 && luma > 0.001) {
+                    val lift = min(1.85, 0.42 / luma)
+                    DashColor(
+                        r = clamp01(nr * lift) * 255.0,
+                        g = clamp01(ng * lift) * 255.0,
+                        b = clamp01(nb * lift) * 255.0,
+                        a = a
+                    )
+                } else {
+                    DashColor(r = nr * 255.0, g = ng * 255.0, b = nb * 255.0, a = a)
+                }
+            }
+            val adaptedGlow = DashColor(
+                r = clamp01(glowColor.r / 255.0) * 255.0,
+                g = clamp01(glowColor.g / 255.0) * 255.0,
+                b = clamp01(glowColor.b / 255.0) * 255.0,
+                a = clamp01(glowColor.a) * 0.45
+            )
+            return adapted to adaptedGlow
+        }
+
+        // QA-F1-03: Bright backdrop (bgLuma >= 0.46): neutral gradient stops map monotonically
+        // into dark high-contrast band [0.06, 0.28], preserving alpha and stop gradation.
+        val adapted = colors.map { c ->
+            val nr = clamp01(c.r / 255.0)
+            val ng = clamp01(c.g / 255.0)
+            val nb = clamp01(c.b / 255.0)
+            val a = clamp01(c.a)
+            val chroma = max(nr, max(ng, nb)) - min(nr, min(ng, nb))
+            val luma = 0.299 * nr + 0.587 * ng + 0.114 * nb
+            if (chroma < 0.12) {
+                val v = 0.06 + luma * 0.22
+                DashColor(
+                    r = v * 255.0,
+                    g = v * 255.0,
+                    b = min(1.0, v + 0.015) * 255.0,
+                    a = a
+                )
+            } else {
+                mapColor(c, Role.FOREGROUND)
+            }
+        }
+        return adapted to mapColor(glowColor, Role.GLOW)
     }
 
     private fun darkenBrightAccent(
@@ -170,8 +373,11 @@ object LightAppearanceColorMapper {
 /**
  * Zero-conflict [DashCanvas] proxy that converts any dark-appearance theme into
  * a high-contrast daytime white-background cockpit on the fly.
+ * Instantiated fresh per frame, ensuring zero cross-frame or theme-switch cache contamination.
  */
 class LightAppearanceDashCanvasProxy(private val base: DashCanvas) : DashCanvas {
+    private var hasDrawnImageBackdrop: Boolean = false
+
     override val screen: DashScreenProfile
         get() = base.screen
 
@@ -364,6 +570,27 @@ class LightAppearanceDashCanvasProxy(private val base: DashCanvas) : DashCanvas 
         )
     }
 
+    private fun estimatedLogicalTextRect(
+        text: String,
+        x: Double,
+        y: Double,
+        size: Double,
+        align: DashTextAlign,
+        kern: Double
+    ): DashRect? {
+        if (text.isEmpty() || !x.isFinite() || !y.isFinite() || !size.isFinite() || size <= 0.0) return null
+        val safeKern = if (kern.isFinite()) kern else 0.0
+        val count = max(1, text.length)
+        val estimatedW = max(size * 0.65, count.toDouble() * size * 0.62 + max(0.0, (count - 1).toDouble() * safeKern))
+        val estimatedH = size * 1.1
+        val originX = when (align) {
+            DashTextAlign.LEFT -> x
+            DashTextAlign.CENTER -> x - estimatedW * 0.5
+            DashTextAlign.RIGHT -> x - estimatedW
+        }
+        return DashRect(x = originX, y = y - estimatedH * 0.5, width = estimatedW, height = estimatedH)
+    }
+
     override fun drawText(
         text: String,
         x: Double,
@@ -379,6 +606,37 @@ class LightAppearanceDashCanvasProxy(private val base: DashCanvas) : DashCanvas 
         strokeColor: DashColor?,
         strokeWidthPercent: Double
     ) {
+        if (hasDrawnImageBackdrop) {
+            val sampler = base as? DashCanvasLocalLuminanceSampling
+            val rect = if (sampler != null) estimatedLogicalTextRect(text, x, y, size, align, kern) else null
+            val stats = if (sampler != null && rect != null) sampler.sampleLocalBackdropLuminance(rect) else null
+            if (stats != null && stats.safeSampleCount > 0) {
+                val resolved = LightAppearanceColorMapper.resolveTextAppearanceOverBackdrop(
+                    color = color,
+                    strokeColor = strokeColor,
+                    strokeWidthPercent = strokeWidthPercent,
+                    glowColor = glowColor,
+                    backdrop = stats
+                )
+                base.drawText(
+                    text = text,
+                    x = x,
+                    y = y,
+                    size = size,
+                    weight = weight,
+                    color = resolved.color,
+                    align = align,
+                    monoDigits = monoDigits,
+                    glowColor = resolved.glowColor,
+                    skew = skew,
+                    kern = kern,
+                    strokeColor = resolved.strokeColor,
+                    strokeWidthPercent = resolved.strokeWidthPercent
+                )
+                return
+            }
+        }
+
         base.drawText(
             text = text,
             x = x,
@@ -408,6 +666,32 @@ class LightAppearanceDashCanvasProxy(private val base: DashCanvas) : DashCanvas 
         kern: Double,
         horizontal: Boolean
     ) {
+        if (hasDrawnImageBackdrop) {
+            val sampler = base as? DashCanvasLocalLuminanceSampling
+            val rect = if (sampler != null) estimatedLogicalTextRect(text, x, y, size, align, kern) else null
+            val stats = if (sampler != null && rect != null) sampler.sampleLocalBackdropLuminance(rect) else null
+            if (stats != null && stats.safeSampleCount > 0) {
+                val (resolvedColors, resolvedGlow) = LightAppearanceColorMapper.resolveGradientTextOverBackdrop(
+                    colors = colors,
+                    glowColor = glowColor,
+                    backdrop = stats
+                )
+                base.drawGradientText(
+                    text = text,
+                    x = x,
+                    y = y,
+                    size = size,
+                    colors = resolvedColors,
+                    glowColor = resolvedGlow,
+                    skew = skew,
+                    align = align,
+                    kern = kern,
+                    horizontal = horizontal
+                )
+                return
+            }
+        }
+
         base.drawGradientText(
             text = text,
             x = x,
@@ -436,6 +720,9 @@ class LightAppearanceDashCanvasProxy(private val base: DashCanvas) : DashCanvas 
         alpha: Double,
         additive: Boolean
     ) {
+        if (alpha > 0.004 && width.isFinite() && height.isFinite() && width > 0.0 && height > 0.0) {
+            hasDrawnImageBackdrop = true
+        }
         base.drawImage(
             name = name,
             cx = cx,
@@ -456,6 +743,9 @@ class LightAppearanceDashCanvasProxy(private val base: DashCanvas) : DashCanvas 
         get() = base.hasCustomWallpaper
 
     override fun drawCustomWallpaper(rect: DashRect) {
+        if (base.hasCustomWallpaper && rect.width.isFinite() && rect.height.isFinite() && rect.width > 0.0 && rect.height > 0.0) {
+            hasDrawnImageBackdrop = true
+        }
         base.drawCustomWallpaper(rect)
     }
 }

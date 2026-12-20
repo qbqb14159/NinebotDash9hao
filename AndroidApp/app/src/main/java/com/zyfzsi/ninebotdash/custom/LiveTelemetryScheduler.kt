@@ -53,6 +53,7 @@ class LiveTelemetryScheduler(
         val bmsUsePowerFallback: Boolean = true,
         val bmsConnected: Boolean = false,
         val bmsTelemetry: BMSTelemetry = BMSTelemetry(),
+        val onlineBmsDeviceId: String? = null,
         val ninebotSpeedMultiplier: Double = 1.0,
         val ninebotSpeedLeadDeltaKmh: Double = 0.0,
         val gpsSpeedValid: Boolean = true,
@@ -182,7 +183,8 @@ class LiveTelemetryScheduler(
             bmsUpdatedUptimeSec = bmsPowerUpdatedAt,
             bmsMaxAgeSec = bmsMaxAge,
             ninebotSpeedMultiplier = raw.ninebotSpeedMultiplier,
-            ninebotSpeedLeadDeltaKmh = raw.ninebotSpeedLeadDeltaKmh,
+            // SPEED-03 / QA-F1-02: Ride statistics and authoritative telemetry must never ingest display lead prediction delta.
+            ninebotSpeedLeadDeltaKmh = 0.0,
             speedHistory = _speedHistory,
             lastHistoryUptimeSec = _lastHistoryUptimeSec
         )
@@ -217,10 +219,13 @@ class LiveTelemetryScheduler(
             gpsSpeedValid = raw.gpsSpeedValid,
             gpsAgeSeconds = raw.gpsAgeSeconds,
             deviceId = raw.stableDeviceId,
+            bmsConnected = raw.bmsConnected,
+            onlineBMSDeviceUUID = if (raw.bmsConnected) raw.onlineBmsDeviceId else null,
             configuredNominalVoltage = raw.configuredNominalVoltage,
             powerSource = finalArb.powerSource,
             powerAgeSeconds = finalArb.powerAgeSec,
-            coordinateSample = raw.coordinateSample
+            coordinateSample = raw.coordinateSample,
+            hallSpeedLeadDeltaKmh = 0.0
         )
         val metrics = sessionHub.ingestTelemetry(input)
         _totalIngestedSamples += 1

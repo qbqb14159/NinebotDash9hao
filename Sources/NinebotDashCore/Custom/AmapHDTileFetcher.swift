@@ -26,13 +26,22 @@ public enum MapTileProviderMode: String, CaseIterable, Identifiable, Sendable {
 /// 输出 `sizePx * 2` 高清 CGImage（中心严格对齐 `QuantizedTileCell.centerWorldPx`），
 /// 在不改上游导航坐标公式的前提下提供 2× 清晰度，且免高德静态图配额。
 public final class AmapHDTileFetcher: @unchecked Sendable {
+    public typealias SubTileLoader = @Sendable (
+        _ x: Int,
+        _ y: Int,
+        _ z: Int,
+        _ styleMode: MapTileStyleMode
+    ) async -> CGImage?
+
     private let session: URLSession
+    private let subTileLoader: SubTileLoader?
     private let lock = NSLock()
     private var tileCache: [String: CGImage] = [:]
     private var tileOrder: [String] = []
     private let maxTileCache = 64
 
-    public init(session: URLSession? = nil) {
+    public init(session: URLSession? = nil, subTileLoader: SubTileLoader? = nil) {
+        self.subTileLoader = subTileLoader
         if let session {
             self.session = session
         } else {
@@ -42,6 +51,37 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
             config.urlCache = nil
             self.session = URLSession(configuration: config)
         }
+    }
+
+    /// 按半开区间 `[minWorld, maxWorld)` 计算覆盖画布所需的全部瓦片坐标，
+    /// 避免边界恰落在 256 整数倍时多取画布外的一列或一行瓦片。
+    public static func coveredTileCoordinates(
+        centerWorldPx: GeoCoordMath.MercatorPixel,
+        zoom: Int,
+        sizePx: Int
+    ) -> [(tx: Int, ty: Int)] {
+        guard sizePx > 0, zoom >= 0 else { return [] }
+        let halfLogic = Double(sizePx) * 0.5
+        let minWorldX = centerWorldPx.x - halfLogic
+        let maxWorldX = centerWorldPx.x + halfLogic
+        let minWorldY = centerWorldPx.y - halfLogic
+        let maxWorldY = centerWorldPx.y + halfLogic
+
+        let maxTileIndex = (1 << zoom) - 1
+        let txMin = max(0, Int(floor(minWorldX / 256.0)))
+        let txMax = min(maxTileIndex, Int(ceil(maxWorldX / 256.0)) - 1)
+        let tyMin = max(0, Int(floor(minWorldY / 256.0)))
+        let tyMax = min(maxTileIndex, Int(ceil(maxWorldY / 256.0)) - 1)
+        guard txMin <= txMax, tyMin <= tyMax else { return [] }
+
+        var coords: [(Int, Int)] = []
+        coords.reserveCapacity((txMax - txMin + 1) * (tyMax - tyMin + 1))
+        for ty in tyMin...tyMax {
+            for tx in txMin...txMax {
+                coords.append((tx, ty))
+            }
+        }
+        return coords
     }
 
     /// 拉取并拼接覆盖 `cell` 的高清 2x 瓦片图（逻辑覆盖 `sizePx` 个 Web Mercator 像素，输出像素为 `sizePx * 2`）。
@@ -55,25 +95,12 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
         let centerY = cell.centerWorldPx.y
         let halfLogic = Double(sizePx) * 0.5
         let minWorldX = centerX - halfLogic
-        let maxWorldX = centerX + halfLogic
         let minWorldY = centerY - halfLogic
-        let maxWorldY = centerY + halfLogic
 
-        let maxTileIndex = (1 << z) - 1
-        let txMin = max(0, Int(floor(minWorldX / 256.0)))
-        let txMax = min(maxTileIndex, Int(floor(maxWorldX / 256.0)))
-        let tyMin = max(0, Int(floor(minWorldY / 256.0)))
-        let tyMax = min(maxTileIndex, Int(floor(maxWorldY / 256.0)))
-        guard txMin <= txMax, tyMin <= tyMax else { return nil }
+        let coords = Self.coveredTileCoordinates(centerWorldPx: cell.centerWorldPx, zoom: z, sizePx: sizePx)
+        guard !coords.isEmpty else { return nil }
 
         // 并发拉取所需瓦片
-        var coords: [(Int, Int)] = []
-        for ty in tyMin...tyMax {
-            for tx in txMin...txMax {
-                coords.append((tx, ty))
-            }
-        }
-
         let fetched: [(Int, Int, CGImage)] = await withTaskGroup(of: (Int, Int, CGImage)?.self) { group in
             for (tx, ty) in coords {
                 group.addTask { [weak self] in
@@ -90,7 +117,8 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
             return list
         }
 
-        guard !fetched.isEmpty else { return nil }
+        // 必须全部覆盖瓦片成功才返回，禁止将缺片/纯色洞底图当作完整成功结果缓存
+        guard fetched.count == coords.count else { return nil }
 
         // 输出 2x 高清画布（如 512 -> 1024px，1024 -> 2048px）
         let renderScale = 2.0
@@ -134,6 +162,13 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
         let key = "\(styleMode.rawValue)_\(z)_\(x)_\(y)"
         if let hit = lookupTile(key) {
             return hit
+        }
+        if let loader = subTileLoader {
+            guard let img = await loader(x, y, z, styleMode) else {
+                return nil
+            }
+            storeTile(key, image: img)
+            return img
         }
         let shard = ((abs(x) + abs(y)) % 4) + 1
         guard let url = URL(string: "https://webrd0\(shard).is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=\(x)&y=\(y)&z=\(z)") else {

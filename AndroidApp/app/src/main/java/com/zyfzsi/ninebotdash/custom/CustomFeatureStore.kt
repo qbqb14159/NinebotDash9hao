@@ -13,6 +13,7 @@ import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.battery.BatterySettingsConfig
 import com.zyfzsi.ninebotdash.core.battery.BatteryVoltagePlatform
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
+import com.zyfzsi.ninebotdash.core.custom.RideTripSidecarStore
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
 import com.zyfzsi.ninebotdash.sensor.AndroidLocationMotionProvider
@@ -96,6 +97,7 @@ class CustomFeatureStore private constructor(context: Context) {
 
     private val appContext = context.applicationContext
     private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    val rideSidecarStore: RideTripSidecarStore = RideTripSidecarStore(SharedPreferencesRideSidecarStorage(prefs))
     val tripRecorderStore: TripRecorderStore = TripRecorderStore(File(appContext.filesDir, "CustomTrips"))
     val tripDraftCoordinator: TripDraftCoordinator = TripDraftCoordinator(
         sessionHub = CustomRideSessionHub.shared,
@@ -225,6 +227,10 @@ class CustomFeatureStore private constructor(context: Context) {
             }
         }
         tripDraftCoordinator.setOnTripSaved { savedTrip ->
+            CustomRideSessionHub.shared.batterySnapshotCoordinator.consumeAndBindIfEligible(
+                sessionId = savedTrip.id,
+                into = rideSidecarStore
+            )
             _uiState.update { it.copy(lastAutoArchivedTrip = savedTrip.summary) }
             reloadRecordedTrips()
         }
@@ -446,7 +452,11 @@ class CustomFeatureStore private constructor(context: Context) {
         )
         val targetDeviceId = target.deviceIdOrNull
         if (targetDeviceId != null) {
-            CustomRideSessionHub.shared.setUserConfirmedBatteryProfile(profile, forDeviceId = targetDeviceId)
+            CustomRideSessionHub.shared.setUserConfirmedBatteryProfile(
+                profile = profile,
+                forDeviceId = targetDeviceId,
+                allowActiveSessionBackfill = (target is CustomBatteryProfileTarget.OnlineBMS)
+            )
         } else {
             synchronized(lock) {
                 defaultBatteryProfile = profile
@@ -512,13 +522,24 @@ class CustomFeatureStore private constructor(context: Context) {
 
             runtimeObserverJob = storeScope.launch {
                 var wasStreaming = false
+                var prevBmsConnected = false
+                var prevBmsDeviceId: String? = null
+                var bmsConnectionGeneration = 0L
                 runtime.uiState.collect { ui ->
+                    val curBmsConnected = ui.bmsState.isConnected
+                    val curBmsDeviceId = if (curBmsConnected) runtime.connectedBmsDeviceId else null
+                    if (curBmsConnected && (!prevBmsConnected || curBmsDeviceId != prevBmsDeviceId)) {
+                        bmsConnectionGeneration += 1L
+                    }
+                    prevBmsConnected = curBmsConnected
+                    prevBmsDeviceId = curBmsDeviceId
                     CustomRideSessionHub.shared.updateBMSTelemetry(
                         telemetry = ui.bmsTelemetry,
-                        connected = ui.bmsState.isConnected,
+                        connected = curBmsConnected,
                         atTimestampSec = System.currentTimeMillis() / 1000.0,
                         monotonicUptimeSec = ui.bmsTelemetry.lastUpdatedUptimeSec ?: nowUptimeSec(),
-                        deviceId = if (ui.bmsState.isConnected) runtime.connectedBmsDeviceId else null
+                        deviceId = curBmsDeviceId,
+                        connectionGeneration = if (bmsConnectionGeneration > 0L) bmsConnectionGeneration else null
                     )
                     syncBatteryProfileTarget(
                         onlineBmsDeviceId = runtime.connectedBmsDeviceId,
@@ -666,6 +687,7 @@ class CustomFeatureStore private constructor(context: Context) {
     }
 
     fun discardTripDraft(sessionId: String, forceDiscardWholeTrip: Boolean = false) {
+        CustomRideSessionHub.shared.batterySnapshotCoordinator.discardSession(sessionId)
         tripDraftCoordinator.discardDraftAsync(sessionId, forceDiscardWholeTrip = forceDiscardWholeTrip) {
             reloadRecordedTrips()
         }
@@ -813,6 +835,33 @@ class CustomFeatureStore private constructor(context: Context) {
                 }
             }
         }
+    }
+
+    fun recordRawHallSpeed(
+        uptimeSec: Double,
+        rawHallSpeedKmh: Double?,
+        hallAgeSeconds: Double?
+    ) {
+        val raw = rawHallSpeedKmh ?: return
+        val age = hallAgeSeconds ?: return
+        synchronized(lock) {
+            calibrator.recordRawHallSpeed(
+                uptime = uptimeSec,
+                rawHallSpeedKmh = raw,
+                hallAgeSeconds = age
+            )
+        }
+    }
+
+    /** 清空本段霍尔历史与稳态窗口（切离原车 BLE / BLE 断连 / 进入模拟模式时调用）。 */
+    fun resetCalibrationSamplingSession() {
+        synchronized(lock) {
+            calibrator.resetSamplingSession()
+        }
+    }
+
+    fun calibrationDiagnostics(): HallGPSSpeedCalibrator.Diagnostics = synchronized(lock) {
+        calibrator.diagnostics
     }
 
     fun ingestLiveCalibrationSample(
@@ -996,15 +1045,8 @@ class CustomFeatureStore private constructor(context: Context) {
             baseGpsSnapshot: TelemetrySnapshot,
             gpsSample: AndroidLocationMotionProvider.LatestGpsSampleMetadata?
         ): HallGPSSpeedCalibrator.PairedSample? {
-            if (!uptimeSec.isFinite() ||
-                rawHallSpeedKmh == null || !rawHallSpeedKmh.isFinite() ||
-                hallAgeSeconds == null || !hallAgeSeconds.isFinite() ||
-                gpsSample == null || !gpsSample.hasValidFix
-            ) {
-                return null
-            }
-            val rawGpsSpeedKmh = gpsSample.speedKmh ?: return null
-            if (!rawGpsSpeedKmh.isFinite() ||
+            if (gpsSample == null ||
+                !gpsSample.hasValidFix ||
                 !gpsSample.sampleTimestampSec.isFinite() ||
                 !gpsSample.receivedUptimeSec.isFinite() ||
                 !gpsSample.initialFixAgeSec.isFinite()
@@ -1012,12 +1054,11 @@ class CustomFeatureStore private constructor(context: Context) {
                 return null
             }
             val trueGpsAge = gpsSample.ageSeconds(uptimeSec)
-            if (!trueGpsAge.isFinite()) return null
-            return HallGPSSpeedCalibrator.PairedSample(
+            return HallGPSSpeedCalibrator.makeRawGPSPairedSample(
                 uptime = uptimeSec,
                 rawHallSpeedKmh = rawHallSpeedKmh,
                 hallAgeSeconds = hallAgeSeconds,
-                gpsSpeedKmh = rawGpsSpeedKmh,
+                rawGPSSpeedKmh = gpsSample.speedKmh,
                 gpsLocked = gpsSample.hasValidFix && baseGpsSnapshot.hasGPSFix,
                 gpsHorizontalAccuracy = gpsSample.horizontalAccuracyMeters.takeIf { it > 0.0 && it.isFinite() },
                 gpsSpeedAccuracy = gpsSample.speedAccuracyMps?.takeIf { it.isFinite() },

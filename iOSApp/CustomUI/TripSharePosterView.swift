@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #if os(iOS)
+import MapKit
 import SwiftUI
 import UIKit
 
@@ -15,9 +16,15 @@ struct TripSharePosterView: View {
     let metadata: RideTripSidecarMetadata
     @Environment(\.dismiss) private var dismiss
 
+    @State private var showMapBackdrop = true
     @State private var maskStartEndRegion = true
     @State private var hideExactTimestamp = false
     @State private var hideDeviceAndNote = false
+    @State private var backdropState = TripSharePosterBackdropStateMachine()
+    @State private var retryNonce = 0
+    @State private var mapSnapshotImage: UIImage?
+    @State private var mapSnapshotPoints: [CGPoint] = []
+    @State private var showMapFailedExportConfirm = false
     @State private var shareURL: CustomShareableURL?
     @State private var renderError: String?
 
@@ -38,8 +45,25 @@ struct TripSharePosterView: View {
                         .shadow(color: .black.opacity(0.2), radius: 10, y: 4)
 
                     VStack(alignment: .leading, spacing: 10) {
-                        Text("隐私脱敏选项")
+                        Text("海报样式与隐私选项")
                             .font(.subheadline.weight(.semibold))
+                        Toggle("显示地图底图", isOn: $showMapBackdrop)
+                        if showMapBackdrop, let failMsg = backdropState.failureMessage {
+                            HStack(spacing: 8) {
+                                Image(systemName: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                Text(failMsg)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                                Spacer()
+                                Button("重试") {
+                                    retryNonce &+= 1
+                                }
+                                .font(.caption.weight(.semibold))
+                            }
+                            .padding(.vertical, 2)
+                        }
                         Toggle("隐藏起终点 300m 敏感区域", isOn: $maskStartEndRegion)
                         Toggle("隐藏精确出发时间（仅保留日期）", isOn: $hideExactTimestamp)
                         Toggle("隐藏车辆配置与备注信息", isOn: $hideDeviceAndNote)
@@ -49,14 +73,24 @@ struct TripSharePosterView: View {
                     .customNativeCard()
 
                     Button {
-                        exportPosterPNG()
+                        handleExportTap()
                     } label: {
-                        Label("生成高清海报并分享", systemImage: "square.and.arrow.up")
-                            .font(.headline)
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 10)
+                        HStack(spacing: 8) {
+                            if backdropState.exportReadiness == .loadingMap {
+                                ProgressView()
+                                    .tint(.white)
+                                Text("地图底图加载中…")
+                            } else {
+                                Image(systemName: "square.and.arrow.up")
+                                Text("生成高清海报并分享")
+                            }
+                        }
+                        .font(.headline)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 10)
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(backdropState.exportReadiness == .loadingMap)
                 }
                 .padding(16)
             }
@@ -71,10 +105,25 @@ struct TripSharePosterView: View {
             .sheet(item: $shareURL) { item in
                 CustomActivityShareSheet(items: [item.url])
             }
+            .alert("地图底图未加载成功", isPresented: $showMapFailedExportConfirm) {
+                Button("重试加载底图") {
+                    retryNonce &+= 1
+                }
+                Button("仅导出纯色矢量版") {
+                    showMapBackdrop = false
+                    exportPosterPNG()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("\(backdropState.failureMessage ?? "当前网络不可用")。是否重试加载底图，或切换为纯色矢量版继续导出？")
+            }
             .alert("生成失败", isPresented: Binding(get: { renderError != nil }, set: { if !$0 { renderError = nil } })) {
                 Button("确定", role: .cancel) {}
             } message: {
                 Text(renderError ?? "")
+            }
+            .task(id: "\(showMapBackdrop)_\(maskStartEndRegion)_\(trip.id)_\(retryNonce)") {
+                await refreshMapSnapshot()
             }
         }
     }
@@ -109,10 +158,34 @@ struct TripSharePosterView: View {
                 }
             }
 
-            // Vector route silhouette (never falls back to unmasked short route when privacy mask is enabled)
+            // Map backdrop + vector route (never falls back to unmasked short route when privacy mask is enabled)
             ZStack {
                 if maskedTrackCoords.count >= 2 {
-                    PosterRouteCanvas(coords: maskedTrackCoords)
+                    if showMapBackdrop,
+                       backdropState.canDisplayMapBackdrop,
+                       let snapImg = mapSnapshotImage,
+                       mapSnapshotPoints.count == maskedTrackCoords.count {
+                        Image(uiImage: snapImg)
+                            .resizable()
+                            .frame(width: 320, height: 180)
+                        Color.black.opacity(0.22)
+                        PosterAlignedRouteCanvas(points: mapSnapshotPoints)
+                    } else {
+                        PosterRouteCanvas(coords: maskedTrackCoords)
+                        if showMapBackdrop && backdropState.isLoading {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                    .tint(.white)
+                                Text("正在加载地图底图…")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.white.opacity(0.9))
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(.black.opacity(0.65), in: Capsule())
+                        }
+                    }
                 } else {
                     VStack(spacing: 6) {
                         Image(systemName: maskStartEndRegion ? "eye.slash.fill" : "location.slash")
@@ -126,9 +199,9 @@ struct TripSharePosterView: View {
                     }
                 }
             }
-            .frame(maxWidth: .infinity)
-            .frame(height: 180)
-            .background(.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .frame(width: 320, height: 180)
+            .background(.white.opacity(0.05))
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
             HStack(alignment: .firstTextBaseline) {
                 Text(String(format: "%.2f", s.distanceKm))
@@ -198,6 +271,18 @@ struct TripSharePosterView: View {
     }
 
     @MainActor
+    private func handleExportTap() {
+        switch backdropState.exportReadiness {
+        case .readyWithMap, .readyVectorOnly:
+            exportPosterPNG()
+        case .loadingMap:
+            return
+        case .mapFailed:
+            showMapFailedExportConfirm = true
+        }
+    }
+
+    @MainActor
     private func exportPosterPNG() {
         let renderer = ImageRenderer(content: posterCanvas)
         renderer.scale = 3.0
@@ -211,6 +296,99 @@ struct TripSharePosterView: View {
             shareURL = CustomShareableURL(url: url)
         } catch {
             renderError = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func refreshMapSnapshot() async {
+        let coords = maskedTrackCoords
+        mapSnapshotImage = nil
+        mapSnapshotPoints = []
+
+        guard let requestID = backdropState.beginRequest(
+            showMapBackdrop: showMapBackdrop,
+            maskedCoordCount: coords.count
+        ) else {
+            return
+        }
+        let lats = coords.map(\.0)
+        let lons = coords.map(\.1)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max() else {
+            _ = backdropState.completeFailure(requestID: requestID, message: "轨迹坐标无效")
+            return
+        }
+
+        let center = CLLocationCoordinate2D(
+            latitude: (minLat + maxLat) * 0.5,
+            longitude: (minLon + maxLon) * 0.5
+        )
+        let latDelta = min(160.0, max(0.003, (maxLat - minLat) * 1.45))
+        let lonDelta = min(320.0, max(0.003, (maxLon - minLon) * 1.45))
+
+        let options = MKMapSnapshotter.Options()
+        options.region = MKCoordinateRegion(
+            center: center,
+            span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
+        )
+        options.size = CGSize(width: 320, height: 180)
+        options.scale = 3.0
+        options.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
+        options.pointOfInterestFilter = .excludingAll
+        options.showsBuildings = false
+
+        let snapshotter = MKMapSnapshotter(options: options)
+        do {
+            let snapshot: MKMapSnapshotter.Snapshot = try await withTaskCancellationHandler {
+                try await snapshotter.start()
+            } onCancel: {
+                snapshotter.cancel()
+            }
+            guard !Task.isCancelled else {
+                backdropState.handleCancellation(requestID: requestID)
+                return
+            }
+            let pts = coords.map {
+                snapshot.point(for: CLLocationCoordinate2D(latitude: $0.0, longitude: $0.1))
+            }
+            if backdropState.completeSuccess(requestID: requestID) {
+                mapSnapshotImage = snapshot.image
+                mapSnapshotPoints = pts
+            }
+        } catch {
+            if Task.isCancelled {
+                backdropState.handleCancellation(requestID: requestID)
+            } else if backdropState.completeFailure(requestID: requestID, message: error.localizedDescription) {
+                mapSnapshotImage = nil
+                mapSnapshotPoints = []
+            }
+        }
+    }
+}
+
+private struct PosterAlignedRouteCanvas: View {
+    let points: [CGPoint]
+
+    var body: some View {
+        Canvas { ctx, size in
+            guard points.count >= 2 else { return }
+            var path = Path()
+            for (idx, pt) in points.enumerated() {
+                if idx == 0 { path.move(to: pt) }
+                else { path.addLine(to: pt) }
+            }
+            ctx.stroke(path, with: .color(.black.opacity(0.45)), style: StrokeStyle(lineWidth: 6.0, lineCap: .round, lineJoin: .round))
+            ctx.stroke(path, with: .linearGradient(
+                Gradient(colors: [.cyan, .blue, .orange]),
+                startPoint: CGPoint(x: 0, y: size.height),
+                endPoint: CGPoint(x: size.width, y: 0)
+            ), style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
+            if let start = points.first {
+                ctx.fill(Path(ellipseIn: CGRect(x: start.x - 4, y: start.y - 4, width: 8, height: 8)), with: .color(.green))
+            }
+            if let end = points.last {
+                ctx.fill(Path(ellipseIn: CGRect(x: end.x - 4, y: end.y - 4, width: 8, height: 8)), with: .color(.orange))
+            }
         }
     }
 }

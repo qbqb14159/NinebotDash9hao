@@ -22,6 +22,16 @@ data class NavigationTileAlignment(
 )
 
 /**
+ * Single-frame tile resolution query carrying the current frame's route-matched camera center
+ * and smoothed effective scale so tile selection and HUD projection stay strictly synchronized.
+ */
+data class NavigationTileQuery(
+    val gcjPoint: NavigationGeoPoint,
+    val effectiveScale: Double,
+    val zoom: Int = 16
+)
+
+/**
  * Real-time cycling turn-by-turn matcher, step progressor, off-route detector, and unified Mercator projector.
  * Algorithmic twin of Swift `CyclingNavigationEngine.swift`.
  */
@@ -30,6 +40,33 @@ class CyclingNavigationEngine {
         val hudState: NavigationHUDState,
         val shouldRequestReroute: Boolean,
         val currentGcj02: NavigationGeoPoint?
+    )
+
+    private data class FramePreparation(
+        val status: NavigationStatus,
+        val travelMode: NavigationTravelMode,
+        val destinationName: String,
+        val maneuver: NavigationManeuver,
+        val nextTurnDistanceMeters: Double,
+        val nextRoadName: String,
+        val instructionText: String,
+        val remainingDistanceMeters: Double,
+        val remainingDurationSeconds: Double,
+        val routeProgress: Double,
+        val offRouteMeters: Double,
+        val mapHeadingDeg: Double,
+        val riderHeadingDeg: Double,
+        val isNorthUp: Boolean,
+        val mapScaleMetersPerPx: Double,
+        val upcomingPoints: List<NavigationMapPoint>,
+        val passedPoints: List<NavigationMapPoint>,
+        val turnPt: NavigationMapPoint?,
+        val destPt: NavigationMapPoint?,
+        val simpleMode: Boolean,
+        val shouldRequestReroute: Boolean,
+        val currentGcj02: NavigationGeoPoint?,
+        val tileQuery: NavigationTileQuery?,
+        val cameraWorld: GeoCoordMath.MercatorPixel?
     )
 
     private data class FlattenedVertex(
@@ -199,13 +236,41 @@ class CyclingNavigationEngine {
         simpleMode: Boolean = false,
         hasValidCourse: Boolean = true,
         northUp: Boolean = false
-    ): UpdateOutput = synchronized(lock) {
-        val dt = if (lastUpdateUptime.isFinite() && uptime > lastUpdateUptime) {
-            min(max(uptime - lastUpdateUptime, 0.005), 1.0)
-        } else {
-            0.05
-        }
-        lastUpdateUptime = uptime
+    ): UpdateOutput = update(
+        wgs84Point = wgs84Point,
+        gpsAccuracyMeters = gpsAccuracyMeters,
+        headingDegrees = headingDegrees,
+        speedKmh = speedKmh,
+        uptime = uptime,
+        tileZoom = tileAlignment?.zoom ?: 16,
+        fixUptime = fixUptime,
+        simpleMode = simpleMode,
+        hasValidCourse = hasValidCourse,
+        northUp = northUp,
+        resolveTileAlignment = { tileAlignment }
+    )
+
+    /**
+     * Single-frame unified pipeline: computes route match, distance-to-turn, zoom smoothing, and camera center
+     * under [lock], releases [lock] before invoking [resolveTileAlignment] with this frame's exact
+     * [NavigationTileQuery], and then finishes pure tile projection using the same frame's coordinates & scale.
+     */
+    fun update(
+        wgs84Point: NavigationGeoPoint?,
+        gpsAccuracyMeters: Double,
+        headingDegrees: Double,
+        speedKmh: Double,
+        uptime: Double,
+        tileZoom: Int = 16,
+        fixUptime: Double? = null,
+        simpleMode: Boolean = false,
+        hasValidCourse: Boolean = true,
+        northUp: Boolean = false,
+        resolveTileAlignment: (NavigationTileQuery) -> NavigationTileAlignment?
+    ): UpdateOutput {
+        val prep: FramePreparation = synchronized(lock) {
+        val dt = computeFrameDtLocked(uptime)
+        lastUpdateUptime = max(lastUpdateUptime, uptime)
 
         val gcjPoint: NavigationGeoPoint?
         val isFreshFix: Boolean
@@ -258,32 +323,30 @@ class CyclingNavigationEngine {
 
         val effectiveNorthUp = northUp || northUpEnabled
         if (status == NavigationStatus.PLANNING && (activeRoute == null || flattened.isEmpty())) {
-            val hud = makeIdleOrFreeRideHudLocked(
+            return@synchronized prepareIdleOrFreeRideFrameLocked(
                 gcjPoint = gcjPoint,
                 speedKmh = speedKmh,
                 dt = dt,
-                tileAlignment = if (simpleMode) null else tileAlignment,
+                tileZoom = tileZoom,
                 overrideStatus = NavigationStatus.PLANNING,
                 destinationName = pendingDestinationName,
                 simpleMode = simpleMode,
                 northUp = effectiveNorthUp
             )
-            return@synchronized UpdateOutput(hud, false, gcjPoint)
         }
 
         val route = activeRoute
         if (route == null || flattened.isEmpty()) {
-            val hud = makeIdleOrFreeRideHudLocked(
+            return@synchronized prepareIdleOrFreeRideFrameLocked(
                 gcjPoint = gcjPoint,
                 speedKmh = speedKmh,
                 dt = dt,
-                tileAlignment = if (simpleMode) null else tileAlignment,
+                tileZoom = tileZoom,
                 overrideStatus = if (status == NavigationStatus.ERROR) NavigationStatus.ERROR else NavigationStatus.IDLE,
                 destinationName = "",
                 simpleMode = simpleMode,
                 northUp = effectiveNorthUp
             )
-            return@synchronized UpdateOutput(hud, false, gcjPoint)
         }
 
         val riderGcj = gcjPoint ?: route.origin
@@ -512,7 +575,14 @@ class CyclingNavigationEngine {
             amapRemDur
         }
 
-        val targetMpp = selectHudMetersPerPx(speedKmh, distToTurn)
+        // Arrival frame immediately transitions to free-ride HUD: align zoom & camera with free-ride
+        // (unsnapped GPS camera + free-ride target m/px) so tile selection matches final rendering 1:1.
+        val isArrivedFrame = (status == NavigationStatus.ARRIVED)
+        val targetMpp = if (isArrivedFrame) {
+            if (speedKmh >= 35.0) 2.1 else 1.6
+        } else {
+            selectHudMetersPerPx(speedKmh, distToTurn)
+        }
         if (!hasZoomInit) {
             smoothedMetersPerPx = targetMpp
             hasZoomInit = true
@@ -548,7 +618,7 @@ class CyclingNavigationEngine {
             val snapAlpha = 1.0 - exp(-dt / 0.35)
             smoothedSnapWeight += (targetSnapWeight - smoothedSnapWeight) * snapAlpha
         }
-        val snapW = min(1.0, max(0.0, smoothedSnapWeight))
+        val snapW = if (isArrivedFrame) 0.0 else min(1.0, max(0.0, smoothedSnapWeight))
         val cameraGcj = when {
             snapW <= 1e-4 -> riderGcj
             snapW >= 1.0 - 1e-4 -> bestProj
@@ -563,9 +633,9 @@ class CyclingNavigationEngine {
             }
         }
 
-        val projZoom = tileAlignment?.zoom ?: 16
+        val projZoom = tileZoom
         val tileMpp = GeoCoordMath.metersPerPixel(cameraGcj.latitude, projZoom)
-        val effectiveScale = min(2.2, max(0.65, tileMpp / max(0.5, smoothedMetersPerPx)))
+        val effectiveScale = computeEffectiveScale(cameraGcj.latitude, projZoom, smoothedMetersPerPx)
         val effectiveMpp = tileMpp / effectiveScale
         val cameraWorld = GeoCoordMath.latLngToWorldPx(cameraGcj, projZoom)
 
@@ -580,22 +650,15 @@ class CyclingNavigationEngine {
         )
         val turnVertexIdx = stepEndVertexIndex[activeStepIdx]
         val turnPt = projectMercatorPoint(flattened[turnVertexIdx].point, cameraWorld, projZoom, effectiveScale, cameraHeading)
-        val isFullScreenTile = (tileAlignment?.tileSizePx ?: 512) >= 900
-        val turnBoundX = if (isFullScreenTile) 460.0 else 135.0
-        val turnBoundY = if (isFullScreenTile) 420.0 else 185.0
-        val hasTurnPt = abs(turnPt.x) <= turnBoundX && abs(turnPt.y) <= turnBoundY && status != NavigationStatus.ARRIVED
-
         val destPt = projectMercatorPoint(route.destination, cameraWorld, projZoom, effectiveScale, cameraHeading)
-        val hasDestPt = abs(destPt.x) <= turnBoundX && abs(destPt.y) <= turnBoundY
 
-        val tileProj = if (simpleMode) {
-            TileProj(false, 0.0, 0.0, 1.0, 512.0, 0)
-        } else {
-            computeTileProjection(cameraWorld, effectiveScale, tileAlignment)
+        val emittedStatus = status
+        // Emit one-shot ARRIVED event for callers, then immediately clear active route & stop navigation.
+        if (status == NavigationStatus.ARRIVED) {
+            stopNavigationLocked()
         }
-
-        val hud = NavigationHUDState(
-            status = status,
+        FramePreparation(
+            status = emittedStatus,
             travelMode = route.travelMode,
             destinationName = route.destinationName,
             maneuver = displayManeuver,
@@ -606,32 +669,79 @@ class CyclingNavigationEngine {
             remainingDurationSeconds = if (remDur.isFinite()) max(0.0, remDur) else 0.0,
             routeProgress = progress,
             offRouteMeters = if (bestDist.isFinite()) bestDist else 0.0,
-            hasMapBackdrop = tileProj.hasTile,
-            mapBackdropOffsetX = tileProj.offX,
-            mapBackdropOffsetY = tileProj.offY,
-            mapBackdropScale = tileProj.scale,
-            mapBackdropTilePx = tileProj.tilePx,
-            mapBackdropToken = tileProj.token,
             mapHeadingDeg = cameraHeading,
             riderHeadingDeg = riderHeading,
             isNorthUp = effectiveNorthUp,
             mapScaleMetersPerPx = effectiveMpp,
             upcomingPoints = upcomingPts,
             passedPoints = passedPts,
-            hasNextTurnPoint = hasTurnPt,
-            nextTurnX = turnPt.x,
-            nextTurnY = turnPt.y,
-            hasDestPoint = hasDestPt,
-            destX = destPt.x,
-            destY = destPt.y,
-            isDemoRoute = false,
-            simpleMode = simpleMode
+            turnPt = turnPt,
+            destPt = destPt,
+            simpleMode = simpleMode,
+            shouldRequestReroute = shouldReroute,
+            currentGcj02 = gcjPoint,
+            tileQuery = if (simpleMode) null else NavigationTileQuery(cameraGcj, effectiveScale, projZoom),
+            cameraWorld = if (simpleMode) null else cameraWorld
         )
-        // Emit one-shot ARRIVED event for callers, then immediately clear active route & stop navigation.
-        if (status == NavigationStatus.ARRIVED) {
-            stopNavigationLocked()
         }
-        UpdateOutput(hud, shouldReroute, gcjPoint)
+
+        // Release internal lock before invoking external tile resolution & pure projection (prevents lock inversion).
+        val tileAlignment = if (!prep.simpleMode && prep.tileQuery != null) {
+            resolveTileAlignment(prep.tileQuery)
+        } else {
+            null
+        }
+        val tileProj = if (!prep.simpleMode && prep.cameraWorld != null && prep.tileQuery != null) {
+            computeTileProjection(prep.cameraWorld, prep.tileQuery.effectiveScale, tileAlignment)
+        } else {
+            TileProj(false, 0.0, 0.0, 1.0, 512.0, 0)
+        }
+
+        val isFullScreenTile = (tileAlignment?.tileSizePx ?: 512) >= 900
+        val turnBoundX = if (isFullScreenTile) 460.0 else 135.0
+        val turnBoundY = if (isFullScreenTile) 420.0 else 185.0
+        val hasTurnPt = prep.turnPt != null &&
+            abs(prep.turnPt.x) <= turnBoundX &&
+            abs(prep.turnPt.y) <= turnBoundY &&
+            prep.status != NavigationStatus.ARRIVED
+        val hasDestPt = prep.destPt != null &&
+            abs(prep.destPt.x) <= turnBoundX &&
+            abs(prep.destPt.y) <= turnBoundY
+
+        val hud = NavigationHUDState(
+            status = prep.status,
+            travelMode = prep.travelMode,
+            destinationName = prep.destinationName,
+            maneuver = prep.maneuver,
+            nextTurnDistanceMeters = prep.nextTurnDistanceMeters,
+            nextRoadName = prep.nextRoadName,
+            instructionText = prep.instructionText,
+            remainingDistanceMeters = prep.remainingDistanceMeters,
+            remainingDurationSeconds = prep.remainingDurationSeconds,
+            routeProgress = prep.routeProgress,
+            offRouteMeters = prep.offRouteMeters,
+            hasMapBackdrop = tileProj.hasTile,
+            mapBackdropOffsetX = tileProj.offX,
+            mapBackdropOffsetY = tileProj.offY,
+            mapBackdropScale = tileProj.scale,
+            mapBackdropTilePx = tileProj.tilePx,
+            mapBackdropToken = tileProj.token,
+            mapHeadingDeg = prep.mapHeadingDeg,
+            riderHeadingDeg = prep.riderHeadingDeg,
+            isNorthUp = prep.isNorthUp,
+            mapScaleMetersPerPx = prep.mapScaleMetersPerPx,
+            upcomingPoints = prep.upcomingPoints,
+            passedPoints = prep.passedPoints,
+            hasNextTurnPoint = hasTurnPt,
+            nextTurnX = prep.turnPt?.x ?: 0.0,
+            nextTurnY = prep.turnPt?.y ?: 0.0,
+            hasDestPoint = hasDestPt,
+            destX = prep.destPt?.x ?: 0.0,
+            destY = prep.destPt?.y ?: 0.0,
+            isDemoRoute = false,
+            simpleMode = prep.simpleMode
+        )
+        return UpdateOutput(hud, prep.shouldRequestReroute, prep.currentGcj02)
     }
 
     private data class TileProj(
@@ -848,6 +958,50 @@ class CyclingNavigationEngine {
         return passed to upcoming
     }
 
+    fun currentTileEffectiveScale(latitude: Double, tileZoom: Int = 16): Double = synchronized(lock) {
+        computeEffectiveScale(latitude, tileZoom, smoothedMetersPerPx)
+    }
+
+    /**
+     * Compatibility wrapper: production callers should resolve tiles inside [update] via
+     * `resolveTileAlignment` so tile selection and HUD projection share the exact same frame's
+     * route-matched `distToTurn`, camera center, and `effectiveScale`.
+     */
+    @Deprecated("Pass resolveTileAlignment to update() for single-frame route-matched scale & camera sync")
+    fun previewTileEffectiveScale(
+        latitude: Double,
+        speedKmh: Double,
+        uptime: Double,
+        tileZoom: Int = 16
+    ): Double = synchronized(lock) {
+        val dt = computeFrameDtLocked(uptime)
+        val route = activeRoute
+        val targetMpp = if (route != null && flattened.isNotEmpty() && route.steps.isNotEmpty()) {
+            val matchedStepIndex = flattened[min(matchedVertexIndex, flattened.size - 1)].stepIndex
+            val activeStepIdx = resolveActiveStepIndexLocked(matchedCumulativeMeters, matchedStepIndex, route.steps.size)
+            val stepEndCum = stepEndCumulativeMeters[activeStepIdx]
+            val distToTurn = max(0.0, stepEndCum - matchedCumulativeMeters)
+            selectHudMetersPerPx(speedKmh, distToTurn)
+        } else {
+            if (speedKmh >= 35.0) 2.1 else 1.6
+        }
+        val nextMpp = computeSmoothedMetersPerPxLocked(targetMpp, dt)
+        computeEffectiveScale(latitude, tileZoom, nextMpp)
+    }
+
+    private fun computeFrameDtLocked(uptime: Double): Double = when {
+        !lastUpdateUptime.isFinite() -> 0.05
+        uptime > lastUpdateUptime -> min(max(uptime - lastUpdateUptime, 0.005), 1.0)
+        else -> 0.0
+    }
+
+    private fun computeSmoothedMetersPerPxLocked(targetMpp: Double, dt: Double): Double =
+        if (!hasZoomInit) {
+            targetMpp
+        } else {
+            smoothedMetersPerPx + (targetMpp - smoothedMetersPerPx) * (1.0 - exp(-dt / 0.45))
+        }
+
     private fun computeTileProjection(
         cameraWorld: GeoCoordMath.MercatorPixel,
         effectiveScale: Double,
@@ -855,68 +1009,92 @@ class CyclingNavigationEngine {
     ): TileProj {
         val tile = tileAlignment ?: return TileProj(false, 0.0, 0.0, 1.0, 512.0, 0)
         val safeTilePx = max(256, tile.tileSizePx).toDouble()
-        val halfTilePx = safeTilePx * 0.5
         val offX = cameraWorld.x - tile.centerWorldPx.x
         val offY = cameraWorld.y - tile.centerWorldPx.y
-        val maxReachSrcPx = (if (safeTilePx >= 900.0) 340.0 else 198.0) / max(0.65, effectiveScale)
-        val maxAllowedOffset = max(96.0, halfTilePx - maxReachSrcPx * 0.55)
+        val maxAllowedOffset = maxTileBackdropOffsetPx(tile.tileSizePx, effectiveScale)
         if (abs(offX) > maxAllowedOffset || abs(offY) > maxAllowedOffset) {
             return TileProj(false, 0.0, 0.0, 1.0, safeTilePx, 0)
         }
         return TileProj(true, offX, offY, effectiveScale, safeTilePx, tile.token)
     }
 
-    private fun makeIdleOrFreeRideHudLocked(
+    private fun prepareIdleOrFreeRideFrameLocked(
         gcjPoint: NavigationGeoPoint?,
         speedKmh: Double,
         dt: Double,
-        tileAlignment: NavigationTileAlignment?,
+        tileZoom: Int,
         overrideStatus: NavigationStatus,
         destinationName: String,
         simpleMode: Boolean,
         northUp: Boolean
-    ): NavigationHUDState {
+    ): FramePreparation {
         val targetMpp = if (speedKmh >= 35.0) 2.1 else 1.6
-        if (!hasZoomInit) {
-            smoothedMetersPerPx = targetMpp
-            hasZoomInit = true
-        } else {
-            smoothedMetersPerPx += (targetMpp - smoothedMetersPerPx) * (1.0 - exp(-dt / 0.45))
-        }
-        val tileProj: TileProj
+        smoothedMetersPerPx = computeSmoothedMetersPerPxLocked(targetMpp, dt)
+        hasZoomInit = true
         val effectiveMpp: Double
+        val tileQuery: NavigationTileQuery?
+        val camWorld: GeoCoordMath.MercatorPixel?
         if (!simpleMode && gcjPoint != null) {
-            val projZoom = tileAlignment?.zoom ?: 16
+            val projZoom = tileZoom
             val tileMpp = GeoCoordMath.metersPerPixel(gcjPoint.latitude, projZoom)
-            val effScale = min(2.2, max(0.65, tileMpp / max(0.5, smoothedMetersPerPx)))
+            val effScale = computeEffectiveScale(gcjPoint.latitude, projZoom, smoothedMetersPerPx)
             effectiveMpp = tileMpp / effScale
-            val camWorld = GeoCoordMath.latLngToWorldPx(gcjPoint, projZoom)
-            tileProj = computeTileProjection(camWorld, effScale, tileAlignment)
+            camWorld = GeoCoordMath.latLngToWorldPx(gcjPoint, projZoom)
+            tileQuery = NavigationTileQuery(gcjPoint, effScale, projZoom)
         } else {
             effectiveMpp = smoothedMetersPerPx
-            tileProj = TileProj(false, 0.0, 0.0, 1.0, 512.0, 0)
+            camWorld = null
+            tileQuery = null
         }
-        return NavigationHUDState(
+        return FramePreparation(
             status = overrideStatus,
             travelMode = travelMode,
             destinationName = destinationName,
             maneuver = NavigationManeuver.STRAIGHT,
+            nextTurnDistanceMeters = 0.0,
+            nextRoadName = "",
             instructionText = if (overrideStatus == NavigationStatus.PLANNING) "正在规划${travelMode.displayName}路线…" else "",
-            hasMapBackdrop = tileProj.hasTile,
-            mapBackdropOffsetX = tileProj.offX,
-            mapBackdropOffsetY = tileProj.offY,
-            mapBackdropScale = tileProj.scale,
-            mapBackdropTilePx = tileProj.tilePx,
-            mapBackdropToken = tileProj.token,
+            remainingDistanceMeters = 0.0,
+            remainingDurationSeconds = 0.0,
+            routeProgress = 0.0,
+            offRouteMeters = 0.0,
             mapHeadingDeg = if (northUp) 0.0 else smoothedHeadingDeg,
             riderHeadingDeg = smoothedHeadingDeg,
             isNorthUp = northUp,
             mapScaleMetersPerPx = effectiveMpp,
-            simpleMode = simpleMode
+            upcomingPoints = emptyList(),
+            passedPoints = emptyList(),
+            turnPt = null,
+            destPt = null,
+            simpleMode = simpleMode,
+            shouldRequestReroute = false,
+            currentGcj02 = gcjPoint,
+            tileQuery = tileQuery,
+            cameraWorld = camWorld
         )
     }
 
     companion object {
+        const val MIN_TILE_BACKDROP_EFFECTIVE_SCALE = 0.65
+
+        fun computeEffectiveScale(latitude: Double, tileZoom: Int = 16, metersPerPx: Double): Double {
+            val safeMpp = if (metersPerPx.isFinite() && metersPerPx > 0.5) metersPerPx else 0.5
+            val tileMpp = GeoCoordMath.metersPerPixel(latitude, tileZoom)
+            if (!tileMpp.isFinite()) return MIN_TILE_BACKDROP_EFFECTIVE_SCALE
+            return min(2.2, max(MIN_TILE_BACKDROP_EFFECTIVE_SCALE, tileMpp / safeMpp))
+        }
+
+        /**
+         * Single source of truth for the maximum safe pixel offset (in tile-zoom Web Mercator pixels)
+         * from a tile's center along X or Y before the HUD viewport would expose blank edges.
+         */
+        fun maxTileBackdropOffsetPx(tileSizePx: Int, effectiveScale: Double): Double {
+            val safeTilePx = max(256, tileSizePx).toDouble()
+            val halfTilePx = safeTilePx * 0.5
+            val maxReachSrcPx = (if (safeTilePx >= 900.0) 340.0 else 198.0) / max(MIN_TILE_BACKDROP_EFFECTIVE_SCALE, effectiveScale)
+            return max(96.0, halfTilePx - maxReachSrcPx * 0.55)
+        }
+
         fun makeDemoHUDState(
             elapsedSec: Double,
             speedKmh: Double,

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -56,6 +57,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -93,15 +95,16 @@ import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
+private enum class RideTopSection(val label: String) {
+    HISTORY("历史行程"),
+    STATS("数据统计"),
+    VEHICLE("车辆分析")
+}
+
 /**
- * 功能 #6：骑行黑匣子历史行程列表页
- * - 持久化错误横幅（带关闭按钮）
- * - 累计里程 / 趟数 / 总时长汇总卡
- * - 方案 B 文件夹自动同步状态卡（SAF 目录选择 / 立即同步 / 解绑）
- * - 顶部菜单：导出全部备份 (.ndtrips.json) / 导入记录 (JSON / 备份包 / GPX) / 同步文件夹管理
- * - 待重试保存队列卡片与崩溃未归档草稿恢复卡片
- * - 进行中行程「保存归档」横幅
- * - 历史行程卡片列表（含备注摘要、点击进入热力轨迹复盘，支持删除确认）
+ * 骑行 Tab 主页（历史行程 / 数据统计 / 车辆分析 顶部切换）：
+ * - 支持独立作为一级 Tab（showBackButton = false）或二级页（showBackButton = true）
+ * - 顶部直接切换 V3「历史行程 / 数据统计 / 车辆分析」，无需套二级页面
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -109,7 +112,8 @@ fun TripHistoryScreen(
     customState: CustomFeatureUiState,
     customStore: CustomFeatureStore,
     onBack: () -> Unit,
-    onSelectTrip: (RecordedTrip) -> Unit
+    onSelectTrip: (RecordedTrip) -> Unit,
+    showBackButton: Boolean = true
 ) {
     val context = LocalContext.current
     val trips = customState.recordedTrips
@@ -118,6 +122,7 @@ fun TripHistoryScreen(
     val persistenceError = customState.tripPersistenceErrorMessage
     val syncState by customStore.tripCloudFolderManager.state.collectAsState()
 
+    var selectedSection by remember { mutableStateOf(RideTopSection.HISTORY) }
     var pendingDeleteTrip by remember { mutableStateOf<RecordedTrip?>(null) }
     var pendingDiscardDraft by remember { mutableStateOf<RecoverableTripDraft?>(null) }
     var showOverflowMenu by remember { mutableStateOf(false) }
@@ -155,12 +160,22 @@ fun TripHistoryScreen(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
+        contentWindowInsets = if (showBackButton) ScaffoldDefaults.contentWindowInsets else WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
-                title = { Text("骑行记录（黑匣子）", fontWeight = FontWeight.Bold, fontSize = 18.sp) },
+                windowInsets = if (showBackButton) TopAppBarDefaults.windowInsets else WindowInsets(0, 0, 0, 0),
+                title = {
+                    Text(
+                        text = if (showBackButton) "骑行记录（黑匣子）" else "骑行",
+                        fontWeight = FontWeight.Bold,
+                        fontSize = if (showBackButton) 18.sp else 22.sp
+                    )
+                },
                 navigationIcon = {
-                    IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                    if (showBackButton) {
+                        IconButton(onClick = onBack) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "返回")
+                        }
                     }
                 },
                 actions = {
@@ -259,6 +274,47 @@ fun TripHistoryScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            // 顶部三级分段切换：历史行程 / 数据统计 / 车辆分析（Android Material 3 风格）
+            item(key = "ride_top_switcher") {
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        RideTopSection.entries.forEach { section ->
+                            val selected = selectedSection == section
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
+                                shadowElevation = if (selected) 1.dp else 0.dp,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable { selectedSection = section }
+                            ) {
+                                Box(
+                                    contentAlignment = Alignment.Center,
+                                    modifier = Modifier.padding(vertical = 8.dp)
+                                ) {
+                                    Text(
+                                        text = section.label,
+                                        fontSize = 13.sp,
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // 0. 持久化/删除异常横幅
             if (!persistenceError.isNullOrBlank()) {
                 item(key = "persistence_error_banner") {
@@ -293,146 +349,235 @@ fun TripHistoryScreen(
                 }
             }
 
-            // 1. 累计统计卡
-            item(key = "stats") {
-                Card(
-                    modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(16.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly
-                    ) {
-                        SummaryStatColumn(
-                            label = "累计里程",
-                            value = String.format(Locale.US, "%.1f km", totalDistanceKm)
-                        )
-                        SummaryStatColumn(
-                            label = "归档趟数",
-                            value = "${trips.size} 趟"
-                        )
-                        SummaryStatColumn(
-                            label = "累计时长",
-                            value = TripFormatUtils.formatDuration(totalDurationSec)
-                        )
-                    }
-                }
-            }
-
-            // 1.2 方案 B 文件夹自动同步卡片
-            item(key = "cloud_sync_card") {
-                CloudSyncFolderCard(
-                    syncState = syncState,
-                    onPickFolder = { folderPickerLauncher.launch(null) },
-                    onSyncNow = { customStore.tripCloudFolderManager.syncNow() },
-                    onUnbind = { customStore.tripCloudFolderManager.unbindFolder() }
-                )
-            }
-
-            // 1.5 待重试保存行程卡片
-            if (pendingRetries.isNotEmpty()) {
-                items(pendingRetries, key = { "retry_${it.id}" }) { record ->
-                    PendingRetryCard(
-                        record = record,
-                        onRetry = { customStore.retryFailedTrip(record.id) }
-                    )
-                }
-            }
-
-            // 1.6 崩溃未归档草稿恢复卡片
-            if (recoverableDrafts.isNotEmpty()) {
-                items(recoverableDrafts, key = { "draft_${it.sessionId}" }) { draft ->
-                    RecoverableDraftCard(
-                        draft = draft,
-                        onRecover = { customStore.recoverTripDraft(draft.sessionId) },
-                        onDiscard = { pendingDiscardDraft = draft }
-                    )
-                }
-            }
-
-            // 2. 进行中行程手动保存横幅
-            if (activeDistanceKm >= CustomRideSessionHub.MIN_ARCHIVE_DISTANCE_KM) {
-                item(key = "active_banner") {
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            when (selectedSection) {
+                RideTopSection.STATS -> {
+                    item(key = "stats_overview") {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
                         ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text("当前有未归档行程", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                                Text(
-                                    text = String.format(
-                                        Locale.US,
-                                        "已骑行 %.2f km · 已采集 %d 个轨迹点",
-                                        activeDistanceKm,
-                                        activeTrackCount
-                                    ),
-                                    fontSize = 12.sp,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly
+                            ) {
+                                SummaryStatColumn(
+                                    label = "累计里程",
+                                    value = String.format(Locale.US, "%.1f km", totalDistanceKm)
+                                )
+                                SummaryStatColumn(
+                                    label = "归档趟数",
+                                    value = "${trips.size} 趟"
+                                )
+                                SummaryStatColumn(
+                                    label = "累计时长",
+                                    value = TripFormatUtils.formatDuration(totalDurationSec)
                                 )
                             }
-                            FilledTonalButton(
-                                onClick = {
-                                    customStore.archiveCurrentRideNow("manual")
-                                    activeDistanceKm = CustomRideSessionHub.shared.currentSessionDistanceKm
-                                    activeTrackCount = CustomRideSessionHub.shared.currentSessionTrackPointCount
-                                }
+                        }
+                    }
+                    if (trips.isEmpty()) {
+                        item(key = "stats_empty") {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
                             ) {
-                                Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("保存归档", fontSize = 12.sp)
+                                Text(
+                                    text = "暂无已归档行程，完成至少一趟骑行后即可查看周期统计、个人纪录与常用路线聚类。",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        item(key = "v3_stats_panel") {
+                            RideV3HistoryStatsPanel(
+                                trips = trips,
+                                customStore = customStore
+                            )
+                        }
+                    }
+                }
+
+                RideTopSection.VEHICLE -> {
+                    if (trips.isEmpty()) {
+                        item(key = "vehicle_empty") {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                            ) {
+                                Text(
+                                    text = "暂无车辆分析数据，连接彦阳 BMS 并归档骑行后将自动聚合单电池循环、压差与温升趋势。",
+                                    fontSize = 12.5.sp,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(24.dp)
+                                )
+                            }
+                        }
+                    } else {
+                        item(key = "v3_vehicle_panel") {
+                            RideV3VehicleAnalysisPanel(
+                                trips = trips,
+                                customStore = customStore
+                            )
+                        }
+                    }
+                }
+
+                RideTopSection.HISTORY -> {
+                    // 1. 累计统计卡
+                    item(key = "stats") {
+                        Card(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(16.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly
+                            ) {
+                                SummaryStatColumn(
+                                    label = "累计里程",
+                                    value = String.format(Locale.US, "%.1f km", totalDistanceKm)
+                                )
+                                SummaryStatColumn(
+                                    label = "归档趟数",
+                                    value = "${trips.size} 趟"
+                                )
+                                SummaryStatColumn(
+                                    label = "累计时长",
+                                    value = TripFormatUtils.formatDuration(totalDurationSec)
+                                )
                             }
                         }
                     }
-                }
-            }
 
-            // 3. 空态或列表
-            if (trips.isEmpty()) {
-                item(key = "empty") {
-                    Card(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 24.dp, vertical = 40.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.History,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(36.dp)
-                            )
-                            Text("暂无骑行记录", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
-                            Text(
-                                text = "骑行里程 ≥ 100 米时，停止投屏、熄火 5 秒自动停流或清零行程时会自动归档，支持热力轨迹复盘、文件夹双向同步与 GPX / CSV / JSON 导入导出。",
-                                fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
+                    // 1.2 方案 B 文件夹自动同步卡片
+                    item(key = "cloud_sync_card") {
+                        CloudSyncFolderCard(
+                            syncState = syncState,
+                            onPickFolder = { folderPickerLauncher.launch(null) },
+                            onSyncNow = { customStore.tripCloudFolderManager.syncNow() },
+                            onUnbind = { customStore.tripCloudFolderManager.unbindFolder() }
+                        )
+                    }
+
+                    // 1.5 待重试保存行程卡片
+                    if (pendingRetries.isNotEmpty()) {
+                        items(pendingRetries, key = { "retry_${it.id}" }) { record ->
+                            PendingRetryCard(
+                                record = record,
+                                onRetry = { customStore.retryFailedTrip(record.id) }
                             )
                         }
                     }
-                }
-            } else {
-                items(trips, key = { it.id }) { trip ->
-                    TripRowCard(
-                        trip = trip,
-                        onClick = { onSelectTrip(trip) },
-                        onRequestDelete = { pendingDeleteTrip = trip }
-                    )
+
+                    // 1.6 崩溃未归档草稿恢复卡片
+                    if (recoverableDrafts.isNotEmpty()) {
+                        items(recoverableDrafts, key = { "draft_${it.sessionId}" }) { draft ->
+                            RecoverableDraftCard(
+                                draft = draft,
+                                onRecover = { customStore.recoverTripDraft(draft.sessionId) },
+                                onDiscard = { pendingDiscardDraft = draft }
+                            )
+                        }
+                    }
+
+                    // 2. 进行中行程手动保存横幅
+                    if (activeDistanceKm >= CustomRideSessionHub.MIN_ARCHIVE_DISTANCE_KM) {
+                        item(key = "active_banner") {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text("当前有未归档行程", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                                        Text(
+                                            text = String.format(
+                                                Locale.US,
+                                                "已骑行 %.2f km · 已采集 %d 个轨迹点",
+                                                activeDistanceKm,
+                                                activeTrackCount
+                                            ),
+                                            fontSize = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    FilledTonalButton(
+                                        onClick = {
+                                            customStore.archiveCurrentRideNow("manual")
+                                            activeDistanceKm = CustomRideSessionHub.shared.currentSessionDistanceKm
+                                            activeTrackCount = CustomRideSessionHub.shared.currentSessionTrackPointCount
+                                        }
+                                    ) {
+                                        Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("保存归档", fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // 3. 空态或列表
+                    if (trips.isEmpty()) {
+                        item(key = "empty") {
+                            Card(
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(16.dp),
+                                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+                            ) {
+                                Column(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 24.dp, vertical = 40.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    Icon(
+                                        Icons.Default.History,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(36.dp)
+                                    )
+                                    Text("暂无骑行记录", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                                    Text(
+                                        text = "骑行里程 ≥ 100 米时，停止投屏、熄火 5 秒自动停流或清零行程时会自动归档，支持热力轨迹复盘、文件夹双向同步与 GPX / CSV / JSON 导入导出。",
+                                        fontSize = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        items(trips, key = { it.id }) { trip ->
+                            TripRowCard(
+                                trip = trip,
+                                onClick = { onSelectTrip(trip) },
+                                onRequestDelete = { pendingDeleteTrip = trip }
+                            )
+                        }
+                    }
                 }
             }
 

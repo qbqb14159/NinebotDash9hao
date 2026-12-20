@@ -32,18 +32,34 @@ public final class DarkMapTileProcessor {
     private static let maxFailedCells = 64
     private static let maxConcurrentFetches = 2
 
+    private struct InFlightRequest {
+        let requestID: UInt64
+        var task: Task<Void, Never>?
+    }
+
+    private struct ReservedFetch {
+        let cacheKey: String
+        let cell: GeoCoordMath.QuantizedTileCell
+        let generation: UInt64
+        let requestID: UInt64
+        let isPrefetch: Bool
+    }
+
     private let lock = NSLock()
     private let client: AmapWebServiceClient
     private var cache: [String: CachedTile] = [:]
     private var lruOrder: [String] = []
-    private var inFlightTasks: [String: Task<Void, Never>] = [:]
+    private var inFlightRequests: [String: InFlightRequest] = [:]
     private var failedCooldownUntil: [String: Double] = [:]
     private var nextToken: Int = 1
+    private var nextRequestID: UInt64 = 1
     private var generation: UInt64 = 1
     private var lastApiKeyHash: Int = 0
     private var activeTile: CachedTile?
 
     public var onLog: ((String) -> Void)?
+    /// 失败冷却秒数（默认 20s；测试可覆盖）
+    public var failureCooldownSeconds: Double = 20.0
     /// 可选自定义高清底图拉取器（高清高德 scale=2 瓦片 / iOS Apple Maps）
     public typealias CustomTileFetcher = @Sendable (
         _ cell: GeoCoordMath.QuantizedTileCell,
@@ -53,6 +69,10 @@ public final class DarkMapTileProcessor {
     public var customTileFetcher: CustomTileFetcher?
     public var allowKeylessCustomTile: Bool = false
 
+    internal var inFlightCountForTesting: Int {
+        lock.withLock { inFlightRequests.count }
+    }
+
     public init(client: AmapWebServiceClient = AmapWebServiceClient()) {
         self.client = client
     }
@@ -60,8 +80,8 @@ public final class DarkMapTileProcessor {
     public func clearCache() {
         let tasksToCancel: [Task<Void, Never>] = lock.withLock {
             generation &+= 1
-            let tasks = Array(inFlightTasks.values)
-            inFlightTasks.removeAll()
+            let tasks = inFlightRequests.values.compactMap(\.task)
+            inFlightRequests.removeAll()
             cache.removeAll()
             lruOrder.removeAll()
             failedCooldownUntil.removeAll()
@@ -73,22 +93,73 @@ public final class DarkMapTileProcessor {
         }
     }
 
-    /// Returns the best currently cached tile covering `gcjPoint` (and triggers a generation-scoped async fetch if needed).
+    /// Returns whether this processor can resolve tiles for the given Amap API key
+    /// (either via a non-empty API key or via a keyless custom tile fetcher).
+    public func canResolveTiles(apiKey: String) -> Bool {
+        let cleanKey = AmapWebServiceClient.normalizedKey(apiKey)
+        if !cleanKey.isEmpty {
+            return true
+        }
+        return lock.withLock { allowKeylessCustomTile && customTileFetcher != nil }
+    }
+
+    private func makeCacheKey(
+        cell: GeoCoordMath.QuantizedTileCell,
+        styleMode: MapTileStyleMode,
+        reqSizePx: Int,
+        fullScreenCoverage: Bool
+    ) -> String {
+        (styleMode == .darkCockpit && !fullScreenCoverage)
+            ? cell.cacheKey
+            : "\(styleMode.rawValue)_\(reqSizePx)_\(cell.cacheKey)"
+    }
+
+    /// 当骑手接近当前网格边缘（超过半格的 50%）时，计算应提前预取的相邻目标网格。
+    private func adjacentPrefetchCell(
+        for riderWorld: GeoCoordMath.MercatorPixel,
+        currentCell: GeoCoordMath.QuantizedTileCell,
+        gridStepPx: Double
+    ) -> GeoCoordMath.QuantizedTileCell? {
+        let dx = riderWorld.x - currentCell.centerWorldPx.x
+        let dy = riderWorld.y - currentCell.centerWorldPx.y
+        let triggerPx = gridStepPx * 0.25
+        guard abs(dx) >= triggerPx || abs(dy) >= triggerPx else { return nil }
+
+        let nextX: Double
+        let nextY: Double
+        if abs(dx) >= abs(dy) {
+            nextX = currentCell.centerWorldPx.x + (dx >= 0 ? gridStepPx : -gridStepPx)
+            nextY = currentCell.centerWorldPx.y
+        } else {
+            nextX = currentCell.centerWorldPx.x
+            nextY = currentCell.centerWorldPx.y + (dy >= 0 ? gridStepPx : -gridStepPx)
+        }
+        let nextGeo = GeoCoordMath.worldPxToLatLng(
+            GeoCoordMath.MercatorPixel(x: nextX, y: nextY),
+            zoom: currentCell.zoom
+        )
+        let candidate = GeoCoordMath.quantizedTileCell(
+            for: nextGeo,
+            zoom: currentCell.zoom,
+            gridStepPx: gridStepPx
+        )
+        return candidate.cacheKey == currentCell.cacheKey ? nil : candidate
+    }
+
+    /// Returns the best currently cached tile covering `gcjPoint` (and triggers a generation-scoped async fetch/prefetch if needed).
     public func resolveTile(
         for gcjPoint: NavigationGeoPoint,
         apiKey: String,
         enabled: Bool,
         uptime: Double,
         styleMode: MapTileStyleMode = .darkCockpit,
-        fullScreenCoverage: Bool = false
+        fullScreenCoverage: Bool = false,
+        effectiveScale: Double = 0.65
     ) -> CachedTile? {
-        guard enabled else {
+        guard enabled, canResolveTiles(apiKey: apiKey) else {
             return nil
         }
         let cleanKey = AmapWebServiceClient.normalizedKey(apiKey)
-        if cleanKey.isEmpty && !(allowKeylessCustomTile && customTileFetcher != nil) {
-            return nil
-        }
 
         let reqSizePx = fullScreenCoverage ? Self.fullScreenTileSizePx : Self.tileSizePx
         let reqGridStep = fullScreenCoverage ? Self.fullScreenGridStepPx : Self.gridStepPx
@@ -97,19 +168,27 @@ public final class DarkMapTileProcessor {
             zoom: Self.tileZoom,
             gridStepPx: reqGridStep
         )
-        let key = (styleMode == .darkCockpit && !fullScreenCoverage)
-            ? targetCell.cacheKey
-            : "\(styleMode.rawValue)_\(reqSizePx)_\(targetCell.cacheKey)"
+        let key = makeCacheKey(
+            cell: targetCell,
+            styleMode: styleMode,
+            reqSizePx: reqSizePx,
+            fullScreenCoverage: fullScreenCoverage
+        )
         let keyHash = cleanKey.hashValue
-        let holdReachPx = fullScreenCoverage ? 310.0 : 156.0
+        // 与 CyclingNavigationEngine.computeTileProjection 使用完全一致的安全投影偏移公式，不放宽裁切限制
+        let holdReachPx = CyclingNavigationEngine.maxSafeTileOffsetPx(
+            tileSizePx: reqSizePx,
+            effectiveScale: effectiveScale
+        )
+        let riderWorld = GeoCoordMath.latLngToWorldPx(gcjPoint, zoom: Self.tileZoom)
 
-        var fetchGeneration: UInt64?
+        var reservedFetches: [ReservedFetch] = []
         var cancelledOldTasks: [Task<Void, Never>] = []
         let bestCached: CachedTile? = lock.withLock {
             if lastApiKeyHash != 0 && lastApiKeyHash != keyHash {
                 generation &+= 1
-                cancelledOldTasks = Array(inFlightTasks.values)
-                inFlightTasks.removeAll()
+                cancelledOldTasks = inFlightRequests.values.compactMap(\.task)
+                inFlightRequests.removeAll()
                 cache.removeAll()
                 lruOrder.removeAll()
                 failedCooldownUntil.removeAll()
@@ -117,20 +196,54 @@ public final class DarkMapTileProcessor {
             }
             lastApiKeyHash = keyHash
 
+            func reserveIfEligible(
+                cacheKey: String,
+                cell: GeoCoordMath.QuantizedTileCell,
+                isPrefetch: Bool
+            ) {
+                guard cache[cacheKey] == nil else { return }
+                let cooldownUntil = failedCooldownUntil[cacheKey] ?? 0.0
+                guard inFlightRequests[cacheKey] == nil,
+                      inFlightRequests.count < Self.maxConcurrentFetches,
+                      uptime >= cooldownUntil else {
+                    return
+                }
+                let reqID = nextRequestID
+                nextRequestID &+= 1
+                inFlightRequests[cacheKey] = InFlightRequest(requestID: reqID, task: nil)
+                reservedFetches.append(
+                    ReservedFetch(
+                        cacheKey: cacheKey,
+                        cell: cell,
+                        generation: generation,
+                        requestID: reqID,
+                        isPrefetch: isPrefetch
+                    )
+                )
+            }
+
             if let hit = cache[key] {
                 touchLRULocked(key)
                 activeTile = hit
+                if let nextCell = adjacentPrefetchCell(for: riderWorld, currentCell: targetCell, gridStepPx: reqGridStep) {
+                    let nextKey = makeCacheKey(
+                        cell: nextCell,
+                        styleMode: styleMode,
+                        reqSizePx: reqSizePx,
+                        fullScreenCoverage: fullScreenCoverage
+                    )
+                    reserveIfEligible(cacheKey: nextKey, cell: nextCell, isPrefetch: true)
+                }
                 return hit
             }
-            let cooldownUntil = failedCooldownUntil[key] ?? 0.0
-            if inFlightTasks[key] == nil && inFlightTasks.count < Self.maxConcurrentFetches && uptime >= cooldownUntil {
-                fetchGeneration = generation
-            }
-            // Keep showing previously cached matching-style tile only while rider stays safely within its rotated viewport coverage
+
+            reserveIfEligible(cacheKey: key, cell: targetCell, isPrefetch: false)
+
+            // Keep showing previously cached matching-style tile only while rider stays safely within HUD projection bounds
             if let prev = activeTile, prev.styleMode == styleMode, prev.tileSizePx == reqSizePx {
-                let riderWorld = GeoCoordMath.latLngToWorldPx(gcjPoint, zoom: prev.cell.zoom)
-                let dx = abs(riderWorld.x - prev.cell.centerWorldPx.x)
-                let dy = abs(riderWorld.y - prev.cell.centerWorldPx.y)
+                let prevWorld = GeoCoordMath.latLngToWorldPx(gcjPoint, zoom: prev.cell.zoom)
+                let dx = abs(prevWorld.x - prev.cell.centerWorldPx.x)
+                let dy = abs(prevWorld.y - prev.cell.centerWorldPx.y)
                 if dx <= holdReachPx && dy <= holdReachPx {
                     return prev
                 }
@@ -142,23 +255,29 @@ public final class DarkMapTileProcessor {
             t.cancel()
         }
 
-        if let gen = fetchGeneration {
+        for reserved in reservedFetches {
             let task = Task<Void, Never>.detached(priority: .utility) { [weak self] in
                 guard let self else { return }
                 await self.fetchAndStyleTile(
-                    cacheKey: key,
-                    cell: targetCell,
+                    cacheKey: reserved.cacheKey,
+                    cell: reserved.cell,
                     sizePx: reqSizePx,
                     styleMode: styleMode,
                     apiKey: cleanKey,
-                    expectedGeneration: gen
+                    requestUptime: uptime,
+                    expectedGeneration: reserved.generation,
+                    requestID: reserved.requestID,
+                    isPrefetch: reserved.isPrefetch
                 )
             }
             let shouldCancelImmediately: Bool = lock.withLock {
-                if generation != gen || inFlightTasks[key] != nil {
-                    return true
+                guard generation == reserved.generation,
+                      var entry = inFlightRequests[reserved.cacheKey],
+                      entry.requestID == reserved.requestID else {
+                    return generation != reserved.generation
                 }
-                inFlightTasks[key] = task
+                entry.task = task
+                inFlightRequests[reserved.cacheKey] = entry
                 return false
             }
             if shouldCancelImmediately {
@@ -168,20 +287,31 @@ public final class DarkMapTileProcessor {
         return bestCached
     }
 
+    private func releaseInFlightLocked(key: String, requestID: UInt64) {
+        if inFlightRequests[key]?.requestID == requestID {
+            inFlightRequests.removeValue(forKey: key)
+        }
+    }
+
     private func fetchAndStyleTile(
         cacheKey key: String,
         cell: GeoCoordMath.QuantizedTileCell,
         sizePx: Int,
         styleMode: MapTileStyleMode,
         apiKey: String,
-        expectedGeneration: UInt64
+        requestUptime: Double,
+        expectedGeneration: UInt64,
+        requestID: UInt64,
+        isPrefetch: Bool
     ) async {
         do {
             try Task.checkCancellation()
             let styled: CGImage
+            let fromCustomFetcher: Bool
             if let customFetcher = customTileFetcher,
                let customImg = await customFetcher(cell, sizePx, styleMode) {
                 styled = customImg
+                fromCustomFetcher = true
             } else {
                 guard !apiKey.isEmpty else {
                     throw AmapNavigationError.invalidResponse
@@ -204,33 +334,36 @@ public final class DarkMapTileProcessor {
                     throw AmapNavigationError.invalidResponse
                 }
                 styled = img
+                fromCustomFetcher = false
             }
             lock.withLock {
+                releaseInFlightLocked(key: key, requestID: requestID)
                 guard generation == expectedGeneration else { return }
-                inFlightTasks.removeValue(forKey: key)
                 failedCooldownUntil.removeValue(forKey: key)
                 let tok = nextToken
                 nextToken += 1
-                let actualTilePx = (styled.width == styled.height && styled.width >= 256) ? styled.width : sizePx
+                let actualTilePx = fromCustomFetcher
+                    ? sizePx
+                    : ((styled.width == styled.height && styled.width >= 256) ? styled.width : sizePx)
                 let entry = CachedTile(cell: cell, image: styled, token: tok, tileSizePx: actualTilePx, styleMode: styleMode)
                 cache[key] = entry
                 touchLRULocked(key)
                 evictIfNeededLocked()
-                activeTile = entry
+                if !isPrefetch || activeTile == nil {
+                    activeTile = entry
+                }
             }
         } catch is CancellationError {
             lock.withLock {
-                if generation == expectedGeneration {
-                    inFlightTasks.removeValue(forKey: key)
-                }
+                releaseInFlightLocked(key: key, requestID: requestID)
             }
         } catch {
-            let now = ProcessInfo.processInfo.systemUptime
+            let cooldown = max(0.0, failureCooldownSeconds)
             let shouldLog: Bool = lock.withLock {
+                releaseInFlightLocked(key: key, requestID: requestID)
                 guard generation == expectedGeneration else { return false }
-                inFlightTasks.removeValue(forKey: key)
-                failedCooldownUntil[key] = now + 20.0
-                trimFailedCooldownsLocked(now: now)
+                failedCooldownUntil[key] = requestUptime + cooldown
+                trimFailedCooldownsLocked(now: requestUptime)
                 return true
             }
             if shouldLog {

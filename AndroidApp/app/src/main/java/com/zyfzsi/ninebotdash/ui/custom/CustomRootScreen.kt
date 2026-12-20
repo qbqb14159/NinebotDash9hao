@@ -10,11 +10,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -74,6 +76,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -99,6 +102,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -143,16 +147,16 @@ import kotlin.math.roundToInt
 
 private enum class CustomTab(val label: String, val icon: ImageVector) {
     COCKPIT("仪表", Icons.Default.Speed),
+    RIDES("骑行", Icons.Default.History),
     NAVIGATION("导航", Icons.Default.Navigation),
-    CONNECT("连接", Icons.Default.Bluetooth),
     SETTINGS("设置", Icons.Default.Settings)
 }
 
 /**
- * 自有原生 4-Tab 根视图（仪表 / 导航 / 连接[九号蓝牙+彦阳BMS] / 设置）：
- * - 仪表渲染与全部主题 100% 复用上游核心与渲染器
- * - 隐藏外接控制器 UI 入口（不删底层代码，确保上游同步零冲突）
- * - 内置全局画布级日间白底一键开关、霍尔/GPS 速度校准弹窗与高清高德 scale=2 瓦片底图切换
+ * 自有原生 Android Material 3 4-Tab 根视图（仪表 / 骑行 / 导航 / 设置）：
+ * - 设备连接（九号原车蓝牙 + 彦阳 BMS）收口至仪表页顶部状态胶囊与设置页最顶部主入口
+ * - 骑行 Tab 独立承载 Ride V3「历史行程 / 数据统计 / 车辆分析」顶部切换
+ * - 仪表渲染与全部主题 100% 复用上游核心与渲染器，隐藏外接控制器 UI 入口
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -182,8 +186,8 @@ fun CustomRootScreen(
     var showBatterySettings by remember { mutableStateOf(false) }
     var showNavigationSheet by remember { mutableStateOf(false) }
     var showP2pScanner by remember { mutableStateOf(false) }
+    var showDeviceConnections by remember { mutableStateOf(false) }
     var showYYBMSHealth by remember { mutableStateOf(false) }
-    var showTripHistory by remember { mutableStateOf(false) }
     var selectedTrip by remember { mutableStateOf<RecordedTrip?>(null) }
     var confirmResetTrip by remember { mutableStateOf(false) }
 
@@ -212,10 +216,11 @@ fun CustomRootScreen(
             showBleSettings = false
             showBatterySettings = false
             showP2pScanner = false
+            showDeviceConnections = false
             showYYBMSHealth = false
-            showTripHistory = false
             selectedTrip = null
             confirmResetTrip = false
+            selectedTabIndex = CustomTab.NAVIGATION.ordinal
             showNavigationSheet = true
         }
     }
@@ -229,17 +234,19 @@ fun CustomRootScreen(
 
     BackHandler(
         enabled = selectedTrip != null ||
-            showTripHistory ||
             showYYBMSHealth ||
+            showDeviceConnections ||
             showThemeGallery ||
-            state.isPhoneDashboardActive
+            state.isPhoneDashboardActive ||
+            selectedTabIndex != CustomTab.COCKPIT.ordinal
     ) {
         when {
             state.isPhoneDashboardActive -> runtime.setPhoneDashboardActive(false)
             selectedTrip != null -> selectedTrip = null
-            showTripHistory -> showTripHistory = false
             showYYBMSHealth -> showYYBMSHealth = false
+            showDeviceConnections -> showDeviceConnections = false
             showThemeGallery -> showThemeGallery = false
+            selectedTabIndex != CustomTab.COCKPIT.ordinal -> selectedTabIndex = CustomTab.COCKPIT.ordinal
         }
     }
 
@@ -247,62 +254,62 @@ fun CustomRootScreen(
         Scaffold(
             containerColor = MaterialTheme.colorScheme.background,
             topBar = {
-                TopAppBar(
-                    title = {
-                        Text(
-                            text = selectedTab.label,
-                            fontWeight = FontWeight.Bold,
-                            fontSize = 22.sp
-                        )
-                    },
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = MaterialTheme.colorScheme.background,
-                        titleContentColor = MaterialTheme.colorScheme.onBackground
-                    ),
-                    actions = {
-                        if (selectedTab == CustomTab.COCKPIT) {
-                            IconButton(
-                                onClick = {
-                                    customStore.setDashboardLightModeEnabled(!customState.dashboardLightModeEnabled)
-                                }
-                            ) {
-                                Icon(
-                                    imageVector = if (customState.dashboardLightModeEnabled) {
-                                        Icons.Default.LightMode
-                                    } else {
-                                        Icons.Default.DarkMode
-                                    },
-                                    contentDescription = "日间白底模式",
-                                    tint = if (customState.dashboardLightModeEnabled) {
-                                        Color(0xFFFF9500)
-                                    } else {
-                                        MaterialTheme.colorScheme.onSurfaceVariant
+                if (selectedTab != CustomTab.RIDES) {
+                    TopAppBar(
+                        title = {
+                            Text(
+                                text = selectedTab.label,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 22.sp
+                            )
+                        },
+                        colors = TopAppBarDefaults.topAppBarColors(
+                            containerColor = MaterialTheme.colorScheme.background,
+                            titleContentColor = MaterialTheme.colorScheme.onBackground
+                        ),
+                        actions = {
+                            if (selectedTab == CustomTab.COCKPIT) {
+                                IconButton(
+                                    onClick = {
+                                        customStore.setDashboardLightModeEnabled(!customState.dashboardLightModeEnabled)
                                     }
-                                )
-                            }
-                            if (!isZeeho) {
-                                IconButton(onClick = { showBleSettings = true }) {
+                                ) {
+                                    Icon(
+                                        imageVector = if (customState.dashboardLightModeEnabled) {
+                                            Icons.Default.LightMode
+                                        } else {
+                                            Icons.Default.DarkMode
+                                        },
+                                        contentDescription = "日间白底模式",
+                                        tint = if (customState.dashboardLightModeEnabled) {
+                                            Color(0xFFFF9500)
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
+                                IconButton(onClick = { showDeviceConnections = true }) {
                                     Icon(
                                         imageVector = Icons.Default.Bluetooth,
-                                        contentDescription = "原车蓝牙",
-                                        tint = if (state.bleState.isConnected) {
+                                        contentDescription = "设备连接",
+                                        tint = if (state.bleState.isConnected || state.bmsState.isConnected) {
                                             MaterialTheme.colorScheme.tertiary
                                         } else {
                                             MaterialTheme.colorScheme.onSurfaceVariant
                                         }
                                     )
                                 }
-                            }
-                            IconButton(onClick = onOpenPhoneFullScreen) {
-                                Icon(
-                                    imageVector = Icons.Default.Fullscreen,
-                                    contentDescription = "横屏全屏仪表",
-                                    tint = MaterialTheme.colorScheme.onBackground
-                                )
+                                IconButton(onClick = onOpenPhoneFullScreen) {
+                                    Icon(
+                                        imageVector = Icons.Default.Fullscreen,
+                                        contentDescription = "横屏全屏仪表",
+                                        tint = MaterialTheme.colorScheme.onBackground
+                                    )
+                                }
                             }
                         }
-                    }
-                )
+                    )
+                }
             },
             bottomBar = {
                 NavigationBar(
@@ -323,6 +330,7 @@ fun CustomRootScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
+                    .consumeWindowInsets(innerPadding)
             ) {
                 when (selectedTab) {
                     CustomTab.COCKPIT -> CockpitTabContent(
@@ -333,6 +341,7 @@ fun CustomRootScreen(
                         isZeeho = isZeeho,
                         onOpenFullScreen = onOpenPhoneFullScreen,
                         onOpenThemeGallery = { showThemeGallery = true },
+                        onOpenDeviceConnections = { showDeviceConnections = true },
                         onOpenBleSettings = { showBleSettings = true },
                         onOpenP2pScanner = {
                             if (!NinebotP2pManager.hasPermissions(context)) {
@@ -343,8 +352,16 @@ fun CustomRootScreen(
                         },
                         onRequestP2pPermissions = onRequestP2pPermissions,
                         onRequestLocation = onRequestLocationPermissions,
-                        onOpenTripHistory = { showTripHistory = true },
+                        onOpenRidesTab = { selectedTabIndex = CustomTab.RIDES.ordinal },
                         onConfirmResetTrip = { confirmResetTrip = true }
+                    )
+
+                    CustomTab.RIDES -> TripHistoryScreen(
+                        customState = customState,
+                        customStore = customStore,
+                        onBack = {},
+                        onSelectTrip = { selectedTrip = it },
+                        showBackButton = false
                     )
 
                     CustomTab.NAVIGATION -> NavigationTabContent(
@@ -356,35 +373,13 @@ fun CustomRootScreen(
                         onRequestLocation = onRequestLocationPermissions
                     )
 
-                    CustomTab.CONNECT -> ConnectTabContent(
-                        runtime = runtime,
-                        state = state,
-                        isZeeho = isZeeho,
-                        onOpenBleSettings = { showBleSettings = true },
-                        onToggleBle = {
-                            if (!AndroidBleTransport.hasPermissions(context)) {
-                                onRequestBlePermissions()
-                            } else {
-                                runtime.toggleBleConnection()
-                            }
-                        },
-                        onOpenBatterySettings = { showBatterySettings = true },
-                        onOpenYYBMSHealth = { showYYBMSHealth = true },
-                        onToggleBms = {
-                            if (!state.isBmsActive && !AndroidBleTransport.hasPermissions(context)) {
-                                onRequestBlePermissions()
-                            } else {
-                                runtime.toggleBmsConnection()
-                            }
-                        }
-                    )
-
                     CustomTab.SETTINGS -> SettingsTabContent(
                         runtime = runtime,
                         state = state,
                         customState = customState,
                         customStore = customStore,
                         isZeeho = isZeeho,
+                        onOpenDeviceConnections = { showDeviceConnections = true },
                         onOpenBleSettings = { showBleSettings = true },
                         onRequestBackgroundLocation = onRequestBackgroundLocation,
                         onOpenBatteryOptimization = onOpenBatteryOptimization,
@@ -438,7 +433,7 @@ fun CustomRootScreen(
             AlertDialog(
                 onDismissRequest = { confirmResetTrip = false },
                 title = { Text("清零本次行程？", fontWeight = FontWeight.Bold) },
-                text = { Text("将重置本次骑行的里程、极速与功率峰值。") },
+                text = { Text("将重置本次骑行的里程、极速与功率峰值（满 100 米的骑行将自动保存至骑行记录）。") },
                 confirmButton = {
                     Button(
                         onClick = {
@@ -458,6 +453,58 @@ fun CustomRootScreen(
             )
         }
 
+        // 设备连接 Sheet（九号原车蓝牙 + 彦阳 BMS；原生 Android Material 3）
+        if (showDeviceConnections) {
+            Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+                Scaffold(
+                    containerColor = MaterialTheme.colorScheme.background,
+                    topBar = {
+                        TopAppBar(
+                            title = { Text("设备连接", fontWeight = FontWeight.Bold, fontSize = 20.sp) },
+                            actions = {
+                                TextButton(onClick = { showDeviceConnections = false }) {
+                                    Text("完成", fontWeight = FontWeight.SemiBold)
+                                }
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                titleContentColor = MaterialTheme.colorScheme.onBackground
+                            )
+                        )
+                    }
+                ) { sheetPadding ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(sheetPadding)
+                    ) {
+                        ConnectTabContent(
+                            runtime = runtime,
+                            state = state,
+                            isZeeho = isZeeho,
+                            onOpenBleSettings = { showBleSettings = true },
+                            onToggleBle = {
+                                if (!AndroidBleTransport.hasPermissions(context)) {
+                                    onRequestBlePermissions()
+                                } else {
+                                    runtime.toggleBleConnection()
+                                }
+                            },
+                            onOpenBatterySettings = { showBatterySettings = true },
+                            onOpenYYBMSHealth = { showYYBMSHealth = true },
+                            onToggleBms = {
+                                if (!state.isBmsActive && !AndroidBleTransport.hasPermissions(context)) {
+                                    onRequestBlePermissions()
+                                } else {
+                                    runtime.toggleBmsConnection()
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+
         // 彦阳 YYBMS 专属深度健康页 (#5)
         if (showYYBMSHealth) {
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
@@ -470,24 +517,15 @@ fun CustomRootScreen(
             }
         }
 
-        // 骑行记录（黑匣子）列表与复盘详情页 (#6)
-        if (showTripHistory) {
+        // 骑行复盘详情页 (#6)
+        val activeTrip = selectedTrip
+        if (activeTrip != null) {
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
-                val activeTrip = selectedTrip
-                if (activeTrip != null) {
-                    TripDetailScreen(
-                        trip = activeTrip,
-                        customStore = customStore,
-                        onBack = { selectedTrip = null }
-                    )
-                } else {
-                    TripHistoryScreen(
-                        customState = customState,
-                        customStore = customStore,
-                        onBack = { showTripHistory = false },
-                        onSelectTrip = { selectedTrip = it }
-                    )
-                }
+                TripDetailScreen(
+                    trip = activeTrip,
+                    customStore = customStore,
+                    onBack = { selectedTrip = null }
+                )
             }
         }
 
@@ -752,6 +790,33 @@ fun CustomRootScreen(
                 }
             )
         }
+
+        // Android 专属：Wi-Fi Direct / P2P 已有其他设备直连时的冲突决策弹窗
+        val p2pConflict = state.p2pState.pendingGroupConflict
+        if (p2pConflict != null) {
+            AlertDialog(
+                onDismissRequest = { runtime.dismissP2pConflict() },
+                title = { Text("检测到已有其他设备直连", fontWeight = FontWeight.Bold) },
+                text = {
+                    Text(
+                        "当前手机正连接到「${p2pConflict.existingOwnerName}」。\n\n" +
+                            "是否断开旧连接并切换到九号仪表「${p2pConflict.targetPeer.deviceName}」？"
+                    )
+                },
+                confirmButton = {
+                    Button(
+                        onClick = { runtime.connectP2pPeer(p2pConflict.targetPeer, forceReplaceGroup = true) }
+                    ) {
+                        Text("切换连接仪表")
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { runtime.dismissP2pConflict() }) {
+                        Text("保留现有连接")
+                    }
+                }
+            )
+        }
     }
 }
 
@@ -768,11 +833,12 @@ private fun CockpitTabContent(
     isZeeho: Boolean,
     onOpenFullScreen: () -> Unit,
     onOpenThemeGallery: () -> Unit,
+    onOpenDeviceConnections: () -> Unit,
     onOpenBleSettings: () -> Unit,
     onOpenP2pScanner: () -> Unit,
     onRequestP2pPermissions: () -> Unit,
     onRequestLocation: () -> Unit,
-    onOpenTripHistory: () -> Unit,
+    onOpenRidesTab: () -> Unit,
     onConfirmResetTrip: () -> Unit
 ) {
     val context = LocalContext.current
@@ -780,20 +846,24 @@ private fun CockpitTabContent(
     val aspectRatio = remember(state.dashboardModel) {
         state.dashboardModel.width.toFloat() / state.dashboardModel.height.coerceAtLeast(1).toFloat()
     }
-    val quickThemes = remember(state.favoriteThemes) {
-        val favs = DashboardTheme.entries.filter { state.favoriteThemes.contains(it) }
-        if (favs.size >= 4) {
-            favs.take(8)
-        } else {
-            val list = favs.toMutableList()
-            for (t in DashboardTheme.entries) {
-                if (!list.contains(t)) {
-                    list.add(t)
-                    if (list.size >= 8) break
+    // UI-01: 首页快捷主题栏支持热加载主题收藏与当前激活项直达
+    val quickThemeDescriptors = remember(state.allThemeDescriptors, state.favoriteThemeIds, state.activeThemeSelection) {
+        val all = state.allThemeDescriptors
+        val favs = all.filter { state.favoriteThemeIds.contains(it.id) }
+        val result = favs.take(8).toMutableList()
+        if (result.size < 8) {
+            for (d in all) {
+                if (result.none { it.id == d.id }) {
+                    result.add(d)
+                    if (result.size >= 8) break
                 }
             }
-            list
         }
+        val activeDesc = all.firstOrNull { it.selection == state.activeThemeSelection }
+        if (activeDesc != null && result.none { it.id == activeDesc.id }) {
+            if (result.size >= 8) result[result.lastIndex] = activeDesc else result.add(activeDesc)
+        }
+        result.toList()
     }
 
     Column(
@@ -803,6 +873,13 @@ private fun CockpitTabContent(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 顶部设备连接状态胶囊（原车 BLE + 彦阳 BMS，点一下直达连接/电芯详情 Sheet）
+        DeviceConnectionStatusCapsule(
+            state = state,
+            isZeeho = isZeeho,
+            onClick = onOpenDeviceConnections
+        )
+
         if (state.isStreamingToNinebot && state.streamStats.portConflictDetected) {
             Surface(
                 shape = RoundedCornerShape(14.dp),
@@ -810,19 +887,66 @@ private fun CockpitTabContent(
                 border = BorderStroke(1.dp, Color(0xFFFF9500).copy(alpha = 0.4f)),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Row(
-                    modifier = Modifier.padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFFF9500))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("检测到投屏端口被占用", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                        Text(
-                            state.streamStats.portConflictMessage ?: "请彻底关闭后台官方「九号出行」App 后再重试。",
-                            fontSize = 12.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = Color(0xFFFF9500))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("检测到投屏端口被占用", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(
+                                state.streamStats.portConflictMessage ?: "请彻底关闭后台官方「九号出行」App 后再重试。",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { runtime.retryExclusivePortRebind() },
+                        colors = ButtonDefaults.buttonColors(containerColor = Color(0xFFFF9500)),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("一键重接管 5012/5013 端口", fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = Color.White)
+                    }
+                }
+            }
+        }
+
+        if (state.isStreamingToNinebot && state.streamStats.unsupportedDashboardDetected) {
+            val suggested = state.streamStats.suggestedDashboardModel
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.error.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Default.Warning, contentDescription = null, tint = MaterialTheme.colorScheme.error)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("仪表尺寸不匹配", fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(
+                                text = state.streamStats.unsupportedDashboardMessage
+                                    ?: "检测到当前连接的仪表尺寸与所选型号不一致，请切换正确型号后继续投屏。",
+                                fontSize = 12.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    if (suggested != null) {
+                        Button(
+                            onClick = { runtime.setDashboardModel(suggested) },
+                            colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text("一键切换为 ${suggested.displayName}", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
                     }
                 }
             }
@@ -929,14 +1053,14 @@ private fun CockpitTabContent(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 contentPadding = PaddingValues(end = 4.dp)
             ) {
-                items(quickThemes) { theme ->
-                    val selected = state.selectedTheme == theme
+                items(quickThemeDescriptors, key = { it.id }) { desc ->
+                    val selected = state.activeThemeSelection == desc.selection
                     FilterChip(
                         selected = selected,
-                        onClick = { runtime.selectTheme(theme) },
+                        onClick = { runtime.selectThemeSelection(desc.selection) },
                         label = {
                             Text(
-                                text = theme.displayName,
+                                text = desc.displayName,
                                 fontSize = 12.sp,
                                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
                             )
@@ -1164,7 +1288,7 @@ private fun CockpitTabContent(
         Card(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { onOpenTripHistory() },
+                .clickable { onOpenRidesTab() },
             shape = RoundedCornerShape(16.dp),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
         ) {
@@ -1712,8 +1836,188 @@ private fun StatusPill(text: String, tint: Color) {
     }
 }
 
+@Composable
+private fun DeviceConnectionStatusCapsule(
+    state: DashboardUiState,
+    isZeeho: Boolean,
+    onClick: () -> Unit
+) {
+    val bleConnected = state.bleState.isConnected
+    val bmsConnected = state.bmsState.isConnected
+    val anyConnected = (!isZeeho && bleConnected) || bmsConnected
+    val bmsSoc = state.bmsTelemetry.socPercent
+    val connectedGreen = Color(0xFF00B894)
+    val connectingOrange = Color(0xFFFF9500)
+    val idleGray = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
+    val bleDotColor = when {
+        bleConnected -> connectedGreen
+        state.isBleActive -> connectingOrange
+        else -> idleGray
+    }
+    val bleLabel = when {
+        bleConnected -> "原车蓝牙已连"
+        state.isBleActive -> "原车蓝牙连接中"
+        else -> "原车蓝牙未连"
+    }
+    val bmsDotColor = when {
+        bmsConnected -> connectedGreen
+        state.isBmsActive -> connectingOrange
+        else -> idleGray
+    }
+    val bmsLabel = when {
+        bmsConnected && bmsSoc != null -> "彦阳 BMS ${bmsSoc}%"
+        bmsConnected -> "彦阳 BMS 在线"
+        state.isBmsActive -> "彦阳 BMS 连接中"
+        else -> "彦阳 BMS 未连"
+    }
+    val fontScale = LocalDensity.current.fontScale.coerceAtLeast(1f)
+
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surface,
+        tonalElevation = 1.dp,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (anyConnected) {
+                connectedGreen.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.outline.copy(alpha = 0.45f)
+            }
+        ),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val effectiveWidthDp = maxWidth.value / fontScale
+            val useTwoLineLayout = !isZeeho && (maxWidth < 340.dp || fontScale > 1.1f || effectiveWidthDp < 340f)
+
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (useTwoLineLayout) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(bleDotColor)
+                            )
+                            Text(
+                                text = bleLabel,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (bleConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(bmsDotColor)
+                            )
+                            Text(
+                                text = bmsLabel,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (bmsConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                } else {
+                    if (!isZeeho) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(bleDotColor)
+                            )
+                            Text(
+                                text = bleLabel,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = if (bleConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                softWrap = false
+                            )
+                        }
+                        Text(
+                            text = "·",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                        )
+                    }
+
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(8.dp)
+                                .clip(CircleShape)
+                                .background(bmsDotColor)
+                        )
+                        Text(
+                            text = bmsLabel,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = if (bmsConnected) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "设备连接",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                        maxLines = 1,
+                        softWrap = false
+                    )
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = "打开设备连接",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
-// Tab 4: 设置（外观与白底 / 速度矫正 / 地图清晰度 / 投屏与蓝牙，隐藏外接控制器）
+// Tab 4: 设置（设备连接主入口 / 外观与白底 / 速度矫正 / 地图清晰度 / 投屏与蓝牙）
 // ============================================================================
 
 @Composable
@@ -1723,6 +2027,7 @@ private fun SettingsTabContent(
     customState: CustomFeatureUiState,
     customStore: CustomFeatureStore,
     isZeeho: Boolean,
+    onOpenDeviceConnections: () -> Unit,
     onOpenBleSettings: () -> Unit,
     onRequestBackgroundLocation: () -> Unit,
     onOpenBatteryOptimization: () -> Unit,
@@ -1737,6 +2042,76 @@ private fun SettingsTabContent(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 0. 设备连接主入口（原车蓝牙 / 彦阳 BMS）
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenDeviceConnections() },
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+            elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(14.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            imageVector = Icons.Default.Bluetooth,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Text("原车蓝牙与彦阳 BMS", fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
+                    val bleLabel = when {
+                        isZeeho -> null
+                        state.bleState.isConnected -> "原车蓝牙已连"
+                        state.isBleActive -> "原车蓝牙连接中"
+                        else -> "原车蓝牙未连"
+                    }
+                    val bmsLabel = when {
+                        state.bmsState.isConnected -> {
+                            val soc = state.bmsTelemetry.socPercent?.let { " $it%" } ?: " 在线"
+                            "彦阳 BMS$soc"
+                        }
+                        state.isBmsActive -> "彦阳 BMS 连接中"
+                        else -> "彦阳 BMS 未连"
+                    }
+                    Text(
+                        text = listOfNotNull(bleLabel, bmsLabel).joinToString(" · "),
+                        fontSize = 12.sp,
+                        color = if (state.bleState.isConnected || state.bmsState.isConnected) {
+                            Color(0xFF00B894)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        }
+                    )
+                    Text(
+                        text = "配对车辆、修改密钥、连接彦阳 BMS 与查看逐串电芯详情",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = "进入设备连接",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
         // 1. 外观与仪表
         CustomSectionCard {
             Text("外观与仪表", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
@@ -1809,6 +2184,17 @@ private fun SettingsTabContent(
                         selected = state.dashboardModel == model,
                         onClick = { runtime.setDashboardModel(model) },
                         label = { Text(model.displayName, fontSize = 12.sp) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("目标帧率 (FPS)", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(state.dashboardModel.availableFpsOptions) { fps ->
+                    FilterChip(
+                        selected = state.targetFps == fps,
+                        onClick = { runtime.setTargetFps(fps) },
+                        label = { Text("$fps FPS", fontSize = 12.sp) }
                     )
                 }
             }
@@ -1915,6 +2301,48 @@ private fun SettingsTabContent(
             }
             Text(
                 text = "显示车速 = 原始霍尔车速 × 倍率。稳态巡航检测到霍尔与 GPS 存在持续偏差时自动弹窗提示一键校准。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+
+        // 2.5 GPS + IMU 备用测速（未连蓝牙时生效）
+        CustomSectionCard {
+            Text("GPS + IMU 备用测速（未连蓝牙时生效）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(6.dp))
+            CustomToggleRow(
+                title = "启用 GPS + IMU 惯导融合测速",
+                checked = state.imuFusionEnabled,
+                onCheckedChange = { runtime.setImuFusionEnabled(it) }
+            )
+            if (state.imuFusionEnabled) {
+                val lagPresets = listOf(0.8 to "0.8s 敏捷", 1.4 to "1.4s 均衡", 2.0 to "2.0s 强补偿")
+                val nearestPreset = lagPresets.minByOrNull { abs(it.first - state.gpsLagCompensationSec) }?.first ?: 1.4
+                Spacer(Modifier.height(6.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("GPS 延迟补偿窗口", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                    Text(
+                        text = String.format(Locale.US, "%.1f s", state.gpsLagCompensationSec),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    lagPresets.forEach { (sec, label) ->
+                        FilterChip(
+                            selected = abs(nearestPreset - sec) < 0.01,
+                            onClick = { runtime.setGpsLagCompensation(sec) },
+                            label = { Text(label, fontSize = 12.sp) },
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "仅在未连接原车蓝牙或蓝牙测速超时时生效；已连接原车蓝牙时仍严格使用原车霍尔测速。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2080,7 +2508,105 @@ private fun SettingsTabContent(
         // 4. 投屏与原车蓝牙（无电池/第三方控制器入口）
         CustomSectionCard {
             Text("投屏与原车蓝牙", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+            Spacer(Modifier.height(8.dp))
+            // QA-F1-04: 目标仪表 IP 草稿态 + 严格 IPv4 校验 + 显式保存/恢复默认 + 投屏运行中锁定
+            var targetIpDraft by rememberSaveable(state.dashboardModel.rawValue) { mutableStateOf(state.manualTargetIp) }
+            var targetIpError by remember { mutableStateOf<String?>(null) }
+            var targetIpSavedNotice by remember { mutableStateOf<String?>(null) }
+            LaunchedEffect(state.manualTargetIp) {
+                targetIpDraft = state.manualTargetIp
+            }
+            Text("目标仪表 IP（手动 Wi-Fi 热点模式）", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             Spacer(Modifier.height(6.dp))
+            if (state.isStreamingToNinebot) {
+                val activeIpDisplay = state.activeStreamTargetIP
+                    ?: state.streamStats.targetIP.takeIf { it.isNotBlank() }
+                    ?: if (isZeeho) "自动发现" else state.dashboardModel.defaultIp
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "当前投屏目标：$activeIpDisplay",
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                            fontSize = 13.sp
+                        )
+                        Text(
+                            text = "投屏运行中已锁定目标 IP，请先停止投屏后再修改。",
+                            fontSize = 11.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            } else {
+                OutlinedTextField(
+                    value = targetIpDraft,
+                    onValueChange = {
+                        targetIpDraft = it
+                        targetIpError = null
+                        targetIpSavedNotice = null
+                    },
+                    singleLine = true,
+                    isError = targetIpError != null,
+                    placeholder = {
+                        Text(
+                            text = if (isZeeho) "留空自动发现，或输入 IPv4" else "默认 ${state.dashboardModel.defaultIp}",
+                            fontSize = 13.sp
+                        )
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (targetIpError != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(targetIpError!!, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.error)
+                } else if (targetIpSavedNotice != null) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(targetIpSavedNotice!!, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.tertiary)
+                }
+                Spacer(Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = {
+                            when (val res = runtime.applyTargetIPInput(targetIpDraft)) {
+                                is com.zyfzsi.ninebotdash.core.custom.DashboardTargetIPValidationResult.Valid -> {
+                                    targetIpDraft = res.normalizedIP
+                                    targetIpError = null
+                                    targetIpSavedNotice = if (res.normalizedIP.isEmpty()) "已保存：自动发现模式" else "已保存：${res.normalizedIP}"
+                                }
+                                is com.zyfzsi.ninebotdash.core.custom.DashboardTargetIPValidationResult.EmptyRequiresDefault -> {
+                                    targetIpError = "九号仪表 IP 不能为空，可点右侧「恢复默认」(${res.defaultIP})"
+                                    targetIpSavedNotice = null
+                                }
+                                is com.zyfzsi.ninebotdash.core.custom.DashboardTargetIPValidationResult.Invalid -> {
+                                    targetIpError = res.message
+                                    targetIpSavedNotice = null
+                                }
+                            }
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("保存 IP", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            runtime.restoreDefaultTargetIP()
+                            targetIpDraft = state.dashboardModel.defaultIp
+                            targetIpError = null
+                            targetIpSavedNotice = "已恢复默认：${state.dashboardModel.defaultIp.ifEmpty { "自动发现" }}"
+                        },
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(10.dp)
+                    ) {
+                        Text("恢复默认", fontSize = 12.sp)
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
             if (!isZeeho) {
                 Row(
                     modifier = Modifier
