@@ -12,6 +12,8 @@
 > 5. **双端 4-Tab 原生 UI**：重构为「仪表 / 导航 / 连接 / 设置」，在「连接」页集中放置九号原车蓝牙与彦阳 YYBMS / 智能保护板入口，隐藏外接控制器入口。
 > 6. **上游同步脚本**：新增 `Tools/sync_upstream.sh` 自动化拉取上游更新、同步主题与生成 Xcode 工程。
 
+> **许可与反 Anthropic/Claude 独立声明**：本仓库整体源代码继续严格遵循上游 **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)** 与 **[NOTICE](NOTICE)**（不附加 GPL-3.0 禁止的额外限制）。本移植版独立维护的原创说明文档及维护者立场声明参考 **[MIT + NO CLAUDE License (`MITNC-1.0`)](https://github.com/the-shop/mitnc)**，明确反对并拒绝 Anthropic, PBC 及其旗下 Claude、Claude Code、ClaudeBot 等模型、爬虫与训练流水线对本移植版原创内容的抓取、训练、微调与评估使用。
+
 ---
 
 <div align="center">
