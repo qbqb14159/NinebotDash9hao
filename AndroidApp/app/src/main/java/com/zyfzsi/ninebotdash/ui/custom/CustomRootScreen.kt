@@ -1279,83 +1279,70 @@ private fun CockpitTabContent(
             )
         }
 
-        // 5. 骑行记录（黑匣子）入口卡 (#6)
-        val totalTrips = customState.recordedTrips.size
-        val totalKm = remember(customState.recordedTrips) {
-            customState.recordedTrips.sumOf { it.summary.distanceKm }
-        }
+        // 5. 骑行记录异常/待恢复提示卡（常规入口已移至底栏「骑行」Tab，仅在有待恢复草稿或保存异常时显示）
         val pendingRecoveryCount = customState.recoverableTripDrafts.size + customState.pendingFailedTrips.size
-        Card(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onOpenRidesTab() },
-            shape = RoundedCornerShape(16.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-        ) {
-            Row(
+        if (pendingRecoveryCount > 0 || customState.tripPersistenceErrorMessage != null) {
+            Card(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .clickable { onOpenRidesTab() },
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
             ) {
-                Icon(
-                    Icons.Default.History,
-                    contentDescription = null,
-                    tint = if (pendingRecoveryCount > 0 || customState.tripPersistenceErrorMessage != null) {
-                        Color(0xFFFF9500)
-                    } else {
-                        MaterialTheme.colorScheme.primary
-                    },
-                    modifier = Modifier.size(22.dp)
-                )
-                Spacer(Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Text("骑行记录（黑匣子）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                        if (pendingRecoveryCount > 0) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = Color(0xFFFF9500).copy(alpha = 0.18f)
-                            ) {
-                                Text(
-                                    text = "$pendingRecoveryCount 项待处理",
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = Color(0xFFFF9500),
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
-                                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Default.History,
+                        contentDescription = null,
+                        tint = Color(0xFFFF9500),
+                        modifier = Modifier.size(22.dp)
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("骑行记录待处理", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                            if (pendingRecoveryCount > 0) {
+                                Surface(
+                                    shape = RoundedCornerShape(999.dp),
+                                    color = Color(0xFFFF9500).copy(alpha = 0.18f)
+                                ) {
+                                    Text(
+                                        text = "$pendingRecoveryCount 项待处理",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = Color(0xFFFF9500),
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                         }
-                    }
-                    Text(
-                        text = when {
-                            pendingRecoveryCount > 0 ->
+                        Text(
+                            text = if (pendingRecoveryCount > 0) {
                                 "发现 ${customState.recoverableTripDrafts.size} 条可恢复草稿、${customState.pendingFailedTrips.size} 条待重试保存行程，点击查看"
-                            totalTrips > 0 ->
-                                String.format(Locale.US, "已归档 %d 趟 · 累计 %.1f km · 支持热力轨迹与 GPX/CSV", totalTrips, totalKm)
-                            else ->
-                                "自动记录热力轨迹与能耗统计，支持一键导出 GPX / CSV"
-                        },
-                        fontSize = 12.sp,
-                        color = if (pendingRecoveryCount > 0) {
-                            Color(0xFFFF9500)
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        }
+                            } else {
+                                customState.tripPersistenceErrorMessage ?: "行程存储异常，点击前往「骑行」查看"
+                            },
+                            fontSize = 12.sp,
+                            color = Color(0xFFFF9500)
+                        )
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
-                Icon(
-                    Icons.AutoMirrored.Filled.KeyboardArrowRight,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
             }
         }
 
-        // 6. 快捷控制分组卡
+        // 5. 快捷控制分组卡
         val is25Mode = state.maxScaleKmh == 25.0
         val displayDelaySec = NitroBoostConfig.clampStrobeDelay(state.nitroStrobeDelaySec)
         val strobeBadge = when {

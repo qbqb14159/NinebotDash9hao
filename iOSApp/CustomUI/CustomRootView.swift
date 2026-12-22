@@ -41,8 +41,7 @@ struct CustomRootView: View {
                 CustomCockpitHomeView(
                     controller: controller,
                     customStore: customStore,
-                    dismissModalsToken: dismissModalsToken,
-                    onOpenRidesTab: { selectedTab = 1 }
+                    dismissModalsToken: dismissModalsToken
                 )
                 .tabItem {
                     Label("仪表", systemImage: "gauge.with.dots.needle.67percent")
@@ -148,7 +147,6 @@ struct CustomCockpitHomeView: View {
     @ObservedObject var controller: DashboardController
     @ObservedObject var customStore: CustomFeatureStore
     var dismissModalsToken: Int = 0
-    var onOpenRidesTab: () -> Void = {}
     @State private var showFullScreenHUD = false
     @State private var showThemeGallery = false
     @State private var showBLESettings = false
@@ -210,10 +208,7 @@ struct CustomCockpitHomeView: View {
                     // 4. 4 宫格状态与遥测总览
                     telemetryGridCard
 
-                    // 5. 骑行黑匣子记录快捷入口卡（切换至「骑行」Tab）
-                    tripBlackboxEntryCard
-
-                    // 6. 快捷驾驶控制分组卡
+                    // 5. 快捷驾驶控制分组卡
                     quickActionCard
                 }
                 .padding(.horizontal, 16)
@@ -702,45 +697,6 @@ struct CustomCockpitHomeView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(14)
         .customNativeCard(cornerRadius: 14)
-    }
-
-    private var tripBlackboxEntryCard: some View {
-        let count = customStore.recordedTrips.count
-        let totalKm = customStore.recordedTrips.reduce(0.0) { $0 + $1.summary.distanceKm }
-        let subtitle: String = count > 0
-            ? String(format: "已保存 %d 趟 · 累计 %.1f km · 热力轨迹与 GPX/CSV 导出", count, totalKm)
-            : "自动记录轨迹、能耗与压差极值，支持热力复盘与 GPX/CSV 导出"
-
-        return Button {
-            onOpenRidesTab()
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: "point.topleft.down.to.point.bottomright.curvepath.fill")
-                    .font(.title3.weight(.semibold))
-                    .foregroundStyle(.white)
-                    .frame(width: 40, height: 40)
-                    .background(Color.blue.gradient, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("骑行记录（黑匣子）")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text(subtitle)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-
-                Spacer()
-
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
-            }
-            .padding(14)
-            .customNativeCard(cornerRadius: 16)
-        }
-        .buttonStyle(.plain)
     }
 
     private var quickActionCard: some View {
