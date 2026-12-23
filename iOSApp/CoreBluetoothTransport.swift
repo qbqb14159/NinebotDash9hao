@@ -97,6 +97,12 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     // Independent tertiary peripheral slot for smart BLE BMS & metering modules (JK / JBD / ANT / Daly / TianPower / Yanyang / Lanbao / LuXing)
     // running simultaneously alongside Ninebot NUS, external motor controller, and passive Xiaoha scanning.
     private var bmsPeripheral: CBPeripheral?
+    private var bmsLifecycle = BMSConnectionLifecycleCoordinator()
+    private var bmsCancellingPeripheralsByKey: [String: CBPeripheral] = [:]
+    private var bmsDeferredReconnectPeripheral: CBPeripheral?
+    private var bmsCancelDrainWorkByKey: [String: DispatchWorkItem] = [:]
+    private var bmsActiveChannelToken: UInt64 = 0
+    private var bmsDiscoveredCandidateCache = BMSDiscoveredCandidateCache()
     private var bmsWriteCharacteristic: CBCharacteristic?
     private var bmsNotifyCharacteristic: CBCharacteristic?
     private var bmsRemainingServices: [CBService] = []
@@ -570,15 +576,31 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
         }
     }
 
-    fileprivate func bmsConnect(deviceID: String?, nameHint: String, profile: BMSBLEProfile) {
+    fileprivate func bmsConnect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: UInt64 = 0) {
         queue.async { [weak self] in
             guard let self else { return }
             self.cancelBMSSavedUUIDFallbackOnQueue()
             self.bmsFallbackScanWhileConnecting = false
-            self.cleanupBMSPeripheral(cancelConnection: true)
+            self.bmsDeferredReconnectPeripheral = nil
             let cleanedID = deviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
-            self.bmsPendingDeviceID = (cleanedID?.isEmpty == false) ? cleanedID : nil
-            self.bmsPendingNameHint = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let normalizedID = (cleanedID?.isEmpty == false) ? cleanedID : nil
+            let normalizedHint = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+            let action = self.bmsLifecycle.beginRequest(
+                attemptToken: attemptToken,
+                targetDeviceID: normalizedID,
+                nameHint: normalizedHint
+            )
+            if case .cancelPeripheral(let oldKey, _) = action {
+                if let oldPeripheral = self.bmsPeripheral {
+                    self.bmsCancellingPeripheralsByKey[oldKey] = oldPeripheral
+                }
+                self.cleanupBMSPeripheral(cancelConnection: true)
+                self.scheduleBMSCancelDrainTimeoutOnQueue(forPeripheralKey: oldKey)
+            } else {
+                self.cleanupBMSPeripheral(cancelConnection: false)
+            }
+            self.bmsPendingDeviceID = normalizedID
+            self.bmsPendingNameHint = normalizedHint
             self.bmsProfile = profile
             self.attemptPendingBMSConnectOnQueue()
         }
@@ -587,12 +609,22 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
     fileprivate func bmsDisconnect() {
         queue.async { [weak self] in
             guard let self else { return }
+            self.bmsDeferredReconnectPeripheral = nil
+            let action = self.bmsLifecycle.cancelAll()
             self.bmsPendingDeviceID = nil
             self.bmsPendingNameHint = nil
             self.bmsProfile = nil
             self.cancelBMSSavedUUIDFallbackOnQueue()
             self.bmsFallbackScanWhileConnecting = false
-            self.cleanupBMSPeripheral(cancelConnection: true)
+            if case .cancelPeripheral(let oldKey, _) = action {
+                if let oldPeripheral = self.bmsPeripheral {
+                    self.bmsCancellingPeripheralsByKey[oldKey] = oldPeripheral
+                }
+                self.cleanupBMSPeripheral(cancelConnection: true)
+                self.scheduleBMSCancelDrainTimeoutOnQueue(forPeripheralKey: oldKey)
+            } else {
+                self.cleanupBMSPeripheral(cancelConnection: false)
+            }
             self.syncUnderlyingScanOnQueue()
         }
     }
@@ -1166,16 +1198,32 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             stopXiaohaCycleTimerOnQueue()
             cleanupActivePeripheral(cancelConnection: false)
             cleanupControllerPeripheral(cancelConnection: false)
-            cleanupBMSPeripheral(cancelConnection: false)
+            self.cleanupBMSPeripheral(cancelConnection: false)
+            self.bmsCancellingPeripheralsByKey.removeAll()
+            self.bmsActiveChannelToken = 0
+            bmsDeferredReconnectPeripheral = nil
+            for work in self.bmsCancelDrainWorkByKey.values {
+                work.cancel()
+            }
+            self.bmsCancelDrainWorkByKey.removeAll()
+            let bmsLostToken = bmsLifecycle.handleBluetoothUnavailable()
             let attemptToken = controllerClientAttemptToken
             if mapped == .poweredOff {
                 onDisconnected?("系统蓝牙已关闭")
                 controllerAdapter?.onDisconnected?(attemptToken, "系统蓝牙已关闭")
-                bmsAdapter?.onDisconnected?("系统蓝牙已关闭")
+                if let token = bmsLostToken, token != 0, let cb = bmsAdapter?.onDisconnectedAttempt {
+                    cb(token, "系统蓝牙已关闭")
+                } else {
+                    bmsAdapter?.onDisconnected?("系统蓝牙已关闭")
+                }
             } else if mapped == .unauthorized {
                 onDisconnected?("未授予蓝牙权限")
                 controllerAdapter?.onDisconnected?(attemptToken, "未授予蓝牙权限")
-                bmsAdapter?.onDisconnected?("未授予蓝牙权限")
+                if let token = bmsLostToken, token != 0, let cb = bmsAdapter?.onDisconnectedAttempt {
+                    cb(token, "未授予蓝牙权限")
+                } else {
+                    bmsAdapter?.onDisconnected?("未授予蓝牙权限")
+                }
             }
         }
     }
@@ -1378,25 +1426,29 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             initiateControllerPeripheralConnection(peripheral, isSavedUUIDAttempt: false)
         }
 
-        // Independent Smart BMS scan matching
-        let canSwitchBMSFromStaleUUID = bmsFallbackScanWhileConnecting
-            && bmsPeripheral?.state != .connected
-            && bmsPeripheral?.identifier != peripheral.identifier
-        let bmsIDMatched = bmsPendingDeviceID.map { $0.caseInsensitiveCompare(peripheral.identifier.uuidString) == .orderedSame } ?? false
-        let bmsNameMatched: Bool = {
-            guard let targetBMSName = bmsPendingNameHint, !targetBMSName.isEmpty else { return false }
-            return matchesControllerNameHint(advName, target: targetBMSName) || matchesControllerNameHint(gapName, target: targetBMSName)
-        }()
-        if (bmsPeripheral == nil || canSwitchBMSFromStaleUUID),
+        // Independent Smart BMS scan matching (NAV-17 / NAV-21 / NAV-24: merge split advertisement
+        // and scan-response packets field-by-field per UUID so missing fields never overwrite valid names;
+        // when an explicit target UUID is configured, same-name devices with a different UUID MUST NOT match).
+        let bmsCandidate = bmsDiscoveredCandidateCache.upsert(
+            peripheralKey: peripheral.identifier.uuidString,
+            advertisedName: advName,
+            peripheralName: gapName
+        )
+        let bmsCandidateMatched = BMSDeviceTargetMatcher.matches(
+            configuredDeviceID: bmsPendingDeviceID,
+            nameHint: bmsPendingNameHint,
+            candidateDeviceID: bmsCandidate.peripheralKey,
+            candidateNames: bmsCandidate.candidateNames
+        )
+        if bmsPeripheral == nil,
+           bmsDeferredReconnectPeripheral == nil,
            bmsProfile != nil,
            peripheral.identifier != activePeripheral?.identifier,
            peripheral.identifier != controllerPeripheral?.identifier,
-           (bmsIDMatched || bmsNameMatched) {
-            if canSwitchBMSFromStaleUUID {
-                cleanupBMSPeripheral(cancelConnection: true)
-            }
-            bmsAdapter?.onLog?("扫描命中目标 BMS \(trimmed)（RSSI=\(RSSI.intValue) dBm），正在建链…")
-            initiateBMSPeripheralConnection(peripheral, isSavedUUIDAttempt: false)
+           bmsCandidateMatched {
+            let logName = bmsCandidate.displayName.isEmpty ? trimmed : bmsCandidate.displayName
+            bmsAdapter?.onLog?("扫描命中目标 BMS \(logName)（RSSI=\(RSSI.intValue) dBm），正在建链…")
+            initiateBMSPeripheralConnection(peripheral, candidate: bmsCandidate, isSavedUUIDAttempt: false)
         }
     }
 
@@ -1431,14 +1483,22 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             peripheral.discoverServices(nil)
             return
         }
-        if peripheral.identifier == bmsPeripheral?.identifier {
-            cancelBMSSavedUUIDFallbackOnQueue()
-            bmsFallbackScanWhileConnecting = false
-            syncUnderlyingScanOnQueue()
-            let idStr = peripheral.identifier.uuidString
-            lock.withLock { _connectedBMSPeripheralID = idStr }
-            bmsAdapter?.onLog?("BMS 物理建链成功，正在发现数据服务…")
-            peripheral.discoverServices(nil)
+        let bmsKey = peripheral.identifier.uuidString
+        if peripheral === bmsPeripheral || bmsLifecycle.isActivePeripheral(bmsKey) || bmsLifecycle.hasPendingCancel(for: bmsKey) {
+            switch bmsLifecycle.handleDidConnect(peripheralKey: bmsKey) {
+            case .proceedDiscoverServices(_, let channelToken):
+                bmsActiveChannelToken = channelToken
+                cancelBMSSavedUUIDFallbackOnQueue()
+                bmsFallbackScanWhileConnecting = false
+                syncUnderlyingScanOnQueue()
+                lock.withLock { _connectedBMSPeripheralID = bmsKey }
+                bmsAdapter?.onLog?("BMS 物理建链成功，正在发现数据服务…")
+                peripheral.discoverServices(nil)
+            case .ignoreDuplicateOrStale:
+                break
+            case .cancelUnexpectedPeripheral:
+                central.cancelPeripheralConnection(peripheral)
+            }
         }
     }
 
@@ -1457,9 +1517,13 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             controllerAdapter?.onDisconnected?(token, "建链失败：\(error?.localizedDescription ?? "未知错误")")
             return
         }
-        if peripheral.identifier == bmsPeripheral?.identifier {
-            cleanupBMSPeripheral(cancelConnection: false)
-            bmsAdapter?.onDisconnected?("建链失败：\(error?.localizedDescription ?? "未知错误")")
+        let bmsKey = peripheral.identifier.uuidString
+        if peripheral === bmsPeripheral || bmsLifecycle.isActivePeripheral(bmsKey) || bmsLifecycle.hasPendingCancel(for: bmsKey) || bmsLifecycle.hasUnconfirmedPriorCancel(for: bmsKey) {
+            handleBMSTerminationOnQueue(
+                peripheral: peripheral,
+                kind: .didFailToConnect,
+                reason: "建链失败：\(error?.localizedDescription ?? "未知错误")"
+            )
         }
     }
 
@@ -1501,9 +1565,13 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             controllerAdapter?.onDisconnected?(token, error?.localizedDescription ?? "控制器蓝牙已断开")
             return
         }
-        if peripheral.identifier == bmsPeripheral?.identifier {
-            cleanupBMSPeripheral(cancelConnection: false)
-            bmsAdapter?.onDisconnected?(error?.localizedDescription ?? "BMS 蓝牙已断开")
+        let bmsKey = peripheral.identifier.uuidString
+        if peripheral === bmsPeripheral || bmsLifecycle.isActivePeripheral(bmsKey) || bmsLifecycle.hasPendingCancel(for: bmsKey) || bmsLifecycle.hasUnconfirmedPriorCancel(for: bmsKey) {
+            handleBMSTerminationOnQueue(
+                peripheral: peripheral,
+                kind: .didDisconnect,
+                reason: error?.localizedDescription ?? "BMS 蓝牙已断开"
+            )
         }
     }
 
@@ -1528,7 +1596,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             handleControllerDiscoveredServices(peripheral, error: error)
             return
         }
-        if peripheral.identifier == bmsPeripheral?.identifier {
+        if peripheral === bmsPeripheral, bmsLifecycle.isActivePeripheral(peripheral.identifier.uuidString) {
             handleBMSDiscoveredServices(peripheral, error: error)
         }
     }
@@ -1569,7 +1637,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             handleControllerDiscoveredCharacteristics(peripheral, service: service, error: error)
             return
         }
-        if peripheral.identifier == bmsPeripheral?.identifier {
+        if peripheral === bmsPeripheral, bmsLifecycle.isActivePeripheral(peripheral.identifier.uuidString) {
             handleBMSDiscoveredCharacteristics(peripheral, service: service, error: error)
         }
     }
@@ -1615,7 +1683,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
                 bmsAdapter?.onLog?("开启 BMS 通知通道失败：\(error.localizedDescription)")
                 advanceBMSChannelOrDisconnect(peripheral)
             } else if characteristic.isNotifying {
-                markBMSChannelReady(peripheral, notify: characteristic)
+                markBMSChannelReady(peripheral, notify: characteristic, channelToken: bmsActiveChannelToken)
             }
         }
     }
@@ -1634,7 +1702,19 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             return
         }
         if peripheral === bmsPeripheral, characteristic === bmsNotifyCharacteristic, bmsNotifiedReady {
-            bmsAdapter?.onNotification?(data)
+            switch bmsLifecycle.handleNotification(
+                peripheralKey: peripheral.identifier.uuidString,
+                channelToken: bmsActiveChannelToken
+            ) {
+            case .emitNotification(let token):
+                if let cb = bmsAdapter?.onNotificationAttempt, token != 0 {
+                    cb(token, data)
+                } else {
+                    bmsAdapter?.onNotification?(data)
+                }
+            case .ignoreStale:
+                break
+            }
         }
     }
 
@@ -2226,6 +2306,23 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
         }
     }
 
+    private func mapBMSPhysicalState(_ state: CBPeripheralState) -> BMSPhysicalPeripheralState {
+        switch state {
+        case .disconnected: return .disconnected
+        case .connecting: return .connecting
+        case .connected: return .connected
+        case .disconnecting: return .disconnecting
+        @unknown default: return .unknown
+        }
+    }
+
+    private func bmsCandidate(for peripheral: CBPeripheral) -> BMSDiscoveredCandidate {
+        bmsDiscoveredCandidateCache.candidate(
+            for: peripheral.identifier.uuidString,
+            livePeripheralName: peripheral.name
+        )
+    }
+
     private func attemptPendingBMSConnectOnQueue() {
         guard central.state == .poweredOn else {
             bmsAdapter?.onLog?("蓝牙尚未就绪，等待开启后连接 BMS / 计量模块…")
@@ -2233,48 +2330,76 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
         }
         guard bmsProfile != nil else { return }
 
-        // 1. Direct retrieve by saved peripheral UUID
-        if let idStr = bmsPendingDeviceID,
-           let uuid = UUID(uuidString: idStr),
-           uuid != activePeripheral?.identifier,
-           uuid != controllerPeripheral?.identifier,
-           let known = central.retrievePeripherals(withIdentifiers: [uuid]).first {
-            bmsAdapter?.onLog?("正在尝试直连已记住的 BMS / 计量模块 UUID…")
-            initiateBMSPeripheralConnection(known, isSavedUUIDAttempt: true)
+        // 1. Direct retrieve by saved peripheral UUID (NAV-17: when explicit UUID is configured,
+        //    NEVER fall back to matching a different-UUID peripheral by name).
+        if let idStr = bmsPendingDeviceID {
+            if let uuid = UUID(uuidString: idStr),
+               uuid != activePeripheral?.identifier,
+               uuid != controllerPeripheral?.identifier,
+               let known = central.retrievePeripherals(withIdentifiers: [uuid]).first {
+                bmsAdapter?.onLog?("正在尝试直连已记住的 BMS / 计量模块 UUID…")
+                initiateBMSPeripheralConnection(known, candidate: bmsCandidate(for: known), isSavedUUIDAttempt: true)
+                return
+            }
+            bmsAdapter?.onLog?("正在扫描已绑定的 BMS / 计量模块 UUID…")
+            syncUnderlyingScanOnQueue()
             return
         }
 
-        // 2. Match cached peripheral by name
+        // 2. First-time connection without configured UUID: match cached peripheral by advertised or GAP name (NAV-21)
         if let nameHint = bmsPendingNameHint, !nameHint.isEmpty {
-            if let match = discoveredPeripherals.values.first(where: {
-                $0.identifier != activePeripheral?.identifier
-                    && $0.identifier != controllerPeripheral?.identifier
-                    && matchesControllerNameHint($0.name, target: nameHint)
+            if let match = discoveredPeripherals.values.first(where: { peripheral in
+                guard peripheral.identifier != activePeripheral?.identifier,
+                      peripheral.identifier != controllerPeripheral?.identifier else { return false }
+                let candidate = bmsCandidate(for: peripheral)
+                return BMSDeviceTargetMatcher.matches(
+                    configuredDeviceID: nil,
+                    nameHint: nameHint,
+                    candidateDeviceID: candidate.peripheralKey,
+                    candidateNames: candidate.candidateNames
+                )
             }) {
-                initiateBMSPeripheralConnection(match, isSavedUUIDAttempt: false)
+                initiateBMSPeripheralConnection(match, candidate: bmsCandidate(for: match), isSavedUUIDAttempt: false)
                 return
             }
             bmsAdapter?.onLog?("正在按名称「\(nameHint)」扫描附近 BMS / 计量模块…")
             syncUnderlyingScanOnQueue()
-        } else if bmsPendingDeviceID != nil {
-            bmsAdapter?.onLog?("正在扫描已绑定的 BMS / 计量模块…")
-            syncUnderlyingScanOnQueue()
         }
     }
 
-    private func initiateBMSPeripheralConnection(_ peripheral: CBPeripheral, isSavedUUIDAttempt: Bool) {
+    private func initiateBMSPeripheralConnection(
+        _ peripheral: CBPeripheral,
+        candidate: BMSDiscoveredCandidate,
+        isSavedUUIDAttempt: Bool
+    ) {
+        let key = peripheral.identifier.uuidString
+        switch bmsLifecycle.initiateCandidate(candidate, isSavedUUIDAttempt: isSavedUUIDAttempt) {
+        case .rejectTargetMismatch, .ignoreNoActiveRequest:
+            return
+        case .deferUntilCancelDrains:
+            bmsDeferredReconnectPeripheral = peripheral
+            scheduleBMSCancelDrainTimeoutOnQueue(forPeripheralKey: key)
+            syncUnderlyingScanOnQueue()
+        case .connectNow:
+            beginImmediateBMSConnectOnQueue(peripheral, isSavedUUIDAttempt: isSavedUUIDAttempt)
+        }
+    }
+
+    private func beginImmediateBMSConnectOnQueue(_ peripheral: CBPeripheral, isSavedUUIDAttempt: Bool) {
         cancelBMSSavedUUIDFallbackOnQueue()
         bmsFallbackScanWhileConnecting = false
+        bmsDeferredReconnectPeripheral = nil
         bmsPeripheral = peripheral
         resetBMSChannels()
         peripheral.delegate = self
         syncUnderlyingScanOnQueue()
         central.connect(peripheral, options: nil)
-        if isSavedUUIDAttempt {
+        // NAV-17: Only allow supplemental scan while connecting when NO explicit target UUID is locked.
+        if isSavedUUIDAttempt && bmsPendingDeviceID == nil {
             let work = DispatchWorkItem { [weak self] in
                 guard let self,
                       let active = self.bmsPeripheral,
-                      active.identifier == peripheral.identifier,
+                      active === peripheral,
                       active.state != .connected else { return }
                 self.bmsFallbackScanWhileConnecting = true
                 self.bmsAdapter?.onLog?("已记住的 BMS 设备地址暂未响应，自动切换按名称扫描广播…")
@@ -2285,7 +2410,7 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
                     guard let self,
                           self.bmsFallbackScanWhileConnecting,
                           let current = self.bmsPeripheral,
-                          current.identifier == peripheral.identifier,
+                          current === peripheral,
                           current.state != .connected else { return }
                     self.bmsFallbackScanWhileConnecting = false
                     self.bmsFallbackScanWindowWork = nil
@@ -2297,6 +2422,90 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
             }
             bmsSavedUUIDFallbackWork = work
             queue.asyncAfter(deadline: .now() + 3.0, execute: work)
+        }
+    }
+
+    private func scheduleBMSCancelDrainTimeoutOnQueue(forPeripheralKey key: String) {
+        bmsCancelDrainWorkByKey[key]?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.bmsCancelDrainWorkByKey.removeValue(forKey: key)
+            let trackedPeripheral: CBPeripheral? = self.bmsCancellingPeripheralsByKey[key]
+                ?? (self.bmsDeferredReconnectPeripheral?.identifier.uuidString == key ? self.bmsDeferredReconnectPeripheral : nil)
+                ?? UUID(uuidString: key).flatMap { self.central.retrievePeripherals(withIdentifiers: [$0]).first }
+            let observedState: BMSPhysicalPeripheralState = trackedPeripheral.map { self.mapBMSPhysicalState($0.state) } ?? .unknown
+            switch self.bmsLifecycle.handleCancelDrainTimeout(peripheralKey: key, observedPhysicalState: observedState) {
+            case .retryCancel:
+                if let p = trackedPeripheral, p.state != .disconnected {
+                    self.central.cancelPeripheralConnection(p)
+                }
+                self.scheduleBMSCancelDrainTimeoutOnQueue(forPeripheralKey: key)
+            case .abortDeferredDueToStuckCancel(_, let token):
+                self.bmsDeferredReconnectPeripheral = nil
+                let reason = "旧 BMS 蓝牙连接取消超时，稍后重试"
+                if let cb = self.bmsAdapter?.onDisconnectedAttempt, token != 0 {
+                    cb(token, reason)
+                } else {
+                    self.bmsAdapter?.onDisconnected?(reason)
+                }
+            case .startDeferredConnect(let deferredKey, _, let isSaved):
+                self.bmsCancellingPeripheralsByKey.removeValue(forKey: key)
+                if let deferred = self.bmsDeferredReconnectPeripheral,
+                   deferred.identifier.uuidString == deferredKey {
+                    self.beginImmediateBMSConnectOnQueue(deferred, isSavedUUIDAttempt: isSaved)
+                } else {
+                    self.attemptPendingBMSConnectOnQueue()
+                }
+            default:
+                if !self.bmsLifecycle.hasPendingCancel(for: key) {
+                    self.bmsCancellingPeripheralsByKey.removeValue(forKey: key)
+                }
+            }
+        }
+        bmsCancelDrainWorkByKey[key] = work
+        queue.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func handleBMSTerminationOnQueue(
+        peripheral: CBPeripheral,
+        kind: BMSTerminationEventKind,
+        reason: String
+    ) {
+        let key = peripheral.identifier.uuidString
+        let observedState = mapBMSPhysicalState(peripheral.state)
+        switch bmsLifecycle.handleTermination(
+            peripheralKey: key,
+            kind: kind,
+            observedPhysicalState: observedState
+        ) {
+        case .ignoredStaleCancel:
+            if !bmsLifecycle.hasPendingCancel(for: key) {
+                bmsCancellingPeripheralsByKey.removeValue(forKey: key)
+                bmsCancelDrainWorkByKey.removeValue(forKey: key)?.cancel()
+            }
+            return
+        case .startDeferredConnect(let deferredKey, _, let isSaved):
+            bmsCancellingPeripheralsByKey.removeValue(forKey: key)
+            bmsCancelDrainWorkByKey.removeValue(forKey: key)?.cancel()
+            if let deferred = bmsDeferredReconnectPeripheral,
+               deferred.identifier.uuidString == deferredKey {
+                beginImmediateBMSConnectOnQueue(deferred, isSavedUUIDAttempt: isSaved)
+            } else {
+                attemptPendingBMSConnectOnQueue()
+            }
+        case .reissueConnectAfterLateCancel:
+            if peripheral === bmsPeripheral {
+                central.connect(peripheral, options: nil)
+            }
+        case .emitDisconnected(let token):
+            cleanupBMSPeripheral(cancelConnection: false)
+            if let cb = bmsAdapter?.onDisconnectedAttempt, token != 0 {
+                cb(token, reason)
+            } else {
+                bmsAdapter?.onDisconnected?(reason)
+            }
+        case .retryCancel, .abortDeferredDueToStuckCancel, .ignoreUnknown:
+            return
         }
     }
 
@@ -2363,8 +2572,17 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
                     canWrite: characteristic.properties.contains(.write) || characteristic.properties.contains(.writeWithoutResponse),
                     canNotify: characteristic.properties.contains(.notify) || characteristic.properties.contains(.indicate))
             }
-            bmsRemainingChannels = profile.endpoints(forService: service.uuid.uuidString, characteristics: properties).map { pair in
-                (write: pair.write.map { chars[$0] }, notify: chars[pair.notify])
+            let serviceUUIDStr = service.uuid.uuidString
+            bmsRemainingChannels = profile.endpoints(forService: serviceUUIDStr, characteristics: properties).compactMap { pair in
+                let writeChar = pair.write.map { chars[$0] }
+                let notifyChar = chars[pair.notify]
+                let sig = BMSConnectionLifecycleCoordinator.channelSignature(
+                    serviceUUID: serviceUUIDStr,
+                    writeUUID: writeChar?.uuid.uuidString,
+                    notifyUUID: notifyChar.uuid.uuidString
+                )
+                guard !bmsLifecycle.hasTriedChannelSignature(sig) else { return nil }
+                return (write: writeChar, notify: notifyChar)
             }
         }
         advanceBMSChannelOrDisconnect(peripheral)
@@ -2380,45 +2598,105 @@ final class CoreBluetoothTransport: NSObject, BLETransport, CBCentralManagerDele
 
     private func useNextBMSChannel(on peripheral: CBPeripheral) -> Bool {
         guard !bmsRemainingChannels.isEmpty || !bmsRemainingServices.isEmpty else { return false }
-        bmsNotifiedReady = false
-        bmsSetupTimeout?.cancel()
-        let timeout = DispatchWorkItem { [weak self, weak peripheral] in
-            guard let self, let peripheral, peripheral === self.bmsPeripheral, !self.bmsNotifiedReady else { return }
-            self.bmsAdapter?.onLog?("BMS 通道初始化超时（8s），尝试下一候选通道…")
-            self.advanceBMSChannelOrDisconnect(peripheral)
+        let peekNext = bmsRemainingChannels.first
+        let nextNotifyKey: String? = peekNext.map {
+            BMSConnectionLifecycleCoordinator.notifyCharacteristicKey(
+                serviceUUID: $0.notify.service?.uuid.uuidString,
+                notifyUUID: $0.notify.uuid.uuidString
+            )
         }
-        bmsSetupTimeout = timeout
-        queue.asyncAfter(deadline: .now() + 8, execute: timeout)
-
-        let previous = bmsNotifyCharacteristic
-        let next = bmsRemainingChannels.isEmpty ? nil : bmsRemainingChannels.removeFirst()
-        bmsNotifyCharacteristic = next?.notify
-        bmsWriteCharacteristic = next?.write
-        if let previous, previous !== next?.notify, previous.isNotifying {
-            peripheral.setNotifyValue(false, for: previous)
-        }
-        if let next {
-            if next.notify.isNotifying {
-                markBMSChannelReady(peripheral, notify: next.notify)
-            } else {
-                peripheral.setNotifyValue(true, for: next.notify)
+        let sharesAdjacentNotify = (bmsNotifyCharacteristic != nil && peekNext != nil && bmsNotifyCharacteristic === peekNext?.notify)
+        switch bmsLifecycle.beginChannelSwitch(
+            peripheralKey: peripheral.identifier.uuidString,
+            nextNotifyKey: nextNotifyKey,
+            sharesNotifyCharacteristic: sharesAdjacentNotify
+        ) {
+        case .switched(_, let nextChannelToken):
+            bmsActiveChannelToken = nextChannelToken
+            bmsNotifiedReady = false
+            bmsSetupTimeout?.cancel()
+            let timeout = DispatchWorkItem { [weak self, weak peripheral] in
+                guard let self,
+                      let peripheral,
+                      peripheral === self.bmsPeripheral,
+                      self.bmsActiveChannelToken == nextChannelToken,
+                      !self.bmsNotifiedReady else { return }
+                self.bmsAdapter?.onLog?("BMS 通道初始化超时（8s），尝试下一候选通道…")
+                self.advanceBMSChannelOrDisconnect(peripheral)
             }
-        } else {
-            let service = bmsRemainingServices.removeFirst()
-            bmsDiscoveringService = service
-            peripheral.discoverCharacteristics(nil, for: service)
+            bmsSetupTimeout = timeout
+            queue.asyncAfter(deadline: .now() + 8, execute: timeout)
+
+            let previous = bmsNotifyCharacteristic
+            let next = bmsRemainingChannels.isEmpty ? nil : bmsRemainingChannels.removeFirst()
+            bmsNotifyCharacteristic = next?.notify
+            bmsWriteCharacteristic = next?.write
+            if let previous, previous !== next?.notify, previous.isNotifying {
+                peripheral.setNotifyValue(false, for: previous)
+            }
+            if let next {
+                let sig = BMSConnectionLifecycleCoordinator.channelSignature(
+                    serviceUUID: next.notify.service?.uuid.uuidString,
+                    writeUUID: next.write?.uuid.uuidString,
+                    notifyUUID: next.notify.uuid.uuidString
+                )
+                bmsLifecycle.recordTriedChannelSignature(sig)
+                if next.notify.isNotifying {
+                    queue.async { [weak self, weak peripheral] in
+                        guard let self,
+                              let peripheral,
+                              peripheral === self.bmsPeripheral,
+                              self.bmsActiveChannelToken == nextChannelToken,
+                              self.bmsNotifyCharacteristic === next.notify else { return }
+                        self.markBMSChannelReady(peripheral, notify: next.notify, channelToken: nextChannelToken)
+                    }
+                } else {
+                    peripheral.setNotifyValue(true, for: next.notify)
+                }
+            } else {
+                let service = bmsRemainingServices.removeFirst()
+                bmsDiscoveringService = service
+                peripheral.discoverCharacteristics(nil, for: service)
+            }
+            return true
+        case .reconnectRequired(let reqKey, _):
+            bmsCancellingPeripheralsByKey[reqKey] = peripheral
+            bmsDeferredReconnectPeripheral = peripheral
+            bmsAdapter?.onLog?("检测到候选 BMS 通道复用历史通知特征，主动重连以隔离旧通道迟到回包…")
+            cleanupBMSPeripheral(cancelConnection: true)
+            scheduleBMSCancelDrainTimeoutOnQueue(forPeripheralKey: reqKey)
+            return true
+        case .ignoreStale:
+            return false
         }
-        return true
     }
 
-    private func markBMSChannelReady(_ peripheral: CBPeripheral, notify: CBCharacteristic) {
-        guard !bmsNotifiedReady else { return }
-        bmsSetupTimeout?.cancel()
-        bmsSetupTimeout = nil
-        bmsNotifiedReady = true
-        let name = (peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        bmsAdapter?.onLog?("BMS 通知通道已开启（写入 \(bmsWriteCharacteristic?.uuid.uuidString ?? "无")、通知 \(notify.uuid.uuidString)）")
-        bmsAdapter?.onConnected?(name, peripheral.identifier.uuidString, notify.service?.uuid.uuidString)
+    private func markBMSChannelReady(_ peripheral: CBPeripheral, notify: CBCharacteristic, channelToken: UInt64) {
+        guard peripheral === bmsPeripheral,
+              characteristicMatchesActiveBMSNotify(notify),
+              !bmsNotifiedReady else { return }
+        switch bmsLifecycle.handleChannelReady(
+            peripheralKey: peripheral.identifier.uuidString,
+            channelToken: channelToken
+        ) {
+        case .emitConnected(let token, _):
+            bmsSetupTimeout?.cancel()
+            bmsSetupTimeout = nil
+            bmsNotifiedReady = true
+            let name = (peripheral.name ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            bmsAdapter?.onLog?("BMS 通知通道已开启（写入 \(bmsWriteCharacteristic?.uuid.uuidString ?? "无")、通知 \(notify.uuid.uuidString)）")
+            if let cb = bmsAdapter?.onConnectedAttempt, token != 0 {
+                cb(token, name, peripheral.identifier.uuidString, notify.service?.uuid.uuidString)
+            } else {
+                bmsAdapter?.onConnected?(name, peripheral.identifier.uuidString, notify.service?.uuid.uuidString)
+            }
+        case .ignoreStale:
+            break
+        }
+    }
+
+    private func characteristicMatchesActiveBMSNotify(_ notify: CBCharacteristic) -> Bool {
+        bmsNotifyCharacteristic === notify
     }
 }
 
@@ -2459,6 +2737,9 @@ private final class CoreBluetoothBMSChannelAdapter: BMSBLETransport {
     var onDisconnected: ((String?) -> Void)?
     var onNotification: ((Data) -> Void)?
     var onLog: ((String) -> Void)?
+    var onConnectedAttempt: ((UInt64, String, String, String?) -> Void)?
+    var onDisconnectedAttempt: ((UInt64, String?) -> Void)?
+    var onNotificationAttempt: ((UInt64, Data) -> Void)?
 
     init(owner: CoreBluetoothTransport) {
         self.owner = owner
@@ -2467,7 +2748,10 @@ private final class CoreBluetoothBMSChannelAdapter: BMSBLETransport {
     func startScan() { owner?.bmsStartScan() }
     func stopScan() { owner?.bmsStopScan() }
     func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile) {
-        owner?.bmsConnect(deviceID: deviceID, nameHint: nameHint, profile: profile)
+        owner?.bmsConnect(deviceID: deviceID, nameHint: nameHint, profile: profile, attemptToken: 0)
+    }
+    func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: UInt64) {
+        owner?.bmsConnect(deviceID: deviceID, nameHint: nameHint, profile: profile, attemptToken: attemptToken)
     }
     func disconnect() { owner?.bmsDisconnect() }
     func tryNextReadChannel() -> Bool { owner?.bmsTryNextReadChannel() ?? false }

@@ -841,6 +841,184 @@ public enum BackgroundPowerPolicy {
     ) -> Bool {
         powerSavingEnabled && !appForeground && !isStreaming && !hasHTTPStreamClients
     }
+
+    /// Unified production input for home `192.168.1.x` ambiguous-subnet background quiet policy (WIFI-01).
+    public struct DashboardWiFiBackgroundInput: Sendable, Equatable {
+        public var appForeground: Bool
+        public var powerSavingEnabled: Bool
+        public var isStreaming: Bool
+        public var hasHTTPStreamClients: Bool
+        public var isVehicleBLEConnected: Bool
+        public var hasEverConnectedBLE: Bool
+        public var autoConnectAndCastEnabled: Bool
+        public var hasDetectedDashboardWiFi: Bool
+        public var isUnambiguousDashboardSubnet: Bool
+        public var isAmbiguousSubnetSuppressed: Bool
+        public var hasActivePendingAutoCastWindow: Bool
+        public var hasAutoCastDelayTarget: Bool
+        public var stoppedByDashboardExit: Bool
+        public var idle5013ConsecutiveMisses: Int
+
+        public init(
+            appForeground: Bool,
+            powerSavingEnabled: Bool,
+            isStreaming: Bool,
+            hasHTTPStreamClients: Bool,
+            isVehicleBLEConnected: Bool,
+            hasEverConnectedBLE: Bool,
+            autoConnectAndCastEnabled: Bool,
+            hasDetectedDashboardWiFi: Bool,
+            isUnambiguousDashboardSubnet: Bool,
+            isAmbiguousSubnetSuppressed: Bool,
+            hasActivePendingAutoCastWindow: Bool,
+            hasAutoCastDelayTarget: Bool,
+            stoppedByDashboardExit: Bool,
+            idle5013ConsecutiveMisses: Int
+        ) {
+            self.appForeground = appForeground
+            self.powerSavingEnabled = powerSavingEnabled
+            self.isStreaming = isStreaming
+            self.hasHTTPStreamClients = hasHTTPStreamClients
+            self.isVehicleBLEConnected = isVehicleBLEConnected
+            self.hasEverConnectedBLE = hasEverConnectedBLE
+            self.autoConnectAndCastEnabled = autoConnectAndCastEnabled
+            self.hasDetectedDashboardWiFi = hasDetectedDashboardWiFi
+            self.isUnambiguousDashboardSubnet = isUnambiguousDashboardSubnet
+            self.isAmbiguousSubnetSuppressed = isAmbiguousSubnetSuppressed
+            self.hasActivePendingAutoCastWindow = hasActivePendingAutoCastWindow
+            self.hasAutoCastDelayTarget = hasAutoCastDelayTarget
+            self.stoppedByDashboardExit = stoppedByDashboardExit
+            self.idle5013ConsecutiveMisses = max(0, idle5013ConsecutiveMisses)
+        }
+    }
+
+    public struct DashboardWiFiBackgroundDecision: Sendable, Equatable {
+        /// True when on an ambiguous home subnet (e.g. `192.168.1.x`) with no confirmed vehicle BLE,
+        /// no streaming, and no HTTP clients, while backgrounded or already suppressed.
+        public let isAmbiguousHomeQuiet: Bool
+        /// Whether background active BLE connect scan is permitted.
+        public let allowBackgroundConnectScan: Bool
+        /// Unified gate for BOTH Timer-based and BLE-telemetry-callback 2s Wi-Fi periodic checks.
+        public let shouldRunPeriodicWiFiPoll: Bool
+        /// Idle UDP 5013 probe interval in seconds, or `nil` when 5013 probing must not run.
+        public let idle5013ProbeIntervalSec: TimeInterval?
+    }
+
+    /// Evaluates background BLE scan permission, unified 2s Wi-Fi polling, and idle UDP 5013 probing (WIFI-01).
+    /// Ambiguous home-subnet quiet suppression is strictly independent of `powerSavingEnabled`.
+    public static func evaluateDashboardWiFiBackground(
+        _ input: DashboardWiFiBackgroundInput
+    ) -> DashboardWiFiBackgroundDecision {
+        let bleStandby = shouldUseBLEBackgroundStandby(
+            appForeground: input.appForeground,
+            isStreaming: input.isStreaming,
+            hasHTTPStreamClients: input.hasHTTPStreamClients,
+            powerSavingEnabled: input.powerSavingEnabled
+        )
+        let isAmbiguousHomeQuiet = input.hasDetectedDashboardWiFi
+            && !input.isUnambiguousDashboardSubnet
+            && !input.isVehicleBLEConnected
+            && !input.isStreaming
+            && !input.hasHTTPStreamClients
+            && (input.isAmbiguousSubnetSuppressed || !input.appForeground)
+
+        let allowBackgroundConnectScan: Bool
+        if !input.appForeground && isAmbiguousHomeQuiet {
+            // Independent of `powerSavingEnabled`: never keep active background BLE scan open
+            // on a quiet/suppressed home 192.168.1.x subnet without confirmed vehicle BLE.
+            allowBackgroundConnectScan = false
+        } else {
+            let allowPendingBgScan = input.hasActivePendingAutoCastWindow && input.isUnambiguousDashboardSubnet
+            allowBackgroundConnectScan = !bleStandby || allowPendingBgScan || input.hasAutoCastDelayTarget
+        }
+
+        let shouldRunPeriodicWiFiPoll = input.hasEverConnectedBLE
+            && input.autoConnectAndCastEnabled
+            && !isAmbiguousHomeQuiet
+            && (input.appForeground || !input.powerSavingEnabled)
+
+        let idle5013ProbeIntervalSec: TimeInterval?
+        if !input.isStreaming,
+           input.stoppedByDashboardExit,
+           input.hasDetectedDashboardWiFi,
+           (input.isUnambiguousDashboardSubnet || input.isVehicleBLEConnected) {
+            idle5013ProbeIntervalSec = (!input.isUnambiguousDashboardSubnet && input.idle5013ConsecutiveMisses >= 3) ? 30.0 : 3.0
+        } else {
+            idle5013ProbeIntervalSec = nil
+        }
+
+        return DashboardWiFiBackgroundDecision(
+            isAmbiguousHomeQuiet: isAmbiguousHomeQuiet,
+            allowBackgroundConnectScan: allowBackgroundConnectScan,
+            shouldRunPeriodicWiFiPoll: shouldRunPeriodicWiFiPoll,
+            idle5013ProbeIntervalSec: idle5013ProbeIntervalSec
+        )
+    }
+
+    /// Production state-transition applier used by `DashboardController` (WIFI-02) to guarantee that
+    /// every BLE/Wi-Fi/foreground/streaming/HTTP/powerSaving state transition immediately re-evaluates
+    /// and pushes changed `allowBackgroundConnectScan`, `shouldRunPeriodicWiFiPoll`, and `bleStandby`
+    /// decisions to the underlying transport and timer without redundant high-frequency churn.
+    public struct DashboardWiFiBackgroundApplier: Sendable, Equatable {
+        public struct AppliedSnapshot: Sendable, Equatable {
+            public let inBackground: Bool
+            public let pauseXiaoha: Bool
+            public let bleStandby: Bool
+            public let decision: DashboardWiFiBackgroundDecision
+        }
+
+        public struct ApplyResult: Sendable, Equatable {
+            public let decision: DashboardWiFiBackgroundDecision
+            public let bleStandby: Bool
+            public let shouldUpdateBLEStandby: Bool
+            public let shouldUpdateTransportBackground: Bool
+            public let shouldUpdateWiFiTimer: Bool
+        }
+
+        public private(set) var lastApplied: AppliedSnapshot?
+
+        public init() {}
+
+        public mutating func apply(
+            input: DashboardWiFiBackgroundInput,
+            pauseXiaoha: Bool,
+            force: Bool = false
+        ) -> ApplyResult {
+            let decision = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(input)
+            let bleStandby = BackgroundPowerPolicy.shouldUseBLEBackgroundStandby(
+                appForeground: input.appForeground,
+                isStreaming: input.isStreaming,
+                hasHTTPStreamClients: input.hasHTTPStreamClients,
+                powerSavingEnabled: input.powerSavingEnabled
+            )
+            let next = AppliedSnapshot(
+                inBackground: !input.appForeground,
+                pauseXiaoha: pauseXiaoha,
+                bleStandby: bleStandby,
+                decision: decision
+            )
+            let prev = lastApplied
+            lastApplied = next
+
+            let shouldUpdateBLEStandby = force || prev == nil || prev?.bleStandby != next.bleStandby
+            let shouldUpdateTransport = force
+                || prev == nil
+                || prev?.inBackground != next.inBackground
+                || prev?.pauseXiaoha != next.pauseXiaoha
+                || prev?.decision.allowBackgroundConnectScan != next.decision.allowBackgroundConnectScan
+            let shouldUpdateTimer = force
+                || prev == nil
+                || prev?.decision.shouldRunPeriodicWiFiPoll != next.decision.shouldRunPeriodicWiFiPoll
+
+            return ApplyResult(
+                decision: decision,
+                bleStandby: bleStandby,
+                shouldUpdateBLEStandby: shouldUpdateBLEStandby,
+                shouldUpdateTransportBackground: shouldUpdateTransport,
+                shouldUpdateWiFiTimer: shouldUpdateTimer
+            )
+        }
+    }
 }
 
 /// Pure P3 keyframe deferral policy (move, never add):

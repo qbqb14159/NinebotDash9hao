@@ -23,17 +23,21 @@ struct TripSharePosterView: View {
     @State private var backdropState = TripSharePosterBackdropStateMachine()
     @State private var retryNonce = 0
     @State private var mapSnapshotImage: UIImage?
-    @State private var mapSnapshotPoints: [CGPoint] = []
+    @State private var mapSnapshotSegments: [[CGPoint]] = []
     @State private var showMapFailedExportConfirm = false
     @State private var shareURL: CustomShareableURL?
     @State private var renderError: String?
 
-    private var maskedTrackCoords: [(Double, Double)] {
-        RideSharePrivacyHelper.maskedCoordinates(
+    private var maskedTrackSegments: [[(Double, Double)]] {
+        RideSharePrivacyHelper.maskedSegments(
             from: trip.trackPoints,
             maskStartEndRegion: maskStartEndRegion,
             maskRadiusMeters: 300.0
         )
+    }
+
+    private var totalMaskedCoordCount: Int {
+        maskedTrackSegments.reduce(0) { $0 + $1.count }
     }
 
     var body: some View {
@@ -158,20 +162,21 @@ struct TripSharePosterView: View {
                 }
             }
 
-            // Map backdrop + vector route (never falls back to unmasked short route when privacy mask is enabled)
+            // Map backdrop + segmented vector route (never bridges masked gaps and never falls back to unmasked short route)
             ZStack {
-                if maskedTrackCoords.count >= 2 {
+                if !maskedTrackSegments.isEmpty {
                     if showMapBackdrop,
                        backdropState.canDisplayMapBackdrop,
                        let snapImg = mapSnapshotImage,
-                       mapSnapshotPoints.count == maskedTrackCoords.count {
+                       mapSnapshotSegments.count == maskedTrackSegments.count,
+                       zip(mapSnapshotSegments, maskedTrackSegments).allSatisfy({ $0.count == $1.count }) {
                         Image(uiImage: snapImg)
                             .resizable()
                             .frame(width: 320, height: 180)
                         Color.black.opacity(0.22)
-                        PosterAlignedRouteCanvas(points: mapSnapshotPoints)
+                        PosterAlignedRouteCanvas(segments: mapSnapshotSegments)
                     } else {
-                        PosterRouteCanvas(coords: maskedTrackCoords)
+                        PosterRouteCanvas(segments: maskedTrackSegments)
                         if showMapBackdrop && backdropState.isLoading {
                             HStack(spacing: 6) {
                                 ProgressView()
@@ -301,37 +306,36 @@ struct TripSharePosterView: View {
 
     @MainActor
     private func refreshMapSnapshot() async {
-        let coords = maskedTrackCoords
+        let segments = maskedTrackSegments
+        let flatCoords = segments.flatMap { $0 }
         mapSnapshotImage = nil
-        mapSnapshotPoints = []
+        mapSnapshotSegments = []
 
         guard let requestID = backdropState.beginRequest(
             showMapBackdrop: showMapBackdrop,
-            maskedCoordCount: coords.count
+            maskedCoordCount: flatCoords.count
         ) else {
             return
         }
-        let lats = coords.map(\.0)
-        let lons = coords.map(\.1)
-        guard let minLat = lats.min(), let maxLat = lats.max(),
-              let minLon = lons.min(), let maxLon = lons.max() else {
+        guard let computedRegion = RideSharePrivacyHelper.computeMapSnapshotRegion(for: segments) else {
             _ = backdropState.completeFailure(requestID: requestID, message: "轨迹坐标无效")
             return
         }
 
         let center = CLLocationCoordinate2D(
-            latitude: (minLat + maxLat) * 0.5,
-            longitude: (minLon + maxLon) * 0.5
+            latitude: computedRegion.centerLatitude,
+            longitude: computedRegion.centerLongitude
         )
-        let latDelta = min(160.0, max(0.003, (maxLat - minLat) * 1.45))
-        let lonDelta = min(320.0, max(0.003, (maxLon - minLon) * 1.45))
+        let latDelta = computedRegion.latitudeDelta
+        let lonDelta = computedRegion.longitudeDelta
 
+        let snapshotSize = CGSize(width: 320, height: 180)
         let options = MKMapSnapshotter.Options()
         options.region = MKCoordinateRegion(
             center: center,
             span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
         )
-        options.size = CGSize(width: 320, height: 180)
+        options.size = snapshotSize
         options.scale = 3.0
         options.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
         options.pointOfInterestFilter = .excludingAll
@@ -348,34 +352,75 @@ struct TripSharePosterView: View {
                 backdropState.handleCancellation(requestID: requestID)
                 return
             }
-            let pts = coords.map {
-                snapshot.point(for: CLLocationCoordinate2D(latitude: $0.0, longitude: $0.1))
+            let projectedSegments: [[CGPoint]] = segments.map { seg in
+                seg.map {
+                    snapshot.point(for: CLLocationCoordinate2D(latitude: $0.0, longitude: $0.1))
+                }
+            }
+            let projectedTuples: [[(Double, Double)]] = projectedSegments.map { seg in
+                seg.map { (Double($0.x), Double($0.y)) }
+            }
+            let projectedPrivacyCircles: [RideSharePrivacyHelper.ProjectedPrivacyCircle]
+            if maskStartEndRegion {
+                let maskRadiusMeters = 300.0
+                let latOffsetDeg = (maskRadiusMeters / 6_371_000.0) * (180.0 / .pi)
+                projectedPrivacyCircles = RideSharePrivacyHelper.privacyCenters(from: trip.trackPoints).map { centerCoord in
+                    let pCenter = snapshot.point(for: CLLocationCoordinate2D(latitude: centerCoord.0, longitude: centerCoord.1))
+                    let northLat = min(89.999, centerCoord.0 + latOffsetDeg)
+                    let southLat = max(-89.999, centerCoord.0 - latOffsetDeg)
+                    let refLat = abs(northLat - centerCoord.0) >= abs(centerCoord.0 - southLat) ? northLat : southLat
+                    let pEdge = snapshot.point(for: CLLocationCoordinate2D(latitude: refLat, longitude: centerCoord.1))
+                    let radiusPts = hypot(Double(pEdge.x - pCenter.x), Double(pEdge.y - pCenter.y))
+                    return RideSharePrivacyHelper.ProjectedPrivacyCircle(
+                        centerX: Double(pCenter.x),
+                        centerY: Double(pCenter.y),
+                        radiusPoints: radiusPts
+                    )
+                }
+            } else {
+                projectedPrivacyCircles = []
+            }
+            guard RideSharePrivacyHelper.validateProjectedMapSegments(
+                geoSegments: segments,
+                projectedSegments: projectedTuples,
+                canvasWidth: Double(snapshotSize.width),
+                canvasHeight: Double(snapshotSize.height),
+                projectedPrivacyCircles: projectedPrivacyCircles
+            ) else {
+                if backdropState.completeFailure(requestID: requestID, message: "地图投影跨区或隐私安全校验未通过，已切换分段矢量轨迹") {
+                    mapSnapshotImage = nil
+                    mapSnapshotSegments = []
+                }
+                return
             }
             if backdropState.completeSuccess(requestID: requestID) {
                 mapSnapshotImage = snapshot.image
-                mapSnapshotPoints = pts
+                mapSnapshotSegments = projectedSegments
             }
         } catch {
             if Task.isCancelled {
                 backdropState.handleCancellation(requestID: requestID)
             } else if backdropState.completeFailure(requestID: requestID, message: error.localizedDescription) {
                 mapSnapshotImage = nil
-                mapSnapshotPoints = []
+                mapSnapshotSegments = []
             }
         }
     }
 }
 
 private struct PosterAlignedRouteCanvas: View {
-    let points: [CGPoint]
+    let segments: [[CGPoint]]
 
     var body: some View {
         Canvas { ctx, size in
-            guard points.count >= 2 else { return }
+            let validSegments = segments.filter { $0.count >= 2 }
+            guard !validSegments.isEmpty else { return }
             var path = Path()
-            for (idx, pt) in points.enumerated() {
-                if idx == 0 { path.move(to: pt) }
-                else { path.addLine(to: pt) }
+            for seg in validSegments {
+                for (idx, pt) in seg.enumerated() {
+                    if idx == 0 { path.move(to: pt) }
+                    else { path.addLine(to: pt) }
+                }
             }
             ctx.stroke(path, with: .color(.black.opacity(0.45)), style: StrokeStyle(lineWidth: 6.0, lineCap: .round, lineJoin: .round))
             ctx.stroke(path, with: .linearGradient(
@@ -383,10 +428,10 @@ private struct PosterAlignedRouteCanvas: View {
                 startPoint: CGPoint(x: 0, y: size.height),
                 endPoint: CGPoint(x: size.width, y: 0)
             ), style: StrokeStyle(lineWidth: 3.5, lineCap: .round, lineJoin: .round))
-            if let start = points.first {
+            if let start = validSegments.first?.first {
                 ctx.fill(Path(ellipseIn: CGRect(x: start.x - 4, y: start.y - 4, width: 8, height: 8)), with: .color(.green))
             }
-            if let end = points.last {
+            if let end = validSegments.last?.last {
                 ctx.fill(Path(ellipseIn: CGRect(x: end.x - 4, y: end.y - 4, width: 8, height: 8)), with: .color(.orange))
             }
         }
@@ -394,12 +439,16 @@ private struct PosterAlignedRouteCanvas: View {
 }
 
 private struct PosterRouteCanvas: View {
-    let coords: [(Double, Double)]
+    let segments: [[(Double, Double)]]
 
     var body: some View {
         Canvas { ctx, size in
-            guard coords.count >= 2 else { return }
-            let lats = coords.map(\.0), lons = coords.map(\.1)
+            let validSegments = RideSharePrivacyHelper.unwrapSegmentsForPlanarCanvas(
+                segments.filter { $0.count >= 2 }
+            )
+            let allCoords = validSegments.flatMap { $0 }
+            guard allCoords.count >= 2 else { return }
+            let lats = allCoords.map(\.0), lons = allCoords.map(\.1)
             guard let minLat = lats.min(), let maxLat = lats.max(),
                   let minLon = lons.min(), let maxLon = lons.max() else { return }
             let pad: CGFloat = 18
@@ -412,11 +461,13 @@ private struct PosterRouteCanvas: View {
             let offsetY = pad + (h - CGFloat(spanLat) * scale) / 2
 
             var path = Path()
-            for (idx, c) in coords.enumerated() {
-                let x = offsetX + CGFloat(c.1 - minLon) * scale
-                let y = offsetY + CGFloat(maxLat - c.0) * scale
-                if idx == 0 { path.move(to: CGPoint(x: x, y: y)) }
-                else { path.addLine(to: CGPoint(x: x, y: y)) }
+            for seg in validSegments {
+                for (idx, c) in seg.enumerated() {
+                    let x = offsetX + CGFloat(c.1 - minLon) * scale
+                    let y = offsetY + CGFloat(maxLat - c.0) * scale
+                    if idx == 0 { path.move(to: CGPoint(x: x, y: y)) }
+                    else { path.addLine(to: CGPoint(x: x, y: y)) }
+                }
             }
             ctx.stroke(path, with: .linearGradient(
                 Gradient(colors: [.cyan, .blue, .orange]),

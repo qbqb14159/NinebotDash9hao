@@ -242,6 +242,7 @@ public struct RideTripSidecarMetadata: Codable, Sendable, Equatable {
     public var batteryNominalVoltageV: Double?
     public var batteryNominalWh: Double?
     public var modTag: String?
+    public var odometerSnapshot: RideTripOdometerSnapshot?
 
     public init(
         tags: [String] = [],
@@ -251,7 +252,8 @@ public struct RideTripSidecarMetadata: Codable, Sendable, Equatable {
         batteryCapacityAh: Double? = nil,
         batteryNominalVoltageV: Double? = nil,
         batteryNominalWh: Double? = nil,
-        modTag: String? = nil
+        modTag: String? = nil,
+        odometerSnapshot: RideTripOdometerSnapshot? = nil
     ) {
         self.tags = tags
         self.vehicleSnapshotName = vehicleSnapshotName
@@ -261,6 +263,7 @@ public struct RideTripSidecarMetadata: Codable, Sendable, Equatable {
         self.batteryNominalVoltageV = batteryNominalVoltageV
         self.batteryNominalWh = batteryNominalWh
         self.modTag = modTag
+        self.odometerSnapshot = odometerSnapshot
     }
 }
 
@@ -381,16 +384,28 @@ public enum RideBatterySnapshotResolver {
     }
 }
 
+protocol CustomPreferenceStore {
+    func data(forKey key: String) -> Data?
+    func string(forKey key: String) -> String?
+    func set(_ value: Any?, forKey key: String)
+}
+
+extension UserDefaults: CustomPreferenceStore {}
+
 /// Core testable persistence layer for V3 trip sidecar metadata (zero RecordedTrip V1/V2 schema mutation).
 public final class RideTripSidecarStore: @unchecked Sendable {
     public static let defaultStorageKey = "custom.rideV3.tripMetadata.v1"
 
-    private let userDefaults: UserDefaults
+    private let userDefaults: CustomPreferenceStore
     private let storageKey: String
     private let lock = NSLock()
     private var cache: [String: RideTripSidecarMetadata] = [:]
 
-    public init(userDefaults: UserDefaults = .standard, storageKey: String = RideTripSidecarStore.defaultStorageKey) {
+    public convenience init(userDefaults: UserDefaults = .standard, storageKey: String = RideTripSidecarStore.defaultStorageKey) {
+        self.init(userDefaults: userDefaults as CustomPreferenceStore, storageKey: storageKey)
+    }
+
+    init(userDefaults: CustomPreferenceStore, storageKey: String = RideTripSidecarStore.defaultStorageKey) {
         self.userDefaults = userDefaults
         self.storageKey = storageKey
         if let data = userDefaults.data(forKey: storageKey),
@@ -902,22 +917,476 @@ public final class RideSessionBatterySnapshotCoordinator: @unchecked Sendable {
 
 /// Pure helper for V3-02 share poster privacy masking (never falls back to unmasked route when masked).
 public enum RideSharePrivacyHelper {
+    /// Returns disconnected visible polyline segments outside start/end privacy circles (REPORT-07).
+    /// - Splits cleanly whenever the track enters/exits a privacy circle OR when a direct segment between two
+    ///   outside points crosses through the start/end privacy circle (segment-circle distance < radius).
+    /// - Never bridges across hidden privacy regions and never falls back to raw unmasked short routes.
+    public static func maskedSegments(
+        from points: [TripTrackPoint],
+        maskStartEndRegion: Bool,
+        maskRadiusMeters: Double = 300.0
+    ) -> [[(Double, Double)]] {
+        let valid = points.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
+        guard valid.count >= 2 else { return [] }
+        guard maskStartEndRegion, maskRadiusMeters > 0, let first = valid.first, let last = valid.last else {
+            return [valid.map { ($0.latitude, $0.longitude) }]
+        }
+
+        let startCenter = (first.latitude, first.longitude)
+        let endCenter = (last.latitude, last.longitude)
+
+        func isInsidePrivacyCircle(_ pt: (Double, Double)) -> Bool {
+            let threshold = maskRadiusMeters + boundarySafetyEpsilonMeters
+            let dStart = TripGeoMath.haversineMeters(lat1: pt.0, lon1: pt.1, lat2: startCenter.0, lon2: startCenter.1)
+            if dStart <= threshold { return true }
+            let dEnd = TripGeoMath.haversineMeters(lat1: pt.0, lon1: pt.1, lat2: endCenter.0, lon2: endCenter.1)
+            return dEnd <= threshold
+        }
+
+        func segmentCrossesCircle(a: (Double, Double), b: (Double, Double), center: (Double, Double)) -> Bool {
+            segmentViolatesPrivacyCircle(segStart: a, segEnd: b, center: center, maskRadiusMeters: maskRadiusMeters)
+        }
+
+        var segments: [[(Double, Double)]] = []
+        var currentSegment: [(Double, Double)] = []
+
+        func flushCurrent() {
+            if currentSegment.count >= 2 {
+                segments.append(currentSegment)
+            }
+            currentSegment.removeAll(keepingCapacity: true)
+        }
+
+        for rawPt in valid {
+            let coord = (rawPt.latitude, rawPt.longitude)
+            if isInsidePrivacyCircle(coord) {
+                flushCurrent()
+                continue
+            }
+            if let prev = currentSegment.last {
+                if segmentCrossesCircle(a: prev, b: coord, center: startCenter)
+                    || segmentCrossesCircle(a: prev, b: coord, center: endCenter) {
+                    // Direct segment between two outside points cuts across the privacy circle -> break segment!
+                    flushCurrent()
+                }
+            }
+            currentSegment.append(coord)
+        }
+        flushCurrent()
+        return segments
+    }
+
+    /// Shortest spherical great-circle distance in meters from `point` to the geodesic arc `segStart -> segEnd`
+    /// using 3D unit-sphere vectors (REPORT-09).
+    /// Accurate at all valid latitudes (including high latitudes near ±90°) and across the ±180° antimeridian,
+    /// with zero clamped `cos(lat)` distortion.
+    public static func pointToSegmentDistanceMeters(
+        point: (Double, Double),
+        segStart: (Double, Double),
+        segEnd: (Double, Double)
+    ) -> Double {
+        let earthRadiusMeters = 6_371_000.0
+
+        @inline(__always)
+        func toUnitVector(_ coord: (Double, Double)) -> (Double, Double, Double) {
+            let lat = coord.0 * .pi / 180.0
+            let lon = coord.1 * .pi / 180.0
+            let cosLat = cos(lat)
+            return (cosLat * cos(lon), cosLat * sin(lon), sin(lat))
+        }
+
+        @inline(__always)
+        func dot(_ u: (Double, Double, Double), _ v: (Double, Double, Double)) -> Double {
+            u.0 * v.0 + u.1 * v.1 + u.2 * v.2
+        }
+
+        @inline(__always)
+        func cross(_ u: (Double, Double, Double), _ v: (Double, Double, Double)) -> (Double, Double, Double) {
+            (
+                u.1 * v.2 - u.2 * v.1,
+                u.2 * v.0 - u.0 * v.2,
+                u.0 * v.1 - u.1 * v.0
+            )
+        }
+
+        @inline(__always)
+        func norm(_ v: (Double, Double, Double)) -> Double {
+            sqrt(v.0 * v.0 + v.1 * v.1 + v.2 * v.2)
+        }
+
+        @inline(__always)
+        func angularDistance(_ u: (Double, Double, Double), _ v: (Double, Double, Double)) -> Double {
+            atan2(norm(cross(u, v)), dot(u, v))
+        }
+
+        let p = toUnitVector(point)
+        let a = toUnitVector(segStart)
+        let b = toUnitVector(segEnd)
+
+        let nRaw = cross(a, b)
+        let nLen = norm(nRaw)
+        if nLen <= 1e-12 {
+            // Degenerate zero-length (or antipodal) segment -> distance to nearest endpoint.
+            return earthRadiusMeters * min(angularDistance(p, a), angularDistance(p, b))
+        }
+        let n = (nRaw.0 / nLen, nRaw.1 / nLen, nRaw.2 / nLen)
+
+        // Project `p` onto the great-circle plane defined by `a` and `b`.
+        let pDotN = dot(p, n)
+        let projRaw = (p.0 - pDotN * n.0, p.1 - pDotN * n.1, p.2 - pDotN * n.2)
+        let projLen = norm(projRaw)
+        if projLen > 1e-12 {
+            let q = (projRaw.0 / projLen, projRaw.1 / projLen, projRaw.2 / projLen)
+            // `q` lies on the minor great-circle arc A -> B iff it is on the inward side of both endpoint normals.
+            let inStart = dot(cross(n, a), q) >= -1e-12
+            let inEnd = dot(cross(b, n), q) >= -1e-12
+            if inStart && inEnd {
+                let crossTrackRad = asin(min(1.0, abs(pDotN)))
+                return earthRadiusMeters * crossTrackRad
+            }
+        }
+
+        return earthRadiusMeters * min(angularDistance(p, a), angularDistance(p, b))
+    }
+
+    /// Conservative floating-point tolerance (1 micrometer) ensuring exact `300.0m` boundary points/segments
+    /// are consistently rejected across both single-trip and periodic privacy checks (REPORT-10).
+    public static let boundarySafetyEpsilonMeters: Double = 1e-6
+
+    /// Shortest signed longitude delta in `[-180, 180]` degrees from `lonA` to `lonB`,
+    /// preserving the true antimeridian-crossing direction (REPORT-10).
+    public static func shortestLongitudeDeltaDegrees(from lonA: Double, to lonB: Double) -> Double {
+        var delta = (lonB - lonA).truncatingRemainder(dividingBy: 360.0)
+        if delta > 180.0 { delta -= 360.0 }
+        if delta < -180.0 { delta += 360.0 }
+        return delta
+    }
+
+    /// Unwraps longitude coordinates continuously across segments relative to a reference longitude so
+    /// 2D vector canvases draw antimeridian-crossing tracks along their true short path rather than
+    /// spanning 360° across the globe (REPORT-10).
+    public static func unwrapSegmentsForPlanarCanvas(
+        _ segments: [[(Double, Double)]]
+    ) -> [[(Double, Double)]] {
+        guard let refLon = segments.first?.first?.1 else { return segments }
+        return segments.map { seg in
+            guard let first = seg.first else { return [] }
+            var out: [(Double, Double)] = []
+            out.reserveCapacity(seg.count)
+            var currentLon = refLon + shortestLongitudeDeltaDegrees(from: refLon, to: first.1)
+            out.append((first.0, currentLon))
+            for i in 1..<seg.count {
+                let dLon = shortestLongitudeDeltaDegrees(from: seg[i - 1].1, to: seg[i].1)
+                currentLon += dLon
+                out.append((seg[i].0, currentLon))
+            }
+            return out
+        }
+    }
+
+    /// Shortest spherical distance in meters from `point` to the linearly interpolated `(lat(t), lon(t))`
+    /// line actually drawn by 2D vector canvases (`PosterRouteCanvas` / `PeriodicFootprintVectorCanvas`)
+    /// using unwrapped shortest longitude delta (REPORT-10).
+    /// Closes the high-latitude gap where a great-circle arc curves outside 300m (~310m) while the
+    /// constant-latitude / linear-projected canvas `addLine` chord cuts inside 300m (~289m).
+    public static func projectedLinearLineMinDistanceMeters(
+        point: (Double, Double),
+        segStart: (Double, Double),
+        segEnd: (Double, Double)
+    ) -> Double {
+        let dLat = segEnd.0 - segStart.0
+        let dLon = shortestLongitudeDeltaDegrees(from: segStart.1, to: segEnd.1)
+
+        @inline(__always)
+        func distAt(_ t: Double) -> Double {
+            let lat = segStart.0 + t * dLat
+            let lon = segStart.1 + t * dLon
+            return TripGeoMath.haversineMeters(lat1: point.0, lon1: point.1, lat2: lat, lon2: lon)
+        }
+
+        // Golden-section search over unimodal t in [0, 1] (32 iterations -> interval < 2e-7).
+        var lo = 0.0
+        var hi = 1.0
+        let invPhi = 0.6180339887498949
+        var x1 = hi - invPhi * (hi - lo)
+        var x2 = lo + invPhi * (hi - lo)
+        var f1 = distAt(x1)
+        var f2 = distAt(x2)
+        for _ in 0..<32 {
+            if f1 < f2 {
+                hi = x2
+                x2 = x1
+                f2 = f1
+                x1 = hi - invPhi * (hi - lo)
+                f1 = distAt(x1)
+            } else {
+                lo = x1
+                x1 = x2
+                f1 = f2
+                x2 = lo + invPhi * (hi - lo)
+                f2 = distAt(x2)
+            }
+        }
+        return min(distAt(0.0), min(distAt(1.0), min(f1, f2)))
+    }
+
+    /// Unified privacy violation predicate (REPORT-09 / REPORT-10):
+    /// Rejects any segment whose geodesic great-circle arc OR final planar-projected canvas line
+    /// comes within `<= maskRadiusMeters` (plus conservative floating-point epsilon) of `center`.
+    public static func segmentViolatesPrivacyCircle(
+        segStart: (Double, Double),
+        segEnd: (Double, Double),
+        center: (Double, Double),
+        maskRadiusMeters: Double
+    ) -> Bool {
+        let threshold = maskRadiusMeters + boundarySafetyEpsilonMeters
+        if pointToSegmentDistanceMeters(point: center, segStart: segStart, segEnd: segEnd) <= threshold {
+            return true
+        }
+        if projectedLinearLineMinDistanceMeters(point: center, segStart: segStart, segEnd: segEnd) <= threshold {
+            return true
+        }
+        return false
+    }
+
+    /// Map snapshot bounding region computed from unwrapped longitudes (REPORT-11).
+    public struct ShareMapSnapshotRegion: Sendable, Equatable {
+        public let centerLatitude: Double
+        public let centerLongitude: Double
+        public let latitudeDelta: Double
+        public let longitudeDelta: Double
+
+        public init(
+            centerLatitude: Double,
+            centerLongitude: Double,
+            latitudeDelta: Double,
+            longitudeDelta: Double
+        ) {
+            self.centerLatitude = centerLatitude
+            self.centerLongitude = centerLongitude
+            self.latitudeDelta = latitudeDelta
+            self.longitudeDelta = longitudeDelta
+        }
+    }
+
+    /// Projected 2D privacy circle on a rendered map snapshot canvas (REPORT-11).
+    public struct ProjectedPrivacyCircle: Sendable, Equatable {
+        public let centerX: Double
+        public let centerY: Double
+        public let radiusPoints: Double
+
+        public init(centerX: Double, centerY: Double, radiusPoints: Double) {
+            self.centerX = centerX
+            self.centerY = centerY
+            self.radiusPoints = radiusPoints
+        }
+    }
+
+    /// Normalizes an unwrapped longitude into canonical geographic range `[-180, 180]`.
+    public static func normalizeLongitudeDegrees(_ lon: Double) -> Double {
+        guard lon.isFinite else { return 0.0 }
+        var normalized = lon.truncatingRemainder(dividingBy: 360.0)
+        if normalized > 180.0 { normalized -= 360.0 }
+        if normalized < -180.0 { normalized += 360.0 }
+        if normalized == -180.0 { return 180.0 }
+        return normalized
+    }
+
+    /// Computes the geographic center and span for `MKMapSnapshotter` using unwrapped longitudes
+    /// across independent visible segments so antimeridian-crossing tracks focus locally around ±180°
+    /// instead of spanning 320° around 0° longitude (REPORT-11).
+    public static func computeMapSnapshotRegion(
+        for segments: [[(Double, Double)]]
+    ) -> ShareMapSnapshotRegion? {
+        let validSegments = segments.filter { $0.count >= 2 }
+        guard !validSegments.isEmpty else { return nil }
+        let unwrapped = unwrapSegmentsForPlanarCanvas(validSegments)
+        let allCoords = unwrapped.flatMap { $0 }
+        guard !allCoords.isEmpty else { return nil }
+        let lats = allCoords.map(\.0)
+        let lons = allCoords.map(\.1)
+        guard let minLat = lats.min(), let maxLat = lats.max(),
+              let minLon = lons.min(), let maxLon = lons.max(),
+              minLat.isFinite, maxLat.isFinite, minLon.isFinite, maxLon.isFinite else {
+            return nil
+        }
+        let centerLat = min(89.9, max(-89.9, (minLat + maxLat) * 0.5))
+        let centerLon = normalizeLongitudeDegrees((minLon + maxLon) * 0.5)
+        let latDelta = min(160.0, max(0.003, (maxLat - minLat) * 1.45))
+        let lonDelta = min(320.0, max(0.003, (maxLon - minLon) * 1.45))
+        return ShareMapSnapshotRegion(
+            centerLatitude: centerLat,
+            centerLongitude: centerLon,
+            latitudeDelta: latDelta,
+            longitudeDelta: lonDelta
+        )
+    }
+
+    /// Extracts valid start and end privacy center coordinates from raw trip track points (REPORT-11).
+    public static func privacyCenters(from points: [TripTrackPoint]) -> [(Double, Double)] {
+        let valid = points.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
+        guard let first = valid.first, let last = valid.last else { return [] }
+        if abs(first.latitude - last.latitude) < 1e-9 && abs(first.longitude - last.longitude) < 1e-9 {
+            return [(first.latitude, first.longitude)]
+        }
+        return [(first.latitude, first.longitude), (last.latitude, last.longitude)]
+    }
+
+    /// 2D Euclidean shortest distance from `point` to segment `segStart -> segEnd` in canvas points.
+    public static func pointToSegment2DDistance(
+        point: (Double, Double),
+        segStart: (Double, Double),
+        segEnd: (Double, Double)
+    ) -> Double {
+        let dx = segEnd.0 - segStart.0
+        let dy = segEnd.1 - segStart.1
+        let lenSq = dx * dx + dy * dy
+        if lenSq <= 1e-12 {
+            return hypot(point.0 - segStart.0, point.1 - segStart.1)
+        }
+        let t = max(0.0, min(1.0, ((point.0 - segStart.0) * dx + (point.1 - segStart.1) * dy) / lenSq))
+        let projX = segStart.0 + t * dx
+        let projY = segStart.1 + t * dy
+        return hypot(point.0 - projX, point.1 - projY)
+    }
+
+    /// Exact 2D segment-axis-aligned rectangle intersection test using Liang-Barsky clipping (REPORT-12).
+    /// Returns `true` iff any point of segment `segStart -> segEnd` (`t ∈ [0, 1]`) lies inside or on
+    /// the boundary of `[minX, maxX] × [minY, maxY]`.
+    public static func segmentIntersectsRect(
+        segStart: (Double, Double),
+        segEnd: (Double, Double),
+        minX: Double,
+        maxX: Double,
+        minY: Double,
+        maxY: Double
+    ) -> Bool {
+        guard segStart.0.isFinite, segStart.1.isFinite,
+              segEnd.0.isFinite, segEnd.1.isFinite,
+              minX.isFinite, maxX.isFinite, minY.isFinite, maxY.isFinite,
+              minX <= maxX, minY <= maxY else {
+            return false
+        }
+        let dx = segEnd.0 - segStart.0
+        let dy = segEnd.1 - segStart.1
+        var t0 = 0.0
+        var t1 = 1.0
+
+        func clip(_ p: Double, _ q: Double) -> Bool {
+            if abs(p) <= 1e-12 {
+                return q >= 0.0
+            }
+            let r = q / p
+            if p < 0.0 {
+                if r > t1 { return false }
+                if r > t0 { t0 = r }
+            } else {
+                if r < t0 { return false }
+                if r < t1 { t1 = r }
+            }
+            return true
+        }
+
+        return clip(-dx, segStart.0 - minX)
+            && clip(dx, maxX - segStart.0)
+            && clip(-dy, segStart.1 - minY)
+            && clip(dy, maxY - segStart.1)
+            && t0 <= t1
+    }
+
+    /// Validates projected `MKMapSnapshotter` segments before drawing on a map backdrop (REPORT-11 / REPORT-12).
+    /// Returns `false` (triggering automatic fallback to the masked segmented vector canvas) if:
+    /// 1. Segment/point counts mismatch, any coordinate is non-finite, or no valid segment exists;
+    /// 2. Any projected point falls outside the ±25% anomaly tolerance bounds around the canvas;
+    /// 3. Any short geographic edge (`|dLon| < 90°`) projects into an anomalous cross-world long line
+    ///    exceeding 75% of the canvas width;
+    /// 4. No valid projected segment actually intersects the visible `[0, canvasWidth] × [0, canvasHeight]` canvas;
+    /// 5. Any actually drawn 2D projected edge enters a projected start/end privacy circle (`<= radiusPoints`).
+    public static func validateProjectedMapSegments(
+        geoSegments: [[(Double, Double)]],
+        projectedSegments: [[(Double, Double)]],
+        canvasWidth: Double,
+        canvasHeight: Double,
+        projectedPrivacyCircles: [ProjectedPrivacyCircle]
+    ) -> Bool {
+        guard canvasWidth > 0, canvasHeight > 0,
+              geoSegments.count == projectedSegments.count else {
+            return false
+        }
+        var validSegmentCount = 0
+        var anySegmentVisibleInCanvas = false
+        let maxPlausibleLocalEdgePts = canvasWidth * 0.75
+        let toleranceX = canvasWidth * 0.25
+        let toleranceY = canvasHeight * 0.25
+        let minAllowedX = -toleranceX
+        let maxAllowedX = canvasWidth + toleranceX
+        let minAllowedY = -toleranceY
+        let maxAllowedY = canvasHeight + toleranceY
+
+        for (geoSeg, projSeg) in zip(geoSegments, projectedSegments) {
+            guard geoSeg.count == projSeg.count else { return false }
+            guard geoSeg.count >= 2 else { continue }
+            validSegmentCount += 1
+
+            for pt in projSeg {
+                guard pt.0.isFinite, pt.1.isFinite,
+                      pt.0 >= minAllowedX, pt.0 <= maxAllowedX,
+                      pt.1 >= minAllowedY, pt.1 <= maxAllowedY else {
+                    return false
+                }
+            }
+
+            for i in 1..<geoSeg.count {
+                let geoA = geoSeg[i - 1]
+                let geoB = geoSeg[i]
+                let ptA = projSeg[i - 1]
+                let ptB = projSeg[i]
+
+                let geoDLon = abs(shortestLongitudeDeltaDegrees(from: geoA.1, to: geoB.1))
+                let projDist = hypot(ptB.0 - ptA.0, ptB.1 - ptA.1)
+                if !projDist.isFinite { return false }
+                if geoDLon < 90.0 && projDist > maxPlausibleLocalEdgePts {
+                    return false
+                }
+
+                if !anySegmentVisibleInCanvas,
+                   segmentIntersectsRect(
+                       segStart: ptA,
+                       segEnd: ptB,
+                       minX: 0.0,
+                       maxX: canvasWidth,
+                       minY: 0.0,
+                       maxY: canvasHeight
+                   ) {
+                    anySegmentVisibleInCanvas = true
+                }
+
+                for circle in projectedPrivacyCircles {
+                    guard circle.centerX.isFinite, circle.centerY.isFinite,
+                          circle.radiusPoints.isFinite, circle.radiusPoints > 0 else {
+                        return false
+                    }
+                    let distPts = pointToSegment2DDistance(
+                        point: (circle.centerX, circle.centerY),
+                        segStart: ptA,
+                        segEnd: ptB
+                    )
+                    if distPts <= circle.radiusPoints + 1e-3 {
+                        return false
+                    }
+                }
+            }
+        }
+        return validSegmentCount > 0 && anySegmentVisibleInCanvas
+    }
+
     public static func maskedCoordinates(
         from points: [TripTrackPoint],
         maskStartEndRegion: Bool,
         maskRadiusMeters: Double = 300.0
     ) -> [(Double, Double)] {
-        let valid = points.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
-        guard valid.count >= 2 else { return [] }
-        guard maskStartEndRegion, let first = valid.first, let last = valid.last else {
-            return valid.map { ($0.latitude, $0.longitude) }
-        }
-        let filtered = valid.filter { pt in
-            let dStart = TripGeoMath.haversineMeters(lat1: pt.latitude, lon1: pt.longitude, lat2: first.latitude, lon2: first.longitude)
-            let dEnd = TripGeoMath.haversineMeters(lat1: pt.latitude, lon1: pt.longitude, lat2: last.latitude, lon2: last.longitude)
-            return dStart >= maskRadiusMeters && dEnd >= maskRadiusMeters
-        }
-        return filtered.count >= 2 ? filtered.map { ($0.latitude, $0.longitude) } : []
+        let segs = maskedSegments(from: points, maskStartEndRegion: maskStartEndRegion, maskRadiusMeters: maskRadiusMeters)
+        return segs.flatMap { $0 }
     }
 }
 

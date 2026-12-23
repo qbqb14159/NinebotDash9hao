@@ -2575,5 +2575,2097 @@ final class SmartBMSTests: XCTestCase {
         XCTAssertEqual(fallbackNativeRes.percent, 88)
         XCTAssertFalse(fallbackNativeRes.isEstimated)
     }
+
+    // MARK: - Round 6 Mandatory Regression Scenarios 3–4 (NAV-14)
+
+    /// Controllable asynchronous transport for testing out-of-order / late transport events through
+    /// the REAL `SmartBMSBLEClient` callback entry points (`onConnectedAttempt`, `onDisconnectedAttempt`, `onNotificationAttempt`).
+    private final class ControllableAttemptBMSTransport: BMSBLETransport {
+        var adapterState: BLEAdapterState = .poweredOn
+        var onDiscoveredDevice: ((BLEDiscoveredDevice) -> Void)?
+        var onConnected: ((String, String, String?) -> Void)?
+        var onDisconnected: ((String?) -> Void)?
+        var onNotification: ((Data) -> Void)?
+        var onLog: ((String) -> Void)?
+        var onConnectedAttempt: ((UInt64, String, String, String?) -> Void)?
+        var onDisconnectedAttempt: ((UInt64, String?) -> Void)?
+        var onNotificationAttempt: ((UInt64, Data) -> Void)?
+
+        struct ConnectCall {
+            let deviceID: String?
+            let nameHint: String
+            let attemptToken: UInt64
+        }
+
+        private let lock = NSLock()
+        private(set) var connectCalls: [ConnectCall] = []
+        private(set) var disconnectCount: Int = 0
+
+        func startScan() {}
+        func stopScan() {}
+
+        func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile) {
+            connect(deviceID: deviceID, nameHint: nameHint, profile: profile, attemptToken: 0)
+        }
+
+        func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: UInt64) {
+            lock.withLock {
+                connectCalls.append(ConnectCall(deviceID: deviceID, nameHint: nameHint, attemptToken: attemptToken))
+            }
+        }
+
+        func disconnect() {
+            lock.withLock { disconnectCount += 1 }
+        }
+
+        func write(_ data: Data, preferWithResponse: Bool) {}
+
+        func emitConnected(token: UInt64, name: String, id: String, serviceUUID: String? = "FFE0") {
+            onConnectedAttempt?(token, name, id, serviceUUID)
+        }
+
+        func emitDisconnected(token: UInt64, reason: String?) {
+            onDisconnectedAttempt?(token, reason)
+        }
+
+        func emitNotification(token: UInt64, data: Data) {
+            onNotificationAttempt?(token, data)
+        }
+    }
+
+    private static func makeYanyangSocFrame(soc: Int, designAh: Double, remAh: Double) -> Data {
+        makeYanyangSocTempCapReply(
+            balTempC: 25,
+            mosTempC: 30,
+            temp1C: 24,
+            temp2C: 25,
+            designDeciAh: UInt16(max(0, Int((designAh * 10.0).rounded()))),
+            actualDeciAh: UInt16(max(0, Int((remAh * 10.0).rounded()))),
+            soc: UInt8(max(0, min(100, soc)))
+        )
+    }
+
+    /// Round 6 Scenario 3 (NAV-14):
+    /// Request A -> switch to Request B -> A's late `onConnected` arrives ->
+    /// (a) B succeeds: A MUST be dropped, generation & preferred device stay B;
+    /// (b) B fails: A MUST STILL be dropped, client must NOT adopt A or overwrite preferred device with A.
+    func testRound6_Scenario03_LateConnectedFromDeviceAIsRejectedWhenSwitchingToDeviceB() {
+        let transport = ControllableAttemptBMSTransport()
+        let nowUptime: TimeInterval = 100.0
+        let client = SmartBMSBLEClient(transport: transport, uptimeProvider: { nowUptime })
+
+        let uuidA = "11111111-1111-1111-1111-111111111111"
+        let uuidB = "22222222-2222-2222-2222-222222222222"
+
+        var envelopes: [BMSLiveUpdateEnvelope] = []
+        var preferredDeviceUpdates: [(String, String, UInt64)] = []
+        client.onLiveUpdate = { envelopes.append($0) }
+        client.onConnectedDeviceUpdatedWithGeneration = { name, id, gen in
+            preferredDeviceUpdates.append((name, id, gen))
+        }
+
+        let cfgA = BMSConfig(enabled: true, kind: .yanyang, deviceNameHint: "YY-A", preferredDeviceID: uuidA)
+        let cfgB = BMSConfig(enabled: true, kind: .yanyang, deviceNameHint: "YY-B", preferredDeviceID: uuidB)
+
+        // 1. Request A, then switch to Request B before A connects
+        client.connect(config: cfgA)
+        client.syncBarrier()
+        client.connect(config: cfgB)
+        client.syncBarrier()
+
+        XCTAssertEqual(transport.connectCalls.count, 2)
+        let tokenA = transport.connectCalls[0].attemptToken
+        let tokenB = transport.connectCalls[1].attemptToken
+        XCTAssertGreaterThan(tokenB, tokenA)
+        let genBeforeLateA = client.connectionGeneration
+
+        // 2. Late `onConnected` from A arrives while B is still connecting -> MUST BE REJECTED!
+        transport.emitConnected(token: tokenA, name: "YY-A", id: uuidA)
+        client.syncBarrier()
+        XCTAssertEqual(client.connectionGeneration, genBeforeLateA, "Late A connect must NOT allocate a new generation")
+        XCTAssertNil(client.connectedDeviceID, "Late A connect must NOT become connectedDeviceID")
+        XCTAssertEqual(client.state, .connecting)
+        XCTAssertTrue(preferredDeviceUpdates.isEmpty, "Late A connect must NOT fire preferred-device persistence callback")
+
+        // 3a. B now connects normally -> succeeds cleanly with UUID B
+        transport.emitConnected(token: tokenB, name: "YY-B", id: uuidB)
+        client.syncBarrier()
+        XCTAssertEqual(client.connectedDeviceID, uuidB)
+        XCTAssertEqual(client.state, .connected(deviceName: "YY-B"))
+        XCTAssertEqual(preferredDeviceUpdates.last?.1, uuidB)
+
+        // 3b. Sub-case: A request -> B request -> A late connect -> B fails to connect
+        preferredDeviceUpdates.removeAll()
+        client.connect(config: cfgA)
+        client.syncBarrier()
+        client.connect(config: cfgB)
+        client.syncBarrier()
+        let tokenA2 = transport.connectCalls[2].attemptToken
+        let tokenB2 = transport.connectCalls[3].attemptToken
+
+        transport.emitConnected(token: tokenA2, name: "YY-A", id: uuidA)
+        client.syncBarrier()
+        XCTAssertNil(client.connectedDeviceID)
+        XCTAssertTrue(preferredDeviceUpdates.isEmpty)
+
+        transport.emitDisconnected(token: tokenB2, reason: "建链失败")
+        client.syncBarrier()
+        XCTAssertNil(client.connectedDeviceID)
+        XCTAssertFalse(client.state.isConnected)
+        XCTAssertTrue(preferredDeviceUpdates.isEmpty, "Failed B must never adopt late A")
+
+        client.disconnect()
+        client.syncBarrier()
+    }
+
+    /// Round 6 Scenario 4 (NAV-14):
+    /// (a) A connected -> switch to B connected -> A's late notification & late disconnect are ignored;
+    /// (b) Same UUID reconnect -> old attempt's late notification & disconnect are ignored;
+    /// (c) User cancels/disconnects -> late `onConnected` is ignored.
+    func testRound6_Scenario04_LateNotificationsDisconnectsSameUuidReconnectAndCancelAreIsolated() {
+        let transport = ControllableAttemptBMSTransport()
+        var nowUptime: TimeInterval = 200.0
+        let client = SmartBMSBLEClient(transport: transport, uptimeProvider: { nowUptime })
+
+        let uuidA = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+        let uuidB = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+        let frameA85 = Self.makeYanyangSocFrame(soc: 85, designAh: 50, remAh: 42.5)
+        let frameB20 = Self.makeYanyangSocFrame(soc: 20, designAh: 30, remAh: 6.0)
+        let frameB18 = Self.makeYanyangSocFrame(soc: 18, designAh: 30, remAh: 5.4)
+
+        // 1. Connect A (85%), then switch to B (20%)
+        client.connect(config: BMSConfig(enabled: true, kind: .yanyang, deviceNameHint: "YY-A", preferredDeviceID: uuidA))
+        client.syncBarrier()
+        let tokenA = transport.connectCalls.last!.attemptToken
+        transport.emitConnected(token: tokenA, name: "YY-A", id: uuidA)
+        transport.emitNotification(token: tokenA, data: frameA85)
+        client.syncBarrier()
+        XCTAssertEqual(client.telemetry.socPercent, 85)
+
+        client.connect(config: BMSConfig(enabled: true, kind: .yanyang, deviceNameHint: "YY-B", preferredDeviceID: uuidB))
+        client.syncBarrier()
+        let tokenB1 = transport.connectCalls.last!.attemptToken
+        transport.emitConnected(token: tokenB1, name: "YY-B", id: uuidB)
+        nowUptime = 201.0
+        transport.emitNotification(token: tokenB1, data: frameB20)
+        client.syncBarrier()
+        XCTAssertEqual(client.connectedDeviceID, uuidB)
+        XCTAssertEqual(client.telemetry.socPercent, 20)
+
+        // Late notification AND late disconnect from A -> MUST NOT pollute B or drop B's connection!
+        let genB1 = client.connectionGeneration
+        transport.emitNotification(token: tokenA, data: frameA85)
+        transport.emitDisconnected(token: tokenA, reason: "A 迟到断连")
+        client.syncBarrier()
+        XCTAssertEqual(client.connectedDeviceID, uuidB)
+        XCTAssertTrue(client.state.isConnected, "Late disconnect from A must NOT drop B")
+        XCTAssertEqual(client.connectionGeneration, genB1)
+        XCTAssertEqual(client.telemetry.socPercent, 20, "Late notification from A must NOT pollute B")
+
+        // 2. Same UUID B reconnect (tokenB2) -> late notification & disconnect from tokenB1 are ignored
+        client.connect(config: BMSConfig(enabled: true, kind: .yanyang, deviceNameHint: "YY-B", preferredDeviceID: uuidB))
+        client.syncBarrier()
+        let tokenB2 = transport.connectCalls.last!.attemptToken
+        XCTAssertGreaterThan(tokenB2, tokenB1)
+        transport.emitConnected(token: tokenB2, name: "YY-B", id: uuidB)
+        nowUptime = 202.0
+        transport.emitNotification(token: tokenB2, data: frameB18)
+        client.syncBarrier()
+        XCTAssertEqual(client.telemetry.socPercent, 18)
+
+        let genB2 = client.connectionGeneration
+        transport.emitNotification(token: tokenB1, data: frameB20)
+        transport.emitDisconnected(token: tokenB1, reason: "同UUID旧代次断连")
+        client.syncBarrier()
+        XCTAssertTrue(client.state.isConnected, "Old attempt disconnect on same UUID must NOT drop new session")
+        XCTAssertEqual(client.connectionGeneration, genB2)
+        XCTAssertEqual(client.telemetry.socPercent, 18, "Old attempt notification on same UUID must NOT overwrite 18%")
+
+        // 3. User actively disconnects -> late connect from previous token is ignored
+        client.connect(config: BMSConfig(enabled: true, kind: .yanyang, deviceNameHint: "YY-A", preferredDeviceID: uuidA))
+        client.syncBarrier()
+        let tokenCancelled = transport.connectCalls.last!.attemptToken
+        client.disconnect()
+        client.syncBarrier()
+        let genAfterCancel = client.connectionGeneration
+        transport.emitConnected(token: tokenCancelled, name: "YY-A", id: uuidA)
+        client.syncBarrier()
+        XCTAssertEqual(client.state, .disconnected)
+        XCTAssertNil(client.connectedDeviceID)
+        XCTAssertEqual(client.connectionGeneration, genAfterCancel)
+    }
+
+    // MARK: - Round 7 Mandatory Regressions (NAV-16, NAV-17)
+
+    /// Round 7 Scenario 1 (NAV-16):
+    /// Same CBPeripheral instance P reconnected before prior cancel finishes:
+    /// lifecycle coordinator MUST serialize reconnect and drain late didDisconnect(P) without ever
+    /// emitting a disconnect under the new attemptToken or tearing down the new link.
+    func testRound7_Scenario01_SamePeripheralReconnectDrainsLateDisconnectWithoutStealingNewToken() {
+        let uuidP = "11111111-2222-3333-4444-555555555555"
+        var lifecycle = BMSConnectionLifecycleCoordinator()
+
+        // 1. Connect P under attemptToken = 1 -> ready
+        XCTAssertEqual(lifecycle.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY-P"), .none)
+        XCTAssertEqual(
+            lifecycle.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidP, attemptToken: 1)
+        )
+        XCTAssertEqual(lifecycle.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 1, channelToken: 1))
+        XCTAssertEqual(lifecycle.handleChannelReady(peripheralKey: uuidP), .emitConnected(attemptToken: 1, channelToken: 1))
+        XCTAssertEqual(lifecycle.handleNotification(peripheralKey: uuidP), .emitNotification(attemptToken: 1))
+
+        // 2. Reconnect SAME peripheral P under attemptToken = 2 -> old link moves to cancelling queue
+        XCTAssertEqual(
+            lifecycle.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY-P"),
+            .cancelPeripheral(peripheralKey: uuidP, cancelledToken: 1)
+        )
+        // CoreBluetooth retrievePeripherals returns the SAME peripheral P -> MUST defer until old cancel drains
+        XCTAssertEqual(
+            lifecycle.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .deferUntilCancelDrains(peripheralKey: uuidP, attemptToken: 2)
+        )
+        XCTAssertNil(lifecycle.activeLink, "New link must not share physical lifecycle before old cancel finishes")
+
+        // 3. Late didDisconnectPeripheral(P) from attempt 1 arrives -> drains cancel & starts deferred connect(token=2)
+        //    MUST NOT emitDisconnected(attemptToken: 2)!
+        XCTAssertEqual(
+            lifecycle.handleTermination(peripheralKey: uuidP),
+            .startDeferredConnect(peripheralKey: uuidP, attemptToken: 2, isSavedUUIDAttempt: true)
+        )
+        XCTAssertEqual(lifecycle.activeLink?.attemptToken, 2)
+        XCTAssertEqual(lifecycle.activeLink?.phase, .connecting)
+
+        // 4. New attempt 2 connects & becomes ready cleanly with token 2
+        XCTAssertEqual(lifecycle.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 2, channelToken: 1))
+        XCTAssertEqual(lifecycle.handleChannelReady(peripheralKey: uuidP), .emitConnected(attemptToken: 2, channelToken: 1))
+        XCTAssertEqual(lifecycle.handleNotification(peripheralKey: uuidP), .emitNotification(attemptToken: 2))
+    }
+
+    /// Round 7 Scenario 2 (NAV-16):
+    /// Late didFailToConnect, late channelReady/notification, 3x consecutive same-UUID reconnects,
+    /// A->B->C interleaved switching, explicit cancel, and Bluetooth poweredOff -> poweredOn recovery.
+    func testRound7_Scenario02_LateFailReadyNotificationTripleReconnectSwitchCancelAndBtOffRecovery() {
+        let uuidA = "AAAAAAAA-1111-1111-1111-111111111111"
+        let uuidB = "BBBBBBBB-2222-2222-2222-222222222222"
+        let uuidC = "CCCCCCCC-3333-3333-3333-333333333333"
+        var lifecycle = BMSConnectionLifecycleCoordinator()
+
+        // 1. Triple consecutive reconnects on same UUID A (tokens 1 -> 2 -> 3)
+        _ = lifecycle.beginRequest(attemptToken: 1, targetDeviceID: uuidA, nameHint: "YY-A")
+        _ = lifecycle.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true)
+        XCTAssertEqual(lifecycle.beginRequest(attemptToken: 2, targetDeviceID: uuidA, nameHint: "YY-A"), .cancelPeripheral(peripheralKey: uuidA, cancelledToken: 1))
+        XCTAssertEqual(lifecycle.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true), .deferUntilCancelDrains(peripheralKey: uuidA, attemptToken: 2))
+        // Before cancel(1) drains, user triggers attempt 3 -> replaces deferred(2) cleanly
+        XCTAssertEqual(lifecycle.beginRequest(attemptToken: 3, targetDeviceID: uuidA, nameHint: "YY-A"), .none)
+        XCTAssertEqual(lifecycle.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true), .deferUntilCancelDrains(peripheralKey: uuidA, attemptToken: 3))
+        // Late channelReady / notification while deferred must be ignored
+        XCTAssertEqual(lifecycle.handleChannelReady(peripheralKey: uuidA), .ignoreStale)
+        XCTAssertEqual(lifecycle.handleNotification(peripheralKey: uuidA), .ignoreStale)
+        // Late didFailToConnect from attempt 1 drains cancel queue & launches ONLY attempt 3 (never attempt 2)
+        XCTAssertEqual(
+            lifecycle.handleTermination(peripheralKey: uuidA),
+            .startDeferredConnect(peripheralKey: uuidA, attemptToken: 3, isSavedUUIDAttempt: true)
+        )
+        XCTAssertEqual(lifecycle.handleDidConnect(peripheralKey: uuidA), .proceedDiscoverServices(attemptToken: 3, channelToken: 1))
+        XCTAssertEqual(lifecycle.handleChannelReady(peripheralKey: uuidA), .emitConnected(attemptToken: 3, channelToken: 1))
+
+        // 2. Rapid A -> B -> C switch with interleaved late callbacks from A and B
+        XCTAssertEqual(lifecycle.beginRequest(attemptToken: 4, targetDeviceID: uuidB, nameHint: "YY-B"), .cancelPeripheral(peripheralKey: uuidA, cancelledToken: 3))
+        XCTAssertEqual(lifecycle.initiatePeripheral(peripheralKey: uuidB, candidateNames: ["YY-B"], isSavedUUIDAttempt: true), .connectNow(peripheralKey: uuidB, attemptToken: 4))
+        XCTAssertEqual(lifecycle.beginRequest(attemptToken: 5, targetDeviceID: uuidC, nameHint: "YY-C"), .cancelPeripheral(peripheralKey: uuidB, cancelledToken: 4))
+        XCTAssertEqual(lifecycle.initiatePeripheral(peripheralKey: uuidC, candidateNames: ["YY-C"], isSavedUUIDAttempt: true), .connectNow(peripheralKey: uuidC, attemptToken: 5))
+        // Interleaved late events from A and B MUST NOT disturb C
+        XCTAssertEqual(lifecycle.handleDidConnect(peripheralKey: uuidB), .cancelUnexpectedPeripheral(peripheralKey: uuidB))
+        XCTAssertEqual(lifecycle.handleTermination(peripheralKey: uuidA), .ignoredStaleCancel(cancelledToken: 3))
+        XCTAssertEqual(lifecycle.handleTermination(peripheralKey: uuidB), .ignoredStaleCancel(cancelledToken: 4))
+        XCTAssertEqual(lifecycle.handleNotification(peripheralKey: uuidA), .ignoreStale)
+        XCTAssertEqual(lifecycle.handleNotification(peripheralKey: uuidB), .ignoreStale)
+        // C connects & runs cleanly
+        XCTAssertEqual(lifecycle.handleDidConnect(peripheralKey: uuidC), .proceedDiscoverServices(attemptToken: 5, channelToken: 1))
+        XCTAssertEqual(lifecycle.handleChannelReady(peripheralKey: uuidC), .emitConnected(attemptToken: 5, channelToken: 1))
+
+        // 3. Bluetooth poweredOff clears active link & pending cancels without losing activeRequest,
+        //    so poweredOn cleanly resumes token 5 without deadlock
+        XCTAssertEqual(lifecycle.handleBluetoothUnavailable(), 5)
+        XCTAssertNil(lifecycle.activeLink)
+        XCTAssertTrue(lifecycle.cancellingLinksByPeripheral.isEmpty)
+        XCTAssertEqual(
+            lifecycle.initiatePeripheral(peripheralKey: uuidC, candidateNames: ["YY-C"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidC, attemptToken: 5)
+        )
+
+        // 4. Explicit cancelAll + cancel drain timeout prevents permanent stall if CoreBluetooth drops callback
+        XCTAssertEqual(lifecycle.cancelAll(), .cancelPeripheral(peripheralKey: uuidC, cancelledToken: 5))
+        XCTAssertEqual(lifecycle.handleDidConnect(peripheralKey: uuidC), .cancelUnexpectedPeripheral(peripheralKey: uuidC))
+        XCTAssertEqual(lifecycle.beginRequest(attemptToken: 6, targetDeviceID: uuidC, nameHint: "YY-C"), .none)
+        XCTAssertEqual(lifecycle.initiatePeripheral(peripheralKey: uuidC, candidateNames: ["YY-C"], isSavedUUIDAttempt: true), .deferUntilCancelDrains(peripheralKey: uuidC, attemptToken: 6))
+        XCTAssertEqual(
+            lifecycle.handleCancelDrainTimeout(peripheralKey: uuidC),
+            .startDeferredConnect(peripheralKey: uuidC, attemptToken: 6, isSavedUUIDAttempt: true)
+        )
+    }
+
+    /// Round 7 Scenario 3 (NAV-17):
+    /// Explicit target UUID=A with same-name device B nearby:
+    /// Transport matcher & lifecycle MUST reject B, never hijack or contaminate UUID=A,
+    /// and connect cleanly once A comes back online.
+    func testRound7_Scenario03_ExplicitTargetUuidRejectsSameNameDifferentUuidAndRecoversWhenTargetReturns() {
+        let uuidA = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+        let uuidB = "BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+
+        // Unified target matcher rejects same-name device B when UUID=A is explicitly configured
+        XCTAssertFalse(
+            BMSDeviceTargetMatcher.matches(
+                configuredDeviceID: uuidA,
+                nameHint: "YY-BMS",
+                candidateDeviceID: uuidB,
+                candidateNames: ["YY-BMS"]
+            )
+        )
+        XCTAssertTrue(
+            BMSDeviceTargetMatcher.matches(
+                configuredDeviceID: uuidA,
+                nameHint: "YY-BMS",
+                candidateDeviceID: uuidA.lowercased(),
+                candidateNames: ["OTHER-NAME"]
+            )
+        )
+
+        var lifecycle = BMSConnectionLifecycleCoordinator()
+        _ = lifecycle.beginRequest(attemptToken: 1, targetDeviceID: uuidA, nameHint: "YY-BMS")
+        // Same-name B discovered while A is offline -> rejected
+        XCTAssertEqual(
+            lifecycle.initiatePeripheral(peripheralKey: uuidB, candidateNames: ["YY-BMS"], isSavedUUIDAttempt: false),
+            .rejectTargetMismatch
+        )
+        XCTAssertNil(lifecycle.activeLink)
+
+        // A later comes online -> connects cleanly
+        XCTAssertEqual(
+            lifecycle.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-BMS"], isSavedUUIDAttempt: false),
+            .connectNow(peripheralKey: uuidA, attemptToken: 1)
+        )
+        XCTAssertEqual(lifecycle.handleDidConnect(peripheralKey: uuidA), .proceedDiscoverServices(attemptToken: 1, channelToken: 1))
+        XCTAssertEqual(lifecycle.handleChannelReady(peripheralKey: uuidA), .emitConnected(attemptToken: 1, channelToken: 1))
+    }
+
+    /// Round 7 Scenario 4 (NAV-17):
+    /// 1) First-time discovery with no UUID configured still matches by name & binds legitimately.
+    /// 2) Even if a buggy transport reports wrong-UUID B connected for target A, SmartBMSBLEClient
+    ///    MUST disconnect B and schedule recovery instead of getting stuck in `.connecting`.
+    func testRound7_Scenario04_FirstTimeNameBindingPreservedAndWrongTargetCallbackRecoversInsteadOfStalling() {
+        let uuidA = "AAAAAAAA-1234-5678-90AB-CDEF12345678"
+        let uuidB = "BBBBBBBB-1234-5678-90AB-CDEF12345678"
+
+        // 1. First-time no-UUID discovery allows legitimate name match
+        XCTAssertTrue(
+            BMSDeviceTargetMatcher.matches(
+                configuredDeviceID: nil,
+                nameHint: "YY-BMS",
+                candidateDeviceID: uuidA,
+                candidateNames: ["YY-BMS-01"]
+            )
+        )
+
+        // 2. Production SmartBMSBLEClient recovery when wrong-UUID B is reported connected while targeting A
+        let transport = ControllableAttemptBMSTransport()
+        var nowUptime: TimeInterval = 100.0
+        let timing = SmartBMSBLEClient.TimingConfig(
+            watchdogTickSec: 1.0,
+            staleFrameMinTimeoutSec: 10.0,
+            writeModeFlipTimeoutSec: 5.0,
+            reconnectBaseDelaySec: 0.05,
+            reconnectMaxDelaySec: 0.1
+        )
+        let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+        var updatedDevices: [(String, String, UInt64)] = []
+        client.onConnectedDeviceUpdatedWithGeneration = { name, id, gen in
+            updatedDevices.append((name, id, gen))
+        }
+
+        client.connect(config: BMSConfig(enabled: true, kind: .yanyang, deviceNameHint: "YY-BMS", preferredDeviceID: uuidA))
+        client.syncBarrier()
+        let tok1 = transport.connectCalls.last!.attemptToken
+
+        // Wrong device B erroneously reports connected under tok1
+        transport.emitConnected(token: tok1, name: "YY-BMS", id: uuidB)
+        client.syncBarrier()
+
+        // Client MUST NOT remain stuck in `.connecting`, MUST actively disconnect B, and MUST NOT update preferred device to B
+        XCTAssertTrue(updatedDevices.isEmpty, "Wrong device B must NEVER overwrite preferred device UUID")
+        XCTAssertGreaterThanOrEqual(transport.disconnectCount, 1, "Client must actively disconnect wrong device B")
+        if case .reconnecting = client.state {
+            // Expected recovery state
+        } else {
+            XCTFail("Expected client to transition to .reconnecting for recovery instead of stalling in \(client.state)")
+        }
+
+        // Wait briefly for scheduled reconnect retry (0.05s) and verify A connects cleanly
+        let exp = expectation(description: "reconnect retry issued")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) {
+            exp.fulfill()
+        }
+        wait(for: [exp], timeout: 1.0)
+        client.syncBarrier()
+        XCTAssertGreaterThanOrEqual(transport.connectCalls.count, 2, "Client must retry connecting target A")
+        let tok2 = transport.connectCalls.last!.attemptToken
+        XCTAssertEqual(transport.connectCalls.last?.deviceID, uuidA)
+        transport.emitConnected(token: tok2, name: "YY-BMS", id: uuidA)
+        client.syncBarrier()
+        XCTAssertTrue(client.state.isConnected)
+        XCTAssertEqual(client.connectedDeviceID, uuidA)
+        XCTAssertEqual(updatedDevices.last?.1, uuidA)
+    }
+
+    // MARK: - Round 8 Mandatory Regression Scenarios 1–6 (NAV-19 / NAV-20 / NAV-21)
+
+    /// Round 8 Scenario 1 (NAV-19):
+    /// Same peripheral P cancel serialization + timeout physical-state check + late didDisconnect /
+    /// didFailToConnect arriving in connecting / connected / ready phases MUST NOT tear down new token.
+    func testRound8_Scenario01_SamePeripheralCancelTimeoutAndLateCallbacksInAllPhases() {
+        let uuidP = "88888888-1111-1111-1111-111111111111"
+
+        // 1. Normal cancel within 1.5s drains cleanly and starts deferred token=2
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            XCTAssertEqual(lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY"), .none)
+            XCTAssertEqual(
+                lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true),
+                .connectNow(peripheralKey: uuidP, attemptToken: 1)
+            )
+            XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 1, channelToken: 1))
+            XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .emitConnected(attemptToken: 1, channelToken: 1))
+
+            XCTAssertEqual(lc.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY"), .cancelPeripheral(peripheralKey: uuidP, cancelledToken: 1))
+            XCTAssertEqual(
+                lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true),
+                .deferUntilCancelDrains(peripheralKey: uuidP, attemptToken: 2)
+            )
+            XCTAssertEqual(
+                lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnected),
+                .startDeferredConnect(peripheralKey: uuidP, attemptToken: 2, isSavedUUIDAttempt: true)
+            )
+            XCTAssertEqual(lc.activeLink?.attemptToken, 2)
+            XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, false)
+        }
+
+        // 2. Timeout while peripheral is STILL physically disconnecting/connected MUST NOT start token=2;
+        //    bounded retries fire `.retryCancel`, then abort deferred attempt cleanly without overlapping.
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+            _ = lc.handleDidConnect(peripheralKey: uuidP)
+            _ = lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1)
+
+            _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+
+            XCTAssertEqual(lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnecting), .retryCancel(peripheralKey: uuidP))
+            XCTAssertNil(lc.activeLink, "Must NOT launch overlapping link while peripheral is still disconnecting")
+            XCTAssertEqual(lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .connected), .retryCancel(peripheralKey: uuidP))
+            XCTAssertNil(lc.activeLink)
+            XCTAssertEqual(
+                lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnecting),
+                .abortDeferredDueToStuckCancel(peripheralKey: uuidP, attemptToken: 2)
+            )
+            XCTAssertNil(lc.activeLink)
+            XCTAssertTrue(lc.hasPendingCancel(for: uuidP), "Original cancelling entry must remain tracked")
+        }
+
+        // 3. Timeout with physical state == .disconnected starts token=2 with `hasUnconfirmedPriorCancel = true`:
+        //    (a) Late didDisconnect & didFailToConnect in `.connecting` phase
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+            _ = lc.handleDidConnect(peripheralKey: uuidP)
+            _ = lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1)
+
+            _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+            XCTAssertEqual(
+                lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnected),
+                .startDeferredConnect(peripheralKey: uuidP, attemptToken: 2, isSavedUUIDAttempt: true)
+            )
+            XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, true)
+
+            // Late didDisconnect while peripheral is physically .connecting for token=2 -> ignored, NOT emitDisconnected(2)
+            XCTAssertEqual(
+                lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .connecting),
+                .ignoredStaleCancel(cancelledToken: 0)
+            )
+            XCTAssertEqual(lc.activeLink?.attemptToken, 2)
+            XCTAssertEqual(lc.activeLink?.phase, .connecting)
+        }
+
+        //    (b) Late didFailToConnect in `.connecting` when physical state momentarily reports .disconnected ->
+        //        reissues connect once without emitting false disconnect; subsequent real fail emits disconnected(2).
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+            _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+            _ = lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnected)
+
+            XCTAssertEqual(
+                lc.handleTermination(peripheralKey: uuidP, kind: .didFailToConnect, observedPhysicalState: .disconnected),
+                .reissueConnectAfterLateCancel(peripheralKey: uuidP, attemptToken: 2)
+            )
+            XCTAssertEqual(lc.activeLink?.attemptToken, 2)
+            XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, false)
+            // If the reissued connect genuinely fails afterwards, it MUST emitDisconnected(2) (no infinite retry)
+            XCTAssertEqual(
+                lc.handleTermination(peripheralKey: uuidP, kind: .didFailToConnect, observedPhysicalState: .disconnected),
+                .emitDisconnected(attemptToken: 2)
+            )
+            XCTAssertNil(lc.activeLink)
+        }
+
+        //    (c) Late didDisconnect (physical .connected) & late didFailToConnect in `.connected` and `.ready` phases
+        for enterReady in [false, true] {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+            _ = lc.handleDidConnect(peripheralKey: uuidP)
+            _ = lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1)
+
+            _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+            _ = lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnected)
+            XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 2, channelToken: 1))
+            if enterReady {
+                XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .emitConnected(attemptToken: 2, channelToken: 1))
+            }
+
+            // Duplicate/late didConnect must NOT cancel active connected/ready peripheral
+            XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .ignoreDuplicateOrStale)
+            // Late didFailToConnect while already connected/ready is strictly impossible for token=2 -> ignored
+            XCTAssertEqual(
+                lc.handleTermination(peripheralKey: uuidP, kind: .didFailToConnect, observedPhysicalState: .connected),
+                .ignoredStaleCancel(cancelledToken: 0)
+            )
+            XCTAssertEqual(lc.activeLink?.attemptToken, 2)
+            // Re-arm unconfirmed flag check for late didDisconnect while physical state is still .connected
+            if !enterReady {
+                // Already consumed by didFailToConnect above; verify fresh late didDisconnect in connected/ready directly
+                var lc2 = BMSConnectionLifecycleCoordinator()
+                _ = lc2.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY")
+                _ = lc2.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+                _ = lc2.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY")
+                _ = lc2.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY"], isSavedUUIDAttempt: true)
+                _ = lc2.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnected)
+                _ = lc2.handleDidConnect(peripheralKey: uuidP)
+                XCTAssertEqual(
+                    lc2.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .connected),
+                    .ignoredStaleCancel(cancelledToken: 0)
+                )
+                XCTAssertEqual(lc2.activeLink?.attemptToken, 2)
+            }
+        }
+    }
+
+    /// Round 8 Scenario 2 (NAV-19):
+    /// Old cancel callback NEVER arrives -> new link genuinely disconnects (must NOT be swallowed!),
+    /// triple same-peripheral reconnect P1->P2->P3, A->B->A rapid switch, explicit cancel, and BT poweredOff/On recovery.
+    func testRound8_Scenario02_NeverDeliveredOldCancelGenuineDisconnectAndRecovery() {
+        let uuidA = "88888888-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
+        let uuidB = "88888888-BBBB-BBBB-BBBB-BBBBBBBBBBBB"
+
+        // 1. Old callback NEVER arrives, new token=2 reaches .ready, then genuinely disconnects (.disconnected) ->
+        //    MUST immediately emitDisconnected(2), never swallowed!
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidA, nameHint: "YY-A")
+            _ = lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true)
+            _ = lc.handleDidConnect(peripheralKey: uuidA)
+            _ = lc.handleChannelReady(peripheralKey: uuidA, channelToken: 1)
+
+            _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidA, nameHint: "YY-A")
+            _ = lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true)
+            XCTAssertEqual(
+                lc.handleCancelDrainTimeout(peripheralKey: uuidA, observedPhysicalState: .disconnected),
+                .startDeferredConnect(peripheralKey: uuidA, attemptToken: 2, isSavedUUIDAttempt: true)
+            )
+            _ = lc.handleDidConnect(peripheralKey: uuidA)
+            _ = lc.handleChannelReady(peripheralKey: uuidA, channelToken: 1)
+            XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, true)
+
+            // Genuine disconnect of token=2 (physical state == .disconnected)
+            XCTAssertEqual(
+                lc.handleTermination(peripheralKey: uuidA, kind: .didDisconnect, observedPhysicalState: .disconnected),
+                .emitDisconnected(attemptToken: 2),
+                "Genuine disconnect of active link must NEVER be swallowed when old cancel callback never arrived"
+            )
+            XCTAssertNil(lc.activeLink)
+        }
+
+        // 2. Triple same-peripheral reconnect P1 -> P2 -> P3
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidA, nameHint: "YY-A")
+            _ = lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true)
+            _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidA, nameHint: "YY-A")
+            XCTAssertEqual(lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true), .deferUntilCancelDrains(peripheralKey: uuidA, attemptToken: 2))
+            _ = lc.beginRequest(attemptToken: 3, targetDeviceID: uuidA, nameHint: "YY-A")
+            XCTAssertEqual(lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true), .deferUntilCancelDrains(peripheralKey: uuidA, attemptToken: 3))
+            // Drain P1 cancel -> starts P3 (never P2!)
+            XCTAssertEqual(
+                lc.handleTermination(peripheralKey: uuidA, kind: .didDisconnect, observedPhysicalState: .disconnected),
+                .startDeferredConnect(peripheralKey: uuidA, attemptToken: 3, isSavedUUIDAttempt: true)
+            )
+            XCTAssertEqual(lc.activeLink?.attemptToken, 3)
+        }
+
+        // 3. A -> B -> A rapid switch + explicit cancel + Bluetooth poweredOff/On recovery
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 10, targetDeviceID: uuidA, nameHint: "A")
+            _ = lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["A"], isSavedUUIDAttempt: true)
+            _ = lc.handleDidConnect(peripheralKey: uuidA)
+            _ = lc.handleChannelReady(peripheralKey: uuidA, channelToken: 1)
+
+            // Switch to B (A enters cancel queue)
+            XCTAssertEqual(lc.beginRequest(attemptToken: 11, targetDeviceID: uuidB, nameHint: "B"), .cancelPeripheral(peripheralKey: uuidA, cancelledToken: 10))
+            XCTAssertEqual(lc.initiatePeripheral(peripheralKey: uuidB, candidateNames: ["B"], isSavedUUIDAttempt: true), .connectNow(peripheralKey: uuidB, attemptToken: 11))
+            // Immediately switch back to A (B enters cancel queue, A deferred until A's cancel drains)
+            XCTAssertEqual(lc.beginRequest(attemptToken: 12, targetDeviceID: uuidA, nameHint: "A"), .cancelPeripheral(peripheralKey: uuidB, cancelledToken: 11))
+            XCTAssertEqual(lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["A"], isSavedUUIDAttempt: true), .deferUntilCancelDrains(peripheralKey: uuidA, attemptToken: 12))
+            // B's disconnect arrives -> ignoredStaleCancel(11)
+            XCTAssertEqual(lc.handleTermination(peripheralKey: uuidB, kind: .didDisconnect, observedPhysicalState: .disconnected), .ignoredStaleCancel(cancelledToken: 11))
+            // A's old disconnect arrives -> starts A under token 12
+            XCTAssertEqual(lc.handleTermination(peripheralKey: uuidA, kind: .didDisconnect, observedPhysicalState: .disconnected), .startDeferredConnect(peripheralKey: uuidA, attemptToken: 12, isSavedUUIDAttempt: true))
+
+            // Bluetooth poweredOff clears links & pending cancels while preserving activeRequest 12
+            XCTAssertEqual(lc.handleBluetoothUnavailable(), 12)
+            XCTAssertNil(lc.activeLink)
+            XCTAssertFalse(lc.hasPendingCancel(for: uuidA))
+            XCTAssertEqual(lc.activeRequest?.attemptToken, 12)
+
+            // Bluetooth poweredOn resumes token 12 cleanly
+            XCTAssertEqual(lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["A"], isSavedUUIDAttempt: true), .connectNow(peripheralKey: uuidA, attemptToken: 12))
+
+            // Explicit user disconnect cancels all intent
+            XCTAssertEqual(lc.cancelAll(), .cancelPeripheral(peripheralKey: uuidA, cancelledToken: 12))
+            XCTAssertNil(lc.activeRequest)
+            XCTAssertEqual(lc.handleTermination(peripheralKey: uuidA, kind: .didDisconnect, observedPhysicalState: .disconnected), .ignoredStaleCancel(cancelledToken: 12))
+        }
+    }
+
+    /// Production-lifecycle-driven multi-channel mock transport backed directly by `BMSConnectionLifecycleCoordinator`
+    /// for end-to-end NAV-20 testing with real `SmartBMSBLEClient` + `ANTBMSDriver` / `YanyangBMSDriver`.
+    private final class LifecycleDrivenMultiChannelBMSTransport: BMSBLETransport {
+        var adapterState: BLEAdapterState = .poweredOn
+        var onDiscoveredDevice: ((BLEDiscoveredDevice) -> Void)?
+        var onConnected: ((String, String, String?) -> Void)?
+        var onDisconnected: ((String?) -> Void)?
+        var onNotification: ((Data) -> Void)?
+        var onLog: ((String) -> Void)?
+        var onConnectedAttempt: ((UInt64, String, String, String?) -> Void)?
+        var onDisconnectedAttempt: ((UInt64, String?) -> Void)?
+        var onNotificationAttempt: ((UInt64, Data) -> Void)?
+
+        private let lock = NSLock()
+        private(set) var lifecycle = BMSConnectionLifecycleCoordinator()
+        private(set) var activePeripheralKey: String = ""
+        private(set) var activeChannelIndex: Int = 0
+        private(set) var activeChannelToken: UInt64 = 0
+        private(set) var channelReadyEmits: [(channelIndex: Int, channelToken: UInt64, attemptToken: UInt64)] = []
+        private(set) var writeCountPerChannel: [Int: Int] = [:]
+        private(set) var disconnectCalls: Int = 0
+        private(set) var connectCalls: Int = 0
+        let totalChannels: Int
+        let serviceUUIDs: [String]
+
+        init(totalChannels: Int, serviceUUIDs: [String] = ["FFE0", "FF00", "FFF0"]) {
+            self.totalChannels = totalChannels
+            self.serviceUUIDs = serviceUUIDs
+        }
+
+        func startScan() {}
+        func stopScan() {}
+
+        func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile) {
+            connect(deviceID: deviceID, nameHint: nameHint, profile: profile, attemptToken: 0)
+        }
+
+        func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: UInt64) {
+            let key = deviceID ?? "88888888-CCCC-CCCC-CCCC-CCCCCCCCCCCC"
+            let readyEvent: (UInt64, UInt64, String)? = lock.withLock {
+                connectCalls += 1
+                _ = lifecycle.beginRequest(attemptToken: attemptToken, targetDeviceID: deviceID, nameHint: nameHint)
+                if lifecycle.hasPendingCancel(for: key) {
+                    _ = lifecycle.handleTermination(peripheralKey: key, kind: .didDisconnect, observedPhysicalState: .disconnected)
+                }
+                guard case .connectNow = lifecycle.initiatePeripheral(
+                    peripheralKey: key,
+                    candidateNames: [nameHint],
+                    isSavedUUIDAttempt: deviceID != nil
+                ) else { return nil }
+                guard case .proceedDiscoverServices(_, let chTok) = lifecycle.handleDidConnect(peripheralKey: key) else {
+                    return nil
+                }
+                activePeripheralKey = key
+                activeChannelIndex = 0
+                activeChannelToken = chTok
+                guard case .emitConnected(let tok, let readyChTok) = lifecycle.handleChannelReady(
+                    peripheralKey: key,
+                    channelToken: chTok
+                ) else { return nil }
+                channelReadyEmits.append((0, readyChTok, tok))
+                return (tok, readyChTok, key)
+            }
+            if let (tok, _, key) = readyEvent {
+                onConnectedAttempt?(tok, nameHint, key, serviceUUIDs.first)
+            }
+        }
+
+        func disconnect() {
+            lock.withLock {
+                disconnectCalls += 1
+                _ = lifecycle.cancelAll()
+            }
+        }
+
+        func tryNextReadChannel() -> Bool {
+            let switched: (UInt64, UInt64, Int, String)? = lock.withLock {
+                let nextIdx = activeChannelIndex + 1
+                guard nextIdx < totalChannels else { return nil }
+                guard case .switched(_, let nextChTok) = lifecycle.beginChannelSwitch(peripheralKey: activePeripheralKey) else {
+                    return nil
+                }
+                activeChannelIndex = nextIdx
+                activeChannelToken = nextChTok
+                guard case .emitConnected(let tok, let readyChTok) = lifecycle.handleChannelReady(
+                    peripheralKey: activePeripheralKey,
+                    channelToken: nextChTok
+                ) else { return nil }
+                channelReadyEmits.append((nextIdx, readyChTok, tok))
+                return (tok, readyChTok, nextIdx, activePeripheralKey)
+            }
+            guard let (tok, _, idx, key) = switched else { return false }
+            let svc = idx < serviceUUIDs.count ? serviceUUIDs[idx] : serviceUUIDs.last
+            DispatchQueue.global().async { [weak self] in
+                self?.onConnectedAttempt?(tok, "ANT-BMS", key, svc)
+            }
+            return true
+        }
+
+        func write(_ data: Data, preferWithResponse: Bool) {
+            lock.withLock {
+                writeCountPerChannel[activeChannelIndex, default: 0] += 1
+            }
+        }
+
+        func emitFrame(_ data: Data, channelToken: UInt64? = nil) -> Bool {
+            let tokenToEmit: UInt64? = lock.withLock {
+                let chTok = channelToken ?? activeChannelToken
+                if case .emitNotification(let tok) = lifecycle.handleNotification(
+                    peripheralKey: activePeripheralKey,
+                    channelToken: chTok
+                ) {
+                    return tok
+                }
+                return nil
+            }
+            guard let tok = tokenToEmit else { return false }
+            onNotificationAttempt?(tok, data)
+            return true
+        }
+    }
+
+    /// Round 8 Scenario 3 (NAV-20):
+    /// Multi-GATT channel fallback through real `SmartBMSBLEClient` + `BMSConnectionLifecycleCoordinator`:
+    /// (a) Channel 1 silent -> watchdog switches to Channel 2 -> receives valid ANT frame & updates telemetry;
+    /// (b) Channel 1 silent -> Channel 2 silent -> Channel 3 succeeds and updates telemetry.
+    func testRound8_Scenario03_MultiGATTChannelFallbackThroughProductionLifecycle() {
+        let uuidANT = "88888888-AAAA-1111-2222-333333333333"
+        let antFrame = Self.makeLegacyANTFrame()
+
+        // (a) 2-channel fallback: Ch1 silent -> Ch2 succeeds
+        do {
+            var nowUptime: TimeInterval = 100.0
+            let transport = LifecycleDrivenMultiChannelBMSTransport(totalChannels: 2)
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.05,
+                staleFrameMinTimeoutSec: 0.2,
+                writeModeFlipTimeoutSec: 0.08,
+                reconnectBaseDelaySec: 0.5,
+                reconnectMaxDelaySec: 1.0
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+            client.syncBarrier()
+            client.syncBarrier()
+            XCTAssertTrue(client.state.isConnected)
+            XCTAssertEqual(transport.activeChannelIndex, 0)
+
+            // Advance past write-mode flip & stale timeout (pollInterval*4 >= 4s) on Ch1 -> watchdog triggers tryNextReadChannel()
+            nowUptime += 15.0
+            let switchedExp = expectation(description: "switched to channel 2 and re-entered connected")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) {
+                switchedExp.fulfill()
+            }
+            wait(for: [switchedExp], timeout: 2.0)
+            client.syncBarrier()
+            client.syncBarrier()
+
+            XCTAssertEqual(transport.activeChannelIndex, 1, "Must switch to 2nd GATT channel via beginChannelSwitch")
+            XCTAssertEqual(transport.channelReadyEmits.count, 2, "2nd channel handleChannelReady MUST succeed, not ignoreStale")
+            XCTAssertTrue(client.state.isConnected, "Client must re-enter .connected on 2nd channel")
+
+            // Deliver valid ANT frame on Channel 2 -> telemetry MUST update
+            XCTAssertTrue(transport.emitFrame(antFrame))
+            client.syncBarrier()
+            XCTAssertNotNil(client.telemetry.packVoltageVolts, "Valid ANT frame on 2nd channel must update telemetry")
+            XCTAssertGreaterThan(client.telemetry.packVoltageVolts ?? 0, 50.0)
+            client.disconnect()
+        }
+
+        // (b) 3-channel fallback: Ch1 silent -> Ch2 silent -> Ch3 succeeds
+        do {
+            var nowUptime: TimeInterval = 200.0
+            let transport = LifecycleDrivenMultiChannelBMSTransport(totalChannels: 3)
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.05,
+                staleFrameMinTimeoutSec: 0.15,
+                writeModeFlipTimeoutSec: 0.06,
+                reconnectBaseDelaySec: 0.5,
+                reconnectMaxDelaySec: 1.0
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+            client.syncBarrier()
+            client.syncBarrier()
+
+            nowUptime += 15.0
+            let expCh2 = expectation(description: "advance to ch2")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { expCh2.fulfill() }
+            wait(for: [expCh2], timeout: 2.0)
+            client.syncBarrier()
+            client.syncBarrier()
+            XCTAssertEqual(transport.activeChannelIndex, 1)
+
+            nowUptime += 15.0
+            let expCh3 = expectation(description: "advance to ch3")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { expCh3.fulfill() }
+            wait(for: [expCh3], timeout: 2.0)
+            client.syncBarrier()
+            client.syncBarrier()
+            XCTAssertEqual(transport.activeChannelIndex, 2, "Must advance to 3rd GATT channel")
+            XCTAssertTrue(client.state.isConnected)
+
+            XCTAssertTrue(transport.emitFrame(antFrame))
+            client.syncBarrier()
+            XCTAssertNotNil(client.telemetry.packVoltageVolts, "Valid ANT frame on 3rd channel must update telemetry")
+            client.disconnect()
+        }
+    }
+
+    /// Round 8 Scenario 4 (NAV-20):
+    /// Late old-channel ready/notification ignored during/after switch; all-channels-failed triggers safe reconnect;
+    /// normal single-channel Yanyang BMS does not regress.
+    func testRound8_Scenario04_StaleChannelEventsAllChannelsExhaustedAndSingleChannelNoRegression() {
+        let uuidP = "88888888-DDDD-DDDD-DDDD-DDDDDDDDDDDD"
+
+        // 1. Stale old-channel ready & notification rejected by channelToken; duplicate ready in .ready rejected
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "ANT")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["ANT"], isSavedUUIDAttempt: true)
+            XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 1, channelToken: 1))
+            XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .emitConnected(attemptToken: 1, channelToken: 1))
+            // Duplicate ready in .ready MUST still be rejected
+            XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .ignoreStale)
+
+            // Switch to channelToken 2
+            XCTAssertEqual(lc.beginChannelSwitch(peripheralKey: uuidP), .switched(attemptToken: 1, channelToken: 2))
+            // Late ready from old channelToken 1 MUST be rejected
+            XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .ignoreStale)
+            // Late notification while switching (phase == .connected) MUST be rejected
+            XCTAssertEqual(lc.handleNotification(peripheralKey: uuidP, channelToken: 1), .ignoreStale)
+            // New channelToken 2 becomes ready
+            XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 2), .emitConnected(attemptToken: 1, channelToken: 2))
+            // Late notification from old channelToken 1 still rejected even after new channel is .ready
+            XCTAssertEqual(lc.handleNotification(peripheralKey: uuidP, channelToken: 1), .ignoreStale)
+            // Current channelToken 2 notification accepted
+            XCTAssertEqual(lc.handleNotification(peripheralKey: uuidP, channelToken: 2), .emitNotification(attemptToken: 1))
+        }
+
+        // 2. All candidate channels exhausted -> client safely triggers disconnect & reconnect
+        do {
+            var nowUptime: TimeInterval = 300.0
+            let transport = LifecycleDrivenMultiChannelBMSTransport(totalChannels: 1)
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.05,
+                staleFrameMinTimeoutSec: 0.15,
+                writeModeFlipTimeoutSec: 0.06,
+                reconnectBaseDelaySec: 0.1,
+                reconnectMaxDelaySec: 0.2
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidP, pollIntervalSec: 1.0))
+            client.syncBarrier()
+            client.syncBarrier()
+            nowUptime += 15.0
+            let exp = expectation(description: "exhausted channel triggers reconnect")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { exp.fulfill() }
+            wait(for: [exp], timeout: 2.0)
+            client.syncBarrier()
+            XCTAssertGreaterThanOrEqual(transport.disconnectCalls, 1, "All channels failed must safely disconnect & reconnect")
+            client.disconnect()
+        }
+
+        // 3. Normal single-channel Yanyang BMS works cleanly without regression
+        do {
+            var nowUptime: TimeInterval = 400.0
+            let transport = LifecycleDrivenMultiChannelBMSTransport(totalChannels: 1)
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.5,
+                staleFrameMinTimeoutSec: 10.0,
+                writeModeFlipTimeoutSec: 5.0,
+                reconnectBaseDelaySec: 1.0,
+                reconnectMaxDelaySec: 2.0
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .yanyang, deviceNameHint: "YY-BMS", preferredDeviceID: uuidP))
+            client.syncBarrier()
+            client.syncBarrier()
+            XCTAssertTrue(client.state.isConnected)
+            XCTAssertTrue(transport.emitFrame(Self.makeYanyangSocFrame(soc: 76, designAh: 50.0, remAh: 38.0)))
+            client.syncBarrier()
+            XCTAssertEqual(client.telemetry.socPercent, 76)
+            client.disconnect()
+        }
+    }
+
+    /// Round 8 Scenario 5 (NAV-21):
+    /// First-time no-UUID discovery with ONLY advertisement local name (`peripheral.name == nil`)
+    /// flows end-to-end through `BMSDiscoveredCandidate` -> `BMSConnectionLifecycleCoordinator.initiateCandidate`
+    /// and is allowed to connect (not rejected by target mismatch).
+    func testRound8_Scenario05_FirstTimeAdvertisedNameOnlyDiscoveryAllowsConnect() {
+        let uuidNew = "88888888-EEEE-1111-1111-111111111111"
+
+        // 1. Advertised local name present, peripheral.name == nil -> MUST allow connectNow
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 1, targetDeviceID: nil, nameHint: "YY-BMS")
+            let candidate = BMSDiscoveredCandidate(
+                peripheralKey: uuidNew,
+                advertisedName: "YY-BMS-01",
+                peripheralName: nil
+            )
+            XCTAssertTrue(
+                BMSDeviceTargetMatcher.matches(
+                    configuredDeviceID: nil,
+                    nameHint: "YY-BMS",
+                    candidateDeviceID: candidate.peripheralKey,
+                    candidateNames: candidate.candidateNames
+                )
+            )
+            XCTAssertEqual(
+                lc.initiateCandidate(candidate, isSavedUUIDAttempt: false),
+                .connectNow(peripheralKey: uuidNew, attemptToken: 1),
+                "Advertised name must be preserved into lifecycle initiation when peripheral.name is nil"
+            )
+        }
+
+        // 2. Only peripheral.name present, advertisedName == nil -> MUST allow connectNow
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 2, targetDeviceID: nil, nameHint: "YY-BMS")
+            let candidate = BMSDiscoveredCandidate(
+                peripheralKey: uuidNew,
+                advertisedName: nil,
+                peripheralName: "YY-BMS-GAP"
+            )
+            XCTAssertEqual(
+                lc.initiateCandidate(candidate, isSavedUUIDAttempt: false),
+                .connectNow(peripheralKey: uuidNew, attemptToken: 2)
+            )
+        }
+
+        // 3. Advertised name and GAP name differ, one matches -> MUST allow connectNow
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 3, targetDeviceID: nil, nameHint: "YY-BMS")
+            let candidate = BMSDiscoveredCandidate(
+                peripheralKey: uuidNew,
+                advertisedName: "YY-BMS-ADV",
+                peripheralName: "Generic-BLE"
+            )
+            XCTAssertEqual(
+                lc.initiateCandidate(candidate, isSavedUUIDAttempt: false),
+                .connectNow(peripheralKey: uuidNew, attemptToken: 3)
+            )
+        }
+
+        // 4. Both names empty & no configured UUID -> MUST rejectTargetMismatch (never bind random device)
+        do {
+            var lc = BMSConnectionLifecycleCoordinator()
+            _ = lc.beginRequest(attemptToken: 4, targetDeviceID: nil, nameHint: "YY-BMS")
+            let nameless = BMSDiscoveredCandidate(peripheralKey: uuidNew, advertisedName: "", peripheralName: nil)
+            XCTAssertEqual(lc.initiateCandidate(nameless, isSavedUUIDAttempt: false), .rejectTargetMismatch)
+        }
+    }
+
+    /// Round 8 Scenario 6 (NAV-21):
+    /// Cached & live name discovery, explicit UUID isolation against same-name different-UUID device,
+    /// and strict UUID enforcement on subsequent reconnect after first-time binding.
+    func testRound8_Scenario06_CachedNameExplicitUUIDIsolationAndPostBindReconnect() {
+        let uuidA = "88888888-FFFF-1111-1111-111111111111"
+        let uuidB = "88888888-FFFF-2222-2222-222222222222"
+
+        // 1. First-time bind via advertised name (simulating cached candidate lookup with nil peripheral.name)
+        var lc = BMSConnectionLifecycleCoordinator()
+        _ = lc.beginRequest(attemptToken: 1, targetDeviceID: nil, nameHint: "YY-BMS")
+        let cachedCandidateA = BMSDiscoveredCandidate(peripheralKey: uuidA, advertisedName: "YY-BMS-01", peripheralName: nil)
+        XCTAssertEqual(lc.initiateCandidate(cachedCandidateA, isSavedUUIDAttempt: false), .connectNow(peripheralKey: uuidA, attemptToken: 1))
+        XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidA), .proceedDiscoverServices(attemptToken: 1, channelToken: 1))
+        XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidA, channelToken: 1), .emitConnected(attemptToken: 1, channelToken: 1))
+
+        // 2. Subsequent reconnect after uuidA is persisted: explicit UUID=A MUST reject same-name uuidB
+        _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidA, nameHint: "YY-BMS")
+        let sameNameOtherB = BMSDiscoveredCandidate(peripheralKey: uuidB, advertisedName: "YY-BMS-01", peripheralName: "YY-BMS-01")
+        XCTAssertEqual(
+            lc.initiateCandidate(sameNameOtherB, isSavedUUIDAttempt: false),
+            .rejectTargetMismatch,
+            "Once UUID=A is bound, same-name device B must be rejected even if advertised name matches"
+        )
+
+        // Drain A cancel and verify A itself is allowed to connect under explicit UUID=A
+        XCTAssertEqual(lc.initiateCandidate(cachedCandidateA, isSavedUUIDAttempt: true), .deferUntilCancelDrains(peripheralKey: uuidA, attemptToken: 2))
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidA, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .startDeferredConnect(peripheralKey: uuidA, attemptToken: 2, isSavedUUIDAttempt: true)
+        )
+        XCTAssertEqual(lc.activeLink?.attemptToken, 2)
+    }
+
+    // MARK: - Round 9 Mandatory Regression Groups 1–6 (NAV-22 / NAV-23 / NAV-24)
+
+    /// Round 9 Group 1 (NAV-22):
+    /// Active disconnect -> 1.5s cancel drain timeout with observedPhysicalState == .disconnected
+    /// (NO deferredConnect at timeout) -> delayed ordinary reconnect reaches `.ready` ->
+    /// late old `didDisconnect` arrives and MUST be isolated without tearing down P2.
+    func testRound9_Group01_DelayedReconnectAfterActiveDisconnectCancelTimeoutIsolatesLateCallback() {
+        let uuidP = "99999999-1111-1111-1111-111111111111"
+        var lc = BMSConnectionLifecycleCoordinator()
+
+        // 1. P1 connects and reaches .ready
+        XCTAssertEqual(lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY-P"), .none)
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidP, attemptToken: 1)
+        )
+        XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 1, channelToken: 1))
+        XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .emitConnected(attemptToken: 1, channelToken: 1))
+
+        // 2. P1 actively disconnects (`cancelAll()`), then 1.5s drain timeout fires while physical state is .disconnected.
+        //    Notice there is NO deferredConnect at this moment.
+        XCTAssertEqual(lc.cancelAll(), .cancelPeripheral(peripheralKey: uuidP, cancelledToken: 1))
+        XCTAssertNil(lc.deferredConnect)
+        XCTAssertEqual(
+            lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnected),
+            .ignoreUnknown
+        )
+        XCTAssertFalse(lc.hasPendingCancel(for: uuidP))
+        XCTAssertTrue(lc.hasUnconfirmedPriorCancel(for: uuidP))
+        XCTAssertEqual(lc.unconfirmedPriorCancelsByPeripheral[uuidP], 1)
+
+        // 3. Later, P2 performs a normal reconnect (beginRequest + initiatePeripheral) and reaches .ready
+        XCTAssertEqual(lc.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY-P"), .none)
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidP, attemptToken: 2)
+        )
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, true, "Delayed ordinary reconnect must inherit unconfirmed prior cancel isolation")
+        XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 2, channelToken: 1))
+        XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .emitConnected(attemptToken: 2, channelToken: 1))
+
+        // 4. Late old didDisconnect from P1 arrives while P2 is physically .connected -> MUST be isolated!
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .connected),
+            .ignoredStaleCancel(cancelledToken: 0),
+            "Late P1 didDisconnect must NOT tear down P2"
+        )
+        XCTAssertEqual(lc.activeLink?.attemptToken, 2)
+        XCTAssertEqual(lc.activeLink?.phase, .ready)
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, false)
+        XCTAssertFalse(lc.hasUnconfirmedPriorCancel(for: uuidP))
+        XCTAssertEqual(lc.handleNotification(peripheralKey: uuidP, channelToken: 1), .emitNotification(attemptToken: 2))
+
+        // 5. Subsequent genuine disconnect of P2 (physical .disconnected) must emitDisconnected(2)
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .emitDisconnected(attemptToken: 2)
+        )
+        XCTAssertNil(lc.activeLink)
+    }
+
+    /// Round 9 Group 2 (NAV-22):
+    /// Multiple consecutive cancel drain timeouts on the same peripheral accumulate per-peripheral
+    /// unconfirmed cancel count, absorb out-of-order late callbacks, stay isolated from other peripherals,
+    /// and are cleanly cleared on Bluetooth unavailable (poweredOff / reset).
+    func testRound9_Group02_MultipleConsecutiveCancelTimeoutsAndBluetoothUnavailableClear() {
+        let uuidA = "99999999-2222-AAAA-AAAA-AAAAAAAAAAAA"
+        let uuidB = "99999999-2222-BBBB-BBBB-BBBBBBBBBBBB"
+        var lc = BMSConnectionLifecycleCoordinator()
+
+        // Timeout #1 on uuidA
+        _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidA, nameHint: "YY-A")
+        _ = lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true)
+        _ = lc.handleDidConnect(peripheralKey: uuidA)
+        _ = lc.handleChannelReady(peripheralKey: uuidA, channelToken: 1)
+        _ = lc.cancelAll()
+        _ = lc.handleCancelDrainTimeout(peripheralKey: uuidA, observedPhysicalState: .disconnected)
+        XCTAssertEqual(lc.unconfirmedPriorCancelsByPeripheral[uuidA], 1)
+
+        // Timeout #2 on uuidA (no late callback arrived yet)
+        _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidA, nameHint: "YY-A")
+        _ = lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true)
+        _ = lc.handleDidConnect(peripheralKey: uuidA)
+        _ = lc.handleChannelReady(peripheralKey: uuidA, channelToken: 1)
+        _ = lc.cancelAll()
+        _ = lc.handleCancelDrainTimeout(peripheralKey: uuidA, observedPhysicalState: .disconnected)
+        XCTAssertEqual(lc.unconfirmedPriorCancelsByPeripheral[uuidA], 2)
+
+        // Independent peripheral uuidB must NOT inherit uuidA's unconfirmed cancel count
+        XCTAssertFalse(lc.hasUnconfirmedPriorCancel(for: uuidB))
+
+        // Attempt 3 on uuidA connects and reaches .ready with count == 2
+        _ = lc.beginRequest(attemptToken: 3, targetDeviceID: uuidA, nameHint: "YY-A")
+        _ = lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true)
+        _ = lc.handleDidConnect(peripheralKey: uuidA)
+        _ = lc.handleChannelReady(peripheralKey: uuidA, channelToken: 1)
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, true)
+
+        // Out-of-order late callbacks #1 (didFailToConnect) and #2 (didDisconnect while physically .connected)
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidA, kind: .didFailToConnect, observedPhysicalState: .connected),
+            .ignoredStaleCancel(cancelledToken: 0)
+        )
+        XCTAssertEqual(lc.unconfirmedPriorCancelsByPeripheral[uuidA], 1)
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, true)
+
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidA, kind: .didDisconnect, observedPhysicalState: .connected),
+            .ignoredStaleCancel(cancelledToken: 0)
+        )
+        XCTAssertFalse(lc.hasUnconfirmedPriorCancel(for: uuidA))
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, false)
+        XCTAssertEqual(lc.activeLink?.attemptToken, 3)
+
+        // Genuine disconnect of attempt 3 now emits cleanly
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidA, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .emitDisconnected(attemptToken: 3)
+        )
+
+        // Verify Bluetooth unavailable (poweredOff / reset) clears all unconfirmed cancel evidence
+        _ = lc.beginRequest(attemptToken: 4, targetDeviceID: uuidA, nameHint: "YY-A")
+        _ = lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true)
+        _ = lc.cancelAll()
+        _ = lc.handleCancelDrainTimeout(peripheralKey: uuidA, observedPhysicalState: .disconnected)
+        XCTAssertTrue(lc.hasUnconfirmedPriorCancel(for: uuidA))
+
+        _ = lc.beginRequest(attemptToken: 5, targetDeviceID: uuidA, nameHint: "YY-A")
+        XCTAssertEqual(lc.handleBluetoothUnavailable(), 5)
+        XCTAssertTrue(lc.unconfirmedPriorCancelsByPeripheral.isEmpty)
+        XCTAssertFalse(lc.hasUnconfirmedPriorCancel(for: uuidA))
+
+        // After BT recovers, new link starts clean with hasUnconfirmedPriorCancel == false
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidA, candidateNames: ["YY-A"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidA, attemptToken: 5)
+        )
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, false)
+    }
+
+    /// Round 9 Group 3 (NAV-22):
+    /// Old cancel callback NEVER arrives -> delayed reconnect P2 reaches `.ready` ->
+    /// P2 genuinely disconnects (`observedPhysicalState == .disconnected`) -> MUST immediately emitDisconnected(2),
+    /// never swallowed; if the zombie old callback arrives later with no activeLink, it is cleanly absorbed.
+    func testRound9_Group03_NeverDeliveredOldCancelGenuineDisconnectNotSwallowed() {
+        let uuidP = "99999999-3333-3333-3333-333333333333"
+        var lc = BMSConnectionLifecycleCoordinator()
+
+        _ = lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY-P")
+        _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true)
+        _ = lc.handleDidConnect(peripheralKey: uuidP)
+        _ = lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1)
+        _ = lc.cancelAll()
+        _ = lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnected)
+        XCTAssertTrue(lc.hasUnconfirmedPriorCancel(for: uuidP))
+
+        // Delayed reconnect P2
+        _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY-P")
+        _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true)
+        _ = lc.handleDidConnect(peripheralKey: uuidP)
+        _ = lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1)
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, true)
+
+        // Genuine disconnect of P2 while physical state is .disconnected -> MUST NOT be swallowed!
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .emitDisconnected(attemptToken: 2)
+        )
+        XCTAssertNil(lc.activeLink)
+
+        // If the zombie P1 callback arrives later while activeLink == nil, consume it silently as ignoredStaleCancel
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .ignoredStaleCancel(cancelledToken: 0)
+        )
+        XCTAssertFalse(lc.hasUnconfirmedPriorCancel(for: uuidP))
+    }
+
+    /// Production-wired ANT multi-channel mock transport mirroring `CoreBluetoothTransport` (NAV-23):
+    /// - Uses real `BMSConnectionLifecycleCoordinator`, real `BMSBLEProfile.endpoints(forService:characteristics:)`,
+    ///   and real `triedChannelSignatures` deduplication across shared-notify reconnects.
+    /// - NEVER fabricates old `channelToken`s on notifications: every incoming notification uses ONLY the current
+    ///   `activeChannelToken` (matching CoreBluetooth's `didUpdateValueFor` reality).
+    private final class SharedNotifyProductionWiredBMSTransport: BMSBLETransport {
+        struct ChannelSpec: Equatable {
+            let serviceUUID: String
+            let writeUUID: String?
+            let notifyUUID: String
+            var signature: String {
+                BMSConnectionLifecycleCoordinator.channelSignature(
+                    serviceUUID: serviceUUID,
+                    writeUUID: writeUUID,
+                    notifyUUID: notifyUUID
+                )
+            }
+            var notifyKey: String {
+                BMSConnectionLifecycleCoordinator.notifyCharacteristicKey(
+                    serviceUUID: serviceUUID,
+                    notifyUUID: notifyUUID
+                )
+            }
+        }
+
+        var adapterState: BLEAdapterState = .poweredOn
+        var onDiscoveredDevice: ((BLEDiscoveredDevice) -> Void)?
+        var onConnected: ((String, String, String?) -> Void)?
+        var onDisconnected: ((String?) -> Void)?
+        var onNotification: ((Data) -> Void)?
+        var onLog: ((String) -> Void)?
+        var onConnectedAttempt: ((UInt64, String, String, String?) -> Void)?
+        var onDisconnectedAttempt: ((UInt64, String?) -> Void)?
+        var onNotificationAttempt: ((UInt64, Data) -> Void)?
+
+        private let lock = NSLock()
+        private(set) var lifecycle = BMSConnectionLifecycleCoordinator()
+        private let serviceSpecs: [(serviceUUID: String, chars: [BMSBLECharacteristic])]
+        private var currentProfile: BMSBLEProfile?
+        private var peripheralKey: String = ""
+        private var deviceName: String = "ANT-BMS"
+        private var remainingChannels: [ChannelSpec] = []
+        var triedChannelSignatures: Set<String> {
+            lock.withLock { lifecycle.triedChannelSignatures }
+        }
+        var activeUsedNotifyKeys: Set<String> {
+            lock.withLock { lifecycle.activeLink?.usedNotifyKeys ?? [] }
+        }
+        private(set) var activeChannel: ChannelSpec?
+        private(set) var activeChannelToken: UInt64 = 0
+        private(set) var physicalReconnectCount: Int = 0
+        private(set) var inPlaceSwitchCount: Int = 0
+        private(set) var disconnectCalls: Int = 0
+        private(set) var connectCalls: Int = 0
+        private(set) var writesByChannelSignature: [String: Int] = [:]
+        var autoCompleteSharedNotifyReconnect: Bool = true
+        var onReconnectPausedForStaleInjection: (() -> Void)?
+
+        init(serviceSpecs: [(serviceUUID: String, chars: [BMSBLECharacteristic])]) {
+            self.serviceSpecs = serviceSpecs
+        }
+
+        func startScan() {}
+        func stopScan() {}
+
+        func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile) {
+            connect(deviceID: deviceID, nameHint: nameHint, profile: profile, attemptToken: 0)
+        }
+
+        func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: UInt64) {
+            let key = deviceID ?? "99999999-4444-4444-4444-444444444444"
+            let ready: (UInt64, String, String, String?)? = lock.withLock {
+                connectCalls += 1
+                currentProfile = profile
+                peripheralKey = key
+                deviceName = nameHint.isEmpty ? "ANT-BMS" : nameHint
+                _ = lifecycle.beginRequest(attemptToken: attemptToken, targetDeviceID: deviceID, nameHint: nameHint)
+                if lifecycle.hasPendingCancel(for: key) {
+                    _ = lifecycle.handleTermination(peripheralKey: key, kind: .didDisconnect, observedPhysicalState: .disconnected)
+                }
+                guard case .connectNow = lifecycle.initiatePeripheral(
+                    peripheralKey: key,
+                    candidateNames: [deviceName],
+                    isSavedUUIDAttempt: deviceID != nil
+                ) else { return nil }
+                return performConnectAndDiscoverLocked()
+            }
+            if let (tok, name, id, svc) = ready {
+                onConnectedAttempt?(tok, name, id, svc)
+            }
+        }
+
+        private func performConnectAndDiscoverLocked() -> (UInt64, String, String, String?)? {
+            guard let profile = currentProfile else { return nil }
+            guard case .proceedDiscoverServices(_, let initialTok) = lifecycle.handleDidConnect(peripheralKey: peripheralKey) else {
+                return nil
+            }
+            activeChannelToken = initialTok
+            activeChannel = nil
+            remainingChannels = []
+            for svc in serviceSpecs {
+                let endpoints = profile.endpoints(forService: svc.serviceUUID, characteristics: svc.chars)
+                for ep in endpoints {
+                    let writeUUID = ep.write.map { svc.chars[$0].uuid }
+                    let notifyUUID = svc.chars[ep.notify].uuid
+                    let spec = ChannelSpec(serviceUUID: svc.serviceUUID, writeUUID: writeUUID, notifyUUID: notifyUUID)
+                    if !lifecycle.hasTriedChannelSignature(spec.signature) {
+                        remainingChannels.append(spec)
+                    }
+                }
+            }
+            guard let peekFirst = remainingChannels.first else { return nil }
+            guard case .switched(_, let nextTok) = lifecycle.beginChannelSwitch(
+                peripheralKey: peripheralKey,
+                nextNotifyKey: peekFirst.notifyKey
+            ) else { return nil }
+            activeChannelToken = nextTok
+            let chosen = remainingChannels.removeFirst()
+            activeChannel = chosen
+            lifecycle.recordTriedChannelSignature(chosen.signature)
+            guard case .emitConnected(let attemptTok, _) = lifecycle.handleChannelReady(
+                peripheralKey: peripheralKey,
+                channelToken: nextTok
+            ) else { return nil }
+            return (attemptTok, deviceName, peripheralKey, chosen.serviceUUID)
+        }
+
+        func disconnect() {
+            lock.withLock {
+                disconnectCalls += 1
+                activeChannel = nil
+                _ = lifecycle.cancelAll()
+            }
+        }
+
+        func tryNextReadChannel() -> Bool {
+            enum NextAction {
+                case none
+                case emitReady(UInt64, String, String, String?)
+                case reconnectStarted
+            }
+            let action: NextAction = lock.withLock {
+                guard let peekNext = remainingChannels.first else { return .none }
+                // Delegate notify-reuse detection 100% to production `BMSConnectionLifecycleCoordinator` (NAV-26).
+                switch lifecycle.beginChannelSwitch(
+                    peripheralKey: peripheralKey,
+                    nextNotifyKey: peekNext.notifyKey
+                ) {
+                case .switched(_, let nextTok):
+                    inPlaceSwitchCount += 1
+                    activeChannelToken = nextTok
+                    let chosen = remainingChannels.removeFirst()
+                    activeChannel = chosen
+                    lifecycle.recordTriedChannelSignature(chosen.signature)
+                    guard case .emitConnected(let attemptTok, _) = lifecycle.handleChannelReady(
+                        peripheralKey: peripheralKey,
+                        channelToken: nextTok
+                    ) else { return .none }
+                    return .emitReady(attemptTok, deviceName, peripheralKey, chosen.serviceUUID)
+                case .reconnectRequired:
+                    physicalReconnectCount += 1
+                    activeChannel = nil
+                    remainingChannels.removeAll()
+                    return .reconnectStarted
+                case .ignoreStale:
+                    return .none
+                }
+            }
+            switch action {
+            case .none:
+                return false
+            case .emitReady(let tok, let name, let id, let svc):
+                DispatchQueue.global().async { [weak self] in
+                    self?.onConnectedAttempt?(tok, name, id, svc)
+                }
+                return true
+            case .reconnectStarted:
+                onReconnectPausedForStaleInjection?()
+                if autoCompleteSharedNotifyReconnect {
+                    completeSharedNotifyReconnect()
+                }
+                return true
+            }
+        }
+
+        func completeSharedNotifyReconnect() {
+            let ready: (UInt64, String, String, String?)? = lock.withLock {
+                guard case .startDeferredConnect = lifecycle.handleTermination(
+                    peripheralKey: peripheralKey,
+                    kind: .didDisconnect,
+                    observedPhysicalState: .disconnected
+                ) else { return nil }
+                return performConnectAndDiscoverLocked()
+            }
+            if let (tok, name, id, svc) = ready {
+                DispatchQueue.global().async { [weak self] in
+                    self?.onConnectedAttempt?(tok, name, id, svc)
+                }
+            }
+        }
+
+        func write(_ data: Data, preferWithResponse: Bool) {
+            lock.withLock {
+                if let sig = activeChannel?.signature {
+                    writesByChannelSignature[sig, default: 0] += 1
+                }
+            }
+        }
+
+        /// Simulates a real CoreBluetooth `didUpdateValueFor` callback using ONLY the live `activeChannelToken`
+        /// (never passing a fabricated old channel token).
+        @discardableResult
+        func deliverLiveNotification(_ data: Data) -> Bool {
+            let tokenToEmit: UInt64? = lock.withLock {
+                if case .emitNotification(let tok) = lifecycle.handleNotification(
+                    peripheralKey: peripheralKey,
+                    channelToken: activeChannelToken
+                ) {
+                    return tok
+                }
+                return nil
+            }
+            guard let tok = tokenToEmit else { return false }
+            onNotificationAttempt?(tok, data)
+            return true
+        }
+    }
+
+    /// Round 9 Group 4 (NAV-23):
+    /// Real ANT FFF3 service with Channel A (Write FFF4 / Notify FFF4) and Channel B (Write FFF3 / Notify FFF4)
+    /// sharing Notify FFF4:
+    /// - Switching from A -> B forces a physical reconnect (`reconnectRequired`) instead of in-place switch.
+    /// - Late response from Channel A arriving during disconnect is blocked by real transport isolation
+    ///   (`activeLink == nil`, ZERO fabricated old tokens!).
+    /// - After reconnect, `triedChannelSignatures` skips Channel A, selects Channel B, and Channel B updates telemetry.
+    func testRound9_Group04_SharedNotifyChannelSwitchForcesReconnectAndIsolatesStaleResponse() {
+        let uuidANT = "99999999-4444-AAAA-AAAA-AAAAAAAAAAAA"
+        let fff3Chars = [
+            BMSBLECharacteristic(uuid: "FFF3", canWrite: true, canNotify: false),
+            BMSBLECharacteristic(uuid: "FFF4", canWrite: true, canNotify: true)
+        ]
+        // Confirm real ANTBMSDriver profile produces both shared-notify channels on FFF3
+        let endpoints = ANTBMSDriver.bleProfileStatic.endpoints(forService: "FFF3", characteristics: fff3Chars)
+        XCTAssertEqual(endpoints.count, 2)
+        XCTAssertEqual(endpoints[0], BMSBLEEndpoints(write: 1, notify: 1)) // A: Write FFF4, Notify FFF4
+        XCTAssertEqual(endpoints[1], BMSBLEEndpoints(write: 0, notify: 1)) // B: Write FFF3, Notify FFF4
+
+        var nowUptime: TimeInterval = 100.0
+        let transport = SharedNotifyProductionWiredBMSTransport(serviceSpecs: [("FFF3", fff3Chars)])
+        transport.autoCompleteSharedNotifyReconnect = false
+
+        var staleDeliveredDuringDisconnect: Bool?
+        let staleFrameFromChannelA = Self.makeLegacyANTFrame()
+        let pausedExp = expectation(description: "shared-notify switch triggered physical reconnect")
+        transport.onReconnectPausedForStaleInjection = { [weak transport] in
+            // Attempt to deliver Channel A's late response using ONLY live transport state (no fake old token)
+            staleDeliveredDuringDisconnect = transport?.deliverLiveNotification(staleFrameFromChannelA)
+            pausedExp.fulfill()
+        }
+
+        let timing = SmartBMSBLEClient.TimingConfig(
+            watchdogTickSec: 0.05,
+            staleFrameMinTimeoutSec: 0.2,
+            writeModeFlipTimeoutSec: 0.08,
+            reconnectBaseDelaySec: 0.5,
+            reconnectMaxDelaySec: 1.0
+        )
+        let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+        client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+        client.syncBarrier()
+        client.syncBarrier()
+        XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF4")
+        XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFF4")
+
+        // Advance time so Channel A times out and watchdog calls tryNextReadChannel()
+        nowUptime += 15.0
+        wait(for: [pausedExp], timeout: 2.0)
+        client.syncBarrier()
+
+        XCTAssertEqual(transport.physicalReconnectCount, 1, "Shared-notify channel switch MUST force physical reconnect")
+        XCTAssertEqual(transport.inPlaceSwitchCount, 0)
+        XCTAssertEqual(staleDeliveredDuringDisconnect, false, "Late response from Channel A must be blocked during physical teardown without faking tokens")
+        XCTAssertNil(client.telemetry.socPercent, "Late Channel A frame must NOT pollute client telemetry")
+
+        // Complete serialized physical reconnect -> skips tried Channel A, binds Channel B (Write FFF3 / Notify FFF4)
+        transport.completeSharedNotifyReconnect()
+        let chBReadyExp = expectation(description: "Channel B ready after reconnect")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { chBReadyExp.fulfill() }
+        wait(for: [chBReadyExp], timeout: 2.0)
+        client.syncBarrier()
+
+        XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF3", "After reconnect, must advance to untried Channel B (Write FFF3)")
+        XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFF4")
+        XCTAssertTrue(client.state.isConnected)
+        XCTAssertTrue(transport.deliverLiveNotification(Self.makeLegacyANTFrame()))
+        client.syncBarrier()
+        XCTAssertEqual(client.telemetry.socPercent, 41)
+        client.disconnect()
+    }
+
+    /// Round 9 Group 5 (NAV-23):
+    /// (a) Distinct-notify alternate channel switches in-place without physical reconnect and succeeds;
+    /// (b) Exhausting all channels (including shared-notify channels A & B) safely disconnects and recovers on next attempt.
+    func testRound9_Group05_DistinctNotifyInPlaceSharedNotifyReconnectAndAllChannelsExhaustedRecovery() {
+        let uuidANT = "99999999-5555-AAAA-AAAA-AAAAAAAAAAAA"
+
+        // (a) Distinct Notify characteristics on FFE0: FFE1 (notify/write) -> FFE2/FFE3 (write/notify) switches in-place
+        do {
+            var nowUptime: TimeInterval = 100.0
+            let ffe0Chars = [
+                BMSBLECharacteristic(uuid: "FFE1", canWrite: true, canNotify: true),
+                BMSBLECharacteristic(uuid: "FFE2", canWrite: true, canNotify: false),
+                BMSBLECharacteristic(uuid: "FFE3", canWrite: false, canNotify: true)
+            ]
+            let transport = SharedNotifyProductionWiredBMSTransport(serviceSpecs: [("FFE0", ffe0Chars)])
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.05,
+                staleFrameMinTimeoutSec: 0.2,
+                writeModeFlipTimeoutSec: 0.08,
+                reconnectBaseDelaySec: 0.5,
+                reconnectMaxDelaySec: 1.0
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+            client.syncBarrier()
+            client.syncBarrier()
+            XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFE1")
+
+            nowUptime += 15.0
+            let exp = expectation(description: "distinct notify switches in place")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { exp.fulfill() }
+            wait(for: [exp], timeout: 2.0)
+            client.syncBarrier()
+
+            XCTAssertEqual(transport.inPlaceSwitchCount, 1, "Distinct notify channel should switch in-place")
+            XCTAssertEqual(transport.physicalReconnectCount, 0, "Distinct notify channel must NOT force physical reconnect")
+            XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFE3")
+            XCTAssertTrue(transport.deliverLiveNotification(Self.makeLegacyANTFrame()))
+            client.syncBarrier()
+            XCTAssertEqual(client.telemetry.socPercent, 41)
+            client.disconnect()
+        }
+
+        // (b) All shared-notify channels fail -> safe disconnect & backoff reconnect resets triedChannelSignatures and recovers
+        do {
+            var nowUptime: TimeInterval = 200.0
+            let fff3Chars = [
+                BMSBLECharacteristic(uuid: "FFF3", canWrite: true, canNotify: false),
+                BMSBLECharacteristic(uuid: "FFF4", canWrite: true, canNotify: true)
+            ]
+            let transport = SharedNotifyProductionWiredBMSTransport(serviceSpecs: [("FFF3", fff3Chars)])
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.05,
+                staleFrameMinTimeoutSec: 0.15,
+                writeModeFlipTimeoutSec: 0.06,
+                reconnectBaseDelaySec: 0.1,
+                reconnectMaxDelaySec: 0.2
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+            client.syncBarrier()
+            client.syncBarrier()
+
+            // Channel A times out -> shared-notify reconnect to Channel B
+            nowUptime += 15.0
+            let expB = expectation(description: "switched to B via reconnect")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { expB.fulfill() }
+            wait(for: [expB], timeout: 2.0)
+            client.syncBarrier()
+            XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF3")
+            XCTAssertEqual(transport.physicalReconnectCount, 1)
+
+            // Channel B also silent -> all channels exhausted -> client disconnects and schedules reconnect retry
+            nowUptime += 15.0
+            let expExhaust = expectation(description: "all channels exhausted triggers reconnect")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { expExhaust.fulfill() }
+            wait(for: [expExhaust], timeout: 2.0)
+            client.syncBarrier()
+
+            XCTAssertGreaterThanOrEqual(transport.disconnectCalls, 1)
+            XCTAssertGreaterThanOrEqual(transport.connectCalls, 2, "After exhausting all channels, backoff reconnect must retry cleanly")
+            XCTAssertTrue(transport.deliverLiveNotification(Self.makeLegacyANTFrame()))
+            client.syncBarrier()
+            XCTAssertEqual(client.telemetry.socPercent, 41)
+            client.disconnect()
+        }
+    }
+
+    /// Round 9 Group 6 (NAV-24):
+    /// Split-packet BLE advertisements for the same UUID merge `advertisedName` and `peripheralName`
+    /// field-by-field without overwriting existing valid values; cached lookup & first-time bind succeed;
+    /// explicit UUID strictly rejects same-name different-UUID devices.
+    func testRound9_Group06_SplitPacketAdvertisementMergePreservesValidNameAndEnforcesExplicitUUID() {
+        let uuidA = "99999999-6666-AAAA-AAAA-AAAAAAAAAAAA"
+        let uuidB = "99999999-6666-BBBB-BBBB-BBBBBBBBBBBB"
+
+        var cache = BMSDiscoveredCandidateCache()
+
+        // Packet 1: advertisedName = "YY-BMS-01", peripheralName = nil
+        let p1 = cache.upsert(peripheralKey: uuidA, advertisedName: "YY-BMS-01", peripheralName: nil)
+        XCTAssertEqual(p1.advertisedName, "YY-BMS-01")
+        XCTAssertNil(p1.peripheralName)
+
+        // Packet 2 (scan response / GAP update): advertisedName = nil, peripheralName = "BT05"
+        // MUST preserve advertisedName == "YY-BMS-01" instead of overwriting with nil!
+        let p2 = cache.upsert(peripheralKey: uuidA, advertisedName: nil, peripheralName: "BT05")
+        XCTAssertEqual(p2.advertisedName, "YY-BMS-01", "Missing advertisedName in second packet must NOT overwrite existing valid advertisedName")
+        XCTAssertEqual(p2.peripheralName, "BT05")
+        XCTAssertEqual(p2.displayName, "YY-BMS-01")
+
+        // Packet 3 (empty/whitespace fields): must preserve BOTH existing fields
+        let p3 = cache.upsert(peripheralKey: uuidA.lowercased(), advertisedName: "   ", peripheralName: "")
+        XCTAssertEqual(p3.advertisedName, "YY-BMS-01")
+        XCTAssertEqual(p3.peripheralName, "BT05")
+
+        // Cached lookup with live peripheral.name == "BT05" or nil still preserves advertisedName == "YY-BMS-01"
+        let cachedWithLiveGap = cache.candidate(for: uuidA, livePeripheralName: "BT05")
+        XCTAssertEqual(cachedWithLiveGap.advertisedName, "YY-BMS-01")
+        XCTAssertEqual(cachedWithLiveGap.peripheralName, "BT05")
+        let cachedWithNilLive = cache.candidate(for: uuidA, livePeripheralName: nil)
+        XCTAssertEqual(cachedWithNilLive.advertisedName, "YY-BMS-01")
+        XCTAssertEqual(cachedWithNilLive.peripheralName, "BT05")
+
+        // First-time binding (no configured UUID) using cached merged candidate matches "YY-BMS-01" cleanly
+        var lc = BMSConnectionLifecycleCoordinator()
+        _ = lc.beginRequest(attemptToken: 1, targetDeviceID: nil, nameHint: "YY-BMS-01")
+        XCTAssertEqual(
+            lc.initiateCandidate(cachedWithLiveGap, isSavedUUIDAttempt: false),
+            .connectNow(peripheralKey: uuidA, attemptToken: 1)
+        )
+        _ = lc.handleDidConnect(peripheralKey: uuidA)
+        _ = lc.handleChannelReady(peripheralKey: uuidA, channelToken: 1)
+
+        // Once explicit UUID=A is bound, a different-UUID device B with identical advertised & GAP name MUST be rejected
+        let impostorB = cache.upsert(peripheralKey: uuidB, advertisedName: "YY-BMS-01", peripheralName: "YY-BMS-01")
+        _ = lc.beginRequest(attemptToken: 2, targetDeviceID: uuidA, nameHint: "YY-BMS-01")
+        XCTAssertEqual(
+            lc.initiateCandidate(impostorB, isSavedUUIDAttempt: false),
+            .rejectTargetMismatch,
+            "Explicit UUID=A must strictly reject same-name device B"
+        )
+    }
+
+    // MARK: - Round 10 Mandatory Regression Groups 1–4 (NAV-25 / NAV-26)
+
+    /// Round 10 Group 1 (NAV-25):
+    /// P1 cancel times out leaving unconfirmed prior cancel -> P2 reconnects and reaches `.ready` ->
+    /// P2 is cancelled and P3 is immediately requested (`deferredConnect = P3`) -> while P2 is still
+    /// physically `.disconnecting` (or `.connected`), P1's late `didDisconnect` arrives.
+    /// Production `BMSConnectionLifecycleCoordinator` MUST consume P1's unconfirmed cancel without
+    /// popping P2 from `cancellingLinksByPeripheral` or prematurely releasing P3; only when P2 truly
+    /// reaches `.disconnected` (or via bounded drain timeout) may P3 start.
+    func testRound10_Group01_OldCallbackDuringPendingCancelNeverPrematurelyReleasesDeferredConnect() {
+        let uuidP = "AAAAAAAA-1001-1001-1001-111111111111"
+        var lc = BMSConnectionLifecycleCoordinator()
+
+        // 1. P1 connects, actively disconnects, and times out while physically `.disconnected` -> unconfirmed count = 1
+        XCTAssertEqual(lc.beginRequest(attemptToken: 1, targetDeviceID: uuidP, nameHint: "YY-P"), .none)
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidP, attemptToken: 1)
+        )
+        XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 1, channelToken: 1))
+        XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .emitConnected(attemptToken: 1, channelToken: 1))
+        XCTAssertEqual(lc.cancelAll(), .cancelPeripheral(peripheralKey: uuidP, cancelledToken: 1))
+        XCTAssertEqual(lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnected), .ignoreUnknown)
+        XCTAssertEqual(lc.unconfirmedPriorCancelsByPeripheral[uuidP], 1)
+
+        // 2. P2 reconnects and reaches `.ready`
+        XCTAssertEqual(lc.beginRequest(attemptToken: 2, targetDeviceID: uuidP, nameHint: "YY-P"), .none)
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidP, attemptToken: 2)
+        )
+        XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 2, channelToken: 1))
+        XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .emitConnected(attemptToken: 2, channelToken: 1))
+
+        // 3. Cancel P2 and immediately request P3 -> P2 enters cancellingLinksByPeripheral, P3 is deferred
+        XCTAssertEqual(
+            lc.beginRequest(attemptToken: 3, targetDeviceID: uuidP, nameHint: "YY-P"),
+            .cancelPeripheral(peripheralKey: uuidP, cancelledToken: 2)
+        )
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .deferUntilCancelDrains(peripheralKey: uuidP, attemptToken: 3)
+        )
+        XCTAssertTrue(lc.hasPendingCancel(for: uuidP))
+        XCTAssertEqual(lc.deferredConnect?.attemptToken, 3)
+
+        // 4. P1's late `didDisconnect` arrives while P2 is STILL `.disconnecting`!
+        //    MUST NOT pop P2's cancel entry and MUST NOT start P3 prematurely!
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnecting),
+            .ignoredStaleCancel(cancelledToken: 0),
+            "Late P1 didDisconnect while P2 is still .disconnecting MUST NOT prematurely release P3"
+        )
+        XCTAssertTrue(lc.hasPendingCancel(for: uuidP), "P2 must remain in cancellingLinksByPeripheral")
+        XCTAssertNil(lc.activeLink, "P3 must NOT be active yet")
+        XCTAssertEqual(lc.deferredConnect?.attemptToken, 3, "P3 must remain deferred")
+        XCTAssertFalse(lc.hasUnconfirmedPriorCancel(for: uuidP), "P1's unconfirmed cancel record was consumed")
+
+        // Even an unexpected premature callback while physical state is still `.connected` must NOT release P3
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .connected),
+            .ignoredStaleCancel(cancelledToken: 0)
+        )
+        XCTAssertTrue(lc.hasPendingCancel(for: uuidP))
+        XCTAssertNil(lc.activeLink)
+
+        // 5. P2 truly finishes disconnecting (`observedPhysicalState == .disconnected`) -> P3 starts cleanly!
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .startDeferredConnect(peripheralKey: uuidP, attemptToken: 3, isSavedUUIDAttempt: true)
+        )
+        XCTAssertFalse(lc.hasPendingCancel(for: uuidP))
+        XCTAssertEqual(lc.activeLink?.attemptToken, 3)
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, false)
+        XCTAssertEqual(lc.handleDidConnect(peripheralKey: uuidP), .proceedDiscoverServices(attemptToken: 3, channelToken: 1))
+        XCTAssertEqual(lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1), .emitConnected(attemptToken: 3, channelToken: 1))
+
+        // 6. P3's genuine disconnect emits cleanly
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .emitDisconnected(attemptToken: 3)
+        )
+    }
+
+    /// Round 10 Group 2 (NAV-25):
+    /// Repeated consecutive cancels, out-of-order late callbacks during `.disconnecting`, bounded drain
+    /// timeout retry & abort when stuck, never-delivered old callbacks with genuine disconnect of new link,
+    /// and clean Bluetooth poweredOff/poweredOn recovery.
+    func testRound10_Group02_RepeatedCancelsOutOfOrderNeverDeliveredGenuineDisconnectAndBluetoothReset() {
+        let uuidP = "AAAAAAAA-1002-1002-1002-222222222222"
+        var lc = BMSConnectionLifecycleCoordinator()
+
+        // Accumulate 2 unconfirmed prior cancels (P1, P2)
+        for token: UInt64 in [1, 2] {
+            _ = lc.beginRequest(attemptToken: token, targetDeviceID: uuidP, nameHint: "YY-P")
+            _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true)
+            _ = lc.handleDidConnect(peripheralKey: uuidP)
+            _ = lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1)
+            _ = lc.cancelAll()
+            _ = lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnected)
+        }
+        XCTAssertEqual(lc.unconfirmedPriorCancelsByPeripheral[uuidP], 2)
+
+        // P3 connects, then cancelled and P4 requested
+        _ = lc.beginRequest(attemptToken: 3, targetDeviceID: uuidP, nameHint: "YY-P")
+        _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true)
+        _ = lc.handleDidConnect(peripheralKey: uuidP)
+        _ = lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1)
+        _ = lc.beginRequest(attemptToken: 4, targetDeviceID: uuidP, nameHint: "YY-P")
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .deferUntilCancelDrains(peripheralKey: uuidP, attemptToken: 4)
+        )
+
+        // Out-of-order late didFailToConnect (P2) arrives while P3 is still `.disconnecting` -> consumes 1 (2 -> 1), P4 stays deferred
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didFailToConnect, observedPhysicalState: .disconnecting),
+            .ignoredStaleCancel(cancelledToken: 0)
+        )
+        XCTAssertEqual(lc.unconfirmedPriorCancelsByPeripheral[uuidP], 1)
+        XCTAssertTrue(lc.hasPendingCancel(for: uuidP))
+        XCTAssertNil(lc.activeLink)
+
+        // Bounded drain timeout while P3 is still `.disconnecting`: retries up to maxCancelDrainRetries, then aborts P4 safely
+        XCTAssertEqual(
+            lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnecting),
+            .retryCancel(peripheralKey: uuidP)
+        )
+        XCTAssertEqual(
+            lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnecting),
+            .retryCancel(peripheralKey: uuidP)
+        )
+        XCTAssertEqual(
+            lc.handleCancelDrainTimeout(peripheralKey: uuidP, observedPhysicalState: .disconnecting),
+            .abortDeferredDueToStuckCancel(peripheralKey: uuidP, attemptToken: 4)
+        )
+        XCTAssertNil(lc.deferredConnect)
+
+        // Later P3 actually disconnects (`.disconnected`), followed by P5 connecting while 1 old cancel (P1) NEVER arrives
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .ignoredStaleCancel(cancelledToken: 3)
+        )
+        XCTAssertFalse(lc.hasPendingCancel(for: uuidP))
+        XCTAssertEqual(lc.unconfirmedPriorCancelsByPeripheral[uuidP], 1)
+
+        _ = lc.beginRequest(attemptToken: 5, targetDeviceID: uuidP, nameHint: "YY-P")
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidP, attemptToken: 5)
+        )
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, true)
+        _ = lc.handleDidConnect(peripheralKey: uuidP)
+        _ = lc.handleChannelReady(peripheralKey: uuidP, channelToken: 1)
+
+        // P1 callback NEVER arrives; P5 suffers genuine disconnect (`.disconnected`) -> MUST NOT be swallowed!
+        XCTAssertEqual(
+            lc.handleTermination(peripheralKey: uuidP, kind: .didDisconnect, observedPhysicalState: .disconnected),
+            .emitDisconnected(attemptToken: 5)
+        )
+        XCTAssertNil(lc.activeLink)
+
+        // Bluetooth poweredOff/reset clears all pending cancels and unconfirmed prior cancel evidence while keeping activeRequest
+        _ = lc.beginRequest(attemptToken: 6, targetDeviceID: uuidP, nameHint: "YY-P")
+        _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true)
+        _ = lc.beginRequest(attemptToken: 7, targetDeviceID: uuidP, nameHint: "YY-P")
+        _ = lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true)
+        XCTAssertTrue(lc.hasPendingCancel(for: uuidP))
+        XCTAssertTrue(lc.hasUnconfirmedPriorCancel(for: uuidP))
+
+        XCTAssertEqual(lc.handleBluetoothUnavailable(), 7)
+        XCTAssertFalse(lc.hasPendingCancel(for: uuidP))
+        XCTAssertFalse(lc.hasUnconfirmedPriorCancel(for: uuidP))
+        XCTAssertNil(lc.deferredConnect)
+        XCTAssertEqual(lc.activeRequest?.attemptToken, 7)
+
+        // After Bluetooth recovers, attempt 7 connects cleanly with no stale state
+        XCTAssertEqual(
+            lc.initiatePeripheral(peripheralKey: uuidP, candidateNames: ["YY-P"], isSavedUUIDAttempt: true),
+            .connectNow(peripheralKey: uuidP, attemptToken: 7)
+        )
+        XCTAssertEqual(lc.activeLink?.hasUnconfirmedPriorCancel, false)
+    }
+
+    /// Round 10 Group 3 (NAV-26):
+    /// Real `ANTBMSDriver` FFF0 candidate sequence (Write/Notify):
+    /// A: FFF2/FFF1 -> B: FFF1/FFF2 -> C: FFF1/FFF1
+    /// - A -> B uses distinct Notify (FFF1 -> FFF2): switches in-place via production `beginChannelSwitch`.
+    /// - B -> C is non-adjacent to A, yet C reuses A's Notify FFF1 on the same physical link:
+    ///   production `BMSConnectionLifecycleCoordinator.beginChannelSwitch(nextNotifyKey:)` MUST detect
+    ///   `usedNotifyKeys.contains("FFF0|FFF1")` and force `.reconnectRequired`.
+    /// - Late response from Channel A during teardown is blocked (zero fabricated tokens).
+    /// - After physical reconnect, `usedNotifyKeys` is cleared while `triedChannelSignatures` is preserved,
+    ///   skipping A & B and landing directly on C (FFF1/FFF1) which receives live telemetry cleanly.
+    func testRound10_Group03_RealANTFFF0NonAdjacentNotifyReuseForcesReconnectAndIsolatesStaleResponse() {
+        let uuidANT = "AAAAAAAA-1003-1003-1003-333333333333"
+        let fff0Chars = [
+            BMSBLECharacteristic(uuid: "FFF1", canWrite: true, canNotify: true),
+            BMSBLECharacteristic(uuid: "FFF2", canWrite: true, canNotify: true)
+        ]
+
+        // Verify real ANTBMSDriver profile produces exact A -> B -> C order on FFF0
+        let endpoints = ANTBMSDriver.bleProfileStatic.endpoints(forService: "FFF0", characteristics: fff0Chars)
+        XCTAssertEqual(endpoints.count, 3)
+        XCTAssertEqual(endpoints[0], BMSBLEEndpoints(write: 1, notify: 0)) // A: Write FFF2 / Notify FFF1
+        XCTAssertEqual(endpoints[1], BMSBLEEndpoints(write: 0, notify: 1)) // B: Write FFF1 / Notify FFF2
+        XCTAssertEqual(endpoints[2], BMSBLEEndpoints(write: 0, notify: 0)) // C: Write FFF1 / Notify FFF1
+
+        var nowUptime: TimeInterval = 100.0
+        let transport = SharedNotifyProductionWiredBMSTransport(serviceSpecs: [("FFF0", fff0Chars)])
+        transport.autoCompleteSharedNotifyReconnect = false
+
+        var staleFromAConsumedDuringTeardown: Bool?
+        let staleFrameFromA = Self.makeLegacyANTFrame()
+        let reconnectPausedExp = expectation(description: "B -> C non-adjacent Notify FFF1 reuse forced physical reconnect")
+        transport.onReconnectPausedForStaleInjection = { [weak transport] in
+            staleFromAConsumedDuringTeardown = transport?.deliverLiveNotification(staleFrameFromA)
+            reconnectPausedExp.fulfill()
+        }
+
+        let timing = SmartBMSBLEClient.TimingConfig(
+            watchdogTickSec: 0.05,
+            staleFrameMinTimeoutSec: 0.2,
+            writeModeFlipTimeoutSec: 0.08,
+            reconnectBaseDelaySec: 0.5,
+            reconnectMaxDelaySec: 1.0
+        )
+        let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+        client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+        client.syncBarrier()
+        client.syncBarrier()
+
+        let keyFFF1 = BMSConnectionLifecycleCoordinator.notifyCharacteristicKey(serviceUUID: "FFF0", notifyUUID: "FFF1")
+        let keyFFF2 = BMSConnectionLifecycleCoordinator.notifyCharacteristicKey(serviceUUID: "FFF0", notifyUUID: "FFF2")
+        let sigA = BMSConnectionLifecycleCoordinator.channelSignature(serviceUUID: "FFF0", writeUUID: "FFF2", notifyUUID: "FFF1")
+        let sigB = BMSConnectionLifecycleCoordinator.channelSignature(serviceUUID: "FFF0", writeUUID: "FFF1", notifyUUID: "FFF2")
+        let sigC = BMSConnectionLifecycleCoordinator.channelSignature(serviceUUID: "FFF0", writeUUID: "FFF1", notifyUUID: "FFF1")
+
+        // Step 1: Starts on Channel A (Write FFF2 / Notify FFF1)
+        XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF2")
+        XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFF1")
+        XCTAssertEqual(transport.activeUsedNotifyKeys, [keyFFF1])
+        XCTAssertEqual(transport.physicalReconnectCount, 0)
+        XCTAssertEqual(transport.inPlaceSwitchCount, 0)
+
+        // Step 2: Channel A times out -> switches in-place to Channel B (Write FFF1 / Notify FFF2)
+        nowUptime += 15.0
+        let chBExp = expectation(description: "A -> B in-place switch completed")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { chBExp.fulfill() }
+        wait(for: [chBExp], timeout: 2.0)
+        client.syncBarrier()
+
+        XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF1")
+        XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFF2")
+        XCTAssertEqual(transport.inPlaceSwitchCount, 1, "A -> B has distinct Notify and should switch in-place")
+        XCTAssertEqual(transport.physicalReconnectCount, 0, "A -> B must NOT trigger unnecessary reconnect")
+        XCTAssertEqual(transport.activeUsedNotifyKeys, [keyFFF1, keyFFF2])
+
+        // Step 3: Channel B times out -> next is Channel C (Write FFF1 / Notify FFF1), reusing A's Notify!
+        nowUptime += 15.0
+        wait(for: [reconnectPausedExp], timeout: 2.0)
+        client.syncBarrier()
+
+        XCTAssertEqual(transport.physicalReconnectCount, 1, "Non-adjacent Notify FFF1 reuse (B -> C) MUST force physical reconnect")
+        XCTAssertEqual(staleFromAConsumedDuringTeardown, false, "Late response from A must be blocked during physical teardown")
+        XCTAssertNil(client.telemetry.socPercent, "Late frame from A must NOT pollute telemetry")
+        XCTAssertEqual(transport.triedChannelSignatures, [sigA, sigB])
+
+        // Step 4: Complete physical reconnect -> usedNotifyKeys resets to only C's FFF0|FFF1,
+        //         triedChannelSignatures skips A & B, and lands directly on Channel C (FFF1/FFF1).
+        transport.completeSharedNotifyReconnect()
+        let chCReadyExp = expectation(description: "Channel C ready after physical reconnect")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { chCReadyExp.fulfill() }
+        wait(for: [chCReadyExp], timeout: 2.0)
+        client.syncBarrier()
+
+        XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF1")
+        XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFF1")
+        XCTAssertEqual(transport.activeUsedNotifyKeys, [keyFFF1], "New physical link must have fresh usedNotifyKeys")
+        XCTAssertEqual(transport.triedChannelSignatures, [sigA, sigB, sigC])
+        XCTAssertTrue(client.state.isConnected)
+        XCTAssertTrue(transport.deliverLiveNotification(Self.makeLegacyANTFrame()))
+        client.syncBarrier()
+        XCTAssertEqual(client.telemetry.socPercent, 41)
+        client.disconnect()
+    }
+
+    /// Round 10 Group 4 (NAV-26):
+    /// Verifies (a) distinct-notify in-place switch without reconnect, (b) adjacent-notify reuse forces
+    /// reconnect, and (c) exhausting all FFF0 candidates (A, B, C) cleanly disconnects and clears
+    /// `triedChannelSignatures` on the next connection attempt so all candidates recover.
+    func testRound10_Group04_DistinctNotifyInPlaceAdjacentReuseReconnectAndAllChannelsExhaustedRecovery() {
+        let uuidANT = "AAAAAAAA-1004-1004-1004-444444444444"
+
+        // (a) Distinct-notify in-place switch (FFE0: FFE2/FFE3 -> FFE3/FFE2)
+        do {
+            let ffe0Chars = [
+                BMSBLECharacteristic(uuid: "FFE2", canWrite: true, canNotify: true),
+                BMSBLECharacteristic(uuid: "FFE3", canWrite: true, canNotify: true)
+            ]
+            var nowUptime: TimeInterval = 200.0
+            let transport = SharedNotifyProductionWiredBMSTransport(serviceSpecs: [("FFE0", ffe0Chars)])
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.05,
+                staleFrameMinTimeoutSec: 0.2,
+                writeModeFlipTimeoutSec: 0.08,
+                reconnectBaseDelaySec: 0.5,
+                reconnectMaxDelaySec: 1.0
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+            client.syncBarrier()
+            client.syncBarrier()
+            XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFE3")
+
+            nowUptime += 15.0
+            let switchedExp = expectation(description: "distinct notify in-place switch")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.25) { switchedExp.fulfill() }
+            wait(for: [switchedExp], timeout: 2.0)
+            client.syncBarrier()
+
+            XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFE2")
+            XCTAssertEqual(transport.inPlaceSwitchCount, 1)
+            XCTAssertEqual(transport.physicalReconnectCount, 0)
+            XCTAssertTrue(transport.deliverLiveNotification(Self.makeLegacyANTFrame()))
+            client.syncBarrier()
+            XCTAssertEqual(client.telemetry.socPercent, 41)
+            client.disconnect()
+        }
+
+        // (b) Adjacent-notify reuse forces reconnect (FFF3: FFF4/FFF4 -> FFF3/FFF4)
+        do {
+            let fff3Chars = [
+                BMSBLECharacteristic(uuid: "FFF3", canWrite: true, canNotify: false),
+                BMSBLECharacteristic(uuid: "FFF4", canWrite: true, canNotify: true)
+            ]
+            var nowUptime: TimeInterval = 300.0
+            let transport = SharedNotifyProductionWiredBMSTransport(serviceSpecs: [("FFF3", fff3Chars)])
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.05,
+                staleFrameMinTimeoutSec: 0.2,
+                writeModeFlipTimeoutSec: 0.08,
+                reconnectBaseDelaySec: 0.5,
+                reconnectMaxDelaySec: 1.0
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+            client.syncBarrier()
+            client.syncBarrier()
+            XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF4")
+
+            nowUptime += 15.0
+            let switchedExp = expectation(description: "adjacent notify reuse reconnect")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { switchedExp.fulfill() }
+            wait(for: [switchedExp], timeout: 2.0)
+            client.syncBarrier()
+
+            XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF3")
+            XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFF4")
+            XCTAssertEqual(transport.physicalReconnectCount, 1)
+            XCTAssertEqual(transport.inPlaceSwitchCount, 0)
+            client.disconnect()
+        }
+
+        // (c) Exhausting all FFF0 channels (A, B, C) disconnects cleanly and next connect clears tried signatures
+        do {
+            let fff0Chars = [
+                BMSBLECharacteristic(uuid: "FFF1", canWrite: true, canNotify: true),
+                BMSBLECharacteristic(uuid: "FFF2", canWrite: true, canNotify: true)
+            ]
+            var nowUptime: TimeInterval = 400.0
+            let transport = SharedNotifyProductionWiredBMSTransport(serviceSpecs: [("FFF0", fff0Chars)])
+            let timing = SmartBMSBLEClient.TimingConfig(
+                watchdogTickSec: 0.05,
+                staleFrameMinTimeoutSec: 0.2,
+                writeModeFlipTimeoutSec: 0.08,
+                reconnectBaseDelaySec: 0.15,
+                reconnectMaxDelaySec: 0.3
+            )
+            let client = SmartBMSBLEClient(transport: transport, timing: timing, uptimeProvider: { nowUptime })
+            client.connect(config: BMSConfig(enabled: true, kind: .ant, deviceNameHint: "ANT-BMS", preferredDeviceID: uuidANT, pollIntervalSec: 1.0))
+            client.syncBarrier()
+            client.syncBarrier()
+
+            // Advance through A -> B (in-place) -> C (reconnect) -> exhausted (disconnect + fresh reconnect to A)
+            for _ in 0..<3 {
+                nowUptime += 15.0
+                let stepExp = expectation(description: "advance channel step")
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { stepExp.fulfill() }
+                wait(for: [stepExp], timeout: 2.0)
+                client.syncBarrier()
+            }
+
+            XCTAssertEqual(transport.connectCalls, 2, "Exhausting all 3 candidates must trigger clean reconnect attempt")
+            XCTAssertEqual(transport.activeChannel?.writeUUID, "FFF2", "Fresh reconnect must reset triedChannelSignatures and restart from A")
+            XCTAssertEqual(transport.activeChannel?.notifyUUID, "FFF1")
+            XCTAssertTrue(transport.deliverLiveNotification(Self.makeLegacyANTFrame()))
+            client.syncBarrier()
+            XCTAssertEqual(client.telemetry.socPercent, 41)
+            client.disconnect()
+        }
+    }
 }
 #endif

@@ -242,6 +242,14 @@ public struct LiveRideTelemetryInput: Sendable {
     public let bmsConnected: Bool?
     /// Credible online BMS device UUID observed on this live telemetry tick (never vehicle BLE fallback).
     public let onlineBMSDeviceUUID: String?
+    /// Explicit Ninebot vehicle BLE connection state (strictly distinct from external motor controller BLE).
+    public let ninebotBleConnected: Bool?
+    /// Credible online Ninebot vehicle BLE device UUID only (never BMS or external controller).
+    public let onlineNinebotDeviceUUID: String?
+    /// Pure, freshness-gated (45s) Ninebot vehicle BLE trip odometer reading (km). Never fused GPS or controller distance.
+    public let rawNinebotTripDistanceKm: Double?
+    /// Real monotonic receive timestamp of the Ninebot vehicle odometer packet (distinguishes fresh same-value packets from cached reads).
+    public let rawNinebotTripDistanceUpdatedUptime: TimeInterval?
     /// Optional display-only Hall lead prediction delta already added into `snapshot.speedKmh` (km/h).
     /// If a caller ever supplies a display snapshot, `CustomRideSessionHub` strips this delta before
     /// distance, max-speed, average-speed, and track-point recording (SPEED-03 anti-bypass guard).
@@ -258,6 +266,10 @@ public struct LiveRideTelemetryInput: Sendable {
         deviceId: String? = nil,
         bmsConnected: Bool? = nil,
         onlineBMSDeviceUUID: String? = nil,
+        ninebotBleConnected: Bool? = nil,
+        onlineNinebotDeviceUUID: String? = nil,
+        rawNinebotTripDistanceKm: Double? = nil,
+        rawNinebotTripDistanceUpdatedUptime: TimeInterval? = nil,
         configuredNominalVoltage: Double? = nil,
         powerSource: TelemetryPowerSource? = nil,
         powerAgeSeconds: TimeInterval? = nil,
@@ -274,6 +286,10 @@ public struct LiveRideTelemetryInput: Sendable {
         self.deviceId = deviceId
         self.bmsConnected = bmsConnected
         self.onlineBMSDeviceUUID = onlineBMSDeviceUUID
+        self.ninebotBleConnected = ninebotBleConnected
+        self.onlineNinebotDeviceUUID = onlineNinebotDeviceUUID
+        self.rawNinebotTripDistanceKm = rawNinebotTripDistanceKm
+        self.rawNinebotTripDistanceUpdatedUptime = rawNinebotTripDistanceUpdatedUptime
         self.configuredNominalVoltage = configuredNominalVoltage
         self.powerSource = powerSource
         self.powerAgeSeconds = powerAgeSeconds
@@ -642,6 +658,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     /// Last capture-time BMS connection generation observed on `updateBMSTelemetry` (never minted at delivery).
     private var _bmsLastConnectionGeneration: UInt64?
     private var _bmsPowerUpdatedMonotonicUptime: TimeInterval?
+    private var _bmsSocUpdatedMonotonicUptime: TimeInterval?
+    private var _bmsRemainingAhUpdatedMonotonicUptime: TimeInterval?
     /// Monotonic uptime of the last BMS power frame present when the previous session was reset/archived.
     /// Prevents a previous trip's still-cached BMS power frame from bleeding into a new session's integration or peaks
     /// while preserving `_bmsTelemetry` for live display without disconnecting BLE.
@@ -653,6 +671,10 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var _persistedNominalVoltageByDevice: [String: Double] = [:]
     private var _lastResolvedNominalVoltageSource: NominalVoltageSource = .defaultFallback
     private var _lastResolvedDeviceUUID: String?
+    private var _vehicleBleConnected: Bool = false
+    private var _vehicleBleDeviceId: String?
+    private var _rawVehicleBleSocPercent: Int?
+    private var _rawVehicleBleSocUpdatedUptime: TimeInterval?
     private var _onDeviceNominalVoltageLearned: ((String, Double) -> Void)?
     private var _onDeviceBatteryProfileUpdated: ((String, CustomBatteryPackProfile?) -> Void)?
     private var sessionLockedTransientNominalV: Double? = nil
@@ -678,8 +700,40 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var sessionWeatherText: String?
     private var sessionAmbientTempC: Double?
     private var lastVehicleOdoKm: Double?
+    private var lastObservedOdoUpdateUptime: TimeInterval?
     private var lastBleConnected: Bool = false
     private var observedVehicleOdoDeltaKm: Double = 0.0
+    private var pairedValidOdoDeltaKm: Double = 0.0
+    private var pairedValidGpsDeltaKm: Double = 0.0
+    private var pairedValidDurationSec: Double = 0.0
+    /// DIST-07: Dedicated paired odometer anchor, completely decoupled from independent raw `lastVehicleOdoKm`.
+    /// Invalidated simultaneously with `lastPairedGpsSample` on any GPS or odometer interruption.
+    private var pairedOdoAnchorKm: Double? = nil
+    private var pairedOdoAnchorUptime: TimeInterval? = nil
+    /// DIST-05 / DIST-11: Unconfirmed GPS distance & duration accumulated since the last REAL Ninebot odometer packet.
+    /// Committed ONLY when a subsequent valid Ninebot odometer packet arrives AND monotonic GPS fix time covers
+    /// the odometer right endpoint (`odoUpdateUptime - gpsFixUptime <= 1.2s`); discarded on timeout/disconnect/gap/drift/archive.
+    private static let maxOdoRightEndpointGpsLagSec: TimeInterval = 1.2
+    private var pendingPairedGpsDeltaKm: Double = 0.0
+    private var pendingPairedDurationSec: Double = 0.0
+    private var lastPairedGpsSample: (lat: Double, lon: Double, fixKeyTime: TimeInterval, fixUptimeSec: TimeInterval, speedKmh: Double)? = nil
+    private var stagedPairedOdoClose: (odoKm: Double, odoUptime: TimeInterval)? = nil
+    private var lastSeenGpsFixKeyTime: TimeInterval? = nil
+    private var inActivePairedSegment: Bool = false
+    private var sessionPairedSegmentCount: Int = 0
+    private var sessionOdoResetOrJumpCount: Int = 0
+    private var sessionBleDisconnectCount: Int = 0
+    private var sessionMidTripOdoMultiplierChanged: Bool = false
+    /// DIST-10: Collection-time interval completeness evidence (start gap, explicit disruption/re-anchor, unclosed tail).
+    private var sessionHasEverAnchoredPairedInterval: Bool = false
+    private var sessionHadLeadingUnpairedInterval: Bool = false
+    private var sessionPairedDisruptionCount: Int = 0
+    private var sessionLeadingGpsAnchor: (lat: Double, lon: Double, fixKeyTime: TimeInterval)? = nil
+    private var sessionLeadingUnpairedGpsKm: Double = 0.0
+    private var sessionLeadingUnpairedDurationSec: Double = 0.0
+    private var currentOdometerMultiplier: Double = OdometerCalibrationConstants.defaultMultiplier
+    private var currentOdometerFollowsHall: Bool = true
+    private var frozenOdometerSnapshotsBySessionId: [String: RideTripOdometerSnapshot] = [:]
     private var sessionDistanceKm: Double = 0.0
     private var consumedWh: Double = 0.0
     private var regenWh: Double = 0.0
@@ -1112,7 +1166,15 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         connectionGeneration: UInt64? = nil,
         deviceId: String? = nil
     ) {
+        var shouldBumpNavContext = false
         lock.withLock {
+            let prevBmsConnected = _bmsConnected
+            let prevBmsDeviceId = _bmsDeviceId
+            defer {
+                if _bmsConnected != prevBmsConnected || _bmsDeviceId != prevBmsDeviceId {
+                    shouldBumpNavContext = true
+                }
+            }
             let hasInvalidExplicitMono: Bool = {
                 if let m = monotonicUptime, !m.isFinite { return true }
                 if monotonicUptime == nil, let tm = telemetry.lastUpdatedUptime, !tm.isFinite { return true }
@@ -1129,6 +1191,23 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             let validWall: TimeInterval? = timestamp.isFinite ? timestamp : nil
 
             let hasValidDeviceUUID = Self.isValidStableDeviceUUID(deviceId)
+            // NAV-11C: Reject mismatched capture-time identity if caller attempts to re-tag a telemetry snapshot
+            // with a different peripheral UUID or connection generation.
+            if hasValidDeviceUUID,
+               let sourceUUID = telemetry.sourceDeviceUUID,
+               Self.isValidStableDeviceUUID(sourceUUID),
+               let normDevice = deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+                let normSource = sourceUUID.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if normDevice != normSource {
+                    return
+                }
+            }
+            if let explicitGen = connectionGeneration,
+               let telemetryGen = telemetry.connectionGeneration,
+               explicitGen != telemetryGen {
+                return
+            }
+            let effectiveConnectionGeneration = connectionGeneration ?? telemetry.connectionGeneration
             let isRevocationEvent = !connected || !hasValidDeviceUUID
 
             // Cross-session isolation BEFORE any state mutation:
@@ -1152,7 +1231,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             // Keep connection generation, monotonic, explicit capture wall, and delivery-only wall clocks
             // strictly separated for same-session out-of-order rejection (strict `<`, preserving equal semantics).
             let isOlderThanLatestBMS: Bool = {
-                if let evGen = connectionGeneration, let lastGen = _bmsLastConnectionGeneration {
+                if let evGen = effectiveConnectionGeneration, let lastGen = _bmsLastConnectionGeneration {
                     if evGen < lastGen { return true }
                     if evGen > lastGen { return false }
                 }
@@ -1179,7 +1258,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             // Equal generation (`evGen == lastGen`) without `explicitMono` MUST NOT rely on non-monotonic
             // wall clock comparison to discard a rollback revocation.
             let isStrictlyOlderRevocation: Bool = {
-                if let evGen = connectionGeneration, let lastGen = _bmsLastConnectionGeneration {
+                if let evGen = effectiveConnectionGeneration, let lastGen = _bmsLastConnectionGeneration {
                     if evGen < lastGen { return true }
                     if evGen > lastGen { return false }
                 }
@@ -1236,7 +1315,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                         _bmsDeviceId = nil
                         sessionLockedTransientNominalV = nil
                     }
-                    if let evGen = connectionGeneration {
+                    if let evGen = effectiveConnectionGeneration {
                         _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?? evGen, evGen)
                     }
                     if sessionActive, let sid = sessionId {
@@ -1245,7 +1324,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                             eventUptime: nil,
                             wallTimestamp: validCaptureWall ?? validWall,
                             isWallTimestampExplicitCapture: validCaptureWall != nil,
-                            connectionGeneration: connectionGeneration
+                            connectionGeneration: effectiveConnectionGeneration
                         )
                     }
                     return
@@ -1281,7 +1360,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 if isCaptureWallComparableToDelivery, let captureWall = validCaptureWall {
                     _bmsLastCaptureWallTimestamp = captureWall
                 }
-                if let evGen = connectionGeneration {
+                if let evGen = effectiveConnectionGeneration {
                     _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?? evGen, evGen)
                 }
                 if let explicitPowerUptime = telemetry.powerUpdatedUptime, explicitPowerUptime.isFinite {
@@ -1290,6 +1369,20 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     _bmsPowerUpdatedMonotonicUptime = generalUptime
                 } else {
                     _bmsPowerUpdatedMonotonicUptime = nil
+                }
+                if _bmsDeviceId != prevBmsDeviceId {
+                    _bmsSocUpdatedMonotonicUptime = nil
+                    _bmsRemainingAhUpdatedMonotonicUptime = nil
+                }
+                if let socUpd = telemetry.effectiveSocUpdatedUptime, socUpd.isFinite {
+                    _bmsSocUpdatedMonotonicUptime = socUpd
+                } else if telemetry.socPercent == nil {
+                    _bmsSocUpdatedMonotonicUptime = nil
+                }
+                if let remAhUpd = telemetry.effectiveRemainingCapacityUpdatedUptime, remAhUpd.isFinite {
+                    _bmsRemainingAhUpdatedMonotonicUptime = remAhUpd
+                } else if telemetry.remainingCapacityAh == nil || telemetry.isRemainingCapacityDerivedFromSoc {
+                    _bmsRemainingAhUpdatedMonotonicUptime = nil
                 }
                 if sessionActive {
                     let powerFresh = isBMSPowerEligibleForCurrentSessionLocked(atMonotonicUptime: generalUptime)
@@ -1348,10 +1441,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 _bmsLastExplicitMonotonicUptime = nil
                 _bmsLastCaptureWallTimestamp = nil
                 _bmsPowerUpdatedMonotonicUptime = nil
+                _bmsSocUpdatedMonotonicUptime = nil
+                _bmsRemainingAhUpdatedMonotonicUptime = nil
                 lastResetBMSPowerMonotonicUptime = nil
                 _bmsDeviceId = nil
                 sessionLockedTransientNominalV = nil
-                if let evGen = connectionGeneration {
+                if let evGen = effectiveConnectionGeneration {
                     _bmsLastConnectionGeneration = max(_bmsLastConnectionGeneration ?? evGen, evGen)
                 }
                 if sessionActive, let sid = sessionId {
@@ -1364,6 +1459,9 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     )
                 }
             }
+        }
+        if shouldBumpNavContext {
+            GlobalNavigationEnergyOverlay.bumpContextRevision()
         }
     }
 
@@ -1391,6 +1489,183 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 bmsTelemetry: fresh ? _bmsTelemetry : nil,
                 bmsConnected: _bmsConnected,
                 bmsIsFresh: fresh
+            )
+        }
+    }
+
+    /// Updates the current odometer calibration multiplier configuration.
+    /// If changed during an active ride session, marks `midTripMultiplierChanged = true` so this trip will not emit a suggestion.
+    public func updateOdometerCalibrationSetting(effectiveMultiplier: Double, followsHall: Bool) {
+        let clamped = OdometerCalibrationConstants.clampMultiplier(effectiveMultiplier)
+        lock.withLock {
+            if sessionActive && abs(clamped - currentOdometerMultiplier) > 1e-6 {
+                sessionMidTripOdoMultiplierChanged = true
+            }
+            currentOdometerMultiplier = clamped
+            currentOdometerFollowsHall = followsHall
+        }
+    }
+
+    /// Consumes the frozen per-trip odometer calibration snapshot captured at archive freeze time (one-shot).
+    public func consumeFrozenOdometerSnapshot(sessionId: String) -> RideTripOdometerSnapshot? {
+        lock.withLock {
+            frozenOdometerSnapshotsBySessionId.removeValue(forKey: sessionId)
+        }
+    }
+
+    /// Updates the currently online Vehicle BLE device UUID (strictly cleared on disconnect, never mixed with BMS UUID).
+    public func updateVehicleBLEConnection(connected: Bool, deviceId: String?) {
+        let changed: Bool = lock.withLock {
+            let newUUID: String? = (connected && Self.isValidStableDeviceUUID(deviceId))
+                ? deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                : nil
+            let didChange = (_vehicleBleConnected != connected) || (_vehicleBleDeviceId != newUUID)
+            _vehicleBleConnected = connected
+            _vehicleBleDeviceId = newUUID
+            if !connected {
+                _rawVehicleBleSocPercent = nil
+                _rawVehicleBleSocUpdatedUptime = nil
+            }
+            return didChange
+        }
+        if changed {
+            GlobalNavigationEnergyOverlay.bumpContextRevision()
+        }
+    }
+
+    /// Updates raw, unsynthesized Ninebot vehicle BLE battery SOC + its monotonic sample uptime (45s freshness rule).
+    /// Completely bypasses `BatteryTelemetryResolver` synthesized display battery% (NAV-05).
+    public func updateVehicleBLEBatteryState(
+        connected: Bool,
+        deviceId: String?,
+        rawSocPercent: Int?,
+        socUpdatedUptime: TimeInterval?
+    ) {
+        let changed: Bool = lock.withLock {
+            let newUUID: String? = (connected && Self.isValidStableDeviceUUID(deviceId))
+                ? deviceId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                : nil
+            let didChange = (_vehicleBleConnected != connected) || (_vehicleBleDeviceId != newUUID)
+            _vehicleBleConnected = connected
+            _vehicleBleDeviceId = newUUID
+            if connected, let soc = rawSocPercent, soc >= 0, soc <= 100 {
+                _rawVehicleBleSocPercent = soc
+                _rawVehicleBleSocUpdatedUptime = socUpdatedUptime
+            } else {
+                _rawVehicleBleSocPercent = nil
+                _rawVehicleBleSocUpdatedUptime = nil
+            }
+            return didChange
+        }
+        if changed {
+            GlobalNavigationEnergyOverlay.bumpContextRevision()
+        }
+    }
+
+    /// Pure read-only live battery energy input for `NavigationEnergyPredictor`. NEVER mutates session state.
+    ///
+    /// NAV-02 / NAV-03 / NAV-05 invariants:
+    /// - NEVER reads synthesized `snapshot.vehicleBatteryPercent` or `snapshot.batteryNominalVoltage` (which may contain stale 15s BMS, Xiaoha, or voltage-estimated display values).
+    /// - BMS channel strictly checks `_bmsConnected && isBMSFreshLocked` (5s) + BMS UUID capacity.
+    /// - Vehicle BLE channel strictly checks `_vehicleBleConnected` + raw Ninebot BLE SOC freshness (< 45s) + Vehicle BLE UUID capacity.
+    /// - Both phone UI (`NavigationEnergyCardView`) and cast overlay (`CustomOverlayHub`) execute this identical single source of truth.
+    public func currentBatteryEnergyInput(
+        snapshot: TelemetrySnapshot = TelemetrySnapshot(),
+        atMonotonicUptime monotonicUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        deviceId: String? = nil,
+        isDemoOrPreview: Bool = false
+    ) -> LiveBatteryEnergyInput {
+        let isolated = isDemoOrPreview || snapshot.isSimulated || snapshot.telemetrySource == .demo
+        guard !isolated else {
+            return LiveBatteryEnergyInput(isDemoOrPreview: true)
+        }
+        return lock.withLock {
+            // NAV-08: Evaluate per-field 5s freshness independently for BMS SOC and remaining Ah so
+            // ongoing voltage/current/power frames NEVER extend expired SOC or remaining Ah.
+            let maxBmsAge = max(0.5, _config.bmsMaxAgeSec)
+            func isFieldFresh(_ fieldUptime: TimeInterval?) -> Bool {
+                guard _bmsConnected, let upd = fieldUptime, upd.isFinite else { return false }
+                let age = monotonicUptime - upd
+                return age.isFinite && age >= -1.0 && age <= maxBmsAge
+            }
+            let bmsSocFresh = isFieldFresh(_bmsSocUpdatedMonotonicUptime) && (_bmsTelemetry?.socPercent != nil)
+            let bmsRemAhFresh = isFieldFresh(_bmsRemainingAhUpdatedMonotonicUptime)
+                && (_bmsTelemetry?.remainingCapacityAh != nil)
+                && !(_bmsTelemetry?.isRemainingCapacityDerivedFromSoc ?? false)
+            let bmsEnergyFresh = bmsSocFresh || bmsRemAhFresh
+            let bms = bmsEnergyFresh ? _bmsTelemetry : nil
+
+            // Strictly isolate online BMS UUID vs online Vehicle BLE UUID
+            let onlineBMSUUID: String? = {
+                guard bmsEnergyFresh, let raw = _bmsDeviceId, Self.isValidStableDeviceUUID(raw) else { return nil }
+                return raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            }()
+            let vehicleConnected = _vehicleBleConnected
+            let onlineVehicleUUID: String? = {
+                guard vehicleConnected else { return nil }
+                if let explicit = deviceId, Self.isValidStableDeviceUUID(explicit) {
+                    return explicit.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                }
+                if let tracked = _vehicleBleDeviceId, Self.isValidStableDeviceUUID(tracked) {
+                    return tracked
+                }
+                return nil
+            }()
+
+            // Strict 45s freshness gate for raw Ninebot Vehicle BLE SOC (matches NinebotBLEProfile.freshReadings)
+            let vehicleSocFresh: Int? = {
+                guard vehicleConnected, let rawSoc = _rawVehicleBleSocPercent, rawSoc >= 0, rawSoc <= 100 else {
+                    return nil
+                }
+                if let updatedAt = _rawVehicleBleSocUpdatedUptime {
+                    guard updatedAt.isFinite, monotonicUptime >= updatedAt, (monotonicUptime - updatedAt) < 45.0 else {
+                        return nil
+                    }
+                }
+                return rawSoc
+            }()
+
+            let bmsProfile: CustomBatteryPackProfile? = onlineBMSUUID.flatMap { uuid in
+                let p = _persistedBatteryProfilesByUUID[uuid]
+                return (p?.isUserConfirmed == true) ? p : nil
+            }
+            let vehicleProfile: CustomBatteryPackProfile? = onlineVehicleUUID.flatMap { uuid in
+                let p = _persistedBatteryProfilesByUUID[uuid]
+                return (p?.isUserConfirmed == true) ? p : nil
+            }
+
+            // Pure read-only nominal voltage resolution for the BMS channel ONLY (never uses synthesized snapshot.batteryNominalVoltage).
+            let bmsNominalV: Double? = {
+                guard bmsEnergyFresh else { return nil }
+                if let profileV = bmsProfile?.effectiveNominalVoltageV { return profileV }
+                if let key = onlineBMSUUID,
+                   let persistedV = _persistedNominalVoltageByDevice[key],
+                   persistedV.isFinite, persistedV >= 24.0, persistedV <= 120.0 {
+                    return persistedV
+                }
+                if let bms,
+                   let cellV = Self.nominalVoltageFromBMSCellSpec(bms, chemistry: bmsProfile?.chemistry) {
+                    return cellV
+                }
+                return nil
+            }()
+
+            let activeOnlineUUID = onlineBMSUUID ?? onlineVehicleUUID
+
+            return LiveBatteryEnergyInput(
+                isDemoOrPreview: false,
+                bmsConnected: _bmsConnected,
+                bmsIsFresh: bmsEnergyFresh,
+                bmsSocPercent: bmsSocFresh ? bms?.socPercent : nil,
+                bmsRemainingAh: bmsRemAhFresh ? bms?.remainingCapacityAh : nil,
+                bmsDesignAh: bmsEnergyFresh ? bms?.designCapacityAh : nil,
+                bmsNominalVoltageV: bmsNominalV,
+                vehicleBleConnected: vehicleConnected,
+                vehicleSocPercent: vehicleSocFresh,
+                activeDeviceUUID: activeOnlineUUID,
+                confirmedProfilePackWh: nil,
+                bmsConfirmedProfilePackWh: bmsProfile?.effectivePackWh,
+                vehicleConfirmedProfilePackWh: vehicleProfile?.effectivePackWh
             )
         }
     }
@@ -1456,6 +1731,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 // Re-anchor monotonic integration & odometer baseline when a new session starts.
                 lastMonotonicUptimeSec = mono
                 lastVehicleOdoKm = nil
+                lastObservedOdoUpdateUptime = nil
+                invalidatePairedIntervalLocked()
                 if isBMSFreshLocked(atMonotonicUptime: mono), let bms = _bmsTelemetry {
                     updateSessionBMSExtremesLocked(
                         bms,
@@ -1516,12 +1793,40 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 sessionLastActiveWallTimestamp = max(sessionLastActiveWallTimestamp ?? wallTs, wallTs)
             }
 
-            // Detect BLE reconnect so we refresh odometer baseline without injecting a jump.
-            let bleJustReconnected = snapshot.bleConnected && !lastBleConnected
-            lastBleConnected = snapshot.bleConnected
+            // DIST-02: Detect Ninebot vehicle BLE disconnect & reconnect strictly via Ninebot BLE state
+            // (never conflated with external motor controller BLE).
+            let effectiveNinebotConnected = input.ninebotBleConnected ?? snapshot.bleConnected
+            let bleJustDisconnected = !effectiveNinebotConnected && lastBleConnected
+            let bleJustReconnected = effectiveNinebotConnected && !lastBleConnected
+            if bleJustDisconnected && !sessionJustStarted {
+                sessionBleDisconnectCount += 1
+                lastVehicleOdoKm = nil
+                lastObservedOdoUpdateUptime = nil
+                invalidatePairedIntervalLocked()
+            }
+            lastBleConnected = effectiveNinebotConnected
 
-            // Update vehicle 100m-quantized odometer cross-check baseline (verification only; never added to sessionDistanceKm).
-            updateVehicleOdometerCheckLocked(snapshot: snapshot, resetBaseline: bleJustReconnected || sessionJustStarted)
+            // Update vehicle 100m-quantized odometer cross-check & GPS paired interval (verification only; never added to sessionDistanceKm).
+            // DIST-02 / DIST-05: Strictly use pure Ninebot vehicle odometer + its real packet receive timestamp.
+            let pureNinebotOdoKm: Double? = effectiveNinebotConnected
+                ? (input.rawNinebotTripDistanceKm ?? snapshot.vehicleTripDistanceKm)
+                : nil
+            let odoUpdateUptime: TimeInterval? = {
+                guard pureNinebotOdoKm != nil else { return nil }
+                if let explicit = input.rawNinebotTripDistanceUpdatedUptime, explicit.isFinite {
+                    return explicit
+                }
+                return mono
+            }()
+            updateVehicleOdometerCheckLocked(
+                ninebotConnected: effectiveNinebotConnected,
+                pureVehicleOdoKm: pureNinebotOdoKm,
+                odoUpdateUptime: odoUpdateUptime,
+                coordinateSample: input.coordinateSample,
+                monotonicUptime: mono,
+                effectiveSpeedKmh: validSpeedKmh ?? 0.0,
+                resetBaseline: bleJustReconnected || sessionJustStarted
+            )
 
             let effectivePower = resolvePowerWattsLocked(input: input)
 
@@ -1999,8 +2304,30 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         sessionWeatherText = nil
         sessionAmbientTempC = nil
         lastVehicleOdoKm = nil
+        lastObservedOdoUpdateUptime = nil
         lastBleConnected = false
         observedVehicleOdoDeltaKm = 0.0
+        pairedValidOdoDeltaKm = 0.0
+        pairedValidGpsDeltaKm = 0.0
+        pairedValidDurationSec = 0.0
+        pairedOdoAnchorKm = nil
+        pairedOdoAnchorUptime = nil
+        pendingPairedGpsDeltaKm = 0.0
+        pendingPairedDurationSec = 0.0
+        lastPairedGpsSample = nil
+        stagedPairedOdoClose = nil
+        lastSeenGpsFixKeyTime = nil
+        inActivePairedSegment = false
+        sessionPairedSegmentCount = 0
+        sessionOdoResetOrJumpCount = 0
+        sessionBleDisconnectCount = 0
+        sessionMidTripOdoMultiplierChanged = false
+        sessionHasEverAnchoredPairedInterval = false
+        sessionHadLeadingUnpairedInterval = false
+        sessionPairedDisruptionCount = 0
+        sessionLeadingGpsAnchor = nil
+        sessionLeadingUnpairedGpsKm = 0.0
+        sessionLeadingUnpairedDurationSec = 0.0
         sessionDistanceKm = 0.0
         consumedWh = 0.0
         regenWh = 0.0
@@ -2067,6 +2394,38 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         let discardedId: String?
         if let summary {
             batterySnapshotCoordinator.freezeSession(sessionId: sid)
+            // Capture immutable odometer snapshot for Sidecar persistence (never mutates V1/V2 summary schema).
+            if observedVehicleOdoDeltaKm > 0.0 || sessionOdoResetOrJumpCount > 0 || sessionBleDisconnectCount > 0 {
+                let unclosedOdoDeltaKm: Double = {
+                    guard let lastOdo = lastVehicleOdoKm, let anchorOdo = pairedOdoAnchorKm else { return 0.0 }
+                    return max(0.0, lastOdo - anchorOdo)
+                }()
+                let hasUnclosedTail = pendingPairedDurationSec >= 3.0
+                    || pendingPairedGpsDeltaKm >= 0.03
+                    || unclosedOdoDeltaKm > 1e-6
+                let odoSnap = RideTripOdometerSnapshot(
+                    rawVehicleOdoKm: observedVehicleOdoDeltaKm > 0.0 ? observedVehicleOdoDeltaKm : nil,
+                    appliedMultiplier: currentOdometerMultiplier,
+                    followHallMultiplierAtArchive: currentOdometerFollowsHall,
+                    pairedValidOdoKm: pairedValidOdoDeltaKm > 0 ? pairedValidOdoDeltaKm : nil,
+                    pairedValidGpsKm: pairedValidGpsDeltaKm > 0 ? pairedValidGpsDeltaKm : nil,
+                    pairedValidDurationSec: pairedValidDurationSec > 0 ? pairedValidDurationSec : nil,
+                    pairedSegmentCount: sessionPairedSegmentCount > 0 ? sessionPairedSegmentCount : nil,
+                    midTripMultiplierChanged: sessionMidTripOdoMultiplierChanged,
+                    resetOrJumpCount: sessionOdoResetOrJumpCount,
+                    bleDisconnectCount: sessionBleDisconnectCount,
+                    hasLeadingUnpairedInterval: sessionHadLeadingUnpairedInterval,
+                    hasUnclosedTailInterval: hasUnclosedTail,
+                    pairedIntervalDisruptionCount: sessionPairedDisruptionCount,
+                    unclosedTailGpsKm: pendingPairedGpsDeltaKm > 0 ? pendingPairedGpsDeltaKm : nil,
+                    unclosedTailDurationSec: pendingPairedDurationSec > 0 ? pendingPairedDurationSec : nil
+                )
+                frozenOdometerSnapshotsBySessionId[sid] = odoSnap
+                if frozenOdometerSnapshotsBySessionId.count > 32,
+                   let firstKey = frozenOdometerSnapshotsBySessionId.keys.first(where: { $0 != sid }) {
+                    frozenOdometerSnapshotsBySessionId.removeValue(forKey: firstKey)
+                }
+            }
             archivedTripsHistory.insert(summary, at: 0)
             if archivedTripsHistory.count > 50 {
                 archivedTripsHistory.removeLast(archivedTripsHistory.count - 50)
@@ -2175,22 +2534,385 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         return nil
     }
 
-    private func updateVehicleOdometerCheckLocked(snapshot: TelemetrySnapshot, resetBaseline: Bool) {
-        guard snapshot.bleConnected, snapshot.tripDistanceKm.isFinite, snapshot.tripDistanceKm >= 0 else {
-            return
+    private func invalidatePairedIntervalLocked(countDisruption: Bool = false) {
+        if countDisruption && (inActivePairedSegment || pairedOdoAnchorKm != nil || lastPairedGpsSample != nil) {
+            sessionPairedDisruptionCount += 1
         }
-        if resetBaseline || lastVehicleOdoKm == nil {
-            lastVehicleOdoKm = snapshot.tripDistanceKm
-            return
-        }
-        if let prev = lastVehicleOdoKm {
-            let d = snapshot.tripDistanceKm - prev
-            if d > 0 && d < 2.0 {
-                observedVehicleOdoDeltaKm += d
+        pairedOdoAnchorKm = nil
+        pairedOdoAnchorUptime = nil
+        lastPairedGpsSample = nil
+        stagedPairedOdoClose = nil
+        pendingPairedGpsDeltaKm = 0.0
+        pendingPairedDurationSec = 0.0
+        inActivePairedSegment = false
+    }
+
+    private func recordLeadingUnpairedGpsIfNeededLocked(_ g: (lat: Double, lon: Double, fixKeyTime: TimeInterval, fixUptimeSec: TimeInterval)?) {
+        guard !sessionHasEverAnchoredPairedInterval, let g else { return }
+        if let prev = sessionLeadingGpsAnchor {
+            let dt = g.fixKeyTime - prev.fixKeyTime
+            if dt > 0 && dt <= OdometerCalibrationConstants.maxValidGpsStepDtSec {
+                let m = TripGeoMath.haversineMeters(lat1: prev.lat, lon1: prev.lon, lat2: g.lat, lon2: g.lon)
+                if m.isFinite && (m / dt) * 3.6 <= OdometerCalibrationConstants.maxPlausibleGpsSpeedKmh {
+                    sessionLeadingUnpairedDurationSec += dt
+                    if m >= OdometerCalibrationConstants.minMovingStepMeters {
+                        sessionLeadingUnpairedGpsKm += m / 1000.0
+                    }
+                    if sessionLeadingUnpairedDurationSec >= 3.0 || sessionLeadingUnpairedGpsKm >= 0.03 {
+                        sessionHadLeadingUnpairedInterval = true
+                    }
+                }
             }
-            // If d < 0 (trip odometer reset on scooter) or d >= 2.0 (jump), simply re-anchor without adding.
-            lastVehicleOdoKm = snapshot.tripDistanceKm
         }
+        sessionLeadingGpsAnchor = (g.lat, g.lon, g.fixKeyTime)
+    }
+
+    private func establishPairedAnchorLocked(
+        rawOdo: Double,
+        odoUpdateUptime: TimeInterval?,
+        gps: (lat: Double, lon: Double, fixKeyTime: TimeInterval, fixUptimeSec: TimeInterval),
+        effectiveSpeedKmh: Double
+    ) {
+        if !sessionHasEverAnchoredPairedInterval {
+            if observedVehicleOdoDeltaKm > 1e-6
+                || sessionLeadingUnpairedDurationSec >= 3.0
+                || sessionLeadingUnpairedGpsKm >= 0.03 {
+                sessionHadLeadingUnpairedInterval = true
+            }
+            sessionHasEverAnchoredPairedInterval = true
+        }
+        pairedOdoAnchorKm = rawOdo
+        pairedOdoAnchorUptime = odoUpdateUptime
+        lastPairedGpsSample = (gps.lat, gps.lon, gps.fixKeyTime, gps.fixUptimeSec, effectiveSpeedKmh)
+        stagedPairedOdoClose = nil
+        lastSeenGpsFixKeyTime = max(lastSeenGpsFixKeyTime ?? gps.fixKeyTime, gps.fixKeyTime)
+        pendingPairedGpsDeltaKm = 0.0
+        pendingPairedDurationSec = 0.0
+        inActivePairedSegment = false
+    }
+
+    /// DIST-11 / DIST-12: Returns true iff the monotonic GPS fix time and monotonic odometer packet time
+    /// are mutually aligned within the bidirectional 1 Hz GPS async tolerance (`abs(odoUpd - gpsFix) <= 1.2s`).
+    /// Prevents both directions of endpoint mismatch:
+    /// - Odometer packet arriving >1.2s after a stalled GPS fix (DIST-11),
+    /// - Newer GPS fix arriving >1.2s after an earlier/staged odometer packet (DIST-12).
+    private func odoAndGpsRightEndpointsAligned(
+        gpsFixUptimeSec: TimeInterval,
+        odoUpdateUptime: TimeInterval?
+    ) -> Bool {
+        guard let odoUpd = odoUpdateUptime, odoUpd.isFinite, gpsFixUptimeSec.isFinite else {
+            return false
+        }
+        return abs(odoUpd - gpsFixUptimeSec) <= Self.maxOdoRightEndpointGpsLagSec + 1e-6
+    }
+
+    /// Returns true when an unaligned odometer packet is newer than the current GPS fix (`odoUpd > gpsFix`),
+    /// so it may be staged to wait for a subsequent continuous GPS fix to catch up.
+    /// Packets already older than `gpsFix - maxLag` can never become aligned with even later GPS fixes and
+    /// MUST NOT be staged.
+    private func canStageOdoRightEndpoint(
+        gpsFixUptimeSec: TimeInterval,
+        odoUpdateUptime: TimeInterval?
+    ) -> Bool {
+        guard let odoUpd = odoUpdateUptime, odoUpd.isFinite, gpsFixUptimeSec.isFinite else {
+            return false
+        }
+        return odoUpd >= gpsFixUptimeSec - Self.maxOdoRightEndpointGpsLagSec - 1e-6
+    }
+
+    private func updateVehicleOdometerCheckLocked(
+        ninebotConnected: Bool,
+        pureVehicleOdoKm: Double?,
+        odoUpdateUptime: TimeInterval?,
+        coordinateSample: LiveTrackCoordinateSample?,
+        monotonicUptime: TimeInterval,
+        effectiveSpeedKmh: Double,
+        resetBaseline: Bool
+    ) {
+        // DIST-03 / DIST-11: Identify independent GPS fixes by `fixKeyTime` (`sampleTimestampSec` or `fixUptimeSec`),
+        // and ALSO retain monotonic `fixUptimeSec` so right-endpoint alignment against `odoUpdateUptime` stays
+        // strictly in the same monotonic clock domain.
+        let freshValidGps: (lat: Double, lon: Double, fixKeyTime: TimeInterval, fixUptimeSec: TimeInterval)? = {
+            guard let sample = coordinateSample,
+                  sample.isValidFix,
+                  TripGeoMath.isValidCoordinate(latitude: sample.latitude, longitude: sample.longitude),
+                  sample.fixUptimeSec.isFinite,
+                  (monotonicUptime - sample.fixUptimeSec) <= OdometerCalibrationConstants.maxValidGpsStepDtSec else {
+                return nil
+            }
+            let keyTime = (sample.sampleTimestampSec?.isFinite == true) ? sample.sampleTimestampSec! : sample.fixUptimeSec
+            return (sample.latitude, sample.longitude, keyTime, sample.fixUptimeSec)
+        }()
+
+        // DIST-02 / DIST-05 / DIST-07: Strictly require Ninebot BLE connected AND pure non-nil, fresh Ninebot odometer reading.
+        // Any disconnect or >45s timeout invalidates BOTH raw odometer baseline and paired interval anchors immediately.
+        guard ninebotConnected,
+              let rawOdo = pureVehicleOdoKm,
+              rawOdo.isFinite,
+              rawOdo >= 0.0 else {
+            recordLeadingUnpairedGpsIfNeededLocked(freshValidGps)
+            lastVehicleOdoKm = nil
+            lastObservedOdoUpdateUptime = nil
+            invalidatePairedIntervalLocked(countDisruption: true)
+            return
+        }
+
+        // Determine whether this tick carries a REAL newly received odometer packet vs a cached repeat read.
+        let isRealNewOdoPacket: Bool = {
+            guard let upd = odoUpdateUptime, upd.isFinite else { return false }
+            guard let prevUpd = lastObservedOdoUpdateUptime else { return true }
+            return upd > prevUpd + 1e-6
+        }()
+
+        // --- A. Independent Raw Odometer Accumulator (completely decoupled from GPS & paired anchors) ---
+        if resetBaseline || lastVehicleOdoKm == nil {
+            lastVehicleOdoKm = rawOdo
+            lastObservedOdoUpdateUptime = odoUpdateUptime
+            invalidatePairedIntervalLocked(countDisruption: !resetBaseline)
+            // Establish joint paired start anchor ONLY when BOTH a real fresh odometer packet AND a valid fresh GPS fix are present.
+            if isRealNewOdoPacket, let g = freshValidGps,
+               (lastSeenGpsFixKeyTime == nil || g.fixKeyTime >= lastSeenGpsFixKeyTime! - 1e-6) {
+                establishPairedAnchorLocked(
+                    rawOdo: rawOdo,
+                    odoUpdateUptime: odoUpdateUptime,
+                    gps: g,
+                    effectiveSpeedKmh: effectiveSpeedKmh
+                )
+            } else {
+                recordLeadingUnpairedGpsIfNeededLocked(freshValidGps)
+            }
+            return
+        }
+
+        var odoDisrupted = false
+        if isRealNewOdoPacket, let prevRaw = lastVehicleOdoKm {
+            let d = rawOdo - prevRaw
+            if d > 0 && d < OdometerCalibrationConstants.maxValidOdoStepJumpKm {
+                observedVehicleOdoDeltaKm += d
+            } else if d < 0 || d >= OdometerCalibrationConstants.maxValidOdoStepJumpKm {
+                // Odometer reset on scooter or abnormal jump -> re-anchor raw without adding, invalidate paired interval
+                sessionOdoResetOrJumpCount += 1
+                odoDisrupted = true
+            }
+            lastVehicleOdoKm = rawOdo
+            lastObservedOdoUpdateUptime = odoUpdateUptime
+        }
+
+        if odoDisrupted {
+            invalidatePairedIntervalLocked(countDisruption: true)
+            if isRealNewOdoPacket, let g = freshValidGps,
+               (lastSeenGpsFixKeyTime == nil || g.fixKeyTime >= lastSeenGpsFixKeyTime! - 1e-6) {
+                establishPairedAnchorLocked(
+                    rawOdo: rawOdo,
+                    odoUpdateUptime: odoUpdateUptime,
+                    gps: g,
+                    effectiveSpeedKmh: effectiveSpeedKmh
+                )
+            }
+            return
+        }
+
+        // --- B. Same-Valid-Interval Paired Accumulator (strictly requires BOTH sides anchored & continuous) ---
+        // 1. GPS outage / invalid fix -> invalidate BOTH paired anchors simultaneously.
+        guard let g = freshValidGps else {
+            invalidatePairedIntervalLocked(countDisruption: true)
+            return
+        }
+
+        // 2. Ignore out-of-order older GPS fixes without moving GPS anchor.
+        //    DIST-09 / DIST-11 / DIST-12: NEVER commit an odometer increment unless `pendingPairedDurationSec > 0`
+        //    AND the latest anchored monotonic GPS fix time and odometer packet time are bidirectionally aligned (`<= 1.2s`).
+        if let lastSeen = lastSeenGpsFixKeyTime, g.fixKeyTime < lastSeen - 1e-6 {
+            if isRealNewOdoPacket, let pOdoAnchor = pairedOdoAnchorKm, let prevGps = lastPairedGpsSample {
+                let pairedOdoInc = rawOdo - pOdoAnchor
+                if pairedOdoInc >= 0 && pairedOdoInc < OdometerCalibrationConstants.maxValidOdoStepJumpKm {
+                    let rightEndpointSupported = odoAndGpsRightEndpointsAligned(
+                        gpsFixUptimeSec: prevGps.fixUptimeSec,
+                        odoUpdateUptime: odoUpdateUptime
+                    )
+                    if inActivePairedSegment && pendingPairedDurationSec > 0 && rightEndpointSupported {
+                        pairedValidGpsDeltaKm += pendingPairedGpsDeltaKm
+                        pairedValidDurationSec += pendingPairedDurationSec
+                        pairedValidOdoDeltaKm += pairedOdoInc
+                        pendingPairedGpsDeltaKm = 0.0
+                        pendingPairedDurationSec = 0.0
+                        pairedOdoAnchorKm = rawOdo
+                        pairedOdoAnchorUptime = odoUpdateUptime
+                        stagedPairedOdoClose = nil
+                    } else if canStageOdoRightEndpoint(gpsFixUptimeSec: prevGps.fixUptimeSec, odoUpdateUptime: odoUpdateUptime),
+                              let odoUpd = odoUpdateUptime {
+                        // Stage unclosed odometer step until a subsequent independent GPS fix confirms the right endpoint.
+                        stagedPairedOdoClose = (rawOdo, odoUpd)
+                    }
+                } else {
+                    invalidatePairedIntervalLocked(countDisruption: true)
+                }
+            }
+            return
+        }
+
+        // 3. If paired interval is not anchored (e.g. after GPS outage, drift, disconnect, or startup),
+        //    MUST wait until BOTH sides have real valid observations before establishing a new joint start anchor.
+        //    Cached pre-outage odometer readings (`!isRealNewOdoPacket`) MUST NOT establish a new paired anchor.
+        guard let pOdoAnchor = pairedOdoAnchorKm, let prevGps = lastPairedGpsSample else {
+            if isRealNewOdoPacket {
+                establishPairedAnchorLocked(
+                    rawOdo: rawOdo,
+                    odoUpdateUptime: odoUpdateUptime,
+                    gps: g,
+                    effectiveSpeedKmh: effectiveSpeedKmh
+                )
+            } else {
+                recordLeadingUnpairedGpsIfNeededLocked(g)
+                lastSeenGpsFixKeyTime = max(lastSeenGpsFixKeyTime ?? g.fixKeyTime, g.fixKeyTime)
+            }
+            return
+        }
+
+        // 4. Both sides are anchored: check GPS step continuity.
+        let dtGps = g.fixKeyTime - prevGps.fixKeyTime
+        if abs(dtGps) <= 1e-6 {
+            // Duplicate 1 Hz GPS fix on a 10 Hz tick: do NOT advance GPS anchor.
+            // DIST-09 / DIST-11 / DIST-12: Only close & commit when `pendingPairedDurationSec > 0` AND monotonic GPS
+            // fix time and odometer packet time are bidirectionally aligned (`abs(odoUpd - g.fixUptimeSec) <= 1.2s`).
+            // If GPS has stalled (>1.2s behind odometer) or `pendingPairedDurationSec == 0`, stage the odometer
+            // step (only if not already expired behind GPS) instead of committing a misaligned increment.
+            if isRealNewOdoPacket {
+                let pairedOdoInc = rawOdo - pOdoAnchor
+                if pairedOdoInc >= 0 && pairedOdoInc < OdometerCalibrationConstants.maxValidOdoStepJumpKm {
+                    let rightEndpointSupported = odoAndGpsRightEndpointsAligned(
+                        gpsFixUptimeSec: g.fixUptimeSec,
+                        odoUpdateUptime: odoUpdateUptime
+                    )
+                    if pendingPairedDurationSec > 0 && rightEndpointSupported {
+                        if !inActivePairedSegment {
+                            inActivePairedSegment = true
+                            sessionPairedSegmentCount += 1
+                        }
+                        pairedValidGpsDeltaKm += pendingPairedGpsDeltaKm
+                        pairedValidDurationSec += pendingPairedDurationSec
+                        pairedValidOdoDeltaKm += pairedOdoInc
+                        pendingPairedGpsDeltaKm = 0.0
+                        pendingPairedDurationSec = 0.0
+                        pairedOdoAnchorKm = rawOdo
+                        pairedOdoAnchorUptime = odoUpdateUptime
+                        stagedPairedOdoClose = nil
+                    } else if canStageOdoRightEndpoint(gpsFixUptimeSec: g.fixUptimeSec, odoUpdateUptime: odoUpdateUptime),
+                              let odoUpd = odoUpdateUptime {
+                        stagedPairedOdoClose = (rawOdo, odoUpd)
+                    }
+                } else {
+                    invalidatePairedIntervalLocked(countDisruption: true)
+                }
+            }
+            return
+        }
+
+        if dtGps > OdometerCalibrationConstants.maxValidGpsStepDtSec {
+            // Tunnel / GPS outage gap -> invalidate BOTH paired anchors simultaneously!
+            // Only re-anchor immediately if a REAL new odometer packet ALSO arrived on this recovery tick.
+            invalidatePairedIntervalLocked(countDisruption: true)
+            lastSeenGpsFixKeyTime = g.fixKeyTime
+            if isRealNewOdoPacket {
+                establishPairedAnchorLocked(
+                    rawOdo: rawOdo,
+                    odoUpdateUptime: odoUpdateUptime,
+                    gps: g,
+                    effectiveSpeedKmh: effectiveSpeedKmh
+                )
+            }
+            return
+        }
+
+        let stepMeters = TripGeoMath.haversineMeters(
+            lat1: prevGps.lat, lon1: prevGps.lon,
+            lat2: g.lat, lon2: g.lon
+        )
+        let impliedSpeedKmh = (stepMeters / dtGps) * 3.6
+        if !stepMeters.isFinite || impliedSpeedKmh > OdometerCalibrationConstants.maxPlausibleGpsSpeedKmh {
+            // True GPS drift/teleportation -> invalidate BOTH paired anchors simultaneously!
+            invalidatePairedIntervalLocked(countDisruption: true)
+            lastSeenGpsFixKeyTime = g.fixKeyTime
+            if isRealNewOdoPacket {
+                establishPairedAnchorLocked(
+                    rawOdo: rawOdo,
+                    odoUpdateUptime: odoUpdateUptime,
+                    gps: g,
+                    effectiveSpeedKmh: effectiveSpeedKmh
+                )
+            }
+            return
+        }
+
+        if !inActivePairedSegment {
+            inActivePairedSegment = true
+            sessionPairedSegmentCount += 1
+        }
+
+        pendingPairedDurationSec += dtGps
+        let bothStationary = prevGps.speedKmh < OdometerCalibrationConstants.stationarySpeedThresholdKmh
+            && effectiveSpeedKmh < OdometerCalibrationConstants.stationarySpeedThresholdKmh
+        if !(bothStationary && stepMeters < OdometerCalibrationConstants.stationaryJitterMaxMeters)
+            && stepMeters >= OdometerCalibrationConstants.minMovingStepMeters {
+            pendingPairedGpsDeltaKm += stepMeters / 1000.0
+        }
+
+        // Close & commit pending paired interval ONLY when a REAL new Ninebot odometer packet (or previously staged
+        // odometer step whose timestamp is bidirectionally aligned with this recovered independent GPS fix)
+        // confirms the right endpoint!
+        if isRealNewOdoPacket {
+            let pairedOdoInc = rawOdo - pOdoAnchor
+            if pairedOdoInc >= 0 && pairedOdoInc < OdometerCalibrationConstants.maxValidOdoStepJumpKm {
+                if odoAndGpsRightEndpointsAligned(gpsFixUptimeSec: g.fixUptimeSec, odoUpdateUptime: odoUpdateUptime) {
+                    pairedValidGpsDeltaKm += pendingPairedGpsDeltaKm
+                    pairedValidDurationSec += pendingPairedDurationSec
+                    pairedValidOdoDeltaKm += pairedOdoInc
+                    pendingPairedGpsDeltaKm = 0.0
+                    pendingPairedDurationSec = 0.0
+                    pairedOdoAnchorKm = rawOdo
+                    pairedOdoAnchorUptime = odoUpdateUptime
+                    stagedPairedOdoClose = nil
+                } else if canStageOdoRightEndpoint(gpsFixUptimeSec: g.fixUptimeSec, odoUpdateUptime: odoUpdateUptime),
+                          let odoUpd = odoUpdateUptime {
+                    stagedPairedOdoClose = (rawOdo, odoUpd)
+                } else {
+                    stagedPairedOdoClose = nil
+                }
+            } else {
+                invalidatePairedIntervalLocked(countDisruption: true)
+                lastSeenGpsFixKeyTime = g.fixKeyTime
+                establishPairedAnchorLocked(
+                    rawOdo: rawOdo,
+                    odoUpdateUptime: odoUpdateUptime,
+                    gps: g,
+                    effectiveSpeedKmh: effectiveSpeedKmh
+                )
+                return
+            }
+        } else if let staged = stagedPairedOdoClose {
+            if odoAndGpsRightEndpointsAligned(gpsFixUptimeSec: g.fixUptimeSec, odoUpdateUptime: staged.odoUptime) {
+                let pairedOdoInc = staged.odoKm - pOdoAnchor
+                if pairedOdoInc >= 0 && pairedOdoInc < OdometerCalibrationConstants.maxValidOdoStepJumpKm {
+                    pairedValidGpsDeltaKm += pendingPairedGpsDeltaKm
+                    pairedValidDurationSec += pendingPairedDurationSec
+                    pairedValidOdoDeltaKm += pairedOdoInc
+                    pendingPairedGpsDeltaKm = 0.0
+                    pendingPairedDurationSec = 0.0
+                    pairedOdoAnchorKm = staged.odoKm
+                    pairedOdoAnchorUptime = staged.odoUptime
+                    stagedPairedOdoClose = nil
+                } else {
+                    stagedPairedOdoClose = nil
+                }
+            } else if g.fixUptimeSec - staged.odoUptime > Self.maxOdoRightEndpointGpsLagSec + 1e-6 {
+                // DIST-12: GPS has moved >1.2s past the staged odometer packet -> staged endpoint is expired
+                // and incomparable; discard it so it never closes a later GPS interval or blocks future pairing.
+                stagedPairedOdoClose = nil
+            }
+        }
+
+        lastPairedGpsSample = (g.lat, g.lon, g.fixKeyTime, g.fixUptimeSec, effectiveSpeedKmh)
+        lastSeenGpsFixKeyTime = g.fixKeyTime
     }
 
     @discardableResult
@@ -2365,8 +3087,13 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         let bmsFresh = isBMSFreshLocked(atMonotonicUptime: monotonicUptime)
         let confirmedProfile = resolveConfirmedBatteryProfileLocked(deviceId: deviceId)
 
-        // 1. Prefer direct fresh BMS remainingCapacityAh * nominalV
-        if bmsFresh, let remAh = _bmsTelemetry?.remainingCapacityAh, remAh.isFinite, remAh > 0 {
+        // 1. Prefer direct fresh BMS remainingCapacityAh * nominalV (skip SOC-derived values and reject 0% SOC + >0 Ah contradiction)
+        if bmsFresh,
+           _bmsTelemetry?.isRemainingCapacityDerivedFromSoc != true,
+           let remAh = _bmsTelemetry?.remainingCapacityAh, remAh.isFinite, remAh >= 0 {
+            if let bmsSoc = _bmsTelemetry?.socPercent, bmsSoc == 0, remAh > 0 {
+                return nil
+            }
             return remAh * nominalV
         }
 

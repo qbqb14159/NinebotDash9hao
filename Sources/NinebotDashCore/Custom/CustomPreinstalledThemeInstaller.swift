@@ -58,6 +58,23 @@ public enum CustomPreinstalledThemeInstaller {
         seedVersion: String = currentSeedVersion,
         bundles: [Bundle]? = nil
     ) -> InstallReport {
+        installBundledIfNeeded(
+            into: store,
+            userDefaults: userDefaults as CustomPreferenceStore,
+            specs: specs,
+            seedVersion: seedVersion,
+            bundles: bundles
+        )
+    }
+
+    @discardableResult
+    static func installBundledIfNeeded(
+        into store: HotThemeStore,
+        userDefaults: CustomPreferenceStore,
+        specs: [BundledThemeSpec] = defaultSpecs,
+        seedVersion: String = currentSeedVersion,
+        bundles: [Bundle]? = nil
+    ) -> InstallReport {
         let searchBundles = bundles ?? defaultSearchBundles()
         var packages: [(BundledThemeSpec, Data)] = []
         var missingErrors: [String: String] = [:]
@@ -93,6 +110,21 @@ public enum CustomPreinstalledThemeInstaller {
         into store: HotThemeStore,
         packages: [(BundledThemeSpec, Data)],
         userDefaults: UserDefaults = .standard,
+        seedVersion: String = currentSeedVersion
+    ) -> InstallReport {
+        installPackagesIfNeeded(
+            into: store,
+            packages: packages,
+            userDefaults: userDefaults as CustomPreferenceStore,
+            seedVersion: seedVersion
+        )
+    }
+
+    @discardableResult
+    static func installPackagesIfNeeded(
+        into store: HotThemeStore,
+        packages: [(BundledThemeSpec, Data)],
+        userDefaults: CustomPreferenceStore,
         seedVersion: String = currentSeedVersion
     ) -> InstallReport {
         let lastSeeded = userDefaults.string(forKey: seedVersionKey)

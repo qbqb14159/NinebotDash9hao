@@ -62,6 +62,14 @@ public final class SmartBMSBLEClient {
 
     private var _state: BMSConnectionState = .disconnected
     private var _connectedDeviceID: String?
+    private var _connectionGeneration: UInt64 = 0
+    /// Monotonic connection request token incremented whenever a new connect/reconnect/disconnect
+    /// request is initiated (NAV-14). Isolates late transport callbacks from older attempts.
+    private var _activeConnectAttemptToken: UInt64 = 0
+    /// Attempt token of the currently established live session, or nil when not connected.
+    private var _connectedAttemptToken: UInt64?
+    /// Target device UUID bound when the current connection request started (nil for first-time discovery).
+    private var expectedTargetDeviceID: String?
     private var _rawTelemetry = BMSTelemetry()
     private var _telemetry = BMSTelemetry()
     private var _peakPowerWatts: Double = 0.0
@@ -71,7 +79,12 @@ public final class SmartBMSBLEClient {
 
     public var onStateChanged: ((BMSConnectionState) -> Void)?
     public var onTelemetryUpdated: ((BMSTelemetry) -> Void)?
+    /// Atomic connection + device UUID + generation + telemetry update envelope (NAV-11).
+    public var onLiveUpdate: ((BMSLiveUpdateEnvelope) -> Void)?
     public var onConnectedDeviceUpdated: ((String, String) -> Void)? // (deviceName, deviceID)
+    /// Generation-bound connected device callback (NAV-14) so UI preferred-device persistence
+    /// can reject late callbacks from superseded connection attempts.
+    public var onConnectedDeviceUpdatedWithGeneration: ((String, String, UInt64) -> Void)? // (deviceName, deviceID, generation)
     public var onLog: ((String) -> Void)?
 
     public var state: BMSConnectionState {
@@ -81,6 +94,11 @@ public final class SmartBMSBLEClient {
     /// Actual online peripheral UUID/ID reported by the BLE transport when connected (distinct from `preferredDeviceID`).
     public var connectedDeviceID: String? {
         stateLock.withLock { _connectedDeviceID }
+    }
+
+    /// Monotonic connection generation incremented on every connect/connected/disconnect/reconnect transition.
+    public var connectionGeneration: UInt64 {
+        stateLock.withLock { _connectionGeneration }
     }
 
     public var telemetry: BMSTelemetry {
@@ -118,7 +136,7 @@ public final class SmartBMSBLEClient {
                 self.driver = BMSDriverRegistry.makeDriver(for: normalized.kind, lanbaoMatchCode: normalized.lanbaoMatchCode)
             }
             if polarityChanged {
-                let updated: BMSTelemetry? = self.stateLock.withLock {
+                let updated: (BMSTelemetry, BMSConnectionState, String?, UInt64)? = self.stateLock.withLock {
                     self._peakPowerWatts = 0.0
                     self._peakRegenWatts = 0.0
                     guard self._rawTelemetry.hasValidBatteryData else {
@@ -135,11 +153,14 @@ public final class SmartBMSBLEClient {
                     }
                     next.peakPowerWatts = self._peakPowerWatts
                     next.peakRegenWatts = self._peakRegenWatts
+                    next.sourceDeviceUUID = self._connectedDeviceID
+                    next.connectionGeneration = self._connectionGeneration
                     self._telemetry = next
-                    return self._telemetry
+                    return (self._telemetry, self._state, self._connectedDeviceID, self._connectionGeneration)
                 }
-                if let updated {
-                    self.onTelemetryUpdated?(updated)
+                if let (telemetry, state, deviceID, gen) = updated {
+                    self.onTelemetryUpdated?(telemetry)
+                    self.emitLiveUpdate(state: state, deviceID: deviceID, generation: gen, telemetry: telemetry)
                 }
             }
         }
@@ -167,8 +188,13 @@ public final class SmartBMSBLEClient {
             self.lastPollUptime = nil
             self.preferWriteWithResponse = false
             self.hasFlippedWriteModeInSession = false
+            let targetUUID = normalized.preferredDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.expectedTargetDeviceID = (targetUUID?.isEmpty == false) ? targetUUID : nil
 
-            let cleared = self.stateLock.withLock { () -> BMSTelemetry in
+            let transition = self.stateLock.withLock { () -> (BMSTelemetry, UInt64, UInt64, Bool) in
+                self._activeConnectAttemptToken &+= 1
+                self._connectedAttemptToken = nil
+                self._connectionGeneration &+= 1
                 self._connectedDeviceID = nil
                 self._peakPowerWatts = 0.0
                 self._peakRegenWatts = 0.0
@@ -177,12 +203,19 @@ public final class SmartBMSBLEClient {
                 self._rawTelemetry.detectedProtocolLabel = nil
                 self._rawTelemetry.deviceModel = nil
                 self._rawTelemetry.firmwareVersion = nil
+                self._rawTelemetry.sourceDeviceUUID = nil
+                self._rawTelemetry.connectionGeneration = self._connectionGeneration
                 self._telemetry = self._rawTelemetry
-                return self._telemetry
+                let stateChanged = self._state != .connecting
+                self._state = .connecting
+                return (self._telemetry, self._connectionGeneration, self._activeConnectAttemptToken, stateChanged)
             }
-            self.onTelemetryUpdated?(cleared)
+            self.onTelemetryUpdated?(transition.0)
+            if transition.3 {
+                self.onStateChanged?(.connecting)
+            }
+            self.emitLiveUpdate(state: .connecting, deviceID: nil, generation: transition.1, telemetry: transition.0)
 
-            self.setState(.connecting)
             let label = normalized.deviceNameHint.isEmpty
                 ? (normalized.preferredDeviceID ?? normalized.kind.displayName)
                 : normalized.deviceNameHint
@@ -190,7 +223,8 @@ public final class SmartBMSBLEClient {
             self.transport.connect(
                 deviceID: normalized.preferredDeviceID,
                 nameHint: normalized.deviceNameHint,
-                profile: self.driver.bleProfile(forDeviceNameHint: normalized.deviceNameHint)
+                profile: self.driver.bleProfile(forDeviceNameHint: normalized.deviceNameHint),
+                attemptToken: transition.2
             )
         }
     }
@@ -208,17 +242,28 @@ public final class SmartBMSBLEClient {
             self.driver.reset()
             self.lastValidFrameUptime = nil
             self.lastPollUptime = nil
-            let cleared = self.stateLock.withLock { () -> BMSTelemetry in
+            self.expectedTargetDeviceID = nil
+            let transition = self.stateLock.withLock { () -> (BMSTelemetry, UInt64, Bool) in
+                self._activeConnectAttemptToken &+= 1
+                self._connectedAttemptToken = nil
+                self._connectionGeneration &+= 1
                 self._connectedDeviceID = nil
                 self._peakPowerWatts = 0.0
                 self._peakRegenWatts = 0.0
                 self._rawTelemetry.clearLiveReadings()
+                self._rawTelemetry.sourceDeviceUUID = nil
+                self._rawTelemetry.connectionGeneration = self._connectionGeneration
                 self._telemetry = self._rawTelemetry
-                return self._telemetry
+                let stateChanged = self._state != .disconnected
+                self._state = .disconnected
+                return (self._telemetry, self._connectionGeneration, stateChanged)
             }
-            self.onTelemetryUpdated?(cleared)
+            self.onTelemetryUpdated?(transition.0)
             self.transport.disconnect()
-            self.setState(.disconnected)
+            if transition.2 {
+                self.onStateChanged?(.disconnected)
+            }
+            self.emitLiveUpdate(state: .disconnected, deviceID: nil, generation: transition.1, telemetry: transition.0)
             self.emitLog("已主动断开蓝牙 BMS 连接")
         }
     }
@@ -226,14 +271,15 @@ public final class SmartBMSBLEClient {
     public func resetTripPeaks() {
         queue.async { [weak self] in
             guard let self else { return }
-            let updated: BMSTelemetry = self.stateLock.withLock {
+            let updated: (BMSTelemetry, BMSConnectionState, String?, UInt64) = self.stateLock.withLock {
                 self._peakPowerWatts = 0.0
                 self._peakRegenWatts = 0.0
                 self._telemetry.peakPowerWatts = 0.0
                 self._telemetry.peakRegenWatts = 0.0
-                return self._telemetry
+                return (self._telemetry, self._state, self._connectedDeviceID, self._connectionGeneration)
             }
-            self.onTelemetryUpdated?(updated)
+            self.onTelemetryUpdated?(updated.0)
+            self.emitLiveUpdate(state: updated.1, deviceID: updated.2, generation: updated.3, telemetry: updated.0)
         }
     }
 
@@ -294,12 +340,20 @@ public final class SmartBMSBLEClient {
                     }
                     self.reconnectAttempt = 0
                     self.isReconnectingDisconnect = false
+                    let targetUUID = self.activeConfig.preferredDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    self.expectedTargetDeviceID = (targetUUID?.isEmpty == false) ? targetUUID : nil
+                    let attemptToken = self.stateLock.withLock { () -> UInt64 in
+                        self._activeConnectAttemptToken &+= 1
+                        self._connectedAttemptToken = nil
+                        return self._activeConnectAttemptToken
+                    }
                     self.setState(.connecting)
                     self.emitLog("回到前台或开始推流，蓝牙 BMS 已重置退避并立即重连…")
                     self.transport.connect(
                         deviceID: self.activeConfig.preferredDeviceID,
                         nameHint: self.activeConfig.deviceNameHint,
-                        profile: self.driver.bleProfile(forDeviceNameHint: self.activeConfig.deviceNameHint)
+                        profile: self.driver.bleProfile(forDeviceNameHint: self.activeConfig.deviceNameHint),
+                        attemptToken: attemptToken
                     )
                 }
             }
@@ -322,24 +376,81 @@ public final class SmartBMSBLEClient {
     // MARK: - Transport Wiring
 
     private func wireTransportCallbacks() {
-        transport.onConnected = { [weak self] name, id, serviceUUID in
+        transport.onConnectedAttempt = { [weak self] attemptToken, name, id, serviceUUID in
             self?.queue.async {
-                self?.handleConnectedOnQueue(deviceName: name, deviceID: id, activeServiceUUID: serviceUUID)
+                self?.handleConnectedOnQueue(
+                    attemptToken: attemptToken,
+                    deviceName: name,
+                    deviceID: id,
+                    activeServiceUUID: serviceUUID
+                )
+            }
+        }
+        transport.onDisconnectedAttempt = { [weak self] attemptToken, reason in
+            self?.queue.async {
+                self?.handleDisconnectedOnQueue(attemptToken: attemptToken, reason: reason)
+            }
+        }
+        transport.onNotificationAttempt = { [weak self] attemptToken, chunk in
+            self?.queue.async {
+                self?.handleNotificationOnQueue(attemptToken: attemptToken, chunk: chunk)
+            }
+        }
+        // Fallback wiring for legacy transports that only emit un-tokenized callbacks:
+        // capture the active attempt token synchronously at callback origin BEFORE hopping onto `queue`.
+        transport.onConnected = { [weak self] name, id, serviceUUID in
+            guard let self else { return }
+            let capturedToken = self.stateLock.withLock { self._activeConnectAttemptToken }
+            self.queue.async {
+                self.handleConnectedOnQueue(
+                    attemptToken: capturedToken,
+                    deviceName: name,
+                    deviceID: id,
+                    activeServiceUUID: serviceUUID
+                )
             }
         }
         transport.onDisconnected = { [weak self] reason in
-            self?.queue.async { self?.handleDisconnectedOnQueue(reason: reason) }
+            guard let self else { return }
+            let capturedToken = self.stateLock.withLock { self._activeConnectAttemptToken }
+            self.queue.async {
+                self.handleDisconnectedOnQueue(attemptToken: capturedToken, reason: reason)
+            }
         }
         transport.onNotification = { [weak self] chunk in
-            self?.queue.async { self?.handleNotificationOnQueue(chunk) }
+            guard let self else { return }
+            let capturedToken = self.stateLock.withLock { self._connectedAttemptToken ?? 0 }
+            self.queue.async {
+                self.handleNotificationOnQueue(attemptToken: capturedToken, chunk: chunk)
+            }
         }
         transport.onLog = { [weak self] msg in
             self?.emitLog(msg)
         }
     }
 
-    private func handleConnectedOnQueue(deviceName: String, deviceID: String, activeServiceUUID: String?) {
+    private func handleConnectedOnQueue(
+        attemptToken: UInt64,
+        deviceName: String,
+        deviceID: String,
+        activeServiceUUID: String?
+    ) {
         guard userWantsConnection else { return }
+        let currentToken = stateLock.withLock { _activeConnectAttemptToken }
+        guard attemptToken != 0, attemptToken == currentToken else { return }
+
+        let cleanedID = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedID = cleanedID.isEmpty ? nil : cleanedID
+        // NAV-14 / NAV-17: When user explicitly requested a target UUID, reject callbacks from any other device UUID,
+        // and actively disconnect + recover rather than leaving the client permanently stuck in `.connecting`.
+        if let expected = expectedTargetDeviceID, !expected.isEmpty {
+            guard let actual = resolvedID, actual.caseInsensitiveCompare(expected) == .orderedSame else {
+                emitLog("收到非目标 BMS 设备建链回调（实际=\(resolvedID ?? "未知")，预期=\(expected)），已安全断开并恢复目标连接")
+                forceReconnectOnQueue(reason: "目标 BMS 设备 UUID 不匹配")
+                return
+            }
+        }
+
         cancelTimers()
         driver.reset()
         driver.onConnected(deviceName: deviceName, activeServiceUUID: activeServiceUUID)
@@ -354,16 +465,33 @@ public final class SmartBMSBLEClient {
         preferWriteWithResponse = false
         hasFlippedWriteModeInSession = false
 
-        let cleanedID = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
-        stateLock.withLock {
-            _connectedDeviceID = cleanedID.isEmpty ? nil : cleanedID
-        }
         let displayLabel = deviceName.isEmpty
             ? (activeConfig.deviceNameHint.isEmpty ? activeConfig.kind.displayName : activeConfig.deviceNameHint)
             : deviceName
-        setState(.connected(deviceName: displayLabel))
+        let nextState: BMSConnectionState = .connected(deviceName: displayLabel)
+        let connectedTransition = stateLock.withLock { () -> (BMSTelemetry, UInt64, Bool) in
+            _connectedAttemptToken = attemptToken
+            _connectionGeneration &+= 1
+            _connectedDeviceID = resolvedID
+            _peakPowerWatts = 0.0
+            _peakRegenWatts = 0.0
+            _rawTelemetry.clearLiveReadings()
+            _rawTelemetry.sourceDeviceUUID = resolvedID
+            _rawTelemetry.connectionGeneration = _connectionGeneration
+            _telemetry = _rawTelemetry
+            let changed = _state != nextState
+            _state = nextState
+            return (_telemetry, _connectionGeneration, changed)
+        }
+        onTelemetryUpdated?(connectedTransition.0)
+        if connectedTransition.2 {
+            onStateChanged?(nextState)
+        }
+        emitLiveUpdate(state: nextState, deviceID: resolvedID, generation: connectedTransition.1, telemetry: connectedTransition.0)
         emitLog("蓝牙 BMS 已建链（\(displayLabel) · 服务=\(activeServiceUUID ?? "默认")），开始只读采集电量…")
-        onConnectedDeviceUpdated?(deviceName.trimmingCharacters(in: .whitespacesAndNewlines), deviceID)
+        let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+        onConnectedDeviceUpdated?(trimmedName, deviceID)
+        onConnectedDeviceUpdatedWithGeneration?(trimmedName, deviceID, connectedTransition.1)
 
         hasSentInitialHandshake = false
         if !backgroundStandbyMode {
@@ -374,7 +502,10 @@ public final class SmartBMSBLEClient {
         }
     }
 
-    private func handleDisconnectedOnQueue(reason: String?) {
+    private func handleDisconnectedOnQueue(attemptToken: UInt64, reason: String?) {
+        let currentToken = stateLock.withLock { _activeConnectAttemptToken }
+        guard attemptToken != 0, attemptToken == currentToken else { return }
+
         if isReconnectingDisconnect {
             isReconnectingDisconnect = false
             return
@@ -385,15 +516,20 @@ public final class SmartBMSBLEClient {
         lastValidFrameUptime = nil
         lastPollUptime = nil
 
-        let cleared = stateLock.withLock { () -> BMSTelemetry in
+        let cleared = stateLock.withLock { () -> (BMSTelemetry, UInt64) in
+            _connectedAttemptToken = nil
+            _connectionGeneration &+= 1
             _connectedDeviceID = nil
             _peakPowerWatts = 0.0
             _peakRegenWatts = 0.0
             _rawTelemetry.clearLiveReadings()
+            _rawTelemetry.sourceDeviceUUID = nil
+            _rawTelemetry.connectionGeneration = _connectionGeneration
             _telemetry = _rawTelemetry
-            return _telemetry
+            return (_telemetry, _connectionGeneration)
         }
-        onTelemetryUpdated?(cleared)
+        onTelemetryUpdated?(cleared.0)
+        emitLiveUpdate(state: .disconnected, deviceID: nil, generation: cleared.1, telemetry: cleared.0)
 
         guard userWantsConnection else {
             if state != .disconnected {
@@ -404,12 +540,14 @@ public final class SmartBMSBLEClient {
         scheduleReconnectOnQueue(reason: reason ?? "连接中断")
     }
 
-    private func handleNotificationOnQueue(_ chunk: Data) {
+    private func handleNotificationOnQueue(attemptToken: UInt64, chunk: Data) {
         guard userWantsConnection, state.isConnected, !backgroundStandbyMode else { return }
+        let activeConnectedToken = stateLock.withLock { _connectedAttemptToken }
+        guard attemptToken != 0, activeConnectedToken == attemptToken else { return }
         let nowUptime = uptimeProvider()
         let nowDate = Date()
         var decodeResult = BMSDecodeResult()
-        var snapshot: BMSTelemetry?
+        var snapshot: (BMSTelemetry, BMSConnectionState, String?, UInt64)?
 
         let invertPolarity = activeConfig.invertCurrentDirection
         stateLock.withLock {
@@ -428,8 +566,10 @@ public final class SmartBMSBLEClient {
                 }
                 next.peakPowerWatts = _peakPowerWatts
                 next.peakRegenWatts = _peakRegenWatts
+                next.sourceDeviceUUID = _connectedDeviceID
+                next.connectionGeneration = _connectionGeneration
                 _telemetry = next
-                snapshot = _telemetry
+                snapshot = (_telemetry, _state, _connectedDeviceID, _connectionGeneration)
             }
         }
 
@@ -443,8 +583,9 @@ public final class SmartBMSBLEClient {
                 emitLog("BMS 协议数据就绪：\(label)")
             }
         }
-        if let snap = snapshot {
+        if let (snap, curState, devID, gen) = snapshot {
             onTelemetryUpdated?(snap)
+            emitLiveUpdate(state: curState, deviceID: devID, generation: gen, telemetry: snap)
         }
     }
 
@@ -541,16 +682,22 @@ public final class SmartBMSBLEClient {
     private func forceReconnectOnQueue(reason: String) {
         cancelTimers()
         isReconnectingDisconnect = true
-        transport.disconnect()
-        let cleared = stateLock.withLock { () -> BMSTelemetry in
+        let cleared = stateLock.withLock { () -> (BMSTelemetry, UInt64) in
+            self._activeConnectAttemptToken &+= 1
+            self._connectedAttemptToken = nil
+            _connectionGeneration &+= 1
             _connectedDeviceID = nil
             _peakPowerWatts = 0.0
             _peakRegenWatts = 0.0
             _rawTelemetry.clearLiveReadings()
+            _rawTelemetry.sourceDeviceUUID = nil
+            _rawTelemetry.connectionGeneration = _connectionGeneration
             _telemetry = _rawTelemetry
-            return _telemetry
+            return (_telemetry, _connectionGeneration)
         }
-        onTelemetryUpdated?(cleared)
+        transport.disconnect()
+        onTelemetryUpdated?(cleared.0)
+        emitLiveUpdate(state: .disconnected, deviceID: nil, generation: cleared.1, telemetry: cleared.0)
         scheduleReconnectOnQueue(reason: reason)
     }
 
@@ -585,11 +732,19 @@ public final class SmartBMSBLEClient {
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.userWantsConnection else { return }
             self.isReconnectingDisconnect = false
+            let targetUUID = self.activeConfig.preferredDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines)
+            self.expectedTargetDeviceID = (targetUUID?.isEmpty == false) ? targetUUID : nil
+            let attemptToken = self.stateLock.withLock { () -> UInt64 in
+                self._activeConnectAttemptToken &+= 1
+                self._connectedAttemptToken = nil
+                return self._activeConnectAttemptToken
+            }
             self.setState(.connecting)
             self.transport.connect(
                 deviceID: self.activeConfig.preferredDeviceID,
                 nameHint: self.activeConfig.deviceNameHint,
-                profile: self.driver.bleProfile(forDeviceNameHint: self.activeConfig.deviceNameHint)
+                profile: self.driver.bleProfile(forDeviceNameHint: self.activeConfig.deviceNameHint),
+                attemptToken: attemptToken
             )
         }
         reconnectWorkItem = item
@@ -608,14 +763,32 @@ public final class SmartBMSBLEClient {
     }
 
     private func setState(_ newState: BMSConnectionState) {
-        let changed = stateLock.withLock { () -> Bool in
-            guard _state != newState else { return false }
+        let update = stateLock.withLock { () -> (Bool, BMSTelemetry, String?, UInt64) in
+            guard _state != newState else {
+                return (false, _telemetry, _connectedDeviceID, _connectionGeneration)
+            }
             _state = newState
-            return true
+            return (true, _telemetry, _connectedDeviceID, _connectionGeneration)
         }
-        if changed {
+        if update.0 {
             onStateChanged?(newState)
+            emitLiveUpdate(state: newState, deviceID: update.2, generation: update.3, telemetry: update.1)
         }
+    }
+
+    private func emitLiveUpdate(
+        state: BMSConnectionState,
+        deviceID: String?,
+        generation: UInt64,
+        telemetry: BMSTelemetry
+    ) {
+        onLiveUpdate?(BMSLiveUpdateEnvelope(
+            telemetry: telemetry,
+            state: state,
+            deviceUUID: deviceID,
+            connectionGeneration: generation,
+            capturedUptime: ProcessInfo.processInfo.systemUptime
+        ))
     }
 
     private func emitLog(_ message: String) {

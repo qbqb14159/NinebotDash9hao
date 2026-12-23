@@ -37,6 +37,34 @@ struct TripHistoryStatsView: View {
 
     var body: some View {
         VStack(spacing: 14) {
+            // Periodic Report Entry Banner (Week / Month / Year)
+            NavigationLink {
+                RidePeriodicReportView(customStore: customStore, extStore: extStore, initialKind: .month)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "doc.text.image.fill")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.blue)
+                        .frame(width: 34, height: 34)
+                        .background(Color.blue.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("骑行周报 / 月报 / 年报")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("查看历史周期报告、环比趋势、电池统计与分享长图")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(14)
+                .customNativeCard()
+            }
+            .buttonStyle(.plain)
+
             // Period & Tag Filters
             VStack(spacing: 10) {
                 Picker("周期", selection: $selectedPeriodIndex) {

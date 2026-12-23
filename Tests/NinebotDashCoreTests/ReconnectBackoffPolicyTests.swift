@@ -178,4 +178,362 @@ final class ReconnectBackoffPolicyTests: XCTestCase {
         client.disconnect()
         client.syncBarrier()
     }
+
+    // MARK: - Round 6 Mandatory Regression Scenarios 13–14 (WIFI-01)
+
+    /// Round 6 Scenario 13 (WIFI-01):
+    /// Home ambiguous `192.168.1.x` subnet in background, vehicle BLE offline, not streaming, no HTTP clients:
+    /// BOTH `powerSavingEnabled == true` AND `powerSavingEnabled == false` MUST suppress:
+    /// - background active BLE connect scan (`allowBackgroundConnectScan == false`)
+    /// - unified 2s Wi-Fi periodic polling (`shouldRunPeriodicWiFiPoll == false`)
+    /// - idle UDP 5013 probing (`idle5013ProbeIntervalSec == nil`).
+    func testRound6_Scenario13_HomeAmbiguousSubnetBackgroundQuietIsIndependentOfPowerSavingToggle() {
+        for powerSaving in [true, false] {
+            for suppressedFlag in [false, true] {
+                let decision = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(
+                    BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                        appForeground: false,
+                        powerSavingEnabled: powerSaving,
+                        isStreaming: false,
+                        hasHTTPStreamClients: false,
+                        isVehicleBLEConnected: false,
+                        hasEverConnectedBLE: true,
+                        autoConnectAndCastEnabled: true,
+                        hasDetectedDashboardWiFi: true,
+                        isUnambiguousDashboardSubnet: false, // 192.168.1.x
+                        isAmbiguousSubnetSuppressed: suppressedFlag,
+                        hasActivePendingAutoCastWindow: false,
+                        hasAutoCastDelayTarget: false,
+                        stoppedByDashboardExit: true,
+                        idle5013ConsecutiveMisses: 0
+                    )
+                )
+                XCTAssertTrue(decision.isAmbiguousHomeQuiet, "powerSaving=\(powerSaving), suppressed=\(suppressedFlag)")
+                XCTAssertFalse(decision.allowBackgroundConnectScan, "Background BLE scan MUST be false even when powerSaving=\(powerSaving)")
+                XCTAssertFalse(decision.shouldRunPeriodicWiFiPoll, "Unified 2s Wi-Fi poll MUST be false even when powerSaving=\(powerSaving)")
+                XCTAssertNil(decision.idle5013ProbeIntervalSec, "No 5013 probe on ambiguous 192.168.1.x when vehicle BLE is offline")
+            }
+        }
+
+        // Foreground on 192.168.1.x after 12s suppression also stops 2s polling (no continuous router polling)
+        let fgSuppressed = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(
+            BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: true,
+                powerSavingEnabled: false,
+                isStreaming: false,
+                hasHTTPStreamClients: false,
+                isVehicleBLEConnected: false,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: false,
+                isAmbiguousSubnetSuppressed: true,
+                hasActivePendingAutoCastWindow: false,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: false,
+                idle5013ConsecutiveMisses: 0
+            )
+        )
+        XCTAssertTrue(fgSuppressed.isAmbiguousHomeQuiet)
+        XCTAssertFalse(fgSuppressed.shouldRunPeriodicWiFiPoll)
+    }
+
+    /// Round 6 Scenario 14 (WIFI-01):
+    /// Dedicated dashboard subnets (`192.168.49.x` / `192.168.169.x`) and `192.168.1.x` with confirmed vehicle BLE online
+    /// preserve normal auto-cast, reconnect, 3s -> 30s (after 3 misses) 5013 backoff, and streaming/HTTP background capabilities.
+    func testRound6_Scenario14_DedicatedSubnetsAndConfirmedVehicleBLEPreserveAutoCastAnd5013Backoff() {
+        // 1. Dedicated 192.168.49.x / 192.168.169.x in background with pending auto-cast window -> scan & 5013 allowed
+        let dedicatedBg = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(
+            BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: true,
+                isStreaming: false,
+                hasHTTPStreamClients: false,
+                isVehicleBLEConnected: false,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: true, // 192.168.49.x / 192.168.169.x
+                isAmbiguousSubnetSuppressed: false,
+                hasActivePendingAutoCastWindow: true,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: true,
+                idle5013ConsecutiveMisses: 5
+            )
+        )
+        XCTAssertFalse(dedicatedBg.isAmbiguousHomeQuiet)
+        XCTAssertTrue(dedicatedBg.allowBackgroundConnectScan)
+        XCTAssertEqual(dedicatedBg.idle5013ProbeIntervalSec, 3.0)
+
+        // 2. 192.168.1.x WITH confirmed vehicle BLE online -> NOT quiet; 5013 runs at 3s then backs off to 30s after 3 misses
+        let ambiguousBleOnlineBeforeBackoff = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(
+            BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: false,
+                isStreaming: false,
+                hasHTTPStreamClients: false,
+                isVehicleBLEConnected: true,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: false,
+                isAmbiguousSubnetSuppressed: false,
+                hasActivePendingAutoCastWindow: false,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: true,
+                idle5013ConsecutiveMisses: 2
+            )
+        )
+        XCTAssertFalse(ambiguousBleOnlineBeforeBackoff.isAmbiguousHomeQuiet)
+        XCTAssertTrue(ambiguousBleOnlineBeforeBackoff.allowBackgroundConnectScan)
+        XCTAssertTrue(ambiguousBleOnlineBeforeBackoff.shouldRunPeriodicWiFiPoll)
+        XCTAssertEqual(ambiguousBleOnlineBeforeBackoff.idle5013ProbeIntervalSec, 3.0)
+
+        let ambiguousBleOnlineAfterBackoff = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(
+            BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: false,
+                isStreaming: false,
+                hasHTTPStreamClients: false,
+                isVehicleBLEConnected: true,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: false,
+                isAmbiguousSubnetSuppressed: false,
+                hasActivePendingAutoCastWindow: false,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: true,
+                idle5013ConsecutiveMisses: 3
+            )
+        )
+        XCTAssertEqual(ambiguousBleOnlineAfterBackoff.idle5013ProbeIntervalSec, 30.0)
+
+        // 3. Active streaming or active HTTP client in background preserves background capability even on 192.168.1.x
+        let httpClientActive = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(
+            BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: true,
+                isStreaming: false,
+                hasHTTPStreamClients: true,
+                isVehicleBLEConnected: false,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: false,
+                isAmbiguousSubnetSuppressed: true,
+                hasActivePendingAutoCastWindow: false,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: false,
+                idle5013ConsecutiveMisses: 0
+            )
+        )
+        XCTAssertFalse(httpClientActive.isAmbiguousHomeQuiet)
+        XCTAssertTrue(httpClientActive.allowBackgroundConnectScan)
+    }
+
+    // MARK: - Round 7 Mandatory Regressions (WIFI-02)
+
+    /// Round 7 Scenario 11 (WIFI-02):
+    /// Home 192.168.1.x in background: vehicle BLE transitions online -> offline -> online
+    /// under BOTH `powerSavingEnabled = false` and `powerSavingEnabled = true`.
+    /// Verifies `DashboardWiFiBackgroundApplier` immediately pushes updated Transport scan permission,
+    /// Wi-Fi poll timer state, and 5013 probe interval on every real transition without redundant churn.
+    func testRound7_Scenario11_HomeSubnetBackgroundBleOnlineOfflineOnlinePushesScanTimerAnd5013Transitions() {
+        for powerSaving in [false, true] {
+            var applier = BackgroundPowerPolicy.DashboardWiFiBackgroundApplier()
+            var transportScanPermissionHistory: [Bool] = []
+            var timerEnabledHistory: [Bool] = []
+
+            func step(bleConnected: Bool, stoppedByExit: Bool = true, misses: Int = 0) -> BackgroundPowerPolicy.DashboardWiFiBackgroundApplier.ApplyResult {
+                let res = applier.apply(
+                    input: BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                        appForeground: false,
+                        powerSavingEnabled: powerSaving,
+                        isStreaming: false,
+                        hasHTTPStreamClients: false,
+                        isVehicleBLEConnected: bleConnected,
+                        hasEverConnectedBLE: true,
+                        autoConnectAndCastEnabled: true,
+                        hasDetectedDashboardWiFi: true,
+                        isUnambiguousDashboardSubnet: false,
+                        isAmbiguousSubnetSuppressed: false,
+                        hasActivePendingAutoCastWindow: false,
+                        hasAutoCastDelayTarget: false,
+                        stoppedByDashboardExit: stoppedByExit,
+                        idle5013ConsecutiveMisses: misses
+                    ),
+                    pauseXiaoha: true
+                )
+                if res.shouldUpdateTransportBackground {
+                    transportScanPermissionHistory.append(res.decision.allowBackgroundConnectScan)
+                }
+                if res.shouldUpdateWiFiTimer {
+                    timerEnabledHistory.append(res.decision.shouldRunPeriodicWiFiPoll)
+                }
+                return res
+            }
+
+            // 1. BLE online on home 192.168.1.x in background
+            let r1 = step(bleConnected: true)
+            XCTAssertTrue(r1.shouldUpdateTransportBackground)
+            XCTAssertEqual(r1.decision.allowBackgroundConnectScan, !powerSaving)
+            XCTAssertEqual(r1.decision.idle5013ProbeIntervalSec, 3.0)
+
+            // Repeated identical telemetry tick -> NO redundant transport/timer push
+            let r1Dup = step(bleConnected: true)
+            XCTAssertFalse(r1Dup.shouldUpdateTransportBackground)
+            XCTAssertFalse(r1Dup.shouldUpdateWiFiTimer)
+
+            // 2. BLE disconnects -> MUST immediately push allowBackgroundConnectScan = false, timer = false, 5013 = nil
+            let r2 = step(bleConnected: false)
+            XCTAssertTrue(r2.decision.isAmbiguousHomeQuiet)
+            XCTAssertFalse(r2.decision.allowBackgroundConnectScan, "BLE offline on home subnet must revoke bg scan (powerSaving=\(powerSaving))")
+            XCTAssertFalse(r2.decision.shouldRunPeriodicWiFiPoll)
+            XCTAssertNil(r2.decision.idle5013ProbeIntervalSec)
+            if !powerSaving {
+                XCTAssertTrue(r2.shouldUpdateTransportBackground, "Must push false to Transport when transitioning from true -> false")
+                XCTAssertTrue(r2.shouldUpdateWiFiTimer)
+            }
+
+            // 3. BLE reconnects -> restores legal background capability & 5013 probe
+            let r3 = step(bleConnected: true)
+            XCTAssertFalse(r3.decision.isAmbiguousHomeQuiet)
+            XCTAssertEqual(r3.decision.allowBackgroundConnectScan, !powerSaving)
+            XCTAssertEqual(r3.decision.idle5013ProbeIntervalSec, 3.0)
+            if !powerSaving {
+                XCTAssertEqual(transportScanPermissionHistory, [true, false, true])
+                XCTAssertEqual(timerEnabledHistory, [true, false, true])
+            }
+        }
+    }
+
+    /// Round 7 Scenario 12 (WIFI-02):
+    /// Dedicated subnet (192.168.49.x) -> Home ambiguous subnet (192.168.1.x) -> Dedicated subnet (192.168.169.x),
+    /// overlaid with streaming start/stop and HTTP client connect/disconnect.
+    /// Verifies timely policy pushes and zero regression for dedicated-subnet auto-cast.
+    func testRound7_Scenario12_DedicatedToHomeToDedicatedSubnetWithStreamingAndHttpClientTransitions() {
+        var applier = BackgroundPowerPolicy.DashboardWiFiBackgroundApplier()
+
+        // 1. Dedicated 192.168.49.x in background with pending auto-cast window -> scan allowed, 5013 = 3s
+        let rDedicated1 = applier.apply(
+            input: BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: false,
+                isStreaming: false,
+                hasHTTPStreamClients: false,
+                isVehicleBLEConnected: false,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: true,
+                isAmbiguousSubnetSuppressed: false,
+                hasActivePendingAutoCastWindow: true,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: true,
+                idle5013ConsecutiveMisses: 0
+            ),
+            pauseXiaoha: true
+        )
+        XCTAssertTrue(rDedicated1.shouldUpdateTransportBackground)
+        XCTAssertTrue(rDedicated1.decision.allowBackgroundConnectScan)
+        XCTAssertTrue(rDedicated1.decision.shouldRunPeriodicWiFiPoll)
+        XCTAssertEqual(rDedicated1.decision.idle5013ProbeIntervalSec, 3.0)
+
+        // 2. Switch to home 192.168.1.x (BLE offline, no streaming, no HTTP) -> MUST push false immediately
+        let rHomeQuiet = applier.apply(
+            input: BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: false,
+                isStreaming: false,
+                hasHTTPStreamClients: false,
+                isVehicleBLEConnected: false,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: false,
+                isAmbiguousSubnetSuppressed: true,
+                hasActivePendingAutoCastWindow: false,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: true,
+                idle5013ConsecutiveMisses: 0
+            ),
+            pauseXiaoha: true
+        )
+        XCTAssertTrue(rHomeQuiet.shouldUpdateTransportBackground)
+        XCTAssertTrue(rHomeQuiet.shouldUpdateWiFiTimer)
+        XCTAssertFalse(rHomeQuiet.decision.allowBackgroundConnectScan)
+        XCTAssertFalse(rHomeQuiet.decision.shouldRunPeriodicWiFiPoll)
+        XCTAssertNil(rHomeQuiet.decision.idle5013ProbeIntervalSec)
+
+        // 3. LAN HTTP viewer connects while on home subnet -> background capability legally re-enabled
+        let rHomeHttpOn = applier.apply(
+            input: BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: true,
+                isStreaming: false,
+                hasHTTPStreamClients: true,
+                isVehicleBLEConnected: false,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: false,
+                isAmbiguousSubnetSuppressed: true,
+                hasActivePendingAutoCastWindow: false,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: false,
+                idle5013ConsecutiveMisses: 0
+            ),
+            pauseXiaoha: false
+        )
+        XCTAssertTrue(rHomeHttpOn.shouldUpdateTransportBackground)
+        XCTAssertTrue(rHomeHttpOn.decision.allowBackgroundConnectScan)
+
+        // 4. HTTP viewer disconnects -> immediately reverts to quiet home state
+        let rHomeHttpOff = applier.apply(
+            input: BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: true,
+                isStreaming: false,
+                hasHTTPStreamClients: false,
+                isVehicleBLEConnected: false,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: false,
+                isAmbiguousSubnetSuppressed: true,
+                hasActivePendingAutoCastWindow: false,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: false,
+                idle5013ConsecutiveMisses: 0
+            ),
+            pauseXiaoha: true
+        )
+        XCTAssertTrue(rHomeHttpOff.shouldUpdateTransportBackground)
+        XCTAssertFalse(rHomeHttpOff.decision.allowBackgroundConnectScan)
+
+        // 5. Switch back to dedicated 192.168.169.x with active streaming -> streaming & scan preserved
+        let rDedicatedStreaming = applier.apply(
+            input: BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+                appForeground: false,
+                powerSavingEnabled: true,
+                isStreaming: true,
+                hasHTTPStreamClients: false,
+                isVehicleBLEConnected: true,
+                hasEverConnectedBLE: true,
+                autoConnectAndCastEnabled: true,
+                hasDetectedDashboardWiFi: true,
+                isUnambiguousDashboardSubnet: true,
+                isAmbiguousSubnetSuppressed: false,
+                hasActivePendingAutoCastWindow: false,
+                hasAutoCastDelayTarget: false,
+                stoppedByDashboardExit: false,
+                idle5013ConsecutiveMisses: 0
+            ),
+            pauseXiaoha: false
+        )
+        XCTAssertTrue(rDedicatedStreaming.shouldUpdateTransportBackground)
+        XCTAssertTrue(rDedicatedStreaming.decision.allowBackgroundConnectScan)
+        XCTAssertFalse(rDedicatedStreaming.bleStandby)
+    }
 }

@@ -380,11 +380,7 @@ private final class RenderPipeline {
             return nil
         }()
 
-        // Prefer actual online connected device UUID (distinct from offline `preferredDeviceID`).
-        let stableUUID: String? = {
-            if let onlineBMSUUID {
-                return onlineBMSUUID
-            }
+        let onlineNinebotUUID: String? = {
             if bleConnected,
                let liveBleUUID = bleTransport.connectedPeripheralID,
                CustomRideSessionHub.isValidStableDeviceUUID(liveBleUUID) {
@@ -392,6 +388,9 @@ private final class RenderPipeline {
             }
             return nil
         }()
+
+        // Prefer actual online connected device UUID (distinct from offline `preferredDeviceID`).
+        let stableUUID: String? = onlineBMSUUID ?? onlineNinebotUUID
 
         let raw = LiveTelemetryScheduler.RawSampleInput(
             baseGpsSnapshot: baseSnap,
@@ -421,6 +420,7 @@ private final class RenderPipeline {
             coordinateSample: coordSample,
             stableDeviceUUID: stableUUID,
             onlineBMSDeviceUUID: onlineBMSUUID,
+            onlineNinebotDeviceUUID: onlineNinebotUUID,
             configuredNominalVoltage: nil
         )
         _ = liveTelemetryScheduler.sampleAndIngest(raw)
@@ -2397,7 +2397,7 @@ final class DashboardController: ObservableObject {
         didSet {
             guard oldValue != autoConnectAndCastOnDashboardWiFi else { return }
             UserDefaults.standard.set(autoConnectAndCastOnDashboardWiFi, forKey: "nd_auto_cast_on_dash_wifi")
-            syncWiFiPollTimer()
+            syncBackgroundPowerState()
             appendLog("检测到仪表 Wi-Fi 自动连蓝牙并投屏：\(autoConnectAndCastOnDashboardWiFi ? "已开启" : "已关闭")", category: "NINEBOT")
             if autoConnectAndCastOnDashboardWiFi && hasEverConnectedBLE {
                 userManuallyStoppedForWiFiKey = nil
@@ -2515,6 +2515,9 @@ final class DashboardController: ObservableObject {
     @Published var bmsConfig: BMSConfig = .default
     @Published var bmsState: BMSConnectionState = .disconnected
     @Published var bmsTelemetry = BMSTelemetry()
+    /// Atomic capture-time BMS state + telemetry + device UUID + connection generation envelope (NAV-11).
+    @Published var bmsLiveEnvelope: BMSLiveUpdateEnvelope? = nil
+    private var lastAppliedBMSLiveGeneration: UInt64 = 0
     let bmsDeviceScan = AccessoryDeviceScan()
 
     // Amap cycling navigation state (user-provided Web Service key stored securely in Keychain)
@@ -2641,8 +2644,7 @@ final class DashboardController: ObservableObject {
     private var isReroutingInFlight: Bool = false
     private var activeDestinationPOI: NavigationPOI?
     private var pendingImportedPlanAfterKey: ImportedRoutePlan?
-    private var navSessionID: UInt64 = 0
-    private var navRouteRequestID: UInt64 = 0
+    private var navRouteCoordinator = NavigationRouteSessionCoordinator()
     private var navCandidateRequestID: UInt64 = 0
     private var navImportRequestID: UInt64 = 0
     private var navSearchRequestID: UInt64 = 0
@@ -2676,6 +2678,7 @@ final class DashboardController: ObservableObject {
     private let wifiMonitorQueue = DispatchQueue(label: "NinebotDash.wifi.monitor", qos: .utility)
     private var wifiPollTimer: Timer?
     private var lastPeriodicWiFiCheckUptime: TimeInterval = 0
+    private var wifiBackgroundApplier = BackgroundPowerPolicy.DashboardWiFiBackgroundApplier()
     private var lifecycleObservers: [NSObjectProtocol] = []
     private var userManuallyStoppedForWiFiKey: String?
     private var stoppedByDashboardExitForWiFiKey: String?
@@ -2687,6 +2690,11 @@ final class DashboardController: ObservableObject {
             }
         }
     }
+    /// Short verification deadline (12s) for ambiguous subnets like home `192.168.1.x` so
+    /// an unresolved home router NEVER keeps background BLE scanning or 2s polling alive overnight.
+    private var pendingAutoCastDeadlineUptime: TimeInterval = 0
+    private var ambiguousHomeSubnetSuppressedKey: String?
+    private var idle5013ConsecutiveMisses: Int = 0
     private var autoCastDelayTargetKey: String? {
         didSet {
             if oldValue != autoCastDelayTargetKey {
@@ -4002,7 +4010,40 @@ final class DashboardController: ObservableObject {
         lifecycleObservers.append(contentsOf: [fg, active, bg, resign, terminate])
     }
 
-    private func syncBackgroundPowerState() {
+    private func currentDashboardWiFiBackgroundInput(
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> BackgroundPowerPolicy.DashboardWiFiBackgroundInput {
+        let detected = detectedDashboardWiFi
+        let isUnambiguous = detected?.isUnambiguousDashboardSubnet == true
+        let isSuppressed = detected.map { ambiguousHomeSubnetSuppressedKey == $0.sessionKey } ?? false
+        let hasActivePending = pendingAutoCastWiFiKey != nil && nowUptime < pendingAutoCastDeadlineUptime
+        return BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+            appForeground: !isInBackgroundState,
+            powerSavingEnabled: powerSavingEnabled,
+            isStreaming: isStreamingToNinebot,
+            hasHTTPStreamClients: previewServer.hasActiveStreamClients,
+            isVehicleBLEConnected: bleState.isConnected,
+            hasEverConnectedBLE: hasEverConnectedBLE,
+            autoConnectAndCastEnabled: autoConnectAndCastOnDashboardWiFi,
+            hasDetectedDashboardWiFi: detected != nil,
+            isUnambiguousDashboardSubnet: isUnambiguous,
+            isAmbiguousSubnetSuppressed: isSuppressed,
+            hasActivePendingAutoCastWindow: hasActivePending,
+            hasAutoCastDelayTarget: autoCastDelayTargetKey != nil,
+            stoppedByDashboardExit: stoppedByDashboardExitForWiFiKey != nil,
+            idle5013ConsecutiveMisses: idle5013ConsecutiveMisses
+        )
+    }
+
+    private func currentDashboardWiFiBackgroundDecision(
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> BackgroundPowerPolicy.DashboardWiFiBackgroundDecision {
+        BackgroundPowerPolicy.evaluateDashboardWiFiBackground(
+            currentDashboardWiFiBackgroundInput(nowUptime: nowUptime)
+        )
+    }
+
+    private func syncBackgroundPowerState(force: Bool = false) {
         let appForeground = !isInBackgroundState
         let hasHTTPClients = previewServer.hasActiveStreamClients
         let streamerReady = isStreamingToNinebot && streamer.acceptsVideoFrames
@@ -4014,36 +4055,40 @@ final class DashboardController: ObservableObject {
         )
         pipeline.setPaused(!needRender)
 
-        let bleStandby = BackgroundPowerPolicy.shouldUseBLEBackgroundStandby(
-            appForeground: appForeground,
-            isStreaming: isStreamingToNinebot,
-            hasHTTPStreamClients: hasHTTPClients,
-            powerSavingEnabled: powerSavingEnabled
-        )
-        bleClient.setBackgroundStandbyMode(bleStandby)
-        externalControllerClient.setBackgroundStandbyMode(bleStandby)
-        smartBMSClient.setBackgroundStandbyMode(bleStandby)
         // Pause Xiaoha when backgrounded without HTTP viewers and without active streaming (or during cold-wait under Power Saving Mode).
         let pauseXiaoha = isInBackgroundState && !hasHTTPClients && (!isStreamingToNinebot || (powerSavingEnabled && !streamerReady))
-        // Allow brief background BLE scan when verifying a newly-joined ambiguous 192.168.1.x dashboard Wi-Fi
-        // or while waiting out the 3s vehicle boot settle window.
-        let allowBgConnectScan = !bleStandby || (pendingAutoCastWiFiKey != nil) || (autoCastDelayTargetKey != nil)
-        bleTransport.setAppBackgroundState(
-            inBackground: isInBackgroundState,
+        // WIFI-01 / WIFI-02: Unified state-transition applier pushes BLE standby, Transport background scan
+        // permission, and Wi-Fi timer changes immediately on every relevant transition without redundant churn.
+        let applied = wifiBackgroundApplier.apply(
+            input: currentDashboardWiFiBackgroundInput(),
             pauseXiaoha: pauseXiaoha,
-            allowBackgroundConnectScan: allowBgConnectScan
+            force: force
         )
-        syncWiFiPollTimer()
+        if applied.shouldUpdateBLEStandby {
+            bleClient.setBackgroundStandbyMode(applied.bleStandby)
+            externalControllerClient.setBackgroundStandbyMode(applied.bleStandby)
+            smartBMSClient.setBackgroundStandbyMode(applied.bleStandby)
+        }
+        if applied.shouldUpdateTransportBackground {
+            bleTransport.setAppBackgroundState(
+                inBackground: isInBackgroundState,
+                pauseXiaoha: pauseXiaoha,
+                allowBackgroundConnectScan: applied.decision.allowBackgroundConnectScan
+            )
+        }
+        if applied.shouldUpdateWiFiTimer {
+            syncWiFiPollTimer(shouldPollOverride: applied.decision.shouldRunPeriodicWiFiPoll)
+        }
     }
 
-    private func syncWiFiPollTimer() {
-        let shouldPoll = (!isInBackgroundState || !powerSavingEnabled) && hasEverConnectedBLE && autoConnectAndCastOnDashboardWiFi
+    private func syncWiFiPollTimer(shouldPollOverride: Bool? = nil) {
+        let shouldPoll = shouldPollOverride ?? currentDashboardWiFiBackgroundDecision().shouldRunPeriodicWiFiPoll
         if shouldPoll {
             guard wifiPollTimer == nil else { return }
             wifiPollTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    guard (!self.isInBackgroundState || !self.powerSavingEnabled) && self.hasEverConnectedBLE && self.autoConnectAndCastOnDashboardWiFi else {
+                    guard self.currentDashboardWiFiBackgroundDecision().shouldRunPeriodicWiFiPoll else {
                         self.syncWiFiPollTimer()
                         return
                     }
@@ -4097,8 +4142,21 @@ final class DashboardController: ObservableObject {
             configuredTargetIP: targetIP
         )
         let prevKey = detectedDashboardWiFi?.sessionKey
+        let prevUnambiguous = detectedDashboardWiFi?.isUnambiguousDashboardSubnet
+        let prevSuppressedKey = ambiguousHomeSubnetSuppressedKey
+        let prevPendingKey = pendingAutoCastWiFiKey
         detectedDashboardWiFi = detected
         vehicleBootGuard.observeDashboardLink(sessionKey: detected?.sessionKey, now: now, armSettleIfNew: true)
+        // WIFI-02: Guarantee every exit path (including early returns) re-evaluates and pushes updated
+        // background scan/timer policy whenever detected Wi-Fi subnet, sessionKey, suppression, or pending state changed.
+        defer {
+            if prevKey != detectedDashboardWiFi?.sessionKey
+                || prevUnambiguous != detectedDashboardWiFi?.isUnambiguousDashboardSubnet
+                || prevSuppressedKey != ambiguousHomeSubnetSuppressedKey
+                || prevPendingKey != pendingAutoCastWiFiKey {
+                syncBackgroundPowerState()
+            }
+        }
 
         guard let detected else {
             cancelPendingAutoCastDelay()
@@ -4107,8 +4165,11 @@ final class DashboardController: ObservableObject {
                 stoppedByDashboardExitForWiFiKey = nil
                 confirmedPowerOffSinceDashboardExit = false
                 lastIdle5013Reachable = nil
+                idle5013ConsecutiveMisses = 0
                 autoTriggeredForWiFiKey = nil
                 pendingAutoCastWiFiKey = nil
+                pendingAutoCastDeadlineUptime = 0
+                ambiguousHomeSubnetSuppressedKey = nil
                 lastBlockedAutoTriggerLogKey = nil
                 if hasEverConnectedBLE && autoConnectAndCastOnDashboardWiFi {
                     appendLog("[\(reason)] 仪表 Wi-Fi 已断开（原 \(oldKey)），已重置自动联动状态等待下次开机", category: "NINEBOT")
@@ -4134,6 +4195,13 @@ final class DashboardController: ObservableObject {
         }
         if pendingAutoCastWiFiKey != nil && pendingAutoCastWiFiKey != key {
             pendingAutoCastWiFiKey = nil
+            pendingAutoCastDeadlineUptime = 0
+        }
+        if ambiguousHomeSubnetSuppressedKey != nil && ambiguousHomeSubnetSuppressedKey != key {
+            ambiguousHomeSubnetSuppressedKey = nil
+        }
+        if prevKey != nil && prevKey != key {
+            idle5013ConsecutiveMisses = 0
         }
         if lastBlockedAutoTriggerLogKey != nil && lastBlockedAutoTriggerLogKey != key {
             lastBlockedAutoTriggerLogKey = nil
@@ -4190,15 +4258,34 @@ final class DashboardController: ObservableObject {
             cancelPendingAutoCastDelay()
             autoTriggeredForWiFiKey = key
             pendingAutoCastWiFiKey = nil
+            pendingAutoCastDeadlineUptime = 0
+            ambiguousHomeSubnetSuppressedKey = nil
             if detected.isUnambiguousDashboardSubnet {
                 appendLog("[\(reason)] 检测到九号仪表专属 Wi-Fi（en0=\(detected.localIP) -> \(detected.gatewayIP)），自动连蓝牙并开启投屏", category: "NINEBOT")
             } else {
                 appendLog("[\(reason)] 检测到仪表 Wi-Fi（en0=\(detected.localIP) -> \(detected.gatewayIP)）且车辆蓝牙已在线，自动开启投屏", category: "NINEBOT")
             }
             startNinebotStreaming(isAutoInitiated: true)
-        } else if pendingAutoCastWiFiKey != key {
+        } else if pendingAutoCastWiFiKey == key {
+            if !detected.isUnambiguousDashboardSubnet && now >= pendingAutoCastDeadlineUptime {
+                // Verification window (12s) elapsed without scooter BLE connection -> treat as home router,
+                // stop background scanning & 2s polling for this Wi-Fi session.
+                pendingAutoCastWiFiKey = nil
+                pendingAutoCastDeadlineUptime = 0
+                ambiguousHomeSubnetSuppressedKey = key
+                syncBackgroundPowerState()
+                appendLog("[\(reason)] \(detected.localIP) 12 秒内未检测到车辆蓝牙，已按家用路由器静默退避并暂停后台巡检", category: "NINEBOT")
+            }
+        } else if ambiguousHomeSubnetSuppressedKey != key {
+            // Do NOT launch a brand-new background BLE scan on an ambiguous 192.168.1.x subnet (likely home Wi-Fi).
+            if !detected.isUnambiguousDashboardSubnet && isInBackgroundState {
+                ambiguousHomeSubnetSuppressedKey = key
+                syncBackgroundPowerState()
+                return
+            }
+            pendingAutoCastDeadlineUptime = now + 12.0
             pendingAutoCastWiFiKey = key
-            appendLog("[\(reason)] 检测到疑似仪表 Wi-Fi（en0=\(detected.localIP) -> \(detected.gatewayIP)），先自动连接蓝牙确认实车在线后再启动投屏（防家用路由器误触）", category: "NINEBOT")
+            appendLog("[\(reason)] 检测到疑似仪表 Wi-Fi（en0=\(detected.localIP) -> \(detected.gatewayIP)），12 秒内尝试连接蓝牙确认实车在线（防家用路由器误触）", category: "NINEBOT")
             if bootWaitSec > 0.05 {
                 bleClient.deferTFTWrites(for: bootWaitSec, reason: "车机启动缓冲")
             }
@@ -4439,6 +4526,11 @@ final class DashboardController: ObservableObject {
                 }
                 let wasConnected = self.bleState.isConnected
                 self.bleState = newState
+                if wasConnected != newState.isConnected {
+                    // WIFI-02: Re-evaluate and push updated Transport background scan permission & Wi-Fi timer
+                    // immediately whenever vehicle BLE transitions between online and offline.
+                    self.syncBackgroundPowerState()
+                }
                 if newState.isConnected && !wasConnected {
                     let connectedSN: String = {
                         if case .connected(let sn, _) = newState { return sn.uppercased() }
@@ -4591,20 +4683,26 @@ final class DashboardController: ObservableObject {
                     self.handleObservedVehiclePowerState(isOn: isOn, triggerReason: "车机重新开机")
                 }
 
-                // 2. Drive lightweight 2s en0 Wi-Fi monitoring even while locked/backgrounded
-                //    (NWPathMonitor often misses no-internet SoftAP drop/rejoin while cellular is default route).
+                // 2. Drive lightweight 2s en0 Wi-Fi monitoring using the unified WIFI-01 policy
+                //    so Timer and BLE-telemetry callbacks share identical ambiguous-home-subnet suppression.
                 let now = ProcessInfo.processInfo.systemUptime
                 if self.dashboardModel.brand == .ninebot && self.hasEverConnectedBLE && self.autoConnectAndCastOnDashboardWiFi {
-                    if now - self.lastPeriodicWiFiCheckUptime >= 2.0 {
+                    let wifiPolicy = self.currentDashboardWiFiBackgroundDecision(nowUptime: now)
+                    if wifiPolicy.shouldRunPeriodicWiFiPoll,
+                       now - self.lastPeriodicWiFiCheckUptime >= 2.0 {
                         self.lastPeriodicWiFiCheckUptime = now
                         self.evaluateDashboardWiFiAutoTrigger(reason: "Wi-Fi 状态巡检")
                     }
 
                     // 3. Lightweight 3s idle UDP 5013 probe after 0xFF exit for fast wake (~2.6s faster than BLE poll).
-                    if !self.isStreamingToNinebot,
-                       self.stoppedByDashboardExitForWiFiKey != nil,
+                    //    On ambiguous subnets (e.g. home 192.168.1.x), require active BLE connection and back off to 30s
+                    //    after 3 consecutive unanswered probes so we never spam a home router.
+                    //    WIFI-02: Re-read current decision after any periodic Wi-Fi refresh so subnet switches never
+                    //    probe a stale gateway under an outdated policy.
+                    let latestWiFiPolicy = self.currentDashboardWiFiBackgroundDecision(nowUptime: now)
+                    if let probeInterval = latestWiFiPolicy.idle5013ProbeIntervalSec,
                        let dashWiFi = self.detectedDashboardWiFi,
-                       now - self.lastIdle5013ProbeUptime >= 3.0 {
+                       now - self.lastIdle5013ProbeUptime >= probeInterval {
                         self.lastIdle5013ProbeUptime = now
                         self.idle5013Counter &+= 1
                         self.probeIdleDashboard5013(targetIP: dashWiFi.gatewayIP, counter: self.idle5013Counter)
@@ -4711,23 +4809,33 @@ final class DashboardController: ObservableObject {
                 self?.controllerDeviceScan.receive(device)
             }
         }
-        smartBMSClient.onStateChanged = { [weak self] newState in
-            Task { @MainActor [weak self] in
-                self?.bmsState = newState
-            }
-        }
-        smartBMSClient.onTelemetryUpdated = { [weak self] data in
-            Task { @MainActor [weak self] in
-                self?.bmsTelemetry = data
-            }
-        }
-        smartBMSClient.onConnectedDeviceUpdated = { [weak self] devName, devID in
+        smartBMSClient.onLiveUpdate = { [weak self] envelope in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                guard envelope.connectionGeneration >= self.lastAppliedBMSLiveGeneration else { return }
+                self.lastAppliedBMSLiveGeneration = envelope.connectionGeneration
+                self.bmsState = envelope.state
+                self.bmsTelemetry = envelope.telemetry
+                self.bmsLiveEnvelope = envelope
+            }
+        }
+        smartBMSClient.onConnectedDeviceUpdatedWithGeneration = { [weak self] devName, devID, generation in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // NAV-14: Reject late connected-device updates from superseded connection attempts
+                // and NEVER overwrite an explicitly configured target UUID with a different device.
+                guard generation >= self.lastAppliedBMSLiveGeneration else { return }
+                let cleanedID = devID.trimmingCharacters(in: .whitespacesAndNewlines)
                 var next = self.bmsConfig
+                if let currentPreferred = next.preferredDeviceID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !currentPreferred.isEmpty,
+                   !cleanedID.isEmpty,
+                   currentPreferred.caseInsensitiveCompare(cleanedID) != .orderedSame {
+                    return
+                }
                 var changed = false
-                if !devID.isEmpty && next.preferredDeviceID != devID {
-                    next.preferredDeviceID = devID
+                if !cleanedID.isEmpty && next.preferredDeviceID != cleanedID {
+                    next.preferredDeviceID = cleanedID
                     changed = true
                 }
                 if next.deviceNameHint.isEmpty && !devName.isEmpty {
@@ -5515,14 +5623,18 @@ final class DashboardController: ObservableObject {
         cancelNavigationSearch(clearResults: true)
         activeRouteTask?.cancel()
         activeRouteTask = nil
-        navSessionID &+= 1
-        navRouteRequestID &+= 1
-        activeDestinationPOI = poi
+        let committedSessionID = navRouteCoordinator.commitImmediateSession(destination: poi)
+        activeDestinationPOI = navRouteCoordinator.activeDestination
         isPlanningNavRoute = false
         isReroutingInFlight = false
         navErrorMessage = nil
 
         navEngine.startRoute(route, at: ProcessInfo.processInfo.systemUptime, isReroute: false)
+        GlobalNavigationEnergyOverlay.beginNavigationSession(
+            sessionID: committedSessionID,
+            destinationName: route.destinationName,
+            initialTotalDistanceMeters: route.totalDistanceMeters
+        )
         voiceNav.setSessionActive(true)
         voiceNav.beginSession(
             destination: route.destinationName,
@@ -5580,14 +5692,13 @@ final class DashboardController: ObservableObject {
 
         cancelNavigationSearch(clearResults: false)
         activeRouteTask?.cancel()
-        navSessionID &+= 1
-        navRouteRequestID &+= 1
-        let sessionID = navSessionID
-        let reqID = navRouteRequestID
+        // NAV-12 / NAV-15: Only bump async routeRequestID and store `planningDestination` before planning completes.
+        // `activeSessionID` and `activeDestinationPOI` remain untouched until the new route actually commits,
+        // so consecutive failed/cancelled switches (`A -> B -> C`) always retain committed destination A.
+        let (reqID, _) = navRouteCoordinator.beginRouteRequest(destination: poi)
         let mode = navTravelMode
         let avoidHighway = navMotorcycleAvoidHighway
 
-        activeDestinationPOI = poi
         navErrorMessage = nil
         navInfoMessage = nil
         isPlanningNavRoute = true
@@ -5616,11 +5727,16 @@ final class DashboardController: ObservableObject {
                     waypoints: waypoints
                 )
                 guard !Task.isCancelled,
-                      self.navSessionID == sessionID,
-                      self.navRouteRequestID == reqID,
                       !self.storedAmapKey.isEmpty,
-                      !self.isDemoMode else { return }
+                      !self.isDemoMode,
+                      let committedSessionID = self.navRouteCoordinator.commitNewSession(requestID: reqID, destination: poi) else { return }
+                self.activeDestinationPOI = self.navRouteCoordinator.activeDestination
                 navEngine.startRoute(route, at: ProcessInfo.processInfo.systemUptime, isReroute: false)
+                GlobalNavigationEnergyOverlay.beginNavigationSession(
+                    sessionID: committedSessionID,
+                    destinationName: route.destinationName,
+                    initialTotalDistanceMeters: route.totalDistanceMeters
+                )
                 voiceNav.setSessionActive(true)
                 voiceNav.beginSession(
                     destination: route.destinationName,
@@ -5648,14 +5764,31 @@ final class DashboardController: ObservableObject {
                     category: "NAV"
                 )
             } catch is CancellationError {
-                guard self.navSessionID == sessionID, self.navRouteRequestID == reqID else { return }
+                let outcome = self.navRouteCoordinator.failOrCancelRouteRequest(requestID: reqID)
+                guard outcome.isCurrentRequest else { return }
+                self.activeDestinationPOI = outcome.activeDestination
+                self.navEngine.markPlanningFailed()
+                if let restoredHUD = NavigationRouteSessionCoordinator.resolveHUDStateAfterPlanningEnded(
+                    outcome: outcome,
+                    engineRestoredHUD: self.navEngine.currentActiveNavigationHUDState(),
+                    fallbackMode: mode,
+                    isCancellation: true
+                ) {
+                    self.navHUDState = restoredHUD
+                }
                 self.isPlanningNavRoute = false
             } catch {
-                guard self.navSessionID == sessionID, self.navRouteRequestID == reqID else { return }
+                let outcome = self.navRouteCoordinator.failOrCancelRouteRequest(requestID: reqID)
+                guard outcome.isCurrentRequest else { return }
+                self.activeDestinationPOI = outcome.activeDestination
                 navEngine.markPlanningFailed()
-                if navEngine.currentRoute == nil {
-                    activeDestinationPOI = nil
-                    navHUDState = NavigationHUDState(status: .error, travelMode: mode)
+                if let restoredHUD = NavigationRouteSessionCoordinator.resolveHUDStateAfterPlanningEnded(
+                    outcome: outcome,
+                    engineRestoredHUD: navEngine.currentActiveNavigationHUDState(),
+                    fallbackMode: mode,
+                    isCancellation: false
+                ) {
+                    navHUDState = restoredHUD
                 }
                 isPlanningNavRoute = false
                 navErrorMessage = uiMessageForNavError(error, fallback: "路线规划失败，请稍后重试")
@@ -5665,12 +5798,12 @@ final class DashboardController: ObservableObject {
     }
 
     func stopNavigation() {
-        navSessionID &+= 1
-        navRouteRequestID &+= 1
+        navRouteCoordinator.endSession()
         activeRouteTask?.cancel()
         activeRouteTask = nil
         activeDestinationPOI = nil
         navEngine.stopNavigation()
+        GlobalNavigationEnergyOverlay.endNavigationSession()
         voiceNav.endSession()
         voiceNav.setSessionActive(false)
         tileProcessor.clearCache()
@@ -5689,11 +5822,11 @@ final class DashboardController: ObservableObject {
         guard navEngine.currentStatus == .idle && navEngine.currentRoute == nil && !isPlanningNavRoute else {
             return
         }
-        navSessionID &+= 1
-        navRouteRequestID &+= 1
+        navRouteCoordinator.endSession()
         activeRouteTask?.cancel()
         activeRouteTask = nil
         activeDestinationPOI = nil
+        GlobalNavigationEnergyOverlay.endNavigationSession()
         voiceNav.announceArrival(destination: destinationName)
         voiceNav.endSession(keepSpeaking: true)
         tileProcessor.clearCache()
@@ -5715,11 +5848,11 @@ final class DashboardController: ObservableObject {
               !isPlanningNavRoute,
               !isDemoMode,
               !key.isEmpty,
-              let current = navEngine.currentRoute else { return }
+              let current = navEngine.currentRoute,
+              let rerouteToken = navRouteCoordinator.beginRerouteRequest() else { return }
 
-        navRouteRequestID &+= 1
-        let sessionID = navSessionID
-        let reqID = navRouteRequestID
+        let sessionID = rerouteToken.sessionID
+        let reqID = rerouteToken.requestID
         isReroutingInFlight = true
         appendLog("检测到偏航，自动重新规划至「\(current.destinationName)」", category: "NAV")
 
@@ -5739,12 +5872,15 @@ final class DashboardController: ObservableObject {
                     waypoints: remainingWaypoints
                 )
                 guard !Task.isCancelled,
-                      self.navSessionID == sessionID,
-                      self.navRouteRequestID == reqID,
+                      self.navRouteCoordinator.canApplyReroute(requestID: reqID, sessionID: sessionID),
                       !self.storedAmapKey.isEmpty,
                       !self.isDemoMode,
                       self.navEngine.currentRoute != nil else { return }
                 navEngine.startRoute(route, at: ProcessInfo.processInfo.systemUptime, isReroute: true)
+                GlobalNavigationEnergyOverlay.markRerouted(
+                    sessionID: sessionID,
+                    newRouteTotalDistanceMeters: route.totalDistanceMeters
+                )
                 voiceNav.setSessionActive(true)
                 voiceNav.beginSession(destination: route.destinationName,
                                       totalMeters: route.totalDistanceMeters,
@@ -5752,10 +5888,10 @@ final class DashboardController: ObservableObject {
                 isReroutingInFlight = false
                 appendLog(String(format: "偏航重算成功：新距离=%.0fm", route.totalDistanceMeters), category: "NAV")
             } catch is CancellationError {
-                guard self.navSessionID == sessionID, self.navRouteRequestID == reqID else { return }
+                guard self.navRouteCoordinator.canApplyReroute(requestID: reqID, sessionID: sessionID) else { return }
                 self.isReroutingInFlight = false
             } catch {
-                guard self.navSessionID == sessionID, self.navRouteRequestID == reqID else { return }
+                guard self.navRouteCoordinator.canApplyReroute(requestID: reqID, sessionID: sessionID) else { return }
                 if self.navEngine.currentRoute != nil {
                     navEngine.markRerouteFailed()
                 }
@@ -5964,11 +6100,13 @@ final class DashboardController: ObservableObject {
                 let prev = self.lastIdle5013Reachable
                 self.lastIdle5013Reachable = reachable
                 if !reachable {
+                    self.idle5013ConsecutiveMisses = min(self.idle5013ConsecutiveMisses + 1, 100)
                     if prev == nil || prev == true {
                         self.appendLog("0xFF 退屏后 5013 探活：仪表已休眠(\(replyDesc))", category: "NINEBOT")
                     }
                     return
                 }
+                self.idle5013ConsecutiveMisses = 0
                 // `false -> true` transition: dashboard projection service rebooted and came back online!
                 if prev == false {
                     self.appendLog("0xFF 退屏后 5013 探活：仪表已重新上线(\(replyDesc))", category: "NINEBOT")

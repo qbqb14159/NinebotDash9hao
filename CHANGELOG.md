@@ -1,8 +1,17 @@
 # 版本更新日志（Changelog）
 
-## [Unreleased]
+## [v1.7.2-custom.5] - 2026-12-23 (iOS 独立定制发版)
 
-- **仪表页精简（iOS / Android 双端）**：因底栏已新增一级「骑行」Tab，隐藏仪表首页重复的「骑行记录（黑匣子）」常驻入口卡；双端异常保存提示与可恢复草稿横幅保留不变（Android 仅在存在待恢复草稿或存储异常时显示提醒卡）。
+- 基于 `v1.7.2-custom.4` 递增定制发版 `v1.7.2-custom.5` (Build 40)，仅发布 iOS 无签名 IPA（Android 端将于 1:1 对齐后发布）。
+- **导航到达电量估算与返程判断（手机 + 投屏同源）**：新增 `NavigationEnergyPredictor` 与 `NavigationEnergyOverlay`，严格隔离 BMS 5s / 原车 BLE 45s 字段级新鲜度与容量来源，偏航重算锁定原路线基准并显式标注估算态，规划取消/失败时无损保留正在进行的真实导航进度与目的地。
+- **周 / 月 / 年骑行周期报告与脱敏分享海报**：新增 `RidePeriodicReportEngine`、`RidePeriodicReportView` 与 `RidePeriodicSharePosterView`，支持标签/电池精准筛选、环比统计、5 项严格历史基线 `NEW PR`、电费估算开关；强化单次与周期海报 300m 隐私安全（跨 `±180°`、高纬度球面+平面弦双校验、投影画布真实可见性校验与自动分段矢量降级）。
+- **独立仪表里程倍率校准与 GPS 交叉验证**：新增 `OdometerCalibrationAnalytics`，基于真实九号原车 BLE 100m 阶梯报文与独立 GPS 轨迹在同有效区间内闭合配对，支持双向单调时钟右端点对齐与覆盖率门控，快照无侵入存入 `RideTripSidecarMetadata`。
+- **智能 BMS & 后台 Wi-Fi 链路十轮稳定性加固**：落地 `BMSConnectionLifecycleCoordinator` 与 `BMSDiscoveredCandidateCache`，解决连续取消超时延迟重连的旧回调隔离、显式 UUID 防同名串台、BLE 分包广播按字段合并、ANT 共享及非相邻复用 Notify 特征值强制物理重连隔离、以及家用模糊网段后台扫描静默策略。
+- **仪表页精简与发版门禁**：隐藏仪表首页重复的骑行记录常驻入口卡（保留底栏一级「骑行」Tab）；新增 `Tools/verify_release_notes.py` 自动化 Release Notes 校验门禁与 3 份跨平台黄金测试向量。
+
+## [v1.7.2-custom.4] - 2026-12-21 (iOS & Android 双端正式版)
+
+- Android 1:1 对齐 QA Phase 1、Ride V3 骑行分析与 4-Tab 重构；修复双端导航小地图与全屏底图瓦片管线；新增骑行分享海报「显示地图底图」开关。
 
 ## [v1.7.2-custom.3] - 2026-12-20 (iOS 独立定制发版)
 

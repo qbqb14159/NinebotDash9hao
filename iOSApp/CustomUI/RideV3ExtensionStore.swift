@@ -24,6 +24,7 @@ final class RideV3ExtensionStore: ObservableObject {
 
     private let sidecarStore: RideTripSidecarStore
     @Published var metadataByTripId: [String: RideTripSidecarMetadata] = [:]
+    @Published private(set) var metadataRevision: UInt64 = 0
     @Published var manualRoutes: [RideManualRouteDefinition] = []
     @Published var maintenanceReminders: [RideMaintenanceReminder] = []
 
@@ -92,6 +93,7 @@ final class RideV3ExtensionStore: ObservableObject {
     func updateMetadata(for tripId: String, mutate: (inout RideTripSidecarMetadata) -> Void) {
         let updated = sidecarStore.updateMetadata(for: tripId, mutate: mutate)
         metadataByTripId[tripId] = updated
+        metadataRevision &+= 1
     }
 
     /// Production write path (V3-03 Rev 3): consumes ONLY the trip's own captured historical battery snapshot
@@ -104,6 +106,7 @@ final class RideV3ExtensionStore: ObservableObject {
         let didBind = coordinator.consumeAndBindIfEligible(sessionId: sessionId, into: sidecarStore)
         if didBind {
             metadataByTripId = sidecarStore.allMetadata()
+            metadataRevision &+= 1
         }
         return didBind
     }
@@ -124,6 +127,7 @@ final class RideV3ExtensionStore: ObservableObject {
         )
         if didBind {
             metadataByTripId = sidecarStore.allMetadata()
+            metadataRevision &+= 1
         }
         return didBind
     }

@@ -40,6 +40,7 @@ from verify_release_assets import (  # noqa: E402
     verify_release,
     verify_repo_accessible,
 )
+from verify_release_notes import validate_release_notes_file  # noqa: E402
 
 SHA40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
 
@@ -155,6 +156,17 @@ def publish_release(
         )
 
     ensure_notes_file(notes_file, release_tag, str(effective_build))
+    notes_errors = validate_release_notes_file(
+        notes_file,
+        release_tag=release_tag,
+        effective_build=effective_build,
+        ipa_name=ipa_name,
+        apk_name=apk_name,
+    )
+    if notes_errors:
+        joined = "; ".join(notes_errors)
+        raise RuntimeError(f"Release notes validation failed for {notes_file}: {joined}")
+    print(f"[PASS] Release notes content gate verified: {notes_file}")
     release_title = f"九号仪表投屏 {release_tag} (Build {effective_build})"
 
     # 4. Strict release query & immutability guard (forbid --clobber on published Release)

@@ -26,8 +26,10 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
                 snap.bleConnected = true
                 snap.dashboardConnected = true
                 snap.speedKmh = 36.0
-                // Ninebot BLE protocol: tripDistanceKm = Double(u16) * 0.1 (100m steps)
-                snap.tripDistanceKm = floor((36.0 * elapsed / 3600.0) / 0.1) * 0.1
+                // Ninebot BLE protocol: vehicleTripDistanceKm = Double(u16) * 0.1 (100m steps)
+                let quantizedOdo = floor((36.0 * elapsed / 3600.0) / 0.1) * 0.1
+                snap.tripDistanceKm = quantizedOdo
+                snap.vehicleTripDistanceKm = quantizedOdo
                 snap.vehiclePowerWatts = 1080.0
                 snap.batteryNominalVoltage = 72
                 snap.vehicleBatteryPercent = 80

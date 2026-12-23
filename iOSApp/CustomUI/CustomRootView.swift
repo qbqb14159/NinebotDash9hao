@@ -849,6 +849,10 @@ struct CustomNavigationTabView: View {
 
             Divider()
 
+            NavigationEnergyCardView(controller: controller, customStore: customStore)
+
+            Divider()
+
             NavigationSheetView(controller: controller)
         }
     }
@@ -1100,6 +1104,15 @@ struct CustomSettingsTabView: View {
                         }
                     }
 
+                    Toggle(isOn: $customStore.navigationEnergyOverlayEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("投屏显示导航到达电量")
+                            Text("导航激活时在右上安全区紧凑显示到达预计电量与往返余量，平时 0 占位、0 改动主题源码")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
                     Toggle(isOn: $customStore.safetyGuardianEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("电池 & 胎压主动安全告警条")
@@ -1199,6 +1212,32 @@ struct CustomSettingsTabView: View {
                     Text("速度矫正（霍尔 vs GPS）")
                 } footer: {
                     Text("显示车速 = 原始霍尔车速 × 倍率。开启自动检测后，稳态巡航时若霍尔与 GPS 存在持续偏差将弹窗提示一键校准。")
+                }
+
+                Section {
+                    Toggle("跟随霍尔车速倍率", isOn: $customStore.odometerFollowHallMultiplier)
+                    HStack {
+                        Text("当前仪表里程倍率")
+                        Spacer()
+                        Text(String(format: "%.3f×", customStore.effectiveOdometerMultiplier))
+                            .font(.body.monospacedDigit().weight(.semibold))
+                            .foregroundStyle(.blue)
+                    }
+                    if !customStore.odometerFollowHallMultiplier {
+                        Slider(
+                            value: $customStore.odometerIndependentMultiplier,
+                            in: OdometerCalibrationConstants.minMultiplier...OdometerCalibrationConstants.maxMultiplier,
+                            step: 0.005
+                        )
+                        Button("恢复默认 1.000×") {
+                            customStore.resetOdometerMultiplierToDefault()
+                        }
+                        .foregroundStyle(.orange)
+                    }
+                } header: {
+                    Text("仪表里程倍率校准（原车仪表 vs GPS）")
+                } footer: {
+                    Text("校准仪表里程 = 原车仪表有效增量 × 倍率。作为独立校准与 GPS 交叉验证功能，不替换现有骑行统计、能耗与续航权威里程。")
                 }
 
                 Section {

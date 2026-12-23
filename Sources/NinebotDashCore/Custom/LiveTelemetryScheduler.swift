@@ -63,6 +63,8 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
         public var stableDeviceUUID: String?
         /// Credible online BMS device UUID only (never vehicle BLE or offline preferred fallback).
         public var onlineBMSDeviceUUID: String?
+        /// Credible online Ninebot vehicle BLE device UUID only (never BMS or external controller).
+        public var onlineNinebotDeviceUUID: String?
         public var configuredNominalVoltage: Double?
 
         public init(
@@ -93,6 +95,7 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
             coordinateSample: LiveTrackCoordinateSample? = nil,
             stableDeviceUUID: String? = nil,
             onlineBMSDeviceUUID: String? = nil,
+            onlineNinebotDeviceUUID: String? = nil,
             configuredNominalVoltage: Double? = nil
         ) {
             self.baseGpsSnapshot = baseGpsSnapshot
@@ -122,6 +125,7 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
             self.coordinateSample = coordinateSample
             self.stableDeviceUUID = stableDeviceUUID
             self.onlineBMSDeviceUUID = onlineBMSDeviceUUID
+            self.onlineNinebotDeviceUUID = onlineNinebotDeviceUUID
             self.configuredNominalVoltage = configuredNominalVoltage
         }
     }
@@ -254,6 +258,16 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
                 )
             }
 
+            // DIST-02 & NAV-05: Extract pure, freshness-gated (45s) Ninebot vehicle BLE odometer & battery SOC
+            // strictly bypassing fused GPS/controller tripDistanceKm and synthesized display battery%.
+            let freshNinebotForCustom = raw.ninebotConnected ? raw.ninebotTelemetry.freshReadings(at: now) : VehicleBLETelemetry()
+            sessionHub.updateVehicleBLEBatteryState(
+                connected: raw.ninebotConnected,
+                deviceId: raw.onlineNinebotDeviceUUID,
+                rawSocPercent: raw.ninebotConnected ? raw.ninebotTelemetry.batteryPercent : nil,
+                socUpdatedUptime: raw.ninebotConnected ? raw.ninebotTelemetry.lastBatteryUpdatedUptime : nil
+            )
+
             _lastSampledUptime = now
             let input = LiveRideTelemetryInput(
                 snapshot: finalSnap,
@@ -266,6 +280,10 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
                 deviceId: raw.stableDeviceUUID,
                 bmsConnected: raw.bmsConnected,
                 onlineBMSDeviceUUID: raw.onlineBMSDeviceUUID,
+                ninebotBleConnected: raw.ninebotConnected,
+                onlineNinebotDeviceUUID: raw.onlineNinebotDeviceUUID,
+                rawNinebotTripDistanceKm: raw.ninebotConnected ? freshNinebotForCustom.tripDistanceKm : nil,
+                rawNinebotTripDistanceUpdatedUptime: (raw.ninebotConnected && freshNinebotForCustom.tripDistanceKm != nil) ? raw.ninebotTelemetry.lastTripDistanceUpdatedUptime : nil,
                 configuredNominalVoltage: raw.configuredNominalVoltage,
                 powerSource: finalArb.powerSource,
                 powerAgeSeconds: finalArb.powerAgeSec,

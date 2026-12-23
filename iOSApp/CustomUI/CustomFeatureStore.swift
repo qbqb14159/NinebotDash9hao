@@ -15,12 +15,15 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
 
     private enum Keys {
         static let hallMultiplier = "custom.hallSpeedMultiplier"
+        static let odometerFollowHall = "custom.odometerFollowHallMultiplier"
+        static let odometerIndependentMultiplier = "custom.odometerIndependentMultiplier"
         static let hallAutoCalibrate = "custom.hallAutoCalibrateEnabled"
         static let hallLeadEnabled = "custom.hallLeadCompensationEnabled"
         static let hallLeadSeconds = "custom.hallLeadSeconds"
         static let mapTileProvider = "custom.mapTileProvider"
         static let dashboardLightMode = "custom.dashboardLightModeEnabled"
         static let powerWaveformOverlay = "custom.powerWaveformOverlayEnabled"
+        static let navigationEnergyOverlay = "custom.navigationEnergyOverlayEnabled"
         static let safetyGuardianEnabled = "custom.safetyGuardianEnabled"
         static let safetyCellDeltaMv = "custom.safetyCellDeltaThresholdMv"
         static let safetyCellTempC = "custom.safetyCellTempThresholdC"
@@ -51,6 +54,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
     private weak var boundController: DashboardController?
     private var controllerCancellables: Set<AnyCancellable> = []
     private var powerOffWatchdogTimer: AnyCancellable?
+    private var navEnergyBaselineGeneration: UInt64 = 0
+    private var lockedNavDestinationName: String? = nil
 
     @Published var hallSpeedMultiplier: Double {
         didSet {
@@ -62,7 +67,51 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             UserDefaults.standard.set(clamped, forKey: Keys.hallMultiplier)
             syncLockedParams()
             lock.withLock { calibrator.resetWindow() }
+            syncOdometerCalibrationToHub()
         }
+    }
+
+    @Published var odometerFollowHallMultiplier: Bool {
+        didSet {
+            UserDefaults.standard.set(odometerFollowHallMultiplier, forKey: Keys.odometerFollowHall)
+            syncOdometerCalibrationToHub()
+        }
+    }
+
+    @Published var odometerIndependentMultiplier: Double {
+        didSet {
+            let clamped = OdometerCalibrationConstants.clampMultiplier(odometerIndependentMultiplier)
+            if clamped != odometerIndependentMultiplier {
+                odometerIndependentMultiplier = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Keys.odometerIndependentMultiplier)
+            syncOdometerCalibrationToHub()
+        }
+    }
+
+    var effectiveOdometerMultiplier: Double {
+        OdometerCalibrationConfig(
+            followHallSpeedMultiplier: odometerFollowHallMultiplier,
+            independentMultiplier: odometerIndependentMultiplier
+        ).effectiveMultiplier(hallSpeedMultiplier: hallSpeedMultiplier)
+    }
+
+    func resetOdometerMultiplierToDefault() {
+        odometerFollowHallMultiplier = false
+        odometerIndependentMultiplier = OdometerCalibrationConstants.defaultMultiplier
+    }
+
+    func applySuggestedOdometerMultiplier(_ suggested: Double) {
+        odometerFollowHallMultiplier = false
+        odometerIndependentMultiplier = OdometerCalibrationConstants.clampMultiplier(suggested)
+    }
+
+    private func syncOdometerCalibrationToHub() {
+        CustomRideSessionHub.shared.updateOdometerCalibrationSetting(
+            effectiveMultiplier: effectiveOdometerMultiplier,
+            followsHall: odometerFollowHallMultiplier
+        )
     }
 
     @Published var hallAutoCalibrateEnabled: Bool {
@@ -116,6 +165,15 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             GlobalPowerWaveformOverlay.isEnabled = powerWaveformOverlayEnabled
         }
     }
+
+    @Published var navigationEnergyOverlayEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(navigationEnergyOverlayEnabled, forKey: Keys.navigationEnergyOverlay)
+            GlobalNavigationEnergyOverlay.isEnabled = navigationEnergyOverlayEnabled
+        }
+    }
+
+    @Published private(set) var cachedNavEnergyBaseline: HistoricalEnergyBaseline = HistoricalEnergyBaseline()
 
     @Published var safetyGuardianEnabled: Bool {
         didSet {
@@ -215,6 +273,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
 
     @Published var lastAutoArchivedTrip: CustomTripArchiveSummary?
     @Published var recordedTrips: [RecordedTrip] = []
+    @Published private(set) var tripsContentRevision: UInt64 = 0
     @Published var recoverableTripDrafts: [RecoverableTripDraft] = []
     @Published var pendingFailedTrips: [PendingRetryTripRecord] = []
     @Published var tripPersistenceErrorBanner: String? = nil
@@ -262,6 +321,15 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         let savedLastNon25Scale = ud.object(forKey: Keys.lastNon25MaxScaleKmh) != nil
             ? Self.clampNon25MaxScaleKmh(ud.double(forKey: Keys.lastNon25MaxScaleKmh))
             : 80.0
+        let savedNavEnergyOverlay = ud.object(forKey: Keys.navigationEnergyOverlay) != nil
+            ? ud.bool(forKey: Keys.navigationEnergyOverlay)
+            : true
+        let savedOdoFollowHall = ud.object(forKey: Keys.odometerFollowHall) != nil
+            ? ud.bool(forKey: Keys.odometerFollowHall)
+            : true
+        let savedOdoIndepMult = ud.object(forKey: Keys.odometerIndependentMultiplier) != nil
+            ? OdometerCalibrationConstants.clampMultiplier(ud.double(forKey: Keys.odometerIndependentMultiplier))
+            : OdometerCalibrationConstants.defaultMultiplier
 
         self._params = LiveCalibrationParams(
             multiplier: savedMult,
@@ -271,6 +339,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         )
         self._mapProvider = savedProvider
         self.hallSpeedMultiplier = savedMult
+        self.odometerFollowHallMultiplier = savedOdoFollowHall
+        self.odometerIndependentMultiplier = savedOdoIndepMult
         self.hallAutoCalibrateEnabled = savedAuto
         self.hallLeadCompensationEnabled = savedLead
         self.hallLeadSeconds = savedLeadSec
@@ -279,6 +349,15 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         GlobalDashboardLightMode.isEnabled = savedLightMode
         self.powerWaveformOverlayEnabled = savedPowerWaveform
         GlobalPowerWaveformOverlay.isEnabled = savedPowerWaveform
+        self.navigationEnergyOverlayEnabled = savedNavEnergyOverlay
+        GlobalNavigationEnergyOverlay.isEnabled = savedNavEnergyOverlay
+        CustomRideSessionHub.shared.updateOdometerCalibrationSetting(
+            effectiveMultiplier: OdometerCalibrationConfig(
+                followHallSpeedMultiplier: savedOdoFollowHall,
+                independentMultiplier: savedOdoIndepMult
+            ).effectiveMultiplier(hallSpeedMultiplier: savedMult),
+            followsHall: savedOdoFollowHall
+        )
         self.safetyGuardianEnabled = savedSafetyEnabled
         self.safetyCellDeltaThresholdMv = savedCellDelta
         self.safetyCellTempThresholdC = savedCellTemp
@@ -385,17 +464,49 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             controller.refreshInstalledHotThemesList()
         }
 
+        CustomRideSessionHub.shared.updateVehicleBLEBatteryState(
+            connected: controller.bleState.isConnected,
+            deviceId: controller.connectedVehicleBLEDeviceUUID,
+            rawSocPercent: controller.bleState.isConnected ? controller.bleTelemetry.batteryPercent : nil,
+            socUpdatedUptime: controller.bleState.isConnected ? controller.bleTelemetry.lastBatteryUpdatedUptime : nil
+        )
         syncBatteryProfileTarget(
             onlineBMSDeviceUUID: controller.connectedBMSDeviceUUID,
             onlineVehicleBLEDeviceUUID: controller.connectedVehicleBLEDeviceUUID,
             preferredBMSDeviceUUID: controller.bmsConfig.preferredDeviceID
         )
+        refreshNavEnergyBaseline()
+
+        RideV3ExtensionStore.shared.$metadataByTripId
+            .dropFirst()
+            .debounce(for: .milliseconds(200), scheduler: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.refreshNavEnergyBaseline()
+            }
+            .store(in: &controllerCancellables)
+
+        controller.$bleTelemetry
+            .combineLatest(controller.$bleState)
+            .sink { [weak controller] bleTel, bleState in
+                let isConn = bleState.isConnected
+                CustomRideSessionHub.shared.updateVehicleBLEBatteryState(
+                    connected: isConn,
+                    deviceId: isConn ? controller?.connectedVehicleBLEDeviceUUID : nil,
+                    rawSocPercent: isConn ? bleTel.batteryPercent : nil,
+                    socUpdatedUptime: isConn ? bleTel.lastBatteryUpdatedUptime : nil
+                )
+            }
+            .store(in: &controllerCancellables)
 
         controller.$bmsState
             .combineLatest(controller.$bleState, controller.$bmsConfig)
             .sink { [weak self, weak controller] _, _, _ in
                 Task { @MainActor in
                     guard let self, let controller else { return }
+                    CustomRideSessionHub.shared.updateVehicleBLEConnection(
+                        connected: controller.bleState.isConnected,
+                        deviceId: controller.connectedVehicleBLEDeviceUUID
+                    )
                     self.syncBatteryProfileTarget(
                         onlineBMSDeviceUUID: controller.connectedBMSDeviceUUID,
                         onlineVehicleBLEDeviceUUID: controller.connectedVehicleBLEDeviceUUID,
@@ -405,22 +516,26 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             }
             .store(in: &controllerCancellables)
 
-        controller.$bmsTelemetry
-            .combineLatest(controller.$bmsState)
-            .sink { [weak self, weak controller] telemetry, state in
-                // Prefer actual online connected BMS UUID; never conflate offline `preferredDeviceID` with live device.
-                let onlineUUID: String? = state.isConnected ? controller?.connectedBMSDeviceUUID : nil
+        controller.$bmsLiveEnvelope
+            .compactMap { $0 }
+            .sink { [weak self, weak controller] envelope in
+                // NAV-11C: Strictly use capture-time envelope deviceUUID & connectionGeneration;
+                // NEVER re-read mutable `controller.connectedBMSDeviceUUID` at MainActor delivery time.
+                let onlineUUID: String? = envelope.state.isConnected ? envelope.deviceUUID : nil
                 self?.syncBatteryProfileTarget(
                     onlineBMSDeviceUUID: onlineUUID,
                     onlineVehicleBLEDeviceUUID: controller?.connectedVehicleBLEDeviceUUID,
                     preferredBMSDeviceUUID: controller?.bmsConfig.preferredDeviceID
                 )
-                let nowUptime = ProcessInfo.processInfo.systemUptime
+                let monotonicUptime = envelope.state.isConnected
+                    ? (envelope.telemetry.lastUpdatedUptime ?? envelope.capturedUptime)
+                    : envelope.capturedUptime
                 CustomRideSessionHub.shared.updateBMSTelemetry(
-                    telemetry,
-                    connected: state.isConnected,
+                    envelope.telemetry,
+                    connected: envelope.state.isConnected,
                     at: Date().timeIntervalSince1970,
-                    monotonicUptime: state.isConnected ? (telemetry.lastUpdatedUptime ?? nowUptime) : nowUptime,
+                    monotonicUptime: monotonicUptime,
+                    connectionGeneration: envelope.connectionGeneration,
                     deviceId: onlineUUID
                 )
             }
@@ -566,20 +681,67 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
     }
 
-    /// V3-03a/c: Consumes ONLY `tripId`'s own Hub-frozen snapshot on archive success (never reads live config).
+    /// V3-03a/c & DIST-01: Consumes ONLY `tripId`'s own Hub-frozen battery & odometer snapshots on archive success.
     private func consumeCapturedBatterySnapshotIfEligible(forTripId tripId: String) {
         _ = RideV3ExtensionStore.shared.consumeSessionBatterySnapshot(
             sessionId: tripId,
             from: CustomRideSessionHub.shared.batterySnapshotCoordinator
         )
+        if let odoSnap = CustomRideSessionHub.shared.consumeFrozenOdometerSnapshot(sessionId: tripId) {
+            RideV3ExtensionStore.shared.updateMetadata(for: tripId) { meta in
+                // Strictly preserve original immutable snapshot; never overwrite historical record.
+                if meta.odometerSnapshot == nil {
+                    meta.odometerSnapshot = odoSnap
+                }
+            }
+        }
+    }
+
+    func applyReloadedTrips(_ loaded: [RecordedTrip]) {
+        recordedTrips = loaded
+        tripsContentRevision &+= 1
+        refreshNavEnergyBaseline(from: loaded)
     }
 
     func reloadRecordedTrips() {
         tripIOQueue.async { [weak self] in
             let loaded = TripRecorderStore.shared.loadAll()
             DispatchQueue.main.async {
-                self?.recordedTrips = loaded
+                self?.applyReloadedTrips(loaded)
             }
+        }
+    }
+
+    func refreshNavEnergyBaseline(from trips: [RecordedTrip]? = nil, clearStaleImmediately: Bool = false) {
+        let startWork = { [weak self] in
+            guard let self else { return }
+            self.navEnergyBaselineGeneration &+= 1
+            let gen = self.navEnergyBaselineGeneration
+            let sourceTrips = trips ?? self.recordedTrips
+            let activeUUID: String? = self.activeBatteryProfileTarget.isOnline ? self.activeBatteryProfileDeviceUUID : nil
+            let meta = RideV3ExtensionStore.shared.metadataByTripId
+            if clearStaleImmediately {
+                let empty = HistoricalEnergyBaseline()
+                self.cachedNavEnergyBaseline = empty
+                GlobalNavigationEnergyOverlay.cachedBaseline = empty
+            }
+            self.tripIOQueue.async { [weak self] in
+                let baseline = NavigationEnergyPredictor.buildHistoricalBaseline(
+                    trips: sourceTrips,
+                    metadataByTripId: meta,
+                    activeDeviceUUID: activeUUID
+                )
+                DispatchQueue.main.async {
+                    guard let self, self.navEnergyBaselineGeneration == gen else { return }
+                    self.cachedNavEnergyBaseline = baseline
+                    GlobalNavigationEnergyOverlay.cachedBaseline = baseline
+                }
+            }
+        }
+        if Thread.isMainThread {
+            startWork()
+        } else {
+            DispatchQueue.main.async(execute: startWork)
         }
     }
 
@@ -637,7 +799,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 let updated = try TripRecorderStore.shared.updateNote(tripId: id, note: note)
                 let reloaded = TripRecorderStore.shared.loadAll()
                 DispatchQueue.main.async {
-                    self?.recordedTrips = reloaded
+                    self?.applyReloadedTrips(reloaded)
                     completion?(updated)
                 }
             } catch {
@@ -682,7 +844,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             }
             let reloaded = TripRecorderStore.shared.loadAll()
             DispatchQueue.main.async {
-                self?.recordedTrips = reloaded
+                self?.applyReloadedTrips(reloaded)
                 completion(report)
             }
         }
@@ -834,6 +996,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         if activeBatteryProfileTarget != target || activeBatteryProfileDeviceUUID != target.deviceUUID {
             activeBatteryProfileTarget = target
             loadBatteryProfileForDeviceUUID(target.deviceUUID)
+            refreshNavEnergyBaseline(clearStaleImmediately: true)
         }
     }
 
@@ -906,6 +1069,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 forDeviceUUID: normUUID,
                 allowActiveSessionBackfill: isOnlineBMSTarget
             )
+            GlobalNavigationEnergyOverlay.bumpContextRevision()
+            refreshNavEnergyBaseline(clearStaleImmediately: true)
             return profile
         }
 

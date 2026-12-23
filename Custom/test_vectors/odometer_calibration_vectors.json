@@ -1,0 +1,295 @@
+{
+  "schemaVersion": 1,
+  "feature": "odometer_calibration",
+  "tolerance": 1e-3,
+  "scenarios": [
+    {
+      "name": "clean_paired_ride_emits_suggested_multiplier",
+      "currentEffectiveMultiplier": 1.0,
+      "recordedSummaryKm": 5.5,
+      "snapshot": {
+        "rawVehicleOdoKm": 6.0,
+        "appliedMultiplier": 1.0,
+        "followHallMultiplierAtArchive": true,
+        "pairedValidOdoKm": 6.0,
+        "pairedValidGpsKm": 5.4,
+        "pairedValidDurationSec": 600.0,
+        "midTripMultiplierChanged": false,
+        "resetOrJumpCount": 0,
+        "bleDisconnectCount": 0
+      },
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.0002428,
+        "pointCount": 201,
+        "dtSec": 3.0,
+        "speedKmh": 32.4
+      },
+      "expected": {
+        "isAvailable": true,
+        "unavailableReason": null,
+        "credibility": "high",
+        "calibratedVehicleOdoKm": 6.0,
+        "suggestedMultiplier": 0.9
+      }
+    },
+    {
+      "name": "within_100m_quantization_band_suppresses_suggestion",
+      "currentEffectiveMultiplier": 1.0,
+      "recordedSummaryKm": 3.1,
+      "snapshot": {
+        "rawVehicleOdoKm": 3.1,
+        "appliedMultiplier": 1.0,
+        "followHallMultiplierAtArchive": true,
+        "pairedValidOdoKm": 3.1,
+        "pairedValidGpsKm": 3.05,
+        "pairedValidDurationSec": 360.0,
+        "midTripMultiplierChanged": false,
+        "resetOrJumpCount": 0,
+        "bleDisconnectCount": 0
+      },
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.0002286,
+        "pointCount": 121,
+        "dtSec": 3.0,
+        "speedKmh": 30.5
+      },
+      "expected": {
+        "isAvailable": true,
+        "unavailableReason": null,
+        "credibility": "high",
+        "calibratedVehicleOdoKm": 3.1,
+        "suggestedMultiplier": null
+      }
+    },
+    {
+      "name": "mid_trip_multiplier_change_skips_suggestion_and_applies_once",
+      "currentEffectiveMultiplier": 0.95,
+      "recordedSummaryKm": 5.0,
+      "snapshot": {
+        "rawVehicleOdoKm": 5.0,
+        "appliedMultiplier": 0.92,
+        "followHallMultiplierAtArchive": false,
+        "pairedValidOdoKm": 5.0,
+        "pairedValidGpsKm": 4.5,
+        "pairedValidDurationSec": 500.0,
+        "midTripMultiplierChanged": true,
+        "resetOrJumpCount": 0,
+        "bleDisconnectCount": 0
+      },
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.0002428,
+        "pointCount": 168,
+        "dtSec": 3.0,
+        "speedKmh": 32.4
+      },
+      "expected": {
+        "isAvailable": true,
+        "unavailableReason": null,
+        "credibility": "high",
+        "calibratedVehicleOdoKm": 4.6,
+        "suggestedMultiplier": null
+      }
+    },
+    {
+      "name": "legacy_trip_without_snapshot_strictly_unavailable",
+      "currentEffectiveMultiplier": 1.0,
+      "recordedSummaryKm": 8.2,
+      "snapshot": null,
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.0002428,
+        "pointCount": 100,
+        "dtSec": 3.0,
+        "speedKmh": 32.4
+      },
+      "expected": {
+        "isAvailable": false,
+        "unavailableReason": "missing_odometer_snapshot",
+        "credibility": "unavailable",
+        "calibratedVehicleOdoKm": null,
+        "suggestedMultiplier": null
+      }
+    },
+    {
+      "name": "partial_gps_coverage_40pct_downgrades_and_hides_full_trip_diff",
+      "currentEffectiveMultiplier": 1.0,
+      "recordedSummaryKm": 10.0,
+      "tripDurationSec": 1000.0,
+      "snapshot": {
+        "rawVehicleOdoKm": 10.0,
+        "appliedMultiplier": 1.0,
+        "followHallMultiplierAtArchive": true,
+        "pairedValidOdoKm": 4.0,
+        "pairedValidGpsKm": 4.0,
+        "pairedValidDurationSec": 400.0,
+        "pairedSegmentCount": 1,
+        "midTripMultiplierChanged": false,
+        "resetOrJumpCount": 0,
+        "bleDisconnectCount": 0
+      },
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.00009,
+        "pointCount": 401,
+        "dtSec": 1.0,
+        "speedKmh": 36.0
+      },
+      "expected": {
+        "isAvailable": true,
+        "unavailableReason": null,
+        "credibility": "low",
+        "calibratedVehicleOdoKm": 10.0,
+        "suggestedMultiplier": null
+      }
+    },
+    {
+      "name": "reverse_missing_odometer_40pct_hides_full_trip_diff",
+      "currentEffectiveMultiplier": 1.0,
+      "recordedSummaryKm": 10.0,
+      "tripDurationSec": 1000.0,
+      "snapshot": {
+        "rawVehicleOdoKm": 4.0,
+        "appliedMultiplier": 1.0,
+        "followHallMultiplierAtArchive": true,
+        "pairedValidOdoKm": 4.0,
+        "pairedValidGpsKm": 4.0,
+        "pairedValidDurationSec": 400.0,
+        "pairedSegmentCount": 1,
+        "midTripMultiplierChanged": false,
+        "resetOrJumpCount": 0,
+        "bleDisconnectCount": 0
+      },
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.00009,
+        "pointCount": 1001,
+        "dtSec": 1.0,
+        "speedKmh": 36.0
+      },
+      "expected": {
+        "isAvailable": true,
+        "unavailableReason": null,
+        "credibility": "low",
+        "calibratedVehicleOdoKm": 4.0,
+        "suggestedMultiplier": null
+      }
+    },
+    {
+      "name": "missing_paired_duration_never_substitutes_gps_coverage",
+      "currentEffectiveMultiplier": 1.0,
+      "recordedSummaryKm": 5.0,
+      "tripDurationSec": 500.0,
+      "snapshot": {
+        "rawVehicleOdoKm": 5.0,
+        "appliedMultiplier": 1.0,
+        "followHallMultiplierAtArchive": true,
+        "pairedValidOdoKm": 0.0,
+        "pairedValidGpsKm": 0.0,
+        "pairedValidDurationSec": null,
+        "pairedSegmentCount": 0,
+        "midTripMultiplierChanged": false,
+        "resetOrJumpCount": 0,
+        "bleDisconnectCount": 0
+      },
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.00009,
+        "pointCount": 501,
+        "dtSec": 1.0,
+        "speedKmh": 36.0
+      },
+      "expected": {
+        "isAvailable": true,
+        "unavailableReason": null,
+        "credibility": "unavailable",
+        "calibratedVehicleOdoKm": 5.0,
+        "suggestedMultiplier": null
+      }
+    },
+    {
+      "name": "ninety_percent_paired_incomplete_interval_hides_full_trip_diff_and_keeps_suggestion_independent",
+      "currentEffectiveMultiplier": 1.0,
+      "recordedSummaryKm": 5.0,
+      "tripDurationSec": 500.0,
+      "snapshot": {
+        "rawVehicleOdoKm": 4.5,
+        "appliedMultiplier": 1.0,
+        "followHallMultiplierAtArchive": true,
+        "pairedValidOdoKm": 4.5,
+        "pairedValidGpsKm": 4.5,
+        "pairedValidDurationSec": 450.0,
+        "pairedSegmentCount": 1,
+        "midTripMultiplierChanged": false,
+        "resetOrJumpCount": 0,
+        "bleDisconnectCount": 0
+      },
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.000089932,
+        "pointCount": 501,
+        "dtSec": 1.0,
+        "speedKmh": 36.0
+      },
+      "expected": {
+        "isAvailable": true,
+        "unavailableReason": null,
+        "credibility": "high",
+        "calibratedVehicleOdoKm": 4.5,
+        "suggestedMultiplier": null,
+        "expectFullTripDiffNil": true,
+        "pairedRawDeltaVsGpsPercent": 0.0
+      }
+    },
+    {
+      "name": "ninety_eight_percent_tail_stall_hides_false_full_trip_diff_and_keeps_local_zero",
+      "currentEffectiveMultiplier": 1.0,
+      "recordedSummaryKm": 5.0,
+      "tripDurationSec": 500.0,
+      "snapshot": {
+        "rawVehicleOdoKm": 4.9,
+        "appliedMultiplier": 1.0,
+        "followHallMultiplierAtArchive": true,
+        "pairedValidOdoKm": 4.9,
+        "pairedValidGpsKm": 4.9,
+        "pairedValidDurationSec": 490.0,
+        "pairedSegmentCount": 1,
+        "midTripMultiplierChanged": false,
+        "resetOrJumpCount": 0,
+        "bleDisconnectCount": 0,
+        "hasLeadingUnpairedInterval": false,
+        "hasUnclosedTailInterval": true,
+        "pairedIntervalDisruptionCount": 0,
+        "unclosedTailGpsKm": 0.1,
+        "unclosedTailDurationSec": 10.0
+      },
+      "gpsTrack": {
+        "startLat": 31.2300,
+        "startLon": 121.4700,
+        "stepLatDeg": 0.000089932,
+        "pointCount": 501,
+        "dtSec": 1.0,
+        "speedKmh": 36.0
+      },
+      "expected": {
+        "isAvailable": true,
+        "unavailableReason": null,
+        "credibility": "high",
+        "calibratedVehicleOdoKm": 4.9,
+        "suggestedMultiplier": null,
+        "expectFullTripDiffNil": true,
+        "pairedRawDeltaVsGpsPercent": 0.0
+      }
+    }
+  ]
+}

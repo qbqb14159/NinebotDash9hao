@@ -14,18 +14,22 @@ import Foundation
 public final class CustomOverlayHub: @unchecked Sendable {
     public let powerWaveform: PowerWaveformOverlayState
     public let safetyGuardian: SafetyGuardianState
+    public let navigationEnergy: NavigationEnergyOverlayState
 
     public init(
         powerWaveform: PowerWaveformOverlayState = PowerWaveformOverlayState(),
-        safetyGuardian: SafetyGuardianState = SafetyGuardianState()
+        safetyGuardian: SafetyGuardianState = SafetyGuardianState(),
+        navigationEnergy: NavigationEnergyOverlayState = NavigationEnergyOverlayState()
     ) {
         self.powerWaveform = powerWaveform
         self.safetyGuardian = safetyGuardian
+        self.navigationEnergy = navigationEnergy
     }
 
     public func reset() {
         powerWaveform.reset()
         safetyGuardian.reset()
+        navigationEnergy.reset()
     }
 
     /// Executes all custom post-frame overlays in a single unified pass using read-only snapshots.
@@ -56,5 +60,21 @@ public final class CustomOverlayHub: @unchecked Sendable {
             bmsConnected: overlaySnapshot.bmsIsFresh && overlaySnapshot.bmsConnected,
             isLightTheme: isLightTheme
         )
+
+        if !isolated, let hub = sessionHub {
+            let batteryInput = hub.currentBatteryEnergyInput(
+                snapshot: snapshot,
+                atMonotonicUptime: monotonicUptime,
+                isDemoOrPreview: false
+            )
+            navigationEnergy.evaluateAndDrawIfNeeded(
+                canvas: canvas,
+                snapshot: snapshot,
+                batteryInput: batteryInput,
+                energyMetrics: overlaySnapshot.energyMetrics,
+                isLightTheme: isLightTheme,
+                monotonicUptime: monotonicUptime
+            )
+        }
     }
 }

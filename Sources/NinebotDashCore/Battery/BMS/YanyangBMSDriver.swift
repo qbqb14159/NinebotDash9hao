@@ -603,7 +603,7 @@ public final class YanyangBMSDriver: BMSDriver {
 
         let designAh = Double(BMSChecksum.readUInt16LE(payload, at: 12)) / 10.0
         let actualAh = Double(BMSChecksum.readUInt16LE(payload, at: 14)) / 10.0
-        applyCapacityAndSoc(designAh: designAh, actualAh: actualAh, soc: socRaw, into: &telemetry)
+        applyCapacityAndSoc(designAh: designAh, actualAh: actualAh, soc: socRaw, uptime: uptime, into: &telemetry)
 
         stampProtocolMeta(into: &telemetry, now: now, uptime: uptime)
         telemetry.refreshDerivedMetrics()
@@ -649,7 +649,7 @@ public final class YanyangBMSDriver: BMSDriver {
 
         let designAh = Double(BMSChecksum.readUInt16LE(payload, at: 0)) / 10.0
         let actualAh = Double(BMSChecksum.readUInt16LE(payload, at: 2)) / 10.0
-        applyCapacityAndSoc(designAh: designAh, actualAh: actualAh, soc: socRaw, into: &telemetry)
+        applyCapacityAndSoc(designAh: designAh, actualAh: actualAh, soc: socRaw, uptime: uptime, into: &telemetry)
 
         stampProtocolMeta(into: &telemetry, now: now, uptime: uptime)
         telemetry.refreshDerivedMetrics()
@@ -830,16 +830,43 @@ public final class YanyangBMSDriver: BMSDriver {
         designAh: Double,
         actualAh: Double,
         soc: Int,
+        uptime: TimeInterval,
         into telemetry: inout BMSTelemetry
     ) {
-        telemetry.socPercent = min(100, max(0, soc))
+        let clampedSoc = min(100, max(0, soc))
+        telemetry.socPercent = clampedSoc
+        telemetry.socUpdatedUptime = uptime
+
         if designAh > 0 {
             telemetry.designCapacityAh = designAh
+        } else {
+            // New valid capacity/SOC frame reported designAh == 0 (invalid/missing):
+            // invalidate any stale designCapacityAh from prior frames (NAV-11B).
+            telemetry.designCapacityAh = nil
         }
+
         if actualAh > 0 {
             telemetry.remainingCapacityAh = actualAh
+            telemetry.remainingCapacityUpdatedUptime = uptime
+            telemetry.isRemainingCapacityDerivedFromSoc = false
+        } else if clampedSoc == 0 {
+            // Valid 0% SOC with actualAh == 0: true zero remaining capacity (never retain stale positive Ah).
+            telemetry.remainingCapacityAh = 0.0
+            telemetry.remainingCapacityUpdatedUptime = uptime
+            telemetry.isRemainingCapacityDerivedFromSoc = false
         } else if designAh > 0 {
-            telemetry.remainingCapacityAh = designAh * Double(soc) / 100.0
+            // actualAh == 0 with positive SOC and valid designAh: derive for UI display,
+            // but explicitly mark as SOC-derived and clear independent measured-Ah freshness so
+            // navigation predictor uses `.yanyangBMSSoc` instead of masquerading as measured Ah.
+            telemetry.remainingCapacityAh = designAh * Double(clampedSoc) / 100.0
+            telemetry.remainingCapacityUpdatedUptime = nil
+            telemetry.isRemainingCapacityDerivedFromSoc = true
+        } else {
+            // Both designAh == 0 and actualAh == 0 with positive SOC (abnormal capacity frame):
+            // clear stale remainingCapacityAh & its freshness so old Ah never leaks into prediction.
+            telemetry.remainingCapacityAh = nil
+            telemetry.remainingCapacityUpdatedUptime = nil
+            telemetry.isRemainingCapacityDerivedFromSoc = false
         }
     }
 

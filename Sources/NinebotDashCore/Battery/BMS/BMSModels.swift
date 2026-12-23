@@ -220,17 +220,51 @@ public struct BMSTelemetry: Sendable, Equatable {
     /// Dedicated monotonic uptime stamped ONLY by frames that actually refresh voltage & current (power).
     /// Non-power frames (SOC, temperatures, cell voltages, status/faults) must NEVER advance this timestamp.
     public var powerUpdatedUptime: TimeInterval?
+    /// Dedicated monotonic uptime stamped ONLY by frames that actually carry a valid SOC reading (even if value unchanged).
+    public var socUpdatedUptime: TimeInterval?
+    /// Dedicated monotonic uptime stamped ONLY by frames that actually carry a valid remaining capacity (Ah) reading.
+    public var remainingCapacityUpdatedUptime: TimeInterval?
+    /// True when `remainingCapacityAh` was derived from `designCapacityAh * socPercent / 100` rather than measured by hardware.
+    public var isRemainingCapacityDerivedFromSoc: Bool = false
+    /// Capture-time online BMS peripheral UUID bound atomically when this telemetry snapshot was produced.
+    public var sourceDeviceUUID: String?
+    /// Capture-time monotonic connection generation bound atomically when this telemetry snapshot was produced.
+    public var connectionGeneration: UInt64?
 
     public init() {}
 
+    private var hasAnyFieldLevelTimestamp: Bool {
+        powerUpdatedUptime != nil || socUpdatedUptime != nil || remainingCapacityUpdatedUptime != nil
+    }
+
     /// Authoritative monotonic uptime for `dischargePowerWatts` freshness.
     /// Uses dedicated `powerUpdatedUptime` whenever stamped by a driver (e.g. `YanyangBMSDriver`);
-    /// falls back to `lastUpdatedUptime` only for legacy/direct callers that never stamp `powerUpdatedUptime`.
+    /// falls back to `lastUpdatedUptime` only for legacy/direct callers that never stamp field-level uptimes.
     public var effectivePowerUpdatedUptime: TimeInterval? {
         if let powerUpdatedUptime {
             return powerUpdatedUptime
         }
-        return dischargePowerWatts != nil ? lastUpdatedUptime : nil
+        return (!hasAnyFieldLevelTimestamp && dischargePowerWatts != nil) ? lastUpdatedUptime : nil
+    }
+
+    /// Authoritative monotonic uptime for `socPercent` freshness (NAV-08).
+    /// Never extended by unrelated pack/voltage/current/temperature frames once field-level timestamps are in use.
+    public var effectiveSocUpdatedUptime: TimeInterval? {
+        if let socUpdatedUptime {
+            return socUpdatedUptime
+        }
+        return (!hasAnyFieldLevelTimestamp && socPercent != nil) ? lastUpdatedUptime : nil
+    }
+
+    /// Authoritative monotonic uptime for `remainingCapacityAh` freshness (NAV-08 / NAV-11).
+    /// Never extended by unrelated pack/voltage/current/temperature frames once field-level timestamps are in use,
+    /// and never treats SOC-derived capacity as independently measured Ah.
+    public var effectiveRemainingCapacityUpdatedUptime: TimeInterval? {
+        guard !isRemainingCapacityDerivedFromSoc else { return nil }
+        if let remainingCapacityUpdatedUptime {
+            return remainingCapacityUpdatedUptime
+        }
+        return (!hasAnyFieldLevelTimestamp && remainingCapacityAh != nil) ? lastUpdatedUptime : nil
     }
 
     public var hasValidBatteryData: Bool {
@@ -295,6 +329,731 @@ public struct BMSTelemetry: Sendable, Equatable {
         lastUpdatedAt = nil
         lastUpdatedUptime = nil
         powerUpdatedUptime = nil
+        socUpdatedUptime = nil
+        remainingCapacityUpdatedUptime = nil
+        isRemainingCapacityDerivedFromSoc = false
+        sourceDeviceUUID = nil
+        connectionGeneration = nil
+    }
+}
+
+/// Atomic capture-time BMS update envelope binding telemetry, connection state, peripheral UUID,
+/// and monotonic connection generation together so late MainActor/Combine deliveries can never
+/// re-tag an old battery's sample with a newly connected battery's UUID (NAV-11C).
+public struct BMSLiveUpdateEnvelope: Equatable, Sendable {
+    public let telemetry: BMSTelemetry
+    public let state: BMSConnectionState
+    public let deviceUUID: String?
+    public let connectionGeneration: UInt64
+    public let capturedUptime: TimeInterval
+
+    public init(
+        telemetry: BMSTelemetry,
+        state: BMSConnectionState,
+        deviceUUID: String?,
+        connectionGeneration: UInt64,
+        capturedUptime: TimeInterval
+    ) {
+        self.telemetry = telemetry
+        self.state = state
+        self.deviceUUID = deviceUUID
+        self.connectionGeneration = connectionGeneration
+        self.capturedUptime = capturedUptime
+    }
+}
+
+/// Unified BMS target matching policy shared between CoreBluetoothTransport and SmartBMSBLEClient (NAV-17).
+/// - When a non-empty `configuredDeviceID` (UUID) is explicitly configured, ONLY that exact UUID may match
+///   (case-insensitive); same-name devices with different UUIDs MUST NOT hijack or replace the target.
+/// - When `configuredDeviceID` is nil/empty (first-time discovery), name-hint matching is permitted.
+public enum BMSDeviceTargetMatcher {
+    public static func normalizedUUID(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed.uppercased()
+    }
+
+    public static func matchesNameHint(_ candidateName: String?, targetHint: String?) -> Bool {
+        guard let rawTarget = targetHint?.trimmingCharacters(in: .whitespacesAndNewlines), !rawTarget.isEmpty,
+              let rawName = candidateName?.trimmingCharacters(in: .whitespacesAndNewlines), !rawName.isEmpty else {
+            return false
+        }
+        let target = rawTarget.uppercased()
+        let name = rawName.uppercased()
+        return name == target || name.contains(target) || target.contains(name)
+    }
+
+    public static func matches(
+        configuredDeviceID: String?,
+        nameHint: String?,
+        candidateDeviceID: String,
+        candidateNames: [String?]
+    ) -> Bool {
+        if let expectedUUID = normalizedUUID(configuredDeviceID) {
+            guard let actualUUID = normalizedUUID(candidateDeviceID) else { return false }
+            return actualUUID == expectedUUID
+        }
+        for name in candidateNames {
+            if matchesNameHint(name, targetHint: nameHint) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/// Discovered BMS BLE candidate preserving both advertisement local name and GAP peripheral name
+/// across scan discovery, cached lookup, and lifecycle initiation (NAV-21 / NAV-24).
+public struct BMSDiscoveredCandidate: Sendable, Equatable {
+    public let peripheralKey: String
+    public let advertisedName: String?
+    public let peripheralName: String?
+
+    public init(peripheralKey: String, advertisedName: String? = nil, peripheralName: String? = nil) {
+        self.peripheralKey = peripheralKey
+        let trimmedAdv = advertisedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedGap = peripheralName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.advertisedName = (trimmedAdv?.isEmpty == false) ? trimmedAdv : nil
+        self.peripheralName = (trimmedGap?.isEmpty == false) ? trimmedGap : nil
+    }
+
+    public var candidateNames: [String?] {
+        [advertisedName, peripheralName]
+    }
+
+    public var displayName: String {
+        advertisedName ?? peripheralName ?? ""
+    }
+
+    /// Merges a newer split-packet observation field-by-field so a missing `advertisedName` or
+    /// `peripheralName` in a subsequent packet never overwrites an existing valid name (NAV-24).
+    public func merged(with newer: BMSDiscoveredCandidate) -> BMSDiscoveredCandidate {
+        BMSDiscoveredCandidate(
+            peripheralKey: peripheralKey,
+            advertisedName: newer.advertisedName ?? advertisedName,
+            peripheralName: newer.peripheralName ?? peripheralName
+        )
+    }
+}
+
+/// Per-peripheral cache merging split BLE advertisement and scan-response packets field-by-field (NAV-24).
+public struct BMSDiscoveredCandidateCache: Sendable, Equatable {
+    private var entries: [String: BMSDiscoveredCandidate] = [:]
+
+    public init() {}
+
+    private static func cacheKey(for peripheralKey: String) -> String {
+        BMSDeviceTargetMatcher.normalizedUUID(peripheralKey) ?? peripheralKey
+    }
+
+    @discardableResult
+    public mutating func upsert(
+        peripheralKey: String,
+        advertisedName: String? = nil,
+        peripheralName: String? = nil
+    ) -> BMSDiscoveredCandidate {
+        let key = Self.cacheKey(for: peripheralKey)
+        let incoming = BMSDiscoveredCandidate(
+            peripheralKey: peripheralKey,
+            advertisedName: advertisedName,
+            peripheralName: peripheralName
+        )
+        let merged = entries[key]?.merged(with: incoming) ?? incoming
+        if merged.advertisedName != nil || merged.peripheralName != nil {
+            entries[key] = merged
+        }
+        return merged
+    }
+
+    public func candidate(for peripheralKey: String, livePeripheralName: String? = nil) -> BMSDiscoveredCandidate {
+        let key = Self.cacheKey(for: peripheralKey)
+        let live = BMSDiscoveredCandidate(
+            peripheralKey: peripheralKey,
+            advertisedName: nil,
+            peripheralName: livePeripheralName
+        )
+        if let cached = entries[key] {
+            return cached.merged(with: live)
+        }
+        return live
+    }
+
+    public mutating func removeAll() {
+        entries.removeAll()
+    }
+}
+
+/// Observable physical state of a CoreBluetooth `CBPeripheral` (NAV-19).
+/// Mapped directly from `CBPeripheral.state` without fabricating application-layer tokens.
+public enum BMSPhysicalPeripheralState: Sendable, Equatable {
+    case disconnected
+    case connecting
+    case connected
+    case disconnecting
+    case unknown
+}
+
+/// Physical termination callback kind delivered by CoreBluetooth (NAV-19).
+public enum BMSTerminationEventKind: Sendable, Equatable {
+    case didDisconnect
+    case didFailToConnect
+}
+
+/// Production BMS BLE connection lifecycle coordinator used directly by `CoreBluetoothTransport` (NAV-16 / NAV-17 / NAV-19 / NAV-20 / NAV-21).
+/// Decouples:
+/// 1. User connection request (`activeRequest`, identified by `attemptToken` + target UUID/name),
+/// 2. Underlying physical peripheral link (`activeLink`, bound to its own `attemptToken`, `phase`,
+///    `channelToken`, and `hasUnconfirmedPriorCancel` safety flag),
+/// 3. In-flight cancelled links (`cancellingLinksByPeripheral`, FIFO per peripheral key with bounded
+///    drain timeout retries) so late callbacks for a reused `CBPeripheral` instance NEVER inherit or
+///    tear down a newer `attemptToken`,
+/// 4. Serialized `deferredConnect` when reconnecting the same `CBPeripheral` before the prior cancel finishes,
+/// 5. Intra-connection GATT channel switches (`channelToken`), decoupling physical link liveness from
+///    multi-channel read fallback (ANT / dual-service BMS).
+public struct BMSConnectionLifecycleCoordinator: Sendable, Equatable {
+    public static let maxCancelDrainRetries: Int = 2
+
+    public enum LinkPhase: Sendable, Equatable {
+        case connecting
+        case connected
+        case ready
+    }
+
+    public struct ActiveRequest: Sendable, Equatable {
+        public let attemptToken: UInt64
+        public let targetDeviceID: String?
+        public let nameHint: String
+    }
+
+    public struct ActiveLink: Sendable, Equatable {
+        public let attemptToken: UInt64
+        public let peripheralKey: String
+        public var phase: LinkPhase
+        public var channelToken: UInt64
+        /// True when this link started after a prior cancel drain timed out with `observedPhysicalState == .disconnected`.
+        /// Used conservatively with observable `CBPeripheral.state` and callback kind to absorb a late prior
+        /// disconnect/fail without ever swallowing a real disconnect of this link.
+        public var hasUnconfirmedPriorCancel: Bool
+        /// All GATT notify characteristic keys (`normalizedService|normalizedNotify`) already used on this
+        /// physical connection (NAV-26). Cleared automatically when a new physical connection starts.
+        public var usedNotifyKeys: Set<String>
+
+        public init(
+            attemptToken: UInt64,
+            peripheralKey: String,
+            phase: LinkPhase,
+            channelToken: UInt64,
+            hasUnconfirmedPriorCancel: Bool,
+            usedNotifyKeys: Set<String> = []
+        ) {
+            self.attemptToken = attemptToken
+            self.peripheralKey = peripheralKey
+            self.phase = phase
+            self.channelToken = channelToken
+            self.hasUnconfirmedPriorCancel = hasUnconfirmedPriorCancel
+            self.usedNotifyKeys = usedNotifyKeys
+        }
+    }
+
+    public struct CancellingLink: Sendable, Equatable {
+        public let attemptToken: UInt64
+        public var drainTimeoutCount: Int
+
+        public init(attemptToken: UInt64, drainTimeoutCount: Int = 0) {
+            self.attemptToken = attemptToken
+            self.drainTimeoutCount = drainTimeoutCount
+        }
+    }
+
+    public struct DeferredConnect: Sendable, Equatable {
+        public let attemptToken: UInt64
+        public let peripheralKey: String
+        public let isSavedUUIDAttempt: Bool
+    }
+
+    public enum BeginRequestAction: Sendable, Equatable {
+        case none
+        case cancelPeripheral(peripheralKey: String, cancelledToken: UInt64)
+    }
+
+    public enum InitiateAction: Sendable, Equatable {
+        case rejectTargetMismatch
+        case ignoreNoActiveRequest
+        case deferUntilCancelDrains(peripheralKey: String, attemptToken: UInt64)
+        case connectNow(peripheralKey: String, attemptToken: UInt64)
+    }
+
+    public enum DidConnectAction: Sendable, Equatable {
+        case proceedDiscoverServices(attemptToken: UInt64, channelToken: UInt64)
+        case ignoreDuplicateOrStale
+        case cancelUnexpectedPeripheral(peripheralKey: String)
+    }
+
+    public enum ChannelSwitchAction: Sendable, Equatable {
+        case switched(attemptToken: UInt64, channelToken: UInt64)
+        case reconnectRequired(peripheralKey: String, attemptToken: UInt64)
+        case ignoreStale
+    }
+
+    public enum ChannelReadyAction: Sendable, Equatable {
+        case emitConnected(attemptToken: UInt64, channelToken: UInt64)
+        case ignoreStale
+    }
+
+    public enum NotificationAction: Sendable, Equatable {
+        case emitNotification(attemptToken: UInt64)
+        case ignoreStale
+    }
+
+    public enum TerminationAction: Sendable, Equatable {
+        case ignoredStaleCancel(cancelledToken: UInt64)
+        case startDeferredConnect(peripheralKey: String, attemptToken: UInt64, isSavedUUIDAttempt: Bool)
+        case reissueConnectAfterLateCancel(peripheralKey: String, attemptToken: UInt64)
+        case retryCancel(peripheralKey: String)
+        case abortDeferredDueToStuckCancel(peripheralKey: String, attemptToken: UInt64)
+        case emitDisconnected(attemptToken: UInt64)
+        case ignoreUnknown
+    }
+
+    public private(set) var activeRequest: ActiveRequest?
+    public private(set) var activeLink: ActiveLink?
+    public private(set) var cancellingLinksByPeripheral: [String: [CancellingLink]] = [:]
+    public private(set) var unconfirmedPriorCancelsByPeripheral: [String: Int] = [:]
+    public private(set) var deferredConnect: DeferredConnect?
+    /// Channel signatures already attempted during the current connection request (`attemptToken`).
+    /// Preserved across `.reconnectRequired` physical reconnects (NAV-23 / NAV-26) and cleared on
+    /// new request (`beginRequest`), explicit disconnect (`cancelAll`), or Bluetooth unavailable.
+    public private(set) var triedChannelSignatures: Set<String> = []
+
+    public init() {}
+
+    public static func channelSignature(serviceUUID: String?, writeUUID: String?, notifyUUID: String) -> String {
+        "\(BMSChecksum.normalizeUUID(serviceUUID ?? ""))|\(BMSChecksum.normalizeUUID(writeUUID ?? ""))|\(BMSChecksum.normalizeUUID(notifyUUID))"
+    }
+
+    public static func notifyCharacteristicKey(serviceUUID: String?, notifyUUID: String) -> String {
+        "\(BMSChecksum.normalizeUUID(serviceUUID ?? ""))|\(BMSChecksum.normalizeUUID(notifyUUID))"
+    }
+
+    public func hasTriedChannelSignature(_ signature: String) -> Bool {
+        triedChannelSignatures.contains(signature)
+    }
+
+    public mutating func recordTriedChannelSignature(_ signature: String) {
+        let trimmed = signature.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        triedChannelSignatures.insert(trimmed)
+    }
+
+    public func isActivePeripheral(_ peripheralKey: String) -> Bool {
+        activeLink?.peripheralKey == peripheralKey
+    }
+
+    public func isReadyPeripheral(_ peripheralKey: String) -> Bool {
+        activeLink?.peripheralKey == peripheralKey && activeLink?.phase == .ready
+    }
+
+    public func hasPendingCancel(for peripheralKey: String) -> Bool {
+        !(cancellingLinksByPeripheral[peripheralKey]?.isEmpty ?? true)
+    }
+
+    public func hasUnconfirmedPriorCancel(for peripheralKey: String) -> Bool {
+        (unconfirmedPriorCancelsByPeripheral[peripheralKey] ?? 0) > 0
+    }
+
+    private mutating func decrementUnconfirmedPriorCancel(for peripheralKey: String) -> Bool {
+        guard let count = unconfirmedPriorCancelsByPeripheral[peripheralKey], count > 0 else {
+            return false
+        }
+        if count <= 1 {
+            unconfirmedPriorCancelsByPeripheral.removeValue(forKey: peripheralKey)
+        } else {
+            unconfirmedPriorCancelsByPeripheral[peripheralKey] = count - 1
+        }
+        return true
+    }
+
+    private mutating func consumeOneUnconfirmedPriorCancel(for peripheralKey: String, link: inout ActiveLink) {
+        _ = decrementUnconfirmedPriorCancel(for: peripheralKey)
+        link.hasUnconfirmedPriorCancel = hasUnconfirmedPriorCancel(for: peripheralKey)
+    }
+
+    /// Registers a brand-new connection request (`attemptToken`).
+    /// Any previously active link is transitioned into `cancellingLinksByPeripheral` so its late
+    /// disconnect/fail callbacks are absorbed without ever touching the new request or token.
+    public mutating func beginRequest(
+        attemptToken: UInt64,
+        targetDeviceID: String?,
+        nameHint: String
+    ) -> BeginRequestAction {
+        let cleanedID = BMSDeviceTargetMatcher.normalizedUUID(targetDeviceID)
+        let cleanedHint = nameHint.trimmingCharacters(in: .whitespacesAndNewlines)
+        activeRequest = ActiveRequest(
+            attemptToken: attemptToken,
+            targetDeviceID: cleanedID,
+            nameHint: cleanedHint
+        )
+        deferredConnect = nil
+        triedChannelSignatures.removeAll()
+        if let existing = activeLink {
+            activeLink = nil
+            cancellingLinksByPeripheral[existing.peripheralKey, default: []].append(
+                CancellingLink(attemptToken: existing.attemptToken)
+            )
+            return .cancelPeripheral(peripheralKey: existing.peripheralKey, cancelledToken: existing.attemptToken)
+        }
+        return .none
+    }
+
+    /// Cancels all active/pending BMS connection intent (explicit `disconnect()`).
+    public mutating func cancelAll() -> BeginRequestAction {
+        activeRequest = nil
+        deferredConnect = nil
+        triedChannelSignatures.removeAll()
+        if let existing = activeLink {
+            activeLink = nil
+            cancellingLinksByPeripheral[existing.peripheralKey, default: []].append(
+                CancellingLink(attemptToken: existing.attemptToken)
+            )
+            return .cancelPeripheral(peripheralKey: existing.peripheralKey, cancelledToken: existing.attemptToken)
+        }
+        return .none
+    }
+
+    /// Evaluates a discovered BMS candidate (preserving both advertised and GAP names) and attempts
+    /// to initiate a physical connection for the currently active request (NAV-21).
+    public mutating func initiateCandidate(
+        _ candidate: BMSDiscoveredCandidate,
+        isSavedUUIDAttempt: Bool
+    ) -> InitiateAction {
+        initiatePeripheral(
+            peripheralKey: candidate.peripheralKey,
+            candidateNames: candidate.candidateNames,
+            isSavedUUIDAttempt: isSavedUUIDAttempt
+        )
+    }
+
+    /// Attempts to start a physical BLE connection to `peripheralKey` (`peripheral.identifier.uuidString`)
+    /// for the currently active request. Serializes same-peripheral reconnects while a prior cancel is draining.
+    public mutating func initiatePeripheral(
+        peripheralKey: String,
+        candidateNames: [String?],
+        isSavedUUIDAttempt: Bool
+    ) -> InitiateAction {
+        guard let req = activeRequest else {
+            return .ignoreNoActiveRequest
+        }
+        guard BMSDeviceTargetMatcher.matches(
+            configuredDeviceID: req.targetDeviceID,
+            nameHint: req.nameHint,
+            candidateDeviceID: peripheralKey,
+            candidateNames: candidateNames
+        ) else {
+            return .rejectTargetMismatch
+        }
+        if hasPendingCancel(for: peripheralKey) {
+            deferredConnect = DeferredConnect(
+                attemptToken: req.attemptToken,
+                peripheralKey: peripheralKey,
+                isSavedUUIDAttempt: isSavedUUIDAttempt
+            )
+            return .deferUntilCancelDrains(peripheralKey: peripheralKey, attemptToken: req.attemptToken)
+        }
+        deferredConnect = nil
+        activeLink = ActiveLink(
+            attemptToken: req.attemptToken,
+            peripheralKey: peripheralKey,
+            phase: .connecting,
+            channelToken: 1,
+            hasUnconfirmedPriorCancel: hasUnconfirmedPriorCancel(for: peripheralKey)
+        )
+        return .connectNow(peripheralKey: peripheralKey, attemptToken: req.attemptToken)
+    }
+
+    /// Handles `centralManager(_:didConnect:)` for `peripheralKey`.
+    public mutating func handleDidConnect(peripheralKey: String) -> DidConnectAction {
+        if let link = activeLink,
+           link.peripheralKey == peripheralKey,
+           (link.phase == .connected || link.phase == .ready),
+           activeRequest?.attemptToken == link.attemptToken {
+            // Stale or duplicate didConnect while this same peripheral is already connected/ready:
+            // ignore without cancelling the active physical link.
+            return .ignoreDuplicateOrStale
+        }
+        guard var link = activeLink,
+              link.peripheralKey == peripheralKey,
+              link.phase == .connecting,
+              activeRequest?.attemptToken == link.attemptToken else {
+            return .cancelUnexpectedPeripheral(peripheralKey: peripheralKey)
+        }
+        link.phase = .connected
+        activeLink = link
+        return .proceedDiscoverServices(attemptToken: link.attemptToken, channelToken: link.channelToken)
+    }
+
+    /// Transitions an already-connected physical link to a new candidate GATT channel (NAV-20 / NAV-23 / NAV-26).
+    /// - Records every notify characteristic key (`normalizedService|normalizedNotify`) used on this physical
+    ///   connection in `activeLink.usedNotifyKeys`.
+    /// - When `nextNotifyKey` reuses ANY previously used notify characteristic on the same physical link
+    ///   (adjacent OR non-adjacent, e.g. ANT FFF0 `FFF2/FFF1 -> FFF1/FFF2 -> FFF1/FFF1`), OR when
+    ///   `sharesNotifyCharacteristic == true`, CoreBluetooth cannot distinguish a late prior-channel response
+    ///   arriving on the same `CBCharacteristic`. The coordinator tears down and schedules a serialized
+    ///   reconnect under the same `attemptToken` (clearing `usedNotifyKeys` on the new physical link while
+    ///   preserving `triedChannelSignatures`) to establish a real transport isolation boundary.
+    public mutating func beginChannelSwitch(
+        peripheralKey: String,
+        nextNotifyKey: String? = nil,
+        sharesNotifyCharacteristic: Bool = false
+    ) -> ChannelSwitchAction {
+        guard var link = activeLink,
+              link.peripheralKey == peripheralKey,
+              (link.phase == .connected || link.phase == .ready),
+              activeRequest?.attemptToken == link.attemptToken else {
+            return .ignoreStale
+        }
+        let normalizedNextNotifyKey: String? = nextNotifyKey.flatMap {
+            let trimmed = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        let reusesPriorNotify = sharesNotifyCharacteristic
+            || (normalizedNextNotifyKey != nil && link.usedNotifyKeys.contains(normalizedNextNotifyKey!))
+        if reusesPriorNotify {
+            activeLink = nil
+            cancellingLinksByPeripheral[peripheralKey, default: []].append(
+                CancellingLink(attemptToken: link.attemptToken)
+            )
+            deferredConnect = DeferredConnect(
+                attemptToken: link.attemptToken,
+                peripheralKey: peripheralKey,
+                isSavedUUIDAttempt: true
+            )
+            return .reconnectRequired(peripheralKey: peripheralKey, attemptToken: link.attemptToken)
+        }
+        if let key = normalizedNextNotifyKey {
+            link.usedNotifyKeys.insert(key)
+        }
+        link.phase = .connected
+        link.channelToken &+= 1
+        activeLink = link
+        return .switched(attemptToken: link.attemptToken, channelToken: link.channelToken)
+    }
+
+    /// Handles GATT notify channel readiness for `peripheralKey` and optional `channelToken`.
+    /// Only accepts `.connected` phase and matching `channelToken`; never accepts duplicate ready in `.ready`.
+    public mutating func handleChannelReady(
+        peripheralKey: String,
+        channelToken: UInt64? = nil
+    ) -> ChannelReadyAction {
+        guard var link = activeLink,
+              link.peripheralKey == peripheralKey,
+              link.phase == .connected,
+              activeRequest?.attemptToken == link.attemptToken else {
+            return .ignoreStale
+        }
+        if let expectedChannel = channelToken, expectedChannel != link.channelToken {
+            return .ignoreStale
+        }
+        link.phase = .ready
+        activeLink = link
+        return .emitConnected(attemptToken: link.attemptToken, channelToken: link.channelToken)
+    }
+
+    /// Handles incoming GATT notification chunk for `peripheralKey` and optional `channelToken`.
+    public func handleNotification(
+        peripheralKey: String,
+        channelToken: UInt64? = nil
+    ) -> NotificationAction {
+        guard let link = activeLink,
+              link.peripheralKey == peripheralKey,
+              link.phase == .ready,
+              activeRequest?.attemptToken == link.attemptToken else {
+            return .ignoreStale
+        }
+        if let expectedChannel = channelToken, expectedChannel != link.channelToken {
+            return .ignoreStale
+        }
+        return .emitNotification(attemptToken: link.attemptToken)
+    }
+
+    /// Handles `didDisconnectPeripheral` or `didFailToConnect` for `peripheralKey` using observable
+    /// `CBPeripheral.state` (`observedPhysicalState`) and callback `kind` (NAV-16 / NAV-19 / NAV-22 / NAV-25).
+    public mutating func handleTermination(
+        peripheralKey: String,
+        kind: BMSTerminationEventKind = .didDisconnect,
+        observedPhysicalState: BMSPhysicalPeripheralState = .disconnected
+    ) -> TerminationAction {
+        if var pending = cancellingLinksByPeripheral[peripheralKey], !pending.isEmpty {
+            // NAV-25: While the physical peripheral is NOT yet `.disconnected` (e.g. `.disconnecting`,
+            // `.connected`, `.connecting`), a termination callback CANNOT prove that the current
+            // cancellation has completed. Never pop `pending` or release `deferredConnect` prematurely:
+            // consume an unconfirmed prior cancel record if present and keep waiting for the true
+            // `.disconnected` termination (or bounded drain timeout).
+            if observedPhysicalState != .disconnected {
+                _ = decrementUnconfirmedPriorCancel(for: peripheralKey)
+                return .ignoredStaleCancel(cancelledToken: 0)
+            }
+            let cancelled = pending.removeFirst()
+            if pending.isEmpty {
+                cancellingLinksByPeripheral.removeValue(forKey: peripheralKey)
+            } else {
+                cancellingLinksByPeripheral[peripheralKey] = pending
+            }
+            if pending.isEmpty,
+               let deferred = deferredConnect,
+               deferred.peripheralKey == peripheralKey,
+               deferred.attemptToken == activeRequest?.attemptToken,
+               activeLink == nil {
+                deferredConnect = nil
+                activeLink = ActiveLink(
+                    attemptToken: deferred.attemptToken,
+                    peripheralKey: deferred.peripheralKey,
+                    phase: .connecting,
+                    channelToken: 1,
+                    hasUnconfirmedPriorCancel: hasUnconfirmedPriorCancel(for: deferred.peripheralKey)
+                )
+                return .startDeferredConnect(
+                    peripheralKey: deferred.peripheralKey,
+                    attemptToken: deferred.attemptToken,
+                    isSavedUUIDAttempt: deferred.isSavedUUIDAttempt
+                )
+            }
+            return .ignoredStaleCancel(cancelledToken: cancelled.attemptToken)
+        }
+
+        guard var link = activeLink, link.peripheralKey == peripheralKey else {
+            if decrementUnconfirmedPriorCancel(for: peripheralKey) {
+                return .ignoredStaleCancel(cancelledToken: 0)
+            }
+            return .ignoreUnknown
+        }
+
+        // NAV-19 / NAV-22: Physical-state & callback-kind invariants when distinguishing late prior events
+        // from real termination of `activeLink`:
+        // 1. A link already in `.connected` or `.ready` CANNOT legitimately emit `didFailToConnect`.
+        if kind == .didFailToConnect && (link.phase == .connected || link.phase == .ready) {
+            if link.hasUnconfirmedPriorCancel || hasUnconfirmedPriorCancel(for: peripheralKey) {
+                consumeOneUnconfirmedPriorCancel(for: peripheralKey, link: &link)
+                activeLink = link
+            }
+            return .ignoredStaleCancel(cancelledToken: 0)
+        }
+
+        // 2. If `activeLink` has unconfirmed prior cancel(s) (either from a deferred connect or a later
+        //    ordinary reconnect after an earlier cancel-drain timeout), use observable `CBPeripheral.state`
+        //    so we neither misattribute a late prior callback to the new attemptToken nor swallow a
+        //    genuine disconnect when the physical link is gone.
+        if link.hasUnconfirmedPriorCancel || hasUnconfirmedPriorCancel(for: peripheralKey) {
+            switch link.phase {
+            case .connecting:
+                consumeOneUnconfirmedPriorCancel(for: peripheralKey, link: &link)
+                activeLink = link
+                if observedPhysicalState == .connecting || observedPhysicalState == .connected {
+                    // Underlying peripheral is still connecting/connected for the new attempt;
+                    // this callback is strictly a late acknowledgement from the prior cancelled attempt.
+                    return .ignoredStaleCancel(cancelledToken: 0)
+                }
+                // Observable physical state is disconnected: re-issue connect once under the same
+                // active attempt without falsely emitting a disconnect or stalling forever.
+                return .reissueConnectAfterLateCancel(
+                    peripheralKey: link.peripheralKey,
+                    attemptToken: link.attemptToken
+                )
+
+            case .connected, .ready:
+                if observedPhysicalState == .connected {
+                    // Physical link is still live -> late didDisconnect from prior cancelled session.
+                    consumeOneUnconfirmedPriorCancel(for: peripheralKey, link: &link)
+                    activeLink = link
+                    return .ignoredStaleCancel(cancelledToken: 0)
+                }
+                // Physical link is actually disconnected -> genuine disconnect of activeLink;
+                // never swallow it even if the old cancel callback never arrived.
+                activeLink = nil
+                return .emitDisconnected(attemptToken: link.attemptToken)
+            }
+        }
+
+        activeLink = nil
+        return .emitDisconnected(attemptToken: link.attemptToken)
+    }
+
+    /// Safety timeout when CoreBluetooth has not yet delivered a disconnect callback for a cancelled peripheral (NAV-19 / NAV-22).
+    /// NEVER treats timeout alone as proof that the physical link ended:
+    /// - If `observedPhysicalState != .disconnected`, retries cancel up to `maxCancelDrainRetries`, then fails the
+    ///   deferred attempt safely instead of launching an overlapping link on a still-live peripheral.
+    /// - Only when `observedPhysicalState == .disconnected` clears the pending cancel queue and records
+    ///   `unconfirmedPriorCancelsByPeripheral[peripheralKey]` so BOTH an immediate `deferredConnect` AND any
+    ///   subsequent ordinary reconnect inherit isolation against late prior callbacks.
+    public mutating func handleCancelDrainTimeout(
+        peripheralKey: String,
+        observedPhysicalState: BMSPhysicalPeripheralState = .disconnected
+    ) -> TerminationAction {
+        guard var pending = cancellingLinksByPeripheral[peripheralKey], !pending.isEmpty else {
+            return .ignoreUnknown
+        }
+
+        if observedPhysicalState != .disconnected {
+            var head = pending[0]
+            head.drainTimeoutCount += 1
+            pending[0] = head
+            cancellingLinksByPeripheral[peripheralKey] = pending
+
+            if head.drainTimeoutCount <= Self.maxCancelDrainRetries {
+                return .retryCancel(peripheralKey: peripheralKey)
+            }
+            // Bounded retry exhausted while physical link is still not disconnected:
+            // abort deferred attempt so upper layer backs off cleanly instead of deadlocking or overlapping.
+            if let deferred = deferredConnect,
+               deferred.peripheralKey == peripheralKey,
+               deferred.attemptToken == activeRequest?.attemptToken {
+                deferredConnect = nil
+                return .abortDeferredDueToStuckCancel(
+                    peripheralKey: peripheralKey,
+                    attemptToken: deferred.attemptToken
+                )
+            }
+            return .ignoreUnknown
+        }
+
+        // Physical state is confirmed `.disconnected`: record unconfirmed prior cancel count per peripheral
+        // before clearing pending cancel queue so delayed reconnects also inherit stale-callback isolation.
+        unconfirmedPriorCancelsByPeripheral[peripheralKey, default: 0] += pending.count
+        cancellingLinksByPeripheral.removeValue(forKey: peripheralKey)
+        if let deferred = deferredConnect,
+           deferred.peripheralKey == peripheralKey,
+           deferred.attemptToken == activeRequest?.attemptToken,
+           activeLink == nil {
+            deferredConnect = nil
+            activeLink = ActiveLink(
+                attemptToken: deferred.attemptToken,
+                peripheralKey: deferred.peripheralKey,
+                phase: .connecting,
+                channelToken: 1,
+                hasUnconfirmedPriorCancel: hasUnconfirmedPriorCancel(for: deferred.peripheralKey)
+            )
+            return .startDeferredConnect(
+                peripheralKey: deferred.peripheralKey,
+                attemptToken: deferred.attemptToken,
+                isSavedUUIDAttempt: deferred.isSavedUUIDAttempt
+            )
+        }
+        return .ignoreUnknown
+    }
+
+    /// Handles Bluetooth poweredOff / unauthorized / resetting: clears all pending cancel queues,
+    /// unconfirmed prior cancel evidence, tried channel signatures, and active links while preserving
+    /// `activeRequest` so `.poweredOn` can resume.
+    public mutating func handleBluetoothUnavailable() -> UInt64? {
+        cancellingLinksByPeripheral.removeAll()
+        unconfirmedPriorCancelsByPeripheral.removeAll()
+        triedChannelSignatures.removeAll()
+        deferredConnect = nil
+        if let link = activeLink {
+            activeLink = nil
+            return link.attemptToken
+        }
+        return activeRequest?.attemptToken
     }
 }
 
@@ -421,9 +1180,16 @@ public protocol BMSBLETransport: AnyObject {
     var onNotification: ((Data) -> Void)? { get set }
     var onLog: ((String) -> Void)? { get set }
 
+    /// Attempt-token-bound transport callbacks (NAV-14) preserving the originating connection request identity
+    /// before events enter asynchronous client queues.
+    var onConnectedAttempt: ((UInt64, String, String, String?) -> Void)? { get set }
+    var onDisconnectedAttempt: ((UInt64, String?) -> Void)? { get set }
+    var onNotificationAttempt: ((UInt64, Data) -> Void)? { get set }
+
     func startScan()
     func stopScan()
     func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile)
+    func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: UInt64)
     func disconnect()
     func write(_ data: Data, preferWithResponse: Bool)
     /// Starts the next endpoint on the same connection. Readiness is reported via onConnected.
@@ -431,6 +1197,21 @@ public protocol BMSBLETransport: AnyObject {
 }
 
 public extension BMSBLETransport {
+    var onConnectedAttempt: ((UInt64, String, String, String?) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onDisconnectedAttempt: ((UInt64, String?) -> Void)? {
+        get { nil }
+        set {}
+    }
+    var onNotificationAttempt: ((UInt64, Data) -> Void)? {
+        get { nil }
+        set {}
+    }
+    func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: UInt64) {
+        connect(deviceID: deviceID, nameHint: nameHint, profile: profile)
+    }
     func tryNextReadChannel() -> Bool { false }
 }
 
@@ -442,6 +1223,9 @@ public final class MockBMSBLETransport: BMSBLETransport {
     public var onDisconnected: ((String?) -> Void)?
     public var onNotification: ((Data) -> Void)?
     public var onLog: ((String) -> Void)?
+    public var onConnectedAttempt: ((UInt64, String, String, String?) -> Void)?
+    public var onDisconnectedAttempt: ((UInt64, String?) -> Void)?
+    public var onNotificationAttempt: ((UInt64, Data) -> Void)?
 
     private let lock = NSLock()
     public private(set) var writtenFrames: [Data] = []
@@ -450,6 +1234,7 @@ public final class MockBMSBLETransport: BMSBLETransport {
     public private(set) var disconnectCount: Int = 0
     public private(set) var isConnected: Bool = false
     public private(set) var lastConnectedProfile: BMSBLEProfile?
+    public private(set) var lastAttemptToken: UInt64 = 0
     public var simulatedDeviceName: String = "JK-BMS-72V"
     public var simulatedDeviceID: String = "MOCK-BMS-01"
     public var simulatedServiceUUID: String? = "FFE0"
@@ -462,28 +1247,42 @@ public final class MockBMSBLETransport: BMSBLETransport {
     public func stopScan() {}
 
     public func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile) {
+        connect(deviceID: deviceID, nameHint: nameHint, profile: profile, attemptToken: 0)
+    }
+
+    public func connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: UInt64) {
         let (devName, devID, svcUUID): (String, String, String?) = lock.withLock {
             connectCount += 1
             isConnected = true
             lastConnectedProfile = profile
+            lastAttemptToken = attemptToken
             return (
                 nameHint.isEmpty ? simulatedDeviceName : nameHint,
                 deviceID ?? simulatedDeviceID,
                 simulatedServiceUUID
             )
         }
-        onConnected?(devName, devID, svcUUID)
+        if let cb = onConnectedAttempt, attemptToken != 0 {
+            cb(attemptToken, devName, devID, svcUUID)
+        } else {
+            onConnected?(devName, devID, svcUUID)
+        }
     }
 
     public func disconnect() {
-        let wasConnected: Bool = lock.withLock {
+        let (wasConnected, token): (Bool, UInt64) = lock.withLock {
             let prev = isConnected
+            let tok = lastAttemptToken
             isConnected = false
             disconnectCount += 1
-            return prev
+            return (prev, tok)
         }
         if wasConnected {
-            onDisconnected?("主动断开")
+            if let cb = onDisconnectedAttempt, token != 0 {
+                cb(token, "主动断开")
+            } else {
+                onDisconnected?("主动断开")
+            }
         }
     }
 

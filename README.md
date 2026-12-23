@@ -1,16 +1,47 @@
 <div align="center">
   <img src="assets/app-icon.png" alt="NinebotDash Icon" width="112" />
   <h1>九号仪表投屏（NinebotDash9hao 定制移植版）</h1>
-  <p><strong>基于 <a href="https://github.com/zyfzsi/NinebotDash">zyfzsi/NinebotDash</a> v1.6.7 (Build 30) 定制移植 · 保留 GPL-3.0 与 NOTICE 署名</strong></p>
+  <p><strong>基于 <a href="https://github.com/zyfzsi/NinebotDash">zyfzsi/NinebotDash</a> v1.7.2 (Build 35) 定制移植 · 当前定制版 <code>v1.7.2-custom.5</code> (Build 40) · 保留 GPL-3.0 与 NOTICE 署名</strong></p>
+  <p>
+    <a href="https://github.com/qbqb14159/NinebotDash9hao/releases/latest">
+      <img src="https://img.shields.io/github/v/release/qbqb14159/NinebotDash9hao?label=NinebotDash9hao%20Release&color=0ea5e9&style=flat-square" alt="NinebotDash9hao Latest Release" />
+    </a>
+    <img src="https://img.shields.io/badge/Upstream-v1.7.2%20(Build%2035)-6366f1?style=flat-square" alt="Upstream v1.7.2" />
+    <img src="https://img.shields.io/badge/Themes-31%20Upstream%20(0%20Diff)%20%2B%202%20FluxVM-10b981?style=flat-square" alt="Themes" />
+    <a href="LICENSE">
+      <img src="https://img.shields.io/badge/License-GPL--3.0-22c55e?style=flat-square" alt="License: GPL-3.0" />
+    </a>
+  </p>
 </div>
 
-> **本移植版（`custom` 分支）核心定制特性（iOS & Android 双端同步，0 行改动上游 27 套仪表主题源码）**：
-> 1. **霍尔/GPS 速度校准（`HallGPSSpeedCalibrator`）**：稳态巡航自动检测偏差弹窗 + 手动倍率 `0.50–1.50×` + 可选 IMU 超前补偿，通过 `TelemetrySourceArbiter` 默认参数钩子接入。
-> 2. **高清导航底图（`AmapHDTileFetcher`）**：高德 `scale=2` 512px 视网膜瓦片拼接与暗色重着色，免静态图配额；iOS 额外保留 Apple Maps（`MKMapSnapshotter`）切换。
-> 3. **九号蓝牙离线密钥修复**：连接后透传真实蓝牙广播名（`peripheral.name`）参与 `0x5B` 密钥派生；手动输入裸 32/64 位 Hex 密钥直走 V2 `0x5B/0x5D` 握手（仅结构化 JSON 走 `0x60/0x05`）。
-> 4. **画布级全局日间白底模式（`LightAppearanceDashCanvasProxy`）**：拦截 `DashCanvas` 在不改上游主题源码的前提下将所有黑底仪表转为高对比白底黑字（保留彩色色相），首页/设置页一键切换并联动九号 TFT 原厂状态栏字体颜色。
-> 5. **双端 4-Tab 原生 UI**：重构为「仪表 / 导航 / 连接 / 设置」，在「连接」页集中放置九号原车蓝牙与彦阳 YYBMS / 智能保护板入口，隐藏外接控制器入口。
-> 6. **上游同步脚本**：新增 `Tools/sync_upstream.sh` 自动化拉取上游更新、同步主题与生成 Xcode 工程。
+> **本移植版（`custom` 分支）核心定制特性（零行改动上游 31 套内置主题源码，采用方案 A 独立定制版本 `vX.Y.Z-custom.N` 与单调递增值 Build）**：
+>
+> 1. **重构 4-Tab 原生座舱 UI（仪表 · 骑行 · 导航 · 设置）**：
+>    - 将「骑行记录（黑匣子）」提升为底栏一级 Tab，精简仪表首页重复卡片；
+>    - 设备连接（九号原车 BLE + 彦阳 YYBMS / 智能保护板）收口至仪表首页顶部实时状态胶囊、右上角天线按钮与设置页首项入口，默认隐藏外置控制器 UI 入口（仅保留底层驱动兼容）。
+> 2. **骑行记录 V3、周期报告与隐私安全海报（iOS 已发布 `v1.7.2-custom.5`，Android 即将 1:1 对齐）**：
+>    - 完整骑行复盘、历史统计、专业能耗分析、离线回放与 `RideTripSidecarMetadata` 无侵入 Sidecar 存储（不改 V1/V2 Schema）；
+>    - **周 / 月 / 年骑行周期报告**：支持按标签/电池/时间段筛选、环比对比、5 项严格历史基线个人纪录（`NEW PR`）、电费估算开关，以及可切换 300m 起终点隐私脱敏的矢量足迹与长图海报分享；
+>    - **地图投影与 300m 隐私安全门禁**：支持跨 `±180°` 日期变更线与高纬度球面/平面弦双校验；投影异常或画布无可见线段时自动降级为已脱敏分段矢量画布，绝不回退泄露原始轨迹。
+> 3. **导航到达电量估算与返程判断（手机 + 仪表投屏同源）**：
+>    - 结合历史同类电池/行程能耗基线与当前实时剩余能量（严格隔离 BMS 5s / 原车 BLE 45s 字段级新鲜度与容量归属），在导航页卡片与投屏浮窗同步预测**到达剩余电量 / 续航**与**返程电量充足性**；
+>    - 偏航重算时锁定初始路线总长并显式标注估算模式，规划取消或失败时无损恢复正在进行的真实导航进度与目的地。
+> 4. **霍尔/GPS 速度校准 & 独立仪表里程倍率校准**：
+>    - **测速校准（`HallGPSSpeedCalibrator`）**：稳态巡航偏差检测弹窗 + 手动倍率 `0.50–1.50×` + 可选 IMU 超前补偿；
+>    - **仪表里程倍率校准（`OdometerCalibrationAnalytics`）**：独立于测速倍率（默认跟随、可单独微调），通过真实九号原车 BLE 100m 阶梯报文与独立 GPS 轨迹在同有效区间内闭合交叉验证，剔除 GPS 漂移/隧道缺口与 100m 量化误差，覆盖率不足 80% 时仅展示局部对照不误导。
+> 5. **画布级全局日间白底模式与通用外挂浮窗 Hub（`CustomOverlayHub`）**：
+>    - 通过 `LightAppearanceDashCanvasProxy` 在不改上游主题源码的前提下将所有黑底主题转为高对比白底黑字（含热加载主题与自定义壁纸透传），联动九号 TFT 原厂状态栏字体颜色；
+>    - 内置实时功率波形浮窗、导航到达电量胶囊浮窗，并静默预装 **「复古双盘」（`classic_twin_dial`）** 与 **「跃马黄表」（`scuderia_yellow`）** 两套私有 FluxVM `.ndtheme` 主题。
+> 6. **高清导航底图、离线蓝牙与智能 BMS 链路深度加固**：
+>    - 高德 `scale=2` 512px 视网膜瓦片拼接与暗色重着色，iOS 额外支持 Apple Maps（`MKMapSnapshotter`）切换；
+>    - 九号蓝牙透传真实广播名参与 `0x5B` 密钥派生，手动裸 Hex 密钥直走 V2 握手；家用 Wi-Fi 模糊网段后台扫描静默与 `5013` 有界退避；
+>    - 智能 BMS（彦阳 / ANT）完整生命周期隔离状态机：按外设隔离历史取消回调与延迟重连、显式 UUID 严格防串台、分包 BLE 广播按字段合并名称、共享/非相邻复用 Notify 特征值自动物理重连隔离旧通道迟到回包。
+> 7. **工程化上游同步与零冲突发版流水线**：
+>    - 提供 `Tools/sync_upstream.sh`、`Tools/verify_fork_invariants.py`（47 项跨端不变量）、`Tools/verify_release_notes.py`、`Tools/auto_release.sh` 与跨平台黄金测试向量（`Custom/test_vectors/*.json`），确保 iOS / Android 算法 1:1 对齐。
+>
+> > **当前发布说明**：`v1.7.2-custom.5` (Build 40) 为 **iOS 独立发版**（仅含 iOS 无签名 IPA，需自签安装）；Android 端将基于本版冻结基线与跨平台黄金向量完成 1:1 移植后发布。
+
+> **许可与反 Anthropic/Claude 独立声明**：本仓库整体源代码继续严格遵循上游 **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)** 与 **[NOTICE](NOTICE)**（不附加 GPL-3.0 禁止的额外限制）。本移植版独立维护的原创说明文档及维护者立场声明参考 **[MIT + NO CLAUDE License (`MITNC-1.0`)](https://github.com/the-shop/mitnc)**，明确反对并拒绝 Anthropic, PBC 及其旗下 Claude、Claude Code、ClaudeBot 等模型、爬虫与训练流水线对本移植版原创内容的抓取、训练、微调与评估使用。
 
 ---
 

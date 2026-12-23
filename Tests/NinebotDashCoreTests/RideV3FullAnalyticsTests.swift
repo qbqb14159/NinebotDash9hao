@@ -304,12 +304,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // MARK: - QA Rev 2 Regression Tests (V3-03 Rev 2, V3-05 Rev 2, V3-06)
 
     func testV3_03_Rev2_RealSidecarWriteReloadSwitchAndConflict() {
-        let suiteName = "ninebotdash.test.v303.rev2.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            XCTFail("Failed to create isolated UserDefaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryPreferences()
 
         let base: TimeInterval = 1_760_500_000
         let uuidA = "11111111-1111-1111-1111-111111111111"
@@ -534,12 +529,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // MARK: - QA Rev 3 Regression Tests (V3-03a & V3-03b)
 
     func testV3_03a_SessionScopedAsyncArchiveSnapshotIsolation() {
-        let suiteName = "ninebotdash.test.v303a.rev3.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            XCTFail("Failed to create isolated UserDefaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryPreferences()
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -607,12 +597,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     }
 
     func testV3_03b_DistinguishRealBMSFromVehicleAndOfflineTargets() {
-        let suiteName = "ninebotdash.test.v303b.rev3.\(UUID().uuidString)"
-        guard let defaults = UserDefaults(suiteName: suiteName) else {
-            XCTFail("Failed to create isolated UserDefaults suite")
-            return
-        }
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryPreferences()
 
         let vehicleUUID = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
         let bmsAUUID = "11111111-1111-1111-1111-111111111111"
@@ -706,17 +691,15 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         hub: CustomRideSessionHub,
         scheduler: LiveTelemetryScheduler,
         store: RideTripSidecarStore,
-        suiteName: String,
-        defaults: UserDefaults
+        defaults: InMemoryPreferences
     ) {
         var cfg = CustomRideSessionConfig()
         cfg.minimumArchiveDistanceKm = 0.01
         let hub = CustomRideSessionHub(config: cfg)
         let scheduler = LiveTelemetryScheduler(sessionHub: hub)
-        let suiteName = "ninebotdash.test.v303c.rev4.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
+        let defaults = InMemoryPreferences()
         let store = RideTripSidecarStore(userDefaults: defaults)
-        return (hub, scheduler, store, suiteName, defaults)
+        return (hub, scheduler, store, defaults)
     }
 
     private func feedSchedulerTick(
@@ -780,7 +763,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 1 & 2: 真实调度器在 A 已在线时创建会话并捕获首帧，且无需后续重复连接状态通知
     func testV3_03c_RealSchedulerCapturesFirstFrameBMSWithoutDuplicateNotification() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         _ = f.hub.setUserConfirmedBatteryProfile(
@@ -822,7 +804,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 3: Codex 0–10 秒独立复现场景（0–4s A 已在线无重复通知，5–10s 切 B -> 冲突禁止绑定）
     func testV3_03c_CodexRepro_0to4s_A_5to10s_B_RefusesBinding() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -880,7 +861,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 4: A 断开 -> 空窗期 -> B 接入 -> 冲突禁止绑定
     func testV3_03c_ADisconnectsGapThenBConnects_RefusesBinding() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -907,7 +887,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 5 & 6: 单独 A 正常绑定；仅车辆 BLE 在线保持未绑定
     func testV3_03c_SingleABindsAndVehicleBLEOnlyStaysUnbound() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
@@ -936,7 +915,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 7: 两个会话交错采样与归档不串设备
     func testV3_03c_InterleavedSessionsFromRealSchedulerStayIsolated() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -967,7 +945,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 8 & 9: 未冻结前消费返回 false 且不删状态；冻结后消费成功；冻结后重复消费幂等
     func testV3_03c_ConsumeBeforeFreezePreservesStateAndRepeatConsumeIsIdempotent() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         _ = f.hub.setUserConfirmedBatteryProfile(CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true), forDeviceUUID: uuidA)
@@ -999,7 +976,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 10 & 11: 断连残留与 connected=true 但 UUID 缺失/非法不误补录
     func testV3_03c_StaleBMSUUIDAndInvalidUUIDNeverBackfill() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         var bms = BMSTelemetry()
@@ -1034,7 +1010,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 12: 未确认容量的 A 切换至已确认容量的 B -> 仍判冲突禁止绑定
     func testV3_03c_UnconfirmedAToConfirmedB_MarksConflictAndRefusesBinding() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111" // No confirmed profile
         let uuidB = "22222222-2222-2222-2222-222222222222" // Confirmed 2000Wh
@@ -1059,7 +1034,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 13: 并发观察、更新配置、冻结与消费的超时防死锁回归
     func testV3_03c_ConcurrentSamplingFreezeConsume_NoDeadlock() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profileA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -1114,7 +1088,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // Rev 4 Test 14: resetSession 后，此前已冻结但尚未消费的行程仍能成功消费
     func testV3_03c_ResetSessionPreservesPreviouslyFrozenSnapshot() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1167,7 +1140,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // A01: 原样复现 Codex 的 A 25°C -> B 61°C -> 下一帧前冻结（保留 61°C 摘要，拒绝容量绑定）
     func testRev5_A01_V3_03d_CodexRepro_A25CToB61C_FreezeBeforeNextSample_PreservesTempAndRefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1207,7 +1179,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // A02: 已确认 A -> 未确认 B 遥测通知 -> 立即冻结 -> 拒绝绑定
     func testRev5_A02_V3_03d_ConfirmedAToUnconfirmedBNotification_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222" // unconfirmed
@@ -1230,7 +1201,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // A03: 未确认 A -> 已确认 B 遥测通知 -> 立即冻结 -> 拒绝绑定
     func testRev5_A03_V3_03d_UnconfirmedAToConfirmedBNotification_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111" // unconfirmed
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1251,7 +1221,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // A04: A -> B(仅通知采纳) -> A -> 永久保留冲突，不因切回 A 恢复绑定
     func testRev5_A04_V3_03d_AToBNotificationBackToA_PermanentConflict() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1277,7 +1246,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // A05: 同一 A 多次重复连接通知及重复遥测 -> 无误冲突，正常绑定一次
     func testRev5_A05_V3_03d_RepeatedSameBatteryANotifications_BindsCleanlyOnce() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         _ = f.hub.setUserConfirmedBatteryProfile(CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true), forDeviceUUID: uuidA)
@@ -1299,7 +1267,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // A06: 会话创建时采纳新鲜 A 缓存，但首个正式在线身份已经是 B -> 拒绝归属单一电池
     func testRev5_A06_V3_03d_SessionCreationAdoptsFreshACacheWhileFirstSampleIsB_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1325,7 +1292,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // A07: 第一趟 A 冻结，第二趟 B 创建，随后到达明确属于上一趟的延迟 A 事件 -> 两趟隔离，旧事件不污染第二趟
     func testRev5_A07_V3_03d_DelayedEventFromPreviousSessionDoesNotPolluteNextSession() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1365,7 +1331,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // B01: 原样复现 Codex 的 A 已被观察 -> 正式采样断连 -> 通知延迟 -> 确认 A -> 立即冻结 -> 拒绝绑定
     func testRev5_B01_V3_03e_CodexRepro_SampleDisconnectedBeforeNotification_RefusesBackfill() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
@@ -1396,7 +1361,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         let uuidA = "11111111-1111-1111-1111-111111111111"
         for (tag, badUUID): (String, String?) in [("B02_nil", nil), ("B03_invalid", "not-a-valid-uuid")] {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var preA = BMSTelemetry(); preA.lastUpdatedUptime = 10.0
             f.hub.updateBMSTelemetry(preA, connected: true, at: 1_762_080_000, monotonicUptime: 10.0, deviceId: uuidA)
@@ -1416,7 +1380,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // B04 & B09: 离线偏好 / 车辆 BLE 保存配置允许持久化，但禁止给当前行程补录（即使 UUID 与已观察 A 相同）
     func testRev5_B04_B09_V3_03e_OfflineOrVehicleTargetSavePersistsConfigWithoutBackfillingSession() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
@@ -1454,7 +1417,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // B05: 已观察 A，新断连事实之后收到明确更旧的 A 在线事件 -> 不得恢复补录资格
     func testRev5_B05_V3_03e_OlderOnlineEventAfterNewerDisconnect_DoesNotRestoreBackfill() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         for sec in 0...3 {
@@ -1475,7 +1437,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // B06: A 断连后真实重新连接 A 并再次获得有效在线证据 -> 允许正常补录并绑定
     func testRev5_B06_V3_03e_SameBatteryAReconnectsWithFreshEvidence_AllowsBackfill() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         for sec in 0...2 {
@@ -1497,7 +1458,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // B07: A 已合法捕获 1000 Wh，随后断连，再修改设备配置为 2000 Wh -> 仍绑定原始 1000 Wh
     func testRev5_B07_V3_03e_CapturedSnapshotImmutableAcrossDisconnectAndConfigEdit() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         _ = f.hub.setUserConfirmedBatteryProfile(CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true), forDeviceUUID: uuidA)
@@ -1517,7 +1477,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // B08: A 已被观察，切换 B 后又切回 A，再确认 A -> 已有多电池冲突不可被补录覆盖
     func testRev5_B08_V3_03e_ConflictCannotBeOverwrittenByConfirmingA() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1537,7 +1496,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // C01: 正式采样、连接状态更新、用户确认配置、冻结、消费并发执行（验证无死锁、无未冻结消费、无跨 sessionId 绑定及确定性最终状态）
     func testRev5_C01_ConcurrentSamplingNotificationsProfileFreezeConsume_InvariantsHold() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profileA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -1643,7 +1601,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // C02: 交错会话、已冻结待消费、短行程丢弃、resetSession、延迟通知与重复消费组合
     func testRev5_C02_InterleavedLifecycleShortDiscardResetDelayedNotifyAndRepeatConsume() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1694,7 +1651,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // F01: Codex 原样复现 V3-03f（Trip 1 A 1000Wh 冻结 -> Trip 2 14–26s 仅车辆 BLE bmsConnected=false，14.01s 断连通知 -> 禁止继承 A）
     func testRev6_F01_V3_03f_CodexRepro_NewTripDisconnectedFirstFrame_DoesNotInheritPreviousBattery() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
@@ -1758,7 +1714,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         let vehUUID = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
         for (label, badUUID): (String, String?) in [("invalid", "not-a-uuid"), ("nil", nil)] {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             _ = f.hub.setUserConfirmedBatteryProfile(
                 CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true),
                 forDeviceUUID: uuidA
@@ -1795,7 +1750,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 1: Disconnect notification arrives at 13.99s before Trip 2 starts
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             _ = f.hub.setUserConfirmedBatteryProfile(profA, forDeviceUUID: uuidA)
             for s in 1...5 {
                 _ = feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: 1_763_020_000.0 + Double(s), bmsConnected: true, bmsUUID: uuidA, stableUUID: vehUUID, updateHubBMS: true)
@@ -1813,7 +1767,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 2: Cache expired (> 5s gap) before Trip 2 starts
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             _ = f.hub.setUserConfirmedBatteryProfile(profA, forDeviceUUID: uuidA)
             for s in 1...5 {
                 _ = feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: 1_763_021_000.0 + Double(s), bmsConnected: true, bmsUUID: uuidA, stableUUID: vehUUID, updateHubBMS: true)
@@ -1830,7 +1783,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 3: Positive control — Trip 2 continuously online with A binds 1000Wh cleanly
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             _ = f.hub.setUserConfirmedBatteryProfile(profA, forDeviceUUID: uuidA)
             for s in 1...5 {
                 _ = feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: 1_763_022_000.0 + Double(s), bmsConnected: true, bmsUUID: uuidA, stableUUID: vehUUID, updateHubBMS: true)
@@ -1852,7 +1804,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // G01: Codex 原样复现 V3-03g（1–13s 未确认 A -> 14s 断连 -> 离线保存 A -> 14.10s 到达旧事件 mono=13.95 -> 禁止补录）
     func testRev6_G01_V3_03g_CodexRepro_DelayedOlderOnlineEventAfterDisconnectAndOfflineSave_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA"
@@ -1892,7 +1843,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // G02: V3-03g 顺序互换（14s 断连 -> 延迟旧事件 13.95s 到达 -> 再保存 A -> 仍禁止补录）
     func testRev6_G02_V3_03g_SwappedOrder_DelayedOlderEventBeforeSave_StillRefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -1916,7 +1866,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // G03: V3-03g 真实重连正向对照（14s 断连 -> 离线保存 A -> 15s 真实重连 A -> 允许捕获并绑定 1000Wh）
     func testRev6_G03_V3_03g_GenuineReconnectAfterOfflineSave_BindsCleanly() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -1941,7 +1890,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // G04: V3-03g 断连后到达另一块电池 B 的迟到同会话事件（13.95s）-> 仍触发多电池冲突并清除已捕获的 A 快照
     func testRev6_G04_V3_03g_DelayedDifferentBatteryBEventAfterDisconnect_TriggersConflictAndClearsA() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1967,7 +1915,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // H01: Core 公共 API 时钟源混用边界（先传仅墙钟 A，再传显式单调时钟 B 61°C -> B 不得被墙钟兜底误丢弃，且触发冲突）
     func testRev6_H01_MixedWallOnlyThenMonotonicUpdate_DoesNotDropNewerMonotonicEvent() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -1995,7 +1942,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-A01: 无 BMS 开跑 -> 14s 断连 -> 离线保存 A -> 14.10s 到达旧事件 mono=13.95 -> 拒绝绑定，配置保留
     func testRev7_A01_FirstLateAfterDisconnectedRide_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "33333333-3333-3333-3333-333333333333"
@@ -2023,7 +1969,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-A02: 无 BMS 开跑 -> 14s bmsConnected=true 但 UUID 非法 -> 离线保存 A -> 迟到旧事件 13.95 -> 拒绝绑定
     func testRev7_A02_DelayedOlderEventAfterInvalidUUID_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "33333333-3333-3333-3333-333333333333"
@@ -2049,7 +1994,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-A03: 无 BMS 开跑 -> 14s 采样断连 + 14.01s 显式断连通知 -> 离线保存 A -> 迟到旧事件 13.95 -> 拒绝绑定
     func testRev7_A03_FirstLateWithExplicitDisconnectNotification_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "33333333-3333-3333-3333-333333333333"
@@ -2075,7 +2019,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-A04: 无 BMS 开跑 -> 14s 断连 -> 14.02s 先到旧事件 13.95 -> 再保存 A（含 allowActiveSessionBackfill=true）-> 拒绝绑定
     func testRev7_A04_FirstLateBeforeOfflineSave_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "33333333-3333-3333-3333-333333333333"
@@ -2100,7 +2043,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-A05: 正向对照：无 BMS 开跑 -> 14s 断连 -> 离线保存 A -> 14.10s 真实新重连 A -> 允许捕获并绑定 1000Wh
     func testRev7_A05_GenuineFreshReconnectAfterDisconnectedRide_BindsCleanly() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "33333333-3333-3333-3333-333333333333"
@@ -2127,7 +2069,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-A06: 无 BMS 开跑 -> 14.01s 首次上线 A -> 14.02s 断连 -> 离线保存 A -> 14.03s 迟到旧事件 14.015 -> 拒绝绑定
     func testRev7_A06_FirstSeenAThenDisconnectThenOlderA_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "33333333-3333-3333-3333-333333333333"
@@ -2155,7 +2096,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-A07: 会话开始采纳上一趟新鲜 A 缓存（allowSnapshotCapture=false）且本趟断连 -> 迟到旧 A 拒绝绑定，新 B 触发冲突拒绝绑定
     func testRev7_A07_PreSessionCacheAdoptDoesNotBypassRevocationOrBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -2198,7 +2138,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-B01: 同时戳断连优先（14.0 断连 -> 离线保存 A -> 14.0 同时间戳在线 A -> 断连优先，拒绝绑定）
     func testRev7_B01_EqualTimestampDisconnectThenOnlineA_RevocationWins() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let vehUUID = "33333333-3333-3333-3333-333333333333"
@@ -2224,7 +2163,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-B02: 同时戳先在线后断连（14.0 在线 A -> 14.0 同时间戳断连 -> 再确认 A -> 断连优先，拒绝补录）
     func testRev7_B02_EqualTimestampOnlineAThenDisconnect_RevocationWins() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2247,7 +2185,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-B03: 同时戳重复在线 A（14.0 在线 A -> 14.0 再次在线 A）-> 不误拒、不误冲突、正常绑定
     func testRev7_B03_EqualTimestampRepeatedOnlineA_NoFalseConflictAndBinds() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2272,7 +2209,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-B04: 同时戳不同电池 B（已确认 A 在线 -> 14.0 断连 -> 14.0 同时间戳 B 61°C -> 保留 61°C 摘要，触发多电池冲突）
     func testRev7_B04_EqualTimestampDifferentBatteryB_StillTriggersMultiBMSConflict() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -2299,7 +2235,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-B05: 严格更新正对照（14.0 断连 -> 离线保存 A -> 14.001 严格更新在线 A -> 恢复资格并绑定 1000Wh）
     func testRev7_B05_StrictlyNewerOnlineAAfterDisconnect_RestoresAndBinds() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2325,7 +2260,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-C01: 单调时钟断连后收到仅墙钟旧事件（monotonicUptime=nil, at=W+13.95）-> 拒绝恢复与绑定
     func testRev7_C01_WallOnlyOlderOnlineAfterMonotonicDisconnect_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2350,7 +2284,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-C02: 单调时钟断连后收到仅墙钟“看似更新”事件（monotonicUptime=nil, at=W+14.50）-> 时钟源不可比，拒绝恢复与绑定
     func testRev7_C02_WallOnlyNewerLookingOnlineAfterMonotonicDisconnect_RefusesBind() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2374,9 +2307,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
     // R7-C03: 仅墙钟断连后的同源排序与跨源隔离（<= revWall 拒绝、无墙钟仅单调拒绝、> revWall 恢复并绑定）
     func testRev7_C03_WallOnlyDisconnectOrderingAndClockIsolation() {
-        let suiteName = "ninebotdash.test.rev7.c03.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryPreferences()
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2407,7 +2338,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-C04: H01 对照保持（仅墙钟 A 后收到显式单调 B 61°C -> B 不被丢弃、保留 61°C、触发多电池冲突）
     func testRev7_C04_WallOnlyThenMonotonicDifferentBattery_H01ControlPreserved() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -2438,7 +2368,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 1: NaN / +Inf / -Inf on same battery A after disconnect must NOT bind
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             for s in 1...13 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil).didIngest)
@@ -2462,7 +2391,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 2: Non-finite timestamp carrying different battery B still marks multi-BMS conflict
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             _ = f.hub.setUserConfirmedBatteryProfile(profA, forDeviceUUID: uuidA)
             for s in 1...5 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: true, bmsUUID: uuidA).didIngest)
@@ -2480,7 +2408,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-C06: 非法时间戳被拒后，后续有效更新单调事件（14.1 > 14.0）仍可正常恢复并绑定 1000Wh
     func testRev7_C06_ValidFreshOnlineAfterRejectedNonFinite_RestoresAndBinds() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2512,7 +2439,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-D01: 并发撤销、延迟旧通知、新鲜重连、配置保存、冻结与消费压测（无死锁、无未冻结消费、无重复消费）
     func testRev7_D01_ConcurrentRevokeLateOnlineProfileFreezeConsume_NoDeadlockOrLeak() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2596,7 +2522,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-D02: 仅撤销空状态会话的 resetSession / 短行程丢弃 / 正常冻结生命周期隔离（不干扰先前已冻结待消费行程）
     func testRev7_D02_RevokedEmptySessionResetShortDiscardAndFrozenIsolation() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2640,9 +2565,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
     // R7-D03: maxTrackedSessions 淘汰边界：大量仅撤销未冻结会话优先于已冻结待消费会话被淘汰，且重复撤销不重复入队
     func testRev7_D03_RevokedEmptySessionsEvictBeforeFrozenSessionsUnderMaxTracked() {
-        let suiteName = "ninebotdash.test.rev7.d03.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryPreferences()
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let profA = CustomBatteryPackProfile(nominalVoltageV: 50.0, capacityAh: 20.0, isUserConfirmed: true)
@@ -2669,7 +2592,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
     // R7-D04: Codex staleDifferent 回归（1..13s A -> 14s 断连 -> 离线保存 A -> 14.1s 迟到不同电池 B 13.95/61°C -> 15s 新鲜 A -> 仍保留 61°C 与多电池冲突）
     func testRev7_D04_StaleDifferentBatteryThenFreshOnlineA_RemainsConflicted() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -2707,7 +2629,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
         func runScenario(onlineMono: TimeInterval, onlineWall: TimeInterval, expectBind: Bool) {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(
@@ -2769,7 +2690,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
         // Case 1: Dual-clock revocation at 14s + wall-only revocation at 16s -> mono-only 16.1s (wall=nil) lacks wall proof
         do {
-            let defaults = UserDefaults(suiteName: "rev7p1.missingWall.\(UUID().uuidString)")!
+            let defaults = InMemoryPreferences()
             let store = RideTripSidecarStore(userDefaults: defaults)
             let coord = RideSessionBatterySnapshotCoordinator()
             let sid = "s-missing-wall"
@@ -2785,7 +2706,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
         // Case 2: Dual-clock revocation at 14s + wall-only revocation at 16s -> wall-only 16.1s (mono=nil) lacks mono proof
         do {
-            let defaults = UserDefaults(suiteName: "rev7p1.missingMono.\(UUID().uuidString)")!
+            let defaults = InMemoryPreferences()
             let store = RideTripSidecarStore(userDefaults: defaults)
             let coord = RideSessionBatterySnapshotCoordinator()
             let sid = "s-missing-mono"
@@ -2809,7 +2730,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 1: Wall clock jumps forward (+60s) at wall-only disconnect, then NTP corrects back -> conservative refuse
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -2830,7 +2750,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         do {
             // 2a: Independent freeze/reload right after lateA (mono=15.0, captureWall=wall - 44.0) -> MUST stay unbound
             let fLate = makeLiveSchedulerFixture()
-            defer { fLate.defaults.removePersistentDomain(forName: fLate.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: fLate.scheduler, hub: fLate.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -2849,7 +2768,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
             // 2b: Strictly newer on both clocks (mono=16.1 > 14.0, captureWall=wall - 43.9 > wall - 44.0) -> binds 1000 Wh
             let fFresh = makeLiveSchedulerFixture()
-            defer { fFresh.defaults.removePersistentDomain(forName: fFresh.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: fFresh.scheduler, hub: fFresh.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -2871,7 +2789,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
     func testRev7P1_MixedClockRevocationPreservesMultiBMSConflictAndFrozenIdempotency() {
         let f = makeLiveSchedulerFixture()
-        defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
         let uuidA = "11111111-1111-1111-1111-111111111111"
         let uuidB = "22222222-2222-2222-2222-222222222222"
@@ -2916,7 +2833,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
         func runCycleScenario(lateMono: TimeInterval?, lateWall: TimeInterval, captureWall: TimeInterval? = nil, expectBind: Bool, tag: String) {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -2975,7 +2891,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
         // Part 1: Multi-BMS conflict priority preserved even when late B has stale mono=13.95s
         let f1 = makeLiveSchedulerFixture()
-        defer { f1.defaults.removePersistentDomain(forName: f1.suiteName) }
         for s in 1...14 {
             XCTAssertTrue(feedSchedulerTick(scheduler: f1.scheduler, hub: f1.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
         }
@@ -2998,9 +2913,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         assertUnboundMetadata(RideTripSidecarStore(userDefaults: f1.defaults).metadata(for: sid1))
 
         // Part 2: Pure wall-clock session (no monotonic timestamps) still rejects <= revWall and accepts > revWall
-        let suite2 = "ninebotdash.test.rev7p1.wallonly.\(UUID().uuidString)"
-        let defaults2 = UserDefaults(suiteName: suite2)!
-        defer { defaults2.removePersistentDomain(forName: suite2) }
+        let defaults2 = InMemoryPreferences()
         let coord = RideSessionBatterySnapshotCoordinator()
         let store2 = RideTripSidecarStore(userDefaults: defaults2)
         let sid2 = "wall-only-session-1"
@@ -3034,7 +2947,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
             tag: String
         ) {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -3093,7 +3005,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Non-finite captureWallTimestamp rejected without polluting watermarks, then valid 16.1 binds
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -3131,7 +3042,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 1 & 2: Stale dual-clock disconnects (mono=13.0 and mono=15.0) after t=16s wall-only disconnect must NOT clear wall-only revocation
         for staleMono in [13.0, 15.0] {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -3163,7 +3073,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 3: Newer dual-clock disconnect (mono=16.01, wall=W+16.01) keeps BOTH constraints active; 16.2 with captureWall=W+16.2 binds cleanly
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -3198,7 +3107,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // Subcase 4: Multi-BMS conflict priority preserved during stale dual-clock disconnect sequence
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -3240,7 +3148,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
             tag: String
         ) {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             _ = f.hub.setUserConfirmedBatteryProfile(profA, forDeviceUUID: uuidA)
             _ = f.hub.setUserConfirmedBatteryProfile(profB, forDeviceUUID: uuidB)
 
@@ -3334,7 +3241,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // must not overwrite live B telemetry while still triggering multi-BMS conflict.
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             _ = f.hub.setUserConfirmedBatteryProfile(profB, forDeviceUUID: uuidB)
             for s in 30...42 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), speedKmh: 36.0, bmsConnected: true, bmsUUID: uuidB, cellTempC: 30.0).didIngest)
@@ -3387,7 +3293,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
             tag: String
         ) {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             _ = f.hub.setUserConfirmedBatteryProfile(profA, forDeviceUUID: uuidA)
 
             // Trip 1 (1..14s): Battery A (1000 Wh), frozen at 15s, disconnected at 16s
@@ -3534,7 +3439,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
             tag: String
         ) {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(
@@ -3693,7 +3597,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
             tag: String
         ) {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(
@@ -3844,7 +3747,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
             tag: String
         ) {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(
@@ -4008,7 +3910,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 5. Multi-BMS conflict priority preserved after rollback invalid-UUID revocation
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), speedKmh: 36.0, bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -4064,7 +3965,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         }
 
         func setupSessionAndRevoke(_ path: RevocationPath) -> (
-            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, suiteName: String, defaults: UserDefaults),
+            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, defaults: InMemoryPreferences),
             sid: String
         ) {
             let f = makeLiveSchedulerFixture()
@@ -4129,7 +4030,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
             ]
             for c in cases {
                 let (f, sid) = setupSessionAndRevoke(path)
-                defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
                 var evA = BMSTelemetry(); evA.temperaturesC = [26.0]
                 if let m = c.mono { evA.lastUpdatedUptime = m }
@@ -4171,7 +4071,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         //    subsequent genuine reconnect (16.1 / W+6.1 / at W+6.2) -> binds 1000 Wh cleanly on Sidecar reload
         for path in [RevocationPath.deliveryWallOnlyDisconnect, .missingUUID, .invalidUUID, .explicitCaptureWallDisconnect] {
             let (f, sid) = setupSessionAndRevoke(path)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var preJumpA = BMSTelemetry(); preJumpA.temperaturesC = [26.0]; preJumpA.lastUpdatedUptime = 15.5
             f.hub.updateBMSTelemetry(preJumpA, connected: true, at: wall + 6.2, monotonicUptime: 15.5, captureWallTimestamp: wall + 15.5, deviceId: uuidA)
@@ -4194,7 +4093,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         //    arrives before genuine reconnect A (16.1 / W+6.1 / at W+6.2)
         do {
             let (f, sid) = setupSessionAndRevoke(.deliveryWallOnlyDisconnect)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var preJumpB = BMSTelemetry(); preJumpB.temperaturesC = [62.0]; preJumpB.lastUpdatedUptime = 15.5
             f.hub.updateBMSTelemetry(preJumpB, connected: true, at: wall + 6.2, monotonicUptime: 15.5, captureWallTimestamp: wall + 15.5, deviceId: uuidB)
@@ -4238,7 +4136,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         }
 
         func setupSessionAndRevoke(_ path: RevocationPath, revokeWall: TimeInterval) -> (
-            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, suiteName: String, defaults: UserDefaults),
+            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, defaults: InMemoryPreferences),
             sid: String
         ) {
             let f = makeLiveSchedulerFixture()
@@ -4300,7 +4198,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         for path in RevocationPath.allCases {
             for m in catchUpMatrix {
                 let (f, sid) = setupSessionAndRevoke(path, revokeWall: m.revokeWall)
-                defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
                 var oldA = BMSTelemetry(); oldA.temperaturesC = [26.0]; oldA.lastUpdatedUptime = 15.5
                 f.hub.updateBMSTelemetry(
@@ -4325,7 +4222,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         //    live scheduler tick binds 1000 Wh cleanly and reloads from Sidecar.
         for path in [RevocationPath.deliveryWallOnlyDisconnect, .missingUUID, .invalidUUID, .explicitCaptureWallDisconnect] {
             let (f, sid) = setupSessionAndRevoke(path, revokeWall: wall + 15.4)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var oldA = BMSTelemetry(); oldA.temperaturesC = [26.0]; oldA.lastUpdatedUptime = 15.5
             f.hub.updateBMSTelemetry(oldA, connected: true, at: wall + 15.60, monotonicUptime: 15.5, captureWallTimestamp: wall + 15.5, deviceId: uuidA)
@@ -4354,7 +4250,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 3. Cross-session isolation preserved: prior-session explicit capture-wall disconnect (W-44) cannot disconnect session 2.
         do {
             let f = makeLiveSchedulerFixture()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
             for s in 1...14 {
                 XCTAssertTrue(feedSchedulerTick(scheduler: f.scheduler, hub: f.hub, uptime: Double(s), wallTs: wall + Double(s), speedKmh: 36.0, bmsConnected: false, bmsUUID: nil, stableUUID: vehUUID).didIngest)
             }
@@ -4392,7 +4287,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         }
 
         func setupGen2Revoked(_ path: WallOnlyRevocation) -> (
-            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, suiteName: String, defaults: UserDefaults),
+            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, defaults: InMemoryPreferences),
             sid: String
         ) {
             let f = makeLiveSchedulerFixture()
@@ -4436,7 +4331,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
             ]
             for c in cases {
                 let (f, sid) = setupGen2Revoked(path)
-                defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
                 var evA = BMSTelemetry(); evA.temperaturesC = [26.0]; evA.lastUpdatedUptime = c.mono
                 f.hub.updateBMSTelemetry(evA, connected: true, at: wall + 15.60, monotonicUptime: c.mono, captureWallTimestamp: c.captureWall, connectionGeneration: c.gen, deviceId: uuidA)
@@ -4465,7 +4359,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         //    gen-3 Battery A AND live scheduler confirmation remain blocked from binding 1000 Wh.
         do {
             let (f, sid) = setupGen2Revoked(.deliveryWallOnlyDisconnect)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var lateB = BMSTelemetry(); lateB.temperaturesC = [62.0]; lateB.lastUpdatedUptime = 15.5
             f.hub.updateBMSTelemetry(lateB, connected: true, at: wall + 15.60, monotonicUptime: 15.5, captureWallTimestamp: wall + 15.5, connectionGeneration: 1, deviceId: uuidB)
@@ -4502,7 +4395,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         }
 
         func setupOnlineGen1() -> (
-            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, suiteName: String, defaults: UserDefaults),
+            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, defaults: InMemoryPreferences),
             sid: String
         ) {
             let f = makeLiveSchedulerFixture()
@@ -4534,7 +4427,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 1. All 4 paths: same-gen (gen=1, mono=nil) rollback revocation at W+6 MUST take effect and refuse delayed gen=1 frame.
         for path in WallOnlyRevocation.allCases {
             let (f, sid) = setupOnlineGen1()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             sendRollbackRevocation(path, hub: f.hub, gen: 1)
             XCTAssertTrue(f.hub.setUserConfirmedBatteryProfile(profA, forDeviceUUID: uuidA, allowActiveSessionBackfill: false))
@@ -4554,7 +4446,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 2. Two-step control: after gen=1 rollback revocation refuses old gen=1 frame, genuine gen=2 reconnect binds 1000 Wh.
         for path in WallOnlyRevocation.allCases {
             let (f, sid) = setupOnlineGen1()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             sendRollbackRevocation(path, hub: f.hub, gen: 1)
             XCTAssertTrue(f.hub.setUserConfirmedBatteryProfile(profA, forDeviceUUID: uuidA, allowActiveSessionBackfill: false))
@@ -4577,7 +4468,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 3. Strictly older gen=0 disconnect after gen=1 online MUST still be rejected as stale (live BMS stays connected).
         do {
             let (f, sid) = setupOnlineGen1()
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             sendRollbackRevocation(.deliveryWallOnlyDisconnect, hub: f.hub, gen: 0)
             XCTAssertTrue(f.hub.currentBMSState(atMonotonicUptime: 15.2).connected, "Strictly older gen=0 disconnect must be ignored")
@@ -4607,7 +4497,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         }
 
         func setupSequentialRevocation(_ firstPath: FirstRevocationPath) -> (
-            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, suiteName: String, defaults: UserDefaults),
+            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, defaults: InMemoryPreferences),
             sid: String
         ) {
             let f = makeLiveSchedulerFixture()
@@ -4644,7 +4534,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 1. All 4 first-revocation paths: delayed gen=3 frame (mono=16.1, W+15.5, at W+16.6) MUST NOT bypass second revocation.
         for path in FirstRevocationPath.allCases {
             let (f, sid) = setupSequentialRevocation(path)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var delayedGen3 = BMSTelemetry(); delayedGen3.temperaturesC = [26.0]; delayedGen3.lastUpdatedUptime = 16.1
             f.hub.updateBMSTelemetry(delayedGen3, connected: true, at: wall + 16.6, monotonicUptime: 16.1, captureWallTimestamp: wall + 15.5, connectionGeneration: 3, deviceId: uuidA)
@@ -4660,7 +4549,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 2. Two-step recovery: after gen=3 is refused, live scheduler confirmation binds 1000 Wh cleanly.
         for path in FirstRevocationPath.allCases {
             let (f, sid) = setupSequentialRevocation(path)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var delayedGen3 = BMSTelemetry(); delayedGen3.temperaturesC = [26.0]; delayedGen3.lastUpdatedUptime = 16.1
             f.hub.updateBMSTelemetry(delayedGen3, connected: true, at: wall + 16.6, monotonicUptime: 16.1, captureWallTimestamp: wall + 15.5, connectionGeneration: 3, deviceId: uuidA)
@@ -4694,7 +4582,7 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         }
 
         func setupGen2Revoked(_ path: WallOnlyRevocation, mono: TimeInterval? = nil) -> (
-            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, suiteName: String, defaults: UserDefaults),
+            f: (hub: CustomRideSessionHub, scheduler: LiveTelemetryScheduler, store: RideTripSidecarStore, defaults: InMemoryPreferences),
             sid: String
         ) {
             let f = makeLiveSchedulerFixture()
@@ -4727,7 +4615,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 1. All 4 wall-only gen=2 revocation paths: pure gen=3 (mono=nil, captureWall=W+15.5) recovers and binds 1000 Wh.
         for path in WallOnlyRevocation.allCases {
             let (f, sid) = setupGen2Revoked(path, mono: nil)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var pureGen3 = BMSTelemetry(); pureGen3.temperaturesC = [26.0]
             f.hub.updateBMSTelemetry(pureGen3, connected: true, at: wall + 15.6, monotonicUptime: nil, captureWallTimestamp: wall + 15.5, connectionGeneration: 3, deviceId: uuidA)
@@ -4744,7 +4631,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         //    pure gen=3 (mono=nil) MUST BE REFUSED, whereas gen=3 + mono=16.1 binds 1000 Wh.
         do {
             let (f, sid) = setupGen2Revoked(.deliveryWallOnlyDisconnect, mono: 16.0)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var pureGen3 = BMSTelemetry(); pureGen3.temperaturesC = [26.0]
             f.hub.updateBMSTelemetry(pureGen3, connected: true, at: wall + 15.6, monotonicUptime: nil, captureWallTimestamp: wall + 15.5, connectionGeneration: 3, deviceId: uuidA)
@@ -4763,7 +4649,6 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 3. Replay monotonic guard: gen=3 carrying stale mono=15.0 (<= historical lastEligibilityEventUptime) MUST BE REFUSED.
         do {
             let (f, sid) = setupGen2Revoked(.deliveryWallOnlyDisconnect, mono: nil)
-            defer { f.defaults.removePersistentDomain(forName: f.suiteName) }
 
             var staleMonoGen3 = BMSTelemetry(); staleMonoGen3.temperaturesC = [26.0]; staleMonoGen3.lastUpdatedUptime = 15.0
             f.hub.updateBMSTelemetry(staleMonoGen3, connected: true, at: wall + 15.6, monotonicUptime: 15.0, captureWallTimestamp: wall + 15.5, connectionGeneration: 3, deviceId: uuidA)

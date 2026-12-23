@@ -25,10 +25,21 @@ public enum RideHistoryPeriod: Equatable, Sendable {
 
 public struct RideHistoryFilter: Equatable, Sendable {
     public let vehicleOrTag: String?
+    /// REPORT-05: Strict tag-only filter (matches `metadata.tags` ONLY, never `vehicleSnapshotName`).
+    public let tag: String?
+    /// REPORT-05: Strict vehicle-name-only filter (matches `metadata.vehicleSnapshotName` ONLY, never `tags`).
+    public let vehicleName: String?
     public let batteryProfileId: String?
 
-    public init(vehicleOrTag: String? = nil, batteryProfileId: String? = nil) {
+    public init(
+        vehicleOrTag: String? = nil,
+        tag: String? = nil,
+        vehicleName: String? = nil,
+        batteryProfileId: String? = nil
+    ) {
         self.vehicleOrTag = vehicleOrTag?.isEmpty == true ? nil : vehicleOrTag
+        self.tag = tag?.isEmpty == true ? nil : tag
+        self.vehicleName = vehicleName?.isEmpty == true ? nil : vehicleName
         self.batteryProfileId = batteryProfileId?.isEmpty == true ? nil : batteryProfileId
     }
 
@@ -167,6 +178,13 @@ public enum RideHistoryAnalyzer {
         }
         let filteredAll = dedup.values.filter { trip in
             let meta = metadataByTripId[trip.id]
+            if let strictTag = filter.tag {
+                let tags = meta?.tags ?? []
+                if !tags.contains(strictTag) { return false }
+            }
+            if let strictVehicle = filter.vehicleName {
+                if (meta?.vehicleSnapshotName ?? "") != strictVehicle { return false }
+            }
             if let tag = filter.vehicleOrTag {
                 let tags = meta?.tags ?? []
                 let veh = meta?.vehicleSnapshotName ?? ""

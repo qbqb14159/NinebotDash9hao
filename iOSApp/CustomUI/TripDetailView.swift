@@ -39,6 +39,7 @@ private struct TripV3AnalyticsBundle: Sendable {
     let pro: RideProAnalyticsReport
     let dataQuality: RideDataQualityReport
     let timeline: [RideTimelineEvent]
+    let odometerCalibration: OdometerCalibrationReport
 }
 
 /// 功能 #6（V3 全面升级）：骑行黑匣子单次行程复盘页
@@ -79,7 +80,9 @@ struct TripDetailView: View {
     @State private var expandPro = false
     @State private var expandTimeline = false
     @State private var expandQuality = false
+    @State private var expandOdometerCalibration = true
     @State private var expandTagsSnapshot = false
+    @State private var pendingSuggestedOdoMultiplier: Double? = nil
 
     @State private var shareItem: CustomShareableURL?
     @State private var exportErrorMessage: String?
@@ -111,7 +114,7 @@ struct TripDetailView: View {
 
     private var analyticsTaskKey: String {
         let meta = tripMeta
-        return "\(currentTrip.id)-\(splitPreset.rawValue)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.electricityCostEnabled)-\(meta.batteryDeviceUUID ?? "")-\(meta.batterySnapshotLabel ?? "")-\(meta.batteryCapacityAh ?? -1)-\(meta.batteryNominalVoltageV ?? -1)-\(meta.batteryNominalWh ?? -1)"
+        return "\(currentTrip.id)-\(splitPreset.rawValue)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.electricityCostEnabled)-\(customStore.effectiveOdometerMultiplier)-\(meta.batteryDeviceUUID ?? "")-\(meta.batterySnapshotLabel ?? "")-\(meta.batteryCapacityAh ?? -1)-\(meta.batteryNominalVoltageV ?? -1)-\(meta.batteryNominalWh ?? -1)-\(meta.odometerSnapshot?.rawVehicleOdoKm ?? -1)-\(meta.odometerSnapshot?.appliedMultiplier ?? -1)"
     }
 
     var body: some View {
@@ -123,6 +126,7 @@ struct TripDetailView: View {
                 interactiveChartCard
 
                 if let bundle = analytics {
+                    odometerCalibrationSection(bundle.odometerCalibration)
                     behaviorSection(bundle.behavior)
                     powerEnergySection(bundle.powerEnergy)
                     batterySection(bundle.battery)
@@ -220,9 +224,12 @@ struct TripDetailView: View {
         let powerCfg = extStore.powerEnergyConfig()
         let splitCfg = RideSplitConfig(splitLengthKm: splitPreset.rawValue, powerEnergyConfig: powerCfg)
         // V3-03 Rev 2: Strictly use this trip's own historical bound battery snapshot (never fall back to current battery config).
-        let histCap = RideBatterySnapshotResolver.resolvedHistoricalCapacity(for: extStore.metadata(for: targetTrip.id))
+        let meta = extStore.metadata(for: targetTrip.id)
+        let histCap = RideBatterySnapshotResolver.resolvedHistoricalCapacity(for: meta)
         let batCfg = RideBatteryConfig(confirmedCapacityAh: histCap?.capacityAh)
         let nominalPackWh: Double? = histCap?.nominalWh
+        let odoSnap = meta.odometerSnapshot
+        let currentOdoMult = customStore.effectiveOdometerMultiplier
 
         let bundle = await Task.detached(priority: .userInitiated) { () -> TripV3AnalyticsBundle in
             let beh = RideBehaviorAnalyzer.analyze(trip: targetTrip)
@@ -232,13 +239,160 @@ struct TripDetailView: View {
             let pro = RideProAnalyzer.analyze(trip: targetTrip, nominalPackWh: nominalPackWh)
             let dq = RideDataQualityAnalyzer.analyze(trip: targetTrip, powerReport: pwr, batteryReport: bat)
             let tl = RideEventTimelineBuilder.build(trip: targetTrip, behavior: beh, power: pwr, battery: bat, pro: pro)
+            let odo = OdometerCalibrationAnalyzer.analyze(
+                trip: targetTrip,
+                snapshot: odoSnap,
+                currentEffectiveMultiplier: currentOdoMult
+            )
             return TripV3AnalyticsBundle(
-                behavior: beh, powerEnergy: pwr, battery: bat, splits: spl, pro: pro, dataQuality: dq, timeline: tl
+                behavior: beh, powerEnergy: pwr, battery: bat, splits: spl, pro: pro, dataQuality: dq, timeline: tl, odometerCalibration: odo
             )
         }.value
 
         self.analytics = bundle
         self.isAnalyzing = false
+    }
+
+    // MARK: - DIST-01: Odometer Calibration & GPS Cross-Check
+
+    private func odometerCalibrationSection(_ r: OdometerCalibrationReport) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    expandOdometerCalibration.toggle()
+                }
+            } label: {
+                HStack {
+                    CustomCardHeader(
+                        title: "仪表里程校准与 GPS 对照",
+                        systemImage: "ruler.fill",
+                        trailingText: r.credibility.displayLabel,
+                        tint: .teal
+                    )
+                    Image(systemName: expandOdometerCalibration ? "chevron.up" : "chevron.down")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .buttonStyle(.plain)
+
+            if expandOdometerCalibration {
+                if !r.isAvailable {
+                    Text(r.unavailableReason?.displayText ?? "原车仪表里程对照不可用")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+                        odoMetricTile(r.rawDeltaVsGpsKm != nil ? "原车仪表里程" : "原车仪表有效累计", r.rawVehicleOdoKm.map { String(format: "%.2f km", $0) } ?? "--")
+                        odoMetricTile("里程校准倍率", r.appliedMultiplier.map { String(format: "%.3f×", $0) } ?? "--")
+                        odoMetricTile(r.rawDeltaVsGpsKm != nil ? "校准后仪表里程" : "校准后有效累计", r.calibratedVehicleOdoKm.map { String(format: "%.2f km", $0) } ?? "--")
+                        odoMetricTile("GPS 有效轨迹里程", String(format: "%.2f km", r.independentGpsKm))
+                        odoMetricTile("当前骑行统计里程", String(format: "%.2f km", r.recordedSummaryKm))
+                        odoMetricTile("GPS / 配对覆盖率", String(format: "%.0f%% / %.0f%%", r.gpsCoverageRatio * 100.0, r.pairedCoverageRatio * 100.0))
+                    }
+
+                    if let rawDk = r.rawDeltaVsGpsKm, let rawDp = r.rawDeltaVsGpsPercent,
+                       let calDk = r.calibratedDeltaVsGpsKm, let calDp = r.calibratedDeltaVsGpsPercent {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(format: "全程校准前 vs GPS：%@%.2f km (%@%.1f%%)", rawDk >= 0 ? "+" : "", rawDk, rawDp >= 0 ? "+" : "", rawDp))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Text(String(format: "全程校准后 vs GPS：%@%.2f km (%@%.1f%%)", calDk >= 0 ? "+" : "", calDk, calDp >= 0 ? "+" : "", calDp))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(abs(calDp) <= 3.0 ? Color.green : Color.orange)
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    } else if let pRawDk = r.pairedRawDeltaVsGpsKm, let pRawDp = r.pairedRawDeltaVsGpsPercent,
+                              let pCalDk = r.pairedCalibratedDeltaVsGpsKm, let pCalDp = r.pairedCalibratedDeltaVsGpsPercent,
+                              let pOdo = r.pairedValidOdoKm, let pGps = r.pairedValidGpsKm {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(String(format: "同有效区间对照（配对覆盖 %.0f%% · 仪表 %.2f km vs GPS %.2f km）", r.pairedCoverageRatio * 100.0, pOdo, pGps))
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                            Text(String(format: "同区间校准前：%@%.2f km (%@%.1f%%)", pRawDk >= 0 ? "+" : "", pRawDk, pRawDp >= 0 ? "+" : "", pRawDp))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Text(String(format: "同区间校准后：%@%.2f km (%@%.1f%%)", pCalDk >= 0 ? "+" : "", pCalDk, pCalDp >= 0 ? "+" : "", pCalDp))
+                                .font(.caption2.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(abs(pCalDp) <= 3.0 ? Color.green : Color.orange)
+                        }
+                        .padding(8)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+
+                    if let suggested = r.suggestedMultiplier {
+                        HStack(spacing: 10) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(String(format: "建议里程倍率：%.3f×", suggested))
+                                    .font(.caption.weight(.bold).monospacedDigit())
+                                Text("基于同有效区间 GPS 与原车仪表比值计算，需您确认后生效")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("应用倍率") {
+                                pendingSuggestedOdoMultiplier = suggested
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(Color.teal.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    } else if let skip = r.suggestionSkipReason {
+                        Text(skip)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    ForEach(r.notes, id: \.self) { note in
+                        Text("• \(note)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .customNativeCard()
+        .alert(
+            "确认应用建议里程倍率",
+            isPresented: Binding(
+                get: { pendingSuggestedOdoMultiplier != nil },
+                set: { if !$0 { pendingSuggestedOdoMultiplier = nil } }
+            )
+        ) {
+            if let s = pendingSuggestedOdoMultiplier {
+                Button(String(format: "设为独立倍率 %.3f×", s)) {
+                    customStore.applySuggestedOdometerMultiplier(s)
+                    pendingSuggestedOdoMultiplier = nil
+                }
+            }
+            Button("取消", role: .cancel) {
+                pendingSuggestedOdoMultiplier = nil
+            }
+        } message: {
+            if let s = pendingSuggestedOdoMultiplier {
+                Text(String(format: "将仪表里程校准设为独立倍率 %.3f×（不影响历史行程已锁定的原始数据，也不替换现有骑行统计权威里程）。", s))
+            }
+        }
+    }
+
+    private func odoMetricTile(_ title: String, _ value: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            Text(value)
+                .font(.subheadline.weight(.bold).monospacedDigit())
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
     }
 
     // MARK: - Quick Actions (Playback / Poster / Manual Route)

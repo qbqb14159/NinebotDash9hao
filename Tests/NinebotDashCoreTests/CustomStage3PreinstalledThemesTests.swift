@@ -14,9 +14,7 @@ final class CustomStage3PreinstalledThemesTests: XCTestCase {
         let tempDir = try makeTempDir()
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        let suiteName = "custom.stage3.test.\(UUID().uuidString)"
-        let defaults = UserDefaults(suiteName: suiteName)!
-        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let defaults = InMemoryPreferences()
 
         let store = HotThemeStore(baseDirectory: tempDir)
         let report = CustomPreinstalledThemeInstaller.installBundledIfNeeded(

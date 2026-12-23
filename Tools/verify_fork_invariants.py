@@ -643,6 +643,44 @@ class InvariantChecker:
             else:
                 self.ok(f"Batch 4 基线交付物就绪: {doc_rel}")
 
+    def check_release_hygiene_invariants(self) -> None:
+        # 1. .gitignore must block internal handoff / lock files from being accidentally committed
+        gitignore_path = self.root / ".gitignore"
+        if not gitignore_path.is_file():
+            self.fail(".gitignore 不存在，无法校验临时文件隔离规则")
+        else:
+            gi_lines = {ln.strip() for ln in gitignore_path.read_text(encoding="utf-8").splitlines()}
+            required_ignores = (".handoff.md", "Custom/.release_version.json.lock")
+            missing_ignores = [item for item in required_ignores if item not in gi_lines]
+            if missing_ignores:
+                self.fail(f".gitignore 缺少发版卫生隔离规则: {missing_ignores}")
+            else:
+                self.ok(".gitignore 已屏蔽内部交接文档与版本锁文件")
+
+        # 2. Release notes validator must exist and be wired into ci_publish_release.py
+        self.require_contains(
+            "Tools/verify_release_notes.py",
+            ["def validate_release_notes_text", "def validate_release_notes_file"],
+            "Release Notes 自动化门禁脚本",
+        )
+        self.require_contains(
+            "Tools/ci_publish_release.py",
+            ["validate_release_notes_file", "--notes-file"],
+            "ci_publish_release.py Release Notes 强校验与 --notes-file 挂钩",
+        )
+
+        # 3. Forbid inline `gh release ... --notes "..."` in release scripts (prevents shell backtick eating)
+        inline_notes_re = re.compile(r"gh\s+release\s+(?:create|edit)\b[^\n]*\s--notes\s")
+        for script_rel in ("Tools/ci_publish_release.py", "Tools/auto_release.sh"):
+            sp = self.root / script_rel
+            if not sp.is_file():
+                continue
+            txt = sp.read_text(encoding="utf-8", errors="replace")
+            if inline_notes_re.search(txt):
+                self.fail(f"{script_rel} 存在危险的内联 `--notes` 传参（必须改用 `--notes-file` 防止反引号吞字）")
+            else:
+                self.ok(f"{script_rel} 未使用内联 `--notes` 传参")
+
     def run_all(self) -> int:
         print(f"=== NinebotDash9hao Fork 不变量验收 ({self.root}) ===")
         self.check_app_names()
@@ -653,6 +691,7 @@ class InvariantChecker:
         self.check_stage1_stage2_custom_invariants()
         self.check_custom_version_invariants()
         self.check_batch1_to_4_cross_platform_invariants()
+        self.check_release_hygiene_invariants()
         print(f"=== 结果: {len(self.passes)} 项通过, {len(self.failures)} 项失败 ===")
         return 0 if not self.failures else 1
 

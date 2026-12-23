@@ -118,6 +118,8 @@ public final class CyclingNavigationEngine {
     private var lastUpdateUptime: Double = -.infinity
     private var lastAcceptedFixUptime: Double = -.infinity
     private var lastGcj02: NavigationGeoPoint?
+    /// Last non-planning active navigation HUD snapshot for exact progress restoration when a route switch fails/cancels (NAV-18).
+    private var lastActiveNavigationHUD: NavigationHUDState?
     // Cached full-route off-route recovery to avoid scanning 10k+ segments at 30 Hz between 1 Hz GPS fixes
     private var lastFullRecoveryPoint: NavigationGeoPoint?
     private var lastFullRecoveryHadCourse: Bool = false
@@ -186,6 +188,7 @@ public final class CyclingNavigationEngine {
             offRouteSinceUptime = nil
             smoothedSnapWeight = 0.0
             hasSnapInit = false
+            lastActiveNavigationHUD = nil
             clearFullRecoveryCacheLocked()
             if isReroute && uptime > 0 {
                 lastRerouteUptime = uptime
@@ -220,6 +223,54 @@ public final class CyclingNavigationEngine {
         }
     }
 
+    /// Returns the real live progress HUD state for the currently active committed route (NAV-18).
+    /// Always reflects the latest `matchedCumulativeMeters` (including progress advanced while a route switch was planning),
+    /// NEVER resetting remaining distance/duration back to `route.totalDistanceMeters`.
+    public func currentActiveNavigationHUDState() -> NavigationHUDState? {
+        lock.withLock {
+            guard let route = activeRoute, !flattened.isEmpty else { return nil }
+            let totalDist = max(route.totalDistanceMeters, flattened.last?.cumulativeMeters ?? 0.0)
+            let clampedMatched = min(max(0.0, matchedCumulativeMeters), totalDist)
+            let remainingMeters = max(0.0, totalDist - clampedMatched)
+            let progress = totalDist > 0.0 ? min(max(clampedMatched / totalDist, 0.0), 1.0) : 0.0
+            let remainingDuration = max(0.0, route.totalDurationSeconds * (1.0 - progress))
+            let base = lastActiveNavigationHUD
+            return NavigationHUDState(
+                status: .navigating,
+                travelMode: route.travelMode,
+                destinationName: route.destinationName,
+                maneuver: base?.maneuver ?? .straight,
+                nextTurnDistanceMeters: base?.nextTurnDistanceMeters ?? remainingMeters,
+                nextRoadName: base?.nextRoadName ?? "",
+                instructionText: base?.instructionText ?? "",
+                remainingDistanceMeters: remainingMeters,
+                remainingDurationSeconds: remainingDuration,
+                routeProgress: progress,
+                offRouteMeters: base?.offRouteMeters ?? 0.0,
+                hasMapBackdrop: base?.hasMapBackdrop ?? false,
+                mapBackdropOffsetX: base?.mapBackdropOffsetX ?? 0.0,
+                mapBackdropOffsetY: base?.mapBackdropOffsetY ?? 0.0,
+                mapBackdropScale: base?.mapBackdropScale ?? 1.0,
+                mapBackdropTilePx: base?.mapBackdropTilePx ?? 512,
+                mapBackdropToken: base?.mapBackdropToken ?? 0,
+                mapHeadingDeg: base?.mapHeadingDeg ?? 0.0,
+                riderHeadingDeg: base?.riderHeadingDeg ?? 0.0,
+                isNorthUp: base?.isNorthUp ?? northUpEnabled,
+                mapScaleMetersPerPx: base?.mapScaleMetersPerPx ?? smoothedMetersPerPx,
+                upcomingPoints: base?.upcomingPoints ?? [],
+                passedPoints: base?.passedPoints ?? [],
+                hasNextTurnPoint: base?.hasNextTurnPoint ?? false,
+                nextTurnX: base?.nextTurnX ?? 0.0,
+                nextTurnY: base?.nextTurnY ?? 0.0,
+                hasDestPoint: base?.hasDestPoint ?? false,
+                destX: base?.destX ?? 0.0,
+                destY: base?.destY ?? 0.0,
+                isDemoRoute: false,
+                simpleMode: base?.simpleMode ?? false
+            )
+        }
+    }
+
     public func stopNavigation() {
         lock.withLock {
             stopNavigationLocked()
@@ -243,6 +294,7 @@ public final class CyclingNavigationEngine {
         hasSnapInit = false
         hasHeadingInit = false
         hasMovingHeading = false
+        lastActiveNavigationHUD = nil
         clearFullRecoveryCacheLocked()
     }
 
@@ -856,6 +908,13 @@ public final class CyclingNavigationEngine {
             isDemoRoute: false,
             simpleMode: prep.simpleMode
         )
+        if prep.status == .navigating || prep.status == .rerouting || prep.status == .planning {
+            lock.withLock {
+                if activeRoute != nil && !flattened.isEmpty {
+                    lastActiveNavigationHUD = hud
+                }
+            }
+        }
         return UpdateOutput(hudState: hud, shouldRequestReroute: prep.shouldRequestReroute, currentGcj02: prep.currentGcj02)
     }
 

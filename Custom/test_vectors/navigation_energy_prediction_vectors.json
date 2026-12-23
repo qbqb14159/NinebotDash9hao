@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 1,
+  "feature": "navigation_energy_prediction",
+  "tolerance": 1e-4,
+  "scenarios": [
+    {
+      "name": "yanyang_bms_ah_with_reliable_history_and_live_blend",
+      "battery": {
+        "isDemoOrPreview": false,
+        "bmsConnected": true,
+        "bmsIsFresh": true,
+        "bmsSocPercent": 80,
+        "bmsRemainingAh": 40.0,
+        "bmsDesignAh": 50.0,
+        "bmsNominalVoltageV": 72.0,
+        "vehicleBleConnected": true,
+        "vehicleSocPercent": 78,
+        "activeDeviceUUID": "11111111-2222-3333-4444-555555555555",
+        "confirmedProfilePackWh": 3600.0
+      },
+      "liveEnergy": {
+        "rollingWhPerKm": 40.0,
+        "rollingWindowKm": 1.65,
+        "sessionDistanceKm": 2.0,
+        "sessionConsumedWh": 80.0,
+        "sessionRegenWh": 4.0
+      },
+      "baseline": {
+        "scope": "exact_uuid",
+        "weightedWhPerKm": 32.0,
+        "p25WhPerKm": 28.0,
+        "p75WhPerKm": 36.0,
+        "sampleTripCount": 5,
+        "sampleDistanceKm": 42.0,
+        "historicalAvgSpeedKmh": 30.0
+      },
+      "target": {
+        "isNavigating": true,
+        "isArrived": false,
+        "isRerouting": false,
+        "isDemoRoute": false,
+        "remainingDistanceMeters": 20000.0,
+        "remainingDurationSeconds": 2400.0,
+        "routeTotalDistanceMeters": 25000.0,
+        "trafficLightsCount": 15,
+        "travelMode": "electrobike",
+        "usedLongDistanceFallback": false
+      },
+      "expected": {
+        "isAvailable": true,
+        "isArrived": false,
+        "unavailableReason": null,
+        "confidence": "high",
+        "batterySource": "yanyang_bms_ah",
+        "liveBlendWeight": 0.375,
+        "routeAdjustmentFactor": 1.0,
+        "effectiveWhPerKm": 35.0,
+        "estimatedConsumptionWh": 700.0,
+        "arrivalSocPercent": 60.5555555556,
+        "canReachDestination": true,
+        "roundTripDistanceKm": 45.0,
+        "roundTripArrivalSocPercent": 36.25,
+        "canCompleteRoundTrip": true
+      }
+    },
+    {
+      "name": "planning_high_traffic_lights_and_insufficient_battery_shortfall",
+      "battery": {
+        "isDemoOrPreview": false,
+        "bmsConnected": true,
+        "bmsIsFresh": true,
+        "bmsSocPercent": 20,
+        "bmsRemainingAh": null,
+        "bmsDesignAh": 50.0,
+        "bmsNominalVoltageV": 72.0,
+        "vehicleBleConnected": false,
+        "vehicleSocPercent": null,
+        "activeDeviceUUID": "11111111-2222-3333-4444-555555555555",
+        "confirmedProfilePackWh": 3600.0
+      },
+      "liveEnergy": {
+        "rollingWhPerKm": null,
+        "rollingWindowKm": 0.0,
+        "sessionDistanceKm": 0.0,
+        "sessionConsumedWh": 0.0,
+        "sessionRegenWh": 0.0
+      },
+      "baseline": {
+        "scope": "exact_uuid",
+        "weightedWhPerKm": 40.0,
+        "p25WhPerKm": 36.0,
+        "p75WhPerKm": 44.0,
+        "sampleTripCount": 4,
+        "sampleDistanceKm": 25.0,
+        "historicalAvgSpeedKmh": 25.0
+      },
+      "target": {
+        "isNavigating": false,
+        "isArrived": false,
+        "isRerouting": false,
+        "isDemoRoute": false,
+        "remainingDistanceMeters": 20000.0,
+        "remainingDurationSeconds": 2880.0,
+        "routeTotalDistanceMeters": 20000.0,
+        "trafficLightsCount": 50,
+        "travelMode": "electrobike",
+        "usedLongDistanceFallback": false
+      },
+      "expected": {
+        "isAvailable": true,
+        "isArrived": false,
+        "unavailableReason": null,
+        "confidence": "medium",
+        "batterySource": "yanyang_bms_soc",
+        "liveBlendWeight": 0.0,
+        "routeAdjustmentFactor": 1.03,
+        "effectiveWhPerKm": 41.2,
+        "estimatedConsumptionWh": 824.0,
+        "arrivalSocPercent": -2.8888888889,
+        "canReachDestination": false,
+        "roundTripDistanceKm": 40.0,
+        "roundTripArrivalSocPercent": -25.7777777778,
+        "canCompleteRoundTrip": false
+      }
+    },
+    {
+      "name": "missing_capacity_strictly_unavailable",
+      "battery": {
+        "isDemoOrPreview": false,
+        "bmsConnected": false,
+        "bmsIsFresh": false,
+        "bmsSocPercent": null,
+        "bmsRemainingAh": null,
+        "bmsDesignAh": null,
+        "bmsNominalVoltageV": null,
+        "vehicleBleConnected": true,
+        "vehicleSocPercent": 75,
+        "activeDeviceUUID": "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE",
+        "confirmedProfilePackWh": null
+      },
+      "liveEnergy": {
+        "rollingWhPerKm": 30.0,
+        "rollingWindowKm": 2.0,
+        "sessionDistanceKm": 2.0,
+        "sessionConsumedWh": 60.0,
+        "sessionRegenWh": 0.0
+      },
+      "baseline": {
+        "scope": "exact_uuid",
+        "weightedWhPerKm": 30.0,
+        "p25WhPerKm": 28.0,
+        "p75WhPerKm": 32.0,
+        "sampleTripCount": 3,
+        "sampleDistanceKm": 15.0,
+        "historicalAvgSpeedKmh": 25.0
+      },
+      "target": {
+        "isNavigating": true,
+        "isArrived": false,
+        "isRerouting": false,
+        "isDemoRoute": false,
+        "remainingDistanceMeters": 10000.0,
+        "remainingDurationSeconds": 1200.0,
+        "routeTotalDistanceMeters": 12000.0,
+        "trafficLightsCount": 5,
+        "travelMode": "electrobike",
+        "usedLongDistanceFallback": false
+      },
+      "expected": {
+        "isAvailable": false,
+        "isArrived": false,
+        "unavailableReason": "missing_battery_capacity",
+        "confidence": null,
+        "batterySource": null,
+        "liveBlendWeight": 0.0,
+        "routeAdjustmentFactor": 1.0,
+        "effectiveWhPerKm": null,
+        "estimatedConsumptionWh": null,
+        "arrivalSocPercent": null,
+        "canReachDestination": false,
+        "roundTripDistanceKm": 0.0,
+        "roundTripArrivalSocPercent": null,
+        "canCompleteRoundTrip": false
+      }
+    },
+    {
+      "name": "insufficient_energy_samples_no_fake_default",
+      "battery": {
+        "isDemoOrPreview": false,
+        "bmsConnected": true,
+        "bmsIsFresh": true,
+        "bmsSocPercent": 90,
+        "bmsRemainingAh": 45.0,
+        "bmsDesignAh": 50.0,
+        "bmsNominalVoltageV": 72.0,
+        "vehicleBleConnected": false,
+        "vehicleSocPercent": null,
+        "activeDeviceUUID": "11111111-2222-3333-4444-555555555555",
+        "confirmedProfilePackWh": 3600.0
+      },
+      "liveEnergy": {
+        "rollingWhPerKm": 30.0,
+        "rollingWindowKm": 0.6,
+        "sessionDistanceKm": 0.6,
+        "sessionConsumedWh": 18.0,
+        "sessionRegenWh": 0.0
+      },
+      "baseline": {
+        "scope": "none",
+        "weightedWhPerKm": null,
+        "p25WhPerKm": null,
+        "p75WhPerKm": null,
+        "sampleTripCount": 0,
+        "sampleDistanceKm": 0.0,
+        "historicalAvgSpeedKmh": null
+      },
+      "target": {
+        "isNavigating": true,
+        "isArrived": false,
+        "isRerouting": false,
+        "isDemoRoute": false,
+        "remainingDistanceMeters": 8000.0,
+        "remainingDurationSeconds": 1000.0,
+        "routeTotalDistanceMeters": 8600.0,
+        "trafficLightsCount": 4,
+        "travelMode": "electrobike",
+        "usedLongDistanceFallback": false
+      },
+      "expected": {
+        "isAvailable": false,
+        "isArrived": false,
+        "unavailableReason": "insufficient_energy_data",
+        "confidence": null,
+        "batterySource": null,
+        "liveBlendWeight": 0.0,
+        "routeAdjustmentFactor": 1.0,
+        "effectiveWhPerKm": null,
+        "estimatedConsumptionWh": null,
+        "arrivalSocPercent": null,
+        "canReachDestination": false,
+        "roundTripDistanceKm": 0.0,
+        "roundTripArrivalSocPercent": null,
+        "canCompleteRoundTrip": false
+      }
+    }
+  ]
+}
