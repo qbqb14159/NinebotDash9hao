@@ -1,7 +1,7 @@
 <div align="center">
   <img src="assets/app-icon.png" alt="NinebotDash Icon" width="112" />
   <h1>九号仪表投屏（NinebotDash9hao 定制移植版）</h1>
-  <p><strong>基于 <a href="https://github.com/zyfzsi/NinebotDash">zyfzsi/NinebotDash</a> v1.7.2 (Build 35) 定制移植 · 当前定制版 <code>v1.7.2-custom.5</code> (Build 40) · 保留 GPL-3.0 与 NOTICE 署名</strong></p>
+  <p><strong>基于 <a href="https://github.com/zyfzsi/NinebotDash">zyfzsi/NinebotDash</a> v1.7.2 (Build 35) 定制移植 · 当前定制版 <code>v1.7.2-custom.6</code> (Build 41) · 保留 GPL-3.0 与 NOTICE 署名</strong></p>
   <p>
     <a href="https://github.com/qbqb14159/NinebotDash9hao/releases/latest">
       <img src="https://img.shields.io/github/v/release/qbqb14159/NinebotDash9hao?label=NinebotDash9hao%20Release&color=0ea5e9&style=flat-square" alt="NinebotDash9hao Latest Release" />
@@ -14,17 +14,27 @@
   </p>
 </div>
 
+## 下载定制版 · Build 41
+
+[Android 正式签名 APK](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.6/NinebotDash9hao-Android-1.7.2-custom.6-build41-release.apk) · [iOS 未签名 IPA（需自行签名）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.6/NinebotDash9hao-1.7.2-custom.6-build41-unsigned.ipa) · [更新说明与 SHA-256 校验文件](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.2-custom.6)
+
+- **锁屏导航**：请先允许后台定位。确认路线后锁屏等待车辆连接，或骑行中投屏断开时，手机仍会更新导航进度、判断偏航并播报语音。行驶中若定位中断，应用会尝试恢复定位。
+- **彦阳 15S 电池**：修复部分车型到达电量持续显示 `--` 的问题。导航按电芯类型估算标称电压，15 串三元锂为 54.75 V，磷酸铁锂为 48 V。
+- **Android 新增**：到达电量与返程提示、仪表里程与 GPS 对照、行程标签编辑、周期报告及脱敏海报分享。
+
+本版尚未完成双端实车路测。到达电量仅供参考，请预留安全余量。
+
 > **本移植版（`custom` 分支）核心定制特性（零行改动上游 31 套内置主题源码，采用方案 A 独立定制版本 `vX.Y.Z-custom.N` 与单调递增值 Build）**：
 >
 > 1. **重构 4-Tab 原生座舱 UI（仪表 · 骑行 · 导航 · 设置）**：
 >    - 将「骑行记录（黑匣子）」提升为底栏一级 Tab，精简仪表首页重复卡片；
 >    - 设备连接（九号原车 BLE + 彦阳 YYBMS / 智能保护板）收口至仪表首页顶部实时状态胶囊、右上角天线按钮与设置页首项入口，默认隐藏外置控制器 UI 入口（仅保留底层驱动兼容）。
-> 2. **骑行记录 V3、周期报告与隐私安全海报（iOS 已发布 `v1.7.2-custom.5`，Android 即将 1:1 对齐）**：
+> 2. **骑行记录 V3、周期报告与脱敏海报（iOS 与 Android 均已发布）**：
 >    - 完整骑行复盘、历史统计、专业能耗分析、离线回放与 `RideTripSidecarMetadata` 无侵入 Sidecar 存储（不改 V1/V2 Schema）；
 >    - **周 / 月 / 年骑行周期报告**：支持按标签/电池/时间段筛选、环比对比、5 项严格历史基线个人纪录（`NEW PR`）、电费估算开关，以及可切换 300m 起终点隐私脱敏的矢量足迹与长图海报分享；
 >    - **地图投影与 300m 隐私安全门禁**：支持跨 `±180°` 日期变更线与高纬度球面/平面弦双校验；投影异常或画布无可见线段时自动降级为已脱敏分段矢量画布，绝不回退泄露原始轨迹。
 > 3. **导航到达电量估算与返程判断（手机 + 仪表投屏同源）**：
->    - 结合历史同类电池/行程能耗基线与当前实时剩余能量（严格隔离 BMS 5s / 原车 BLE 45s 字段级新鲜度与容量归属），在导航页卡片与投屏浮窗同步预测**到达剩余电量 / 续航**与**返程电量充足性**；
+>    - 结合历史骑行能耗与当前剩余电量，在导航页和仪表上同步估算**到达电量、续航与返程余量**。BMS 电量百分比和剩余容量分别按 15 秒判断是否过期，功率更新不会延长电量有效期；原车蓝牙电量有效期为 45 秒。
 >    - 偏航重算时锁定初始路线总长并显式标注估算模式，规划取消或失败时无损恢复正在进行的真实导航进度与目的地。
 > 4. **霍尔/GPS 速度校准 & 独立仪表里程倍率校准**：
 >    - **测速校准（`HallGPSSpeedCalibrator`）**：稳态巡航偏差检测弹窗 + 手动倍率 `0.50–1.50×` + 可选 IMU 超前补偿；
@@ -38,8 +48,6 @@
 >    - 智能 BMS（彦阳 / ANT）完整生命周期隔离状态机：按外设隔离历史取消回调与延迟重连、显式 UUID 严格防串台、分包 BLE 广播按字段合并名称、共享/非相邻复用 Notify 特征值自动物理重连隔离旧通道迟到回包。
 > 7. **工程化上游同步与零冲突发版流水线**：
 >    - 提供 `Tools/sync_upstream.sh`、`Tools/verify_fork_invariants.py`（47 项跨端不变量）、`Tools/verify_release_notes.py`、`Tools/auto_release.sh` 与跨平台黄金测试向量（`Custom/test_vectors/*.json`），确保 iOS / Android 算法 1:1 对齐。
->
-> > **当前发布说明**：`v1.7.2-custom.5` (Build 40) 为 **iOS 独立发版**（仅含 iOS 无签名 IPA，需自签安装）；Android 端将基于本版冻结基线与跨平台黄金向量完成 1:1 移植后发布。
 
 > **许可与反 Anthropic/Claude 独立声明**：本仓库整体源代码继续严格遵循上游 **[GNU General Public License v3.0 (GPL-3.0-only)](LICENSE)** 与 **[NOTICE](NOTICE)**（不附加 GPL-3.0 禁止的额外限制）。本移植版独立维护的原创说明文档及维护者立场声明参考 **[MIT + NO CLAUDE License (`MITNC-1.0`)](https://github.com/the-shop/mitnc)**，明确反对并拒绝 Anthropic, PBC 及其旗下 Claude、Claude Code、ClaudeBot 等模型、爬虫与训练流水线对本移植版原创内容的抓取、训练、微调与评估使用。
 
@@ -111,7 +119,7 @@
 </div>
 
 > [!TIP]
-> **安装包直达下载（iOS IPA / Android APK，完全免费开源）**
+> **以下为上游原版下载。如需定制版，请前往 [NinebotDash9hao 最新发布页](https://github.com/qbqb14159/NinebotDash9hao/releases/latest)。**
 > - **国内高速下载（夸克网盘，无法下载 GitHub 时推荐）**：👉 **[https://pan.quark.cn/s/2739c601a8be](https://pan.quark.cn/s/2739c601a8be)**
 > - **GitHub 官方发布源**：[GitHub Releases 最新版本](https://github.com/zyfzsi/NinebotDash/releases/latest)
 
@@ -269,7 +277,7 @@ NinebotDash 已在 iOS / Android 双端内置独立的 **「仪表主题画廊�
 
 ### 1. 安装应用
 
-选择任意渠道下载对应安装包（双渠道同步更新）：
+安装定制版请从 [NinebotDash9hao 最新发布页](https://github.com/qbqb14159/NinebotDash9hao/releases/latest) 下载。以下两个渠道提供的是上游原版：
 
 - **国内高速下载（夸克网盘，推荐）**：👉 **[https://pan.quark.cn/s/2739c601a8be](https://pan.quark.cn/s/2739c601a8be)**
 - **GitHub 官方源**：前往 [Releases 页面](https://github.com/zyfzsi/NinebotDash/releases/latest) 下载
