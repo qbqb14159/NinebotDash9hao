@@ -9,8 +9,9 @@
 - **智能 BMS & 后台 Wi-Fi 链路十轮稳定性加固**：落地 `BMSConnectionLifecycleCoordinator` 与 `BMSDiscoveredCandidateCache`，解决连续取消超时延迟重连的旧回调隔离、显式 UUID 防同名串台、BLE 分包广播按字段合并、ANT 共享及非相邻复用 Notify 特征值强制物理重连隔离、以及家用模糊网段后台扫描静默策略。
 - **仪表页精简与发版门禁**：隐藏仪表首页重复的骑行记录常驻入口卡（保留底栏一级「骑行」Tab）；新增 `Tools/verify_release_notes.py` 自动化 Release Notes 校验门禁与 3 份跨平台黄金测试向量。
 
-## [v1.7.2-custom.4] - 2026-12-21 (iOS & Android 双端正式版)
+## [v1.7.2-custom.4] - 2026-12-20 (iOS & Android 双端正式版)
 
+- 基于上游 `v1.7.2` 递增定制发版 `v1.7.2-custom.4` (Build 39)。
 - Android 1:1 对齐 QA Phase 1、Ride V3 骑行分析与 4-Tab 重构；修复双端导航小地图与全屏底图瓦片管线；新增骑行分享海报「显示地图底图」开关。
 
 ## [v1.7.2-custom.3] - 2026-12-20 (iOS 独立定制发版)
