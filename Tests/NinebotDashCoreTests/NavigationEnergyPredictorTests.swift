@@ -445,12 +445,12 @@ final class NavigationEnergyPredictorTests: XCTestCase {
 
     // MARK: - Mandatory End-to-End Scenarios 6, 7, 8, 9, 12 (NAV-05 / NAV-06 / NAV-07)
 
-    /// Scenario 6: BMS SOC 85% stale for 8s (> 5s Hub limit, < 15s BatteryTelemetryResolver limit) while Vehicle BLE is online with nil SOC.
+    /// Scenario 6: BMS SOC 85% stale for 16s (> 15s Hub SOC limit, < 20s BatteryTelemetryResolver limit) while Vehicle BLE is online with nil SOC.
     /// Executes REAL `BatteryTelemetryResolver.resolve` (producing synthesized display 85%) + `LiveTelemetryScheduler.sampleAndIngest` -> `CustomRideSessionHub.currentBatteryEnergyInput`.
     func testScenario6_StaleBMSEightSecSynthesizedDisplayNeverLeaksAsVehicleSoc() {
         let hub = CustomRideSessionHub()
         let scheduler = LiveTelemetryScheduler(sessionHub: hub)
-        let resolver = BatteryTelemetryResolver() // default bmsStaleTimeoutSec = 15s
+        let resolver = BatteryTelemetryResolver(bmsStaleTimeoutSec: 20.0)
         let bmsUUID = "11111111-2222-3333-4444-555555555555"
         let vehUUID = "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE"
 
@@ -465,11 +465,11 @@ final class NavigationEnergyPredictorTests: XCTestCase {
         bms.lastUpdatedUptime = 100.0
         hub.updateBMSTelemetry(bms, connected: true, at: 1100.0, monotonicUptime: 100.0, deviceId: bmsUUID)
 
-        // At t = 108.0 (8 seconds later): BatteryTelemetryResolver (15s timeout) STILL synthesizes display SOC = 85%!
+        // At t = 116.0 (16 seconds later): BatteryTelemetryResolver (20s timeout) STILL synthesizes display SOC = 85%!
         let resolvedDisplay = resolver.resolve(
             isDemoMode: false, demoPercent: nil, demoVoltage: nil,
             bleConnected: true, bleBatteryPercent: nil, bleVoltageVolts: nil, blePowerWatts: nil,
-            xiaohaReading: nil, config: BatterySettingsConfig(), uptime: 108.0,
+            xiaohaReading: nil, config: BatterySettingsConfig(), uptime: 116.0,
             bmsEnabled: true, bmsConnected: true, bmsTelemetry: bms, bmsDeviceName: "YYBMS"
         )
         XCTAssertEqual(resolvedDisplay.percent, 85) // Proves display snapshot carries synthesized 85%
@@ -479,7 +479,7 @@ final class NavigationEnergyPredictorTests: XCTestCase {
         bleTel.batteryPercent = nil
         scheduler.sampleAndIngest(LiveTelemetryScheduler.RawSampleInput(
             baseGpsSnapshot: TelemetrySnapshot(speedKmh: 0, telemetrySource: .gpsIMU, isSimulated: false),
-            monotonicUptimeSec: 108.0, wallTimestampSec: 1108.0,
+            monotonicUptimeSec: 116.0, wallTimestampSec: 1116.0,
             isStreaming: true, ninebotConnected: true, ninebotTelemetry: bleTel,
             bmsEnabled: true, bmsConnected: true, bmsTelemetry: bms,
             onlineBMSDeviceUUID: bmsUUID, onlineNinebotDeviceUUID: vehUUID
@@ -493,7 +493,7 @@ final class NavigationEnergyPredictorTests: XCTestCase {
             bleConnected: true,
             isSimulated: false
         )
-        let input = hub.currentBatteryEnergyInput(snapshot: castSnapshot, atMonotonicUptime: 108.0)
+        let input = hub.currentBatteryEnergyInput(snapshot: castSnapshot, atMonotonicUptime: 116.0)
         XCTAssertFalse(input.bmsIsFresh)
         XCTAssertNil(input.bmsSocPercent)
         XCTAssertNil(input.vehicleSocPercent) // Synthesized 85% MUST NOT leak as Vehicle BLE SOC!
@@ -727,8 +727,8 @@ final class NavigationEnergyPredictorTests: XCTestCase {
 
     /// Round 4 Scenario 6 (NAV-08 exact acceptance):
     /// Real Yanyang Modbus RTU `socTempCap` frame at t=100s (85% SOC, 42.5Ah / 50Ah), followed by
-    /// continuous real `pack` frames (voltage/current) until t=108s.
-    /// Ongoing pack frames MUST NOT extend expired SOC / remainingAh validity beyond 5s!
+    /// continuous real `pack` frames (voltage/current) until t=116s.
+    /// Ongoing pack frames keep SOC/remainingAh fresh up to 15s (bmsSocMaxAgeSec), but MUST NOT extend validity beyond 15s!
     func testRound4_Scenario6_YanyangRealFramesPackOnlyUpdatesExpireSocAndRemainingAh() {
         let driver = YanyangBMSDriver()
         var bmsTel = BMSTelemetry()
@@ -760,27 +760,39 @@ final class NavigationEnergyPredictorTests: XCTestCase {
         XCTAssertTrue(pred100.isAvailable)
         XCTAssertEqual(pred100.batterySource, .yanyangBMSAh)
 
-        // t=101..108s: ONLY pack voltage/current frames arrive every second
+        // t=101..108s: ONLY pack voltage/current frames arrive every second (age 8s <= 15s -> SOC/Ah still fresh)
         for sec in 1...8 {
             let t = 100.0 + Double(sec)
             let r = driver.ingestNotification(Self.makeYanyangPackFrame(voltageMv: 71_800, dischargeCentiA: 1200), into: &bmsTel, now: wall0.addingTimeInterval(Double(sec)), uptime: t)
             XCTAssertEqual(r.validFrames, 1)
             hub.updateBMSTelemetry(bmsTel, connected: true, at: 1100.0 + Double(sec), monotonicUptime: t, deviceId: bmsUUID)
         }
+        let input108 = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 108.0)
+        XCTAssertTrue(input108.bmsIsFresh)
+        XCTAssertEqual(input108.bmsSocPercent, 85)
+        XCTAssertEqual(input108.bmsRemainingAh ?? -1, 42.5, accuracy: 1e-3)
 
-        // lastUpdatedUptime moved to 108.0, but SOC & remainingAh timestamps stayed at 100.0 (age 8s > 5s)
-        XCTAssertEqual(bmsTel.lastUpdatedUptime, 108.0)
+        // t=109..116s: ONLY pack voltage/current frames continue arriving (SOC/Ah age reaches 16s > 15s -> MUST expire!)
+        for sec in 9...16 {
+            let t = 100.0 + Double(sec)
+            let r = driver.ingestNotification(Self.makeYanyangPackFrame(voltageMv: 71_800, dischargeCentiA: 1200), into: &bmsTel, now: wall0.addingTimeInterval(Double(sec)), uptime: t)
+            XCTAssertEqual(r.validFrames, 1)
+            hub.updateBMSTelemetry(bmsTel, connected: true, at: 1100.0 + Double(sec), monotonicUptime: t, deviceId: bmsUUID)
+        }
+
+        // lastUpdatedUptime moved to 116.0, but SOC & remainingAh timestamps stayed at 100.0 (age 16s > 15s)
+        XCTAssertEqual(bmsTel.lastUpdatedUptime, 116.0)
         XCTAssertEqual(bmsTel.socUpdatedUptime, 100.0)
         XCTAssertEqual(bmsTel.remainingCapacityUpdatedUptime, 100.0)
 
-        let input108 = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 108.0)
-        XCTAssertFalse(input108.bmsIsFresh)
-        XCTAssertNil(input108.bmsSocPercent)
-        XCTAssertNil(input108.bmsRemainingAh)
+        let input116 = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 116.0)
+        XCTAssertFalse(input116.bmsIsFresh)
+        XCTAssertNil(input116.bmsSocPercent)
+        XCTAssertNil(input116.bmsRemainingAh)
 
-        let pred108 = NavigationEnergyPredictor.predict(battery: input108, liveEnergy: LiveEnergyConsumptionInput(), baseline: base, target: target)
-        XCTAssertFalse(pred108.isAvailable)
-        XCTAssertEqual(pred108.unavailableReason, .noBatteryTelemetry)
+        let pred116 = NavigationEnergyPredictor.predict(battery: input116, liveEnergy: LiveEnergyConsumptionInput(), baseline: base, target: target)
+        XCTAssertFalse(pred116.isAvailable)
+        XCTAssertEqual(pred116.unavailableReason, .noBatteryTelemetry)
     }
 
     /// Round 4 Scenario 7 (NAV-08):
@@ -813,26 +825,26 @@ final class NavigationEnergyPredictorTests: XCTestCase {
         XCTAssertEqual(bmsTel.remainingCapacityUpdatedUptime, 104.0)
         hub.updateBMSTelemetry(bmsTel, connected: true, at: 1104.0, monotonicUptime: 104.0, deviceId: uuidA)
 
-        // At t=108s (4s after same-value refresh <= 5s), still fresh & valid!
-        let in108 = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 108.0)
-        XCTAssertTrue(in108.bmsIsFresh)
-        XCTAssertEqual(in108.bmsRemainingAh ?? -1, 42.5, accuracy: 1e-3)
+        // At t=118s (14s after same-value refresh <= 15s), still fresh & valid!
+        let in118 = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 118.0)
+        XCTAssertTrue(in118.bmsIsFresh)
+        XCTAssertEqual(in118.bmsRemainingAh ?? -1, 42.5, accuracy: 1e-3)
 
-        // 3. Independent expiry: SOC fresh at t=115s, remainingAh still stale at t=104s -> falls back to .yanyangBMSSoc
-        bmsTel.socUpdatedUptime = 115.0
+        // 3. Independent expiry: SOC fresh at t=122s, remainingAh still stale at t=104s (19s > 15s at t=123s) -> falls back to .yanyangBMSSoc
+        bmsTel.socUpdatedUptime = 122.0
         bmsTel.remainingCapacityUpdatedUptime = 104.0
-        hub.updateBMSTelemetry(bmsTel, connected: true, at: 1115.0, monotonicUptime: 115.0, deviceId: uuidA)
-        let inSocOnly = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 116.0)
+        hub.updateBMSTelemetry(bmsTel, connected: true, at: 1122.0, monotonicUptime: 122.0, deviceId: uuidA)
+        let inSocOnly = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 123.0)
         XCTAssertTrue(inSocOnly.bmsIsFresh)
         XCTAssertEqual(inSocOnly.bmsSocPercent, 85)
         XCTAssertNil(inSocOnly.bmsRemainingAh)
         let predSocOnly = NavigationEnergyPredictor.predict(battery: inSocOnly, liveEnergy: LiveEnergyConsumptionInput(), baseline: base, target: target)
         XCTAssertEqual(predSocOnly.batterySource, .yanyangBMSSoc)
 
-        // 4. Independent expiry reversed: remainingAh fresh at t=125s, SOC stale at t=115s -> uses .yanyangBMSAh
-        bmsTel.remainingCapacityUpdatedUptime = 125.0
-        hub.updateBMSTelemetry(bmsTel, connected: true, at: 1125.0, monotonicUptime: 125.0, deviceId: uuidA)
-        let inAhOnly = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 126.0)
+        // 4. Independent expiry reversed: remainingAh fresh at t=142s, SOC stale at t=122s (21s > 15s at t=143s) -> uses .yanyangBMSAh
+        bmsTel.remainingCapacityUpdatedUptime = 142.0
+        hub.updateBMSTelemetry(bmsTel, connected: true, at: 1142.0, monotonicUptime: 142.0, deviceId: uuidA)
+        let inAhOnly = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 143.0)
         XCTAssertTrue(inAhOnly.bmsIsFresh)
         XCTAssertNil(inAhOnly.bmsSocPercent)
         XCTAssertEqual(inAhOnly.bmsRemainingAh ?? -1, 42.5, accuracy: 1e-3)
@@ -842,9 +854,9 @@ final class NavigationEnergyPredictorTests: XCTestCase {
         // 5. Battery swap (UUID changes to uuidB) -> clears stale timestamps immediately
         var swappedTel = BMSTelemetry()
         swappedTel.packVoltageVolts = 72.0
-        swappedTel.lastUpdatedUptime = 130.0
-        hub.updateBMSTelemetry(swappedTel, connected: true, at: 1130.0, monotonicUptime: 130.0, deviceId: uuidB)
-        let inSwapped = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 130.0)
+        swappedTel.lastUpdatedUptime = 150.0
+        hub.updateBMSTelemetry(swappedTel, connected: true, at: 1150.0, monotonicUptime: 150.0, deviceId: uuidB)
+        let inSwapped = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 150.0)
         XCTAssertFalse(inSwapped.bmsIsFresh)
         XCTAssertNil(inSwapped.bmsSocPercent)
         XCTAssertNil(inSwapped.bmsRemainingAh)
@@ -1903,5 +1915,644 @@ final class NavigationEnergyPredictorTests: XCTestCase {
         let restartedID = coordinator.commitNewSession(requestID: reqRestart)
         XCTAssertEqual(restartedID, 2)
         XCTAssertEqual(coordinator.activeDestination?.name, "目的地A")
+    }
+
+    // MARK: - Real-Device Fixes Regression Tests (15S Yanyang BMS / 15s SOC Window / NAV Diag Log)
+
+    func testYanyang15SCellSpecResolvesNominalVoltageFromBatteryTypeAndProfileOverrides() {
+        let driver = YanyangBMSDriver()
+        let hub = CustomRideSessionHub()
+        let uuidLfp = "15151515-0000-4000-8000-000000000001"
+        let uuidNcm = "15151515-0000-4000-8000-000000000002"
+        let wall0 = Date(timeIntervalSince1970: 1_800_000_000)
+        let snap = TelemetrySnapshot(speedKmh: 25, telemetrySource: .gpsIMU, bleConnected: false, isSimulated: false)
+        let base = HistoricalEnergyBaseline(scope: .exactUUID, weightedWhPerKm: 30, p25WhPerKm: 28, p75WhPerKm: 32, sampleTripCount: 5, sampleDistanceKm: 50)
+        let target = NavigationRouteEnergyTarget(isNavigating: true, remainingDistanceMeters: 10_000, initialRouteTotalDistanceMeters: 10_000)
+
+        // Helper to build a 15S Yanyang pack frame with explicit batteryType (per heltecmodbus.py: 0 = Ternary Lithium, 1 = LFP)
+        func makePack15S(batteryType: UInt8, voltageMv: UInt32) -> Data {
+            var payload = [UInt8](repeating: 0, count: 12)
+            payload[0] = 15 // 15S
+            payload[1] = batteryType
+            payload[2] = UInt8(voltageMv & 0xFF)
+            payload[3] = UInt8((voltageMv >> 8) & 0xFF)
+            payload[4] = UInt8((voltageMv >> 16) & 0xFF)
+            payload[5] = UInt8((voltageMv >> 24) & 0xFF)
+            let cur = UInt32(bitPattern: Int32(1000))
+            payload[6] = UInt8(cur & 0xFF)
+            payload[7] = UInt8((cur >> 8) & 0xFF)
+            payload[8] = UInt8((cur >> 16) & 0xFF)
+            payload[9] = UInt8((cur >> 24) & 0xFF)
+            return Self.makeYanyangModbusReply(payload: payload)
+        }
+
+        // 1. 15S LFP (batteryType=1) without any per-UUID user profile -> 15 * 3.2V = 48V
+        var telLfp = BMSTelemetry()
+        _ = driver.ingestNotification(makePack15S(batteryType: 1, voltageMv: 49_500), into: &telLfp, now: wall0, uptime: 100.0)
+        _ = driver.ingestNotification(Self.makeYanyangSocTempCapFrame(designDeciAh: 500, actualDeciAh: 400, soc: 80), into: &telLfp, now: wall0, uptime: 100.0)
+        XCTAssertEqual(telLfp.cellCount, 15)
+        XCTAssertEqual(telLfp.batteryChemistry, .lfp)
+        hub.updateBMSTelemetry(telLfp, connected: true, at: 1100.0, monotonicUptime: 100.0, deviceId: uuidLfp)
+
+        let inLfp = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 101.0)
+        XCTAssertEqual(inLfp.bmsNominalVoltageV ?? -1, 48.0, accuracy: 1e-4)
+        let predLfp = NavigationEnergyPredictor.predict(battery: inLfp, liveEnergy: LiveEnergyConsumptionInput(), baseline: base, target: target)
+        XCTAssertTrue(predLfp.isAvailable)
+        XCTAssertEqual(predLfp.batterySource, .yanyangBMSAh)
+
+        // 2. 15S Ternary Lithium (batteryType=0) without any per-UUID user profile -> exact 15 * 3.65V = 54.75V (no snapping to 60V)
+        var telNcm = BMSTelemetry()
+        _ = driver.ingestNotification(makePack15S(batteryType: 0, voltageMv: 56_000), into: &telNcm, now: wall0, uptime: 110.0)
+        _ = driver.ingestNotification(Self.makeYanyangSocTempCapFrame(designDeciAh: 500, actualDeciAh: 400, soc: 80), into: &telNcm, now: wall0, uptime: 110.0)
+        XCTAssertEqual(telNcm.batteryChemistry, .ternaryLithium)
+        hub.updateBMSTelemetry(telNcm, connected: true, at: 1110.0, monotonicUptime: 110.0, deviceId: uuidNcm)
+
+        let inNcm = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 111.0)
+        XCTAssertEqual(inNcm.bmsNominalVoltageV ?? -1, 54.75, accuracy: 1e-4)
+        let predNcm = NavigationEnergyPredictor.predict(battery: inNcm, liveEnergy: LiveEnergyConsumptionInput(), baseline: base, target: target)
+        XCTAssertTrue(predNcm.isAvailable)
+        XCTAssertEqual(predNcm.batterySource, .yanyangBMSAh)
+        XCTAssertEqual(predNcm.packTotalWh ?? -1, 50.0 * 54.75, accuracy: 1e-3)
+        XCTAssertEqual(predNcm.currentRemainingWh ?? -1, 40.0 * 54.75, accuracy: 1e-3)
+
+        // 2b. General statistics tier-snapping helper remains untouched (15S NCM -> 60V)
+        XCTAssertEqual(CustomRideSessionHub.nominalVoltageForSpec(cellCount: 15, chemistry: .ternaryLithium) ?? -1, 60.0, accuracy: 1e-4)
+
+        // 2c. User-confirmed (cellCount=15, chemistry=.ternaryLithium) without explicit nominalVoltageV still uses exact 54.75V for nav energy
+        hub.setUserConfirmedBatteryProfile(
+            CustomBatteryPackProfile(nominalVoltageV: nil, chemistry: .ternaryLithium, cellCount: 15, capacityAh: 50.0, isUserConfirmed: true),
+            forDeviceUUID: uuidNcm
+        )
+        let inSpecProfile = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 111.5)
+        XCTAssertEqual(inSpecProfile.bmsNominalVoltageV ?? -1, 54.75, accuracy: 1e-4)
+        XCTAssertEqual(inSpecProfile.bmsConfirmedProfilePackWh ?? -1, 50.0 * 54.75, accuracy: 1e-3)
+
+        // 3. Explicit user-confirmed nominalVoltageV overrides exact cell-spec voltage
+        hub.setUserConfirmedBatteryProfile(
+            CustomBatteryPackProfile(nominalVoltageV: 52.0, chemistry: .ternaryLithium, cellCount: 15, capacityAh: 50.0, isUserConfirmed: true),
+            forDeviceUUID: uuidNcm
+        )
+        let inOverride = hub.currentBatteryEnergyInput(snapshot: snap, atMonotonicUptime: 112.0)
+        XCTAssertEqual(inOverride.bmsNominalVoltageV ?? -1, 52.0, accuracy: 1e-4)
+
+        // 4. clearLiveReadings clears batteryChemistry
+        telLfp.clearLiveReadings()
+        XCTAssertNil(telLfp.batteryChemistry)
+    }
+
+    func testBmsSoc15sFreshnessWindowDoesNotRelax5sPowerIntegrationGate() {
+        let driver = YanyangBMSDriver()
+        var bmsTel = BMSTelemetry()
+        let hub = CustomRideSessionHub()
+        let bmsUUID = "15151515-0000-4000-8000-000000000009"
+        let wall0 = Date(timeIntervalSince1970: 1_800_000_000)
+
+        hub.setUserConfirmedBatteryProfile(
+            CustomBatteryPackProfile(nominalVoltageV: 72.0, chemistry: .ternaryLithium, cellCount: 20, capacityAh: 50.0, isUserConfirmed: true),
+            forDeviceUUID: bmsUUID
+        )
+
+        // Receive pack (power) + socTempCap at t=100s
+        _ = driver.ingestNotification(Self.makeYanyangPackFrame(cells: 20, voltageMv: 72_000, dischargeCentiA: 1500), into: &bmsTel, now: wall0, uptime: 100.0)
+        _ = driver.ingestNotification(Self.makeYanyangSocTempCapFrame(designDeciAh: 500, actualDeciAh: 400, soc: 80), into: &bmsTel, now: wall0, uptime: 100.0)
+        hub.updateBMSTelemetry(bmsTel, connected: true, at: 1100.0, monotonicUptime: 100.0, deviceId: bmsUUID)
+
+        // Start session at t=100s, ingest sample at t=101s (fresh BMS power 1080W)
+        let snapMoving = TelemetrySnapshot(speedKmh: 30, hasGPSFix: true, telemetrySource: .gpsIMU, bleConnected: false, isSimulated: false)
+        _ = hub.ingestTelemetry(LiveRideTelemetryInput(
+            snapshot: snapMoving, monotonicUptimeSec: 100.0, wallTimestampSec: 1100.0,
+            isStreaming: true, isLiveSession: true, gpsSpeedValid: true, gpsAgeSeconds: 0.2,
+            deviceId: bmsUUID, bmsConnected: true, onlineBMSDeviceUUID: bmsUUID
+        ))
+        let m101 = hub.ingestTelemetry(LiveRideTelemetryInput(
+            snapshot: snapMoving, monotonicUptimeSec: 101.0, wallTimestampSec: 1101.0,
+            isStreaming: true, isLiveSession: true, gpsSpeedValid: true, gpsAgeSeconds: 0.2,
+            deviceId: bmsUUID, bmsConnected: true, onlineBMSDeviceUUID: bmsUUID
+        ))
+        XCTAssertGreaterThan(m101.consumedWh, 0.2)
+
+        // At t=108s (8s since last BMS frame: > 5s power gate, <= 15s SOC/Ah gate):
+        // 1. Power/general BMS freshness (`currentBMSState`) MUST be false (5s gate preserved)
+        XCTAssertFalse(hub.currentBMSState(atMonotonicUptime: 108.0).connected)
+        // 2. Energy integration at t=108s..109s MUST NOT integrate stale 1080W BMS power
+        _ = hub.ingestTelemetry(LiveRideTelemetryInput(
+            snapshot: snapMoving, monotonicUptimeSec: 108.0, wallTimestampSec: 1108.0,
+            isStreaming: true, isLiveSession: true, gpsSpeedValid: true, gpsAgeSeconds: 0.2,
+            deviceId: bmsUUID, bmsConnected: true, onlineBMSDeviceUUID: bmsUUID
+        ))
+        let m109 = hub.ingestTelemetry(LiveRideTelemetryInput(
+            snapshot: snapMoving, monotonicUptimeSec: 109.0, wallTimestampSec: 1109.0,
+            isStreaming: true, isLiveSession: true, gpsSpeedValid: true, gpsAgeSeconds: 0.2,
+            deviceId: bmsUUID, bmsConnected: true, onlineBMSDeviceUUID: bmsUUID
+        ))
+        XCTAssertEqual(m109.consumedWh, m101.consumedWh, accuracy: 1e-6, "Stale >5s BMS power must NEVER be integrated")
+
+        // 3. Arrival SOC input at t=108s MUST still be fresh (8s <= 15s)
+        let input108 = hub.currentBatteryEnergyInput(snapshot: snapMoving, atMonotonicUptime: 108.0)
+        XCTAssertTrue(input108.bmsIsFresh)
+        XCTAssertEqual(input108.bmsSocPercent, 80)
+        XCTAssertEqual(input108.bmsRemainingAh ?? -1, 40.0, accuracy: 1e-3)
+
+        // 4. At t=116s (16s > 15s): Arrival SOC input MUST expire
+        let input116 = hub.currentBatteryEnergyInput(snapshot: snapMoving, atMonotonicUptime: 116.0)
+        XCTAssertFalse(input116.bmsIsFresh)
+        XCTAssertNil(input116.bmsSocPercent)
+        XCTAssertNil(input116.bmsRemainingAh)
+    }
+
+    func testNavigationEnergyOverlayDiagnosticLogRateLimitingAndReasonChange() {
+        GlobalNavigationEnergyOverlay.resetNavigationSessionBaseline()
+        defer {
+            GlobalNavigationEnergyOverlay.onDiagnosticLog = nil
+            GlobalNavigationEnergyOverlay.resetNavigationSessionBaseline()
+        }
+
+        final class LogCollector: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [String] = []
+            func append(_ msg: String) { lock.withLock { items.append(msg) } }
+            var snapshot: [String] { lock.withLock { items } }
+        }
+        let collector = LogCollector()
+        GlobalNavigationEnergyOverlay.onDiagnosticLog = { msg in
+            collector.append(msg)
+        }
+        GlobalNavigationEnergyOverlay.cachedBaseline = HistoricalEnergyBaseline(
+            scope: .exactUUID, weightedWhPerKm: 30, p25WhPerKm: 28, p75WhPerKm: 32,
+            sampleTripCount: 5, sampleDistanceKm: 50
+        )
+        GlobalNavigationEnergyOverlay.beginNavigationSession(sessionID: 501, destinationName: "虹桥站", initialTotalDistanceMeters: 10_000)
+
+        let overlay = NavigationEnergyOverlayState()
+        let navSnap = TelemetrySnapshot(
+            speedKmh: 20, telemetrySource: .gpsIMU, isSimulated: false,
+            navigation: NavigationHUDState(
+                status: .navigating, destinationName: "虹桥站", maneuver: .straight,
+                instructionText: "直行", remainingDistanceMeters: 10_000,
+                remainingDurationSeconds: 1200, routeProgress: 0.0
+            )
+        )
+        let metrics = CustomEnergyMetrics(windowDistanceKm: 1.25)
+
+        // 1. First unavailable (.noBatteryTelemetry) at t=100s -> emits diagnostic log immediately
+        let noBat = LiveBatteryEnergyInput(bmsConnected: true, bmsIsFresh: false)
+        _ = overlay.evaluatePrediction(snapshot: navSnap, batteryInput: noBat, energyMetrics: metrics, monotonicUptime: 100.0)
+        XCTAssertEqual(collector.snapshot.count, 1)
+        XCTAssertTrue(collector.snapshot[0].contains("unavailableReason=no_battery_telemetry"))
+        XCTAssertTrue(collector.snapshot[0].contains("bmsConnected=true"))
+        XCTAssertTrue(collector.snapshot[0].contains("bmsIsFresh=false"))
+        XCTAssertTrue(collector.snapshot[0].contains("baselineScope=exact_uuid"))
+        XCTAssertTrue(collector.snapshot[0].contains("rollingWindowKm=1.25"))
+
+        // 2. Same reason at t=105s (5s < 15s) -> rate-limited, no new log
+        _ = overlay.evaluatePrediction(snapshot: navSnap, batteryInput: noBat, energyMetrics: metrics, monotonicUptime: 105.0)
+        XCTAssertEqual(collector.snapshot.count, 1)
+
+        // 3. Same reason at t=116s (16s >= 15s) -> emits again
+        _ = overlay.evaluatePrediction(snapshot: navSnap, batteryInput: noBat, energyMetrics: metrics, monotonicUptime: 116.0)
+        XCTAssertEqual(collector.snapshot.count, 2)
+
+        // 4. Reason changes at t=119s (3s after 116s: past 2s smoother throttle, still inside 15s diag rate-limit) -> emits immediately
+        let missingCap = LiveBatteryEnergyInput(bmsConnected: true, bmsIsFresh: true, bmsSocPercent: 80, bmsRemainingAh: nil, bmsDesignAh: nil, bmsNominalVoltageV: nil)
+        let pred4 = overlay.evaluatePrediction(snapshot: navSnap, batteryInput: missingCap, energyMetrics: metrics, monotonicUptime: 119.0)
+        XCTAssertEqual(pred4?.unavailableReason, .missingBatteryCapacity)
+        XCTAssertEqual(collector.snapshot.count, 3, "pred4=\(String(describing: pred4?.unavailableReason)) logs=\(collector.snapshot)")
+        XCTAssertTrue(collector.snapshot.last?.contains("unavailableReason=missing_battery_capacity") == true)
+        XCTAssertTrue(collector.snapshot.last?.contains("bmsSoc=80") == true)
+
+        // 5. Prediction becomes available at t=122s -> no error log, resets lastDiagReason; subsequent unavailable at t=125s logs immediately
+        let fullBat = LiveBatteryEnergyInput(bmsConnected: true, bmsIsFresh: true, bmsSocPercent: 80, bmsRemainingAh: 40, bmsDesignAh: 50, bmsNominalVoltageV: 48)
+        let okPred = overlay.evaluatePrediction(snapshot: navSnap, batteryInput: fullBat, energyMetrics: metrics, monotonicUptime: 122.0)
+        XCTAssertEqual(okPred?.isAvailable, true)
+        XCTAssertEqual(collector.snapshot.count, 3)
+
+        _ = overlay.evaluatePrediction(snapshot: navSnap, batteryInput: missingCap, energyMetrics: metrics, monotonicUptime: 125.0)
+        XCTAssertEqual(collector.snapshot.count, 4)
+    }
+
+    func testBackgroundGPSWatchdogDetectsDegradedAndStaleFixesWithoutStationaryRestart() {
+        var wd = BackgroundGPSWatchdogState()
+        wd.reset(at: 100.0)
+
+        // 1. Continuous 50m fixes (valid <=65m, NOT nav-usable >35m) while stationary -> never restarts
+        for step in stride(from: 105.0, through: 135.0, by: 5.0) {
+            wd.recordLocationCallback(receivedAt: step, accuracyMeters: 50.0, fixAgeSeconds: 0.4)
+            let d = wd.evaluate(
+                at: step,
+                backgroundLocationEnabled: true,
+                isLocationUpdating: true,
+                isNavigationActive: true,
+                isVehicleMoving: false
+            )
+            XCTAssertFalse(d.shouldRestartLocation)
+            XCTAssertNil(d.diagnosticLog)
+        }
+        XCTAssertEqual(wd.lastSystemCallbackUptime, 135.0, accuracy: 1e-4)
+        XCTAssertEqual(wd.lastValidFixUptime, 135.0, accuracy: 1e-4)
+        XCTAssertEqual(wd.lastNavUsableFixUptime, 100.0, accuracy: 1e-4)
+
+        // 2. Vehicle starts moving continuously while still only receiving 50m fixes -> restarts after 10s moving sustain
+        wd.recordLocationCallback(receivedAt: 140.0, accuracyMeters: 50.0, fixAgeSeconds: 0.4)
+        let dStartMove = wd.evaluate(at: 140.0, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: true)
+        XCTAssertFalse(dStartMove.shouldRestartLocation)
+
+        wd.recordLocationCallback(receivedAt: 145.0, accuracyMeters: 50.0, fixAgeSeconds: 0.4)
+        let dMidMove = wd.evaluate(at: 145.0, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: true)
+        XCTAssertFalse(dMidMove.shouldRestartLocation)
+
+        wd.recordLocationCallback(receivedAt: 150.0, accuracyMeters: 50.0, fixAgeSeconds: 0.4)
+        let dTrigger50m = wd.evaluate(at: 150.0, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: true)
+        XCTAssertTrue(dTrigger50m.shouldRestartLocation)
+        XCTAssertEqual(dTrigger50m.stallReason, .degradedAccuracyForNav)
+        XCTAssertTrue(dTrigger50m.diagnosticLog?.contains("精度不足导航门槛") == true)
+
+        // 3. Within 30s restart cooldown: does not restart again, but logs rate-limited after 15s
+        wd.recordLocationCallback(receivedAt: 166.0, accuracyMeters: 50.0, fixAgeSeconds: 0.4)
+        _ = wd.evaluate(at: 160.0, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: true)
+        let dCooldown = wd.evaluate(at: 166.0, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: true)
+        XCTAssertFalse(dCooldown.shouldRestartLocation)
+        XCTAssertEqual(dCooldown.stallReason, .degradedAccuracyForNav)
+        XCTAssertTrue(dCooldown.diagnosticLog?.contains("冷却中暂不重启") == true)
+
+        // 4. Fresh nav-usable fix (acc=12m, age=0.3s) clears stall state completely
+        wd.recordLocationCallback(receivedAt: 170.0, accuracyMeters: 12.0, fixAgeSeconds: 0.3)
+        XCTAssertEqual(wd.lastNavUsableFixUptime, 170.0, accuracy: 1e-4)
+        let dRecovered = wd.evaluate(at: 170.0, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: true)
+        XCTAssertFalse(dRecovered.shouldRestartLocation)
+        XCTAssertNil(dRecovered.stallReason)
+
+        // 5. Continuous stale fixes (acc=10m, fixAge=8.0s > 5s) while moving -> classifies .staleFixAgeForNav & restarts after cooldown
+        for t in stride(from: 186.0, through: 196.0, by: 5.0) {
+            wd.recordLocationCallback(receivedAt: t, accuracyMeters: 10.0, fixAgeSeconds: 8.0)
+            let d = wd.evaluate(at: t, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: true)
+            if t < 196.0 {
+                XCTAssertFalse(d.shouldRestartLocation)
+            } else {
+                XCTAssertTrue(d.shouldRestartLocation)
+                XCTAssertEqual(d.stallReason, .staleFixAgeForNav)
+                XCTAssertTrue(d.diagnosticLog?.contains("持续过期定位") == true)
+            }
+        }
+    }
+
+    // MARK: - P1 Decoupled Background Navigation & Watchdog Speed Regression Tests
+
+    private static func makeStraightTestRoute() -> NavigationRoute {
+        // ~1.0 km straight eastbound route in GCJ-02 near Shanghai
+        let p0 = NavigationGeoPoint(latitude: 31.2300, longitude: 121.4700)
+        let p1 = NavigationGeoPoint(latitude: 31.2300, longitude: 121.4750)
+        let p2 = NavigationGeoPoint(latitude: 31.2300, longitude: 121.4805)
+        let step1 = NavigationRouteStep(
+            instruction: "沿测试路向东骑行 475 米后左转",
+            roadName: "测试路",
+            orientation: "东",
+            distanceMeters: 475,
+            durationSeconds: 110,
+            maneuver: .left,
+            rawAction: "左转",
+            polyline: [p0, p1]
+        )
+        let step2 = NavigationRouteStep(
+            instruction: "继续骑行 525 米到达目的地",
+            roadName: "终点路",
+            orientation: "东",
+            distanceMeters: 525,
+            durationSeconds: 120,
+            maneuver: .arrive,
+            rawAction: "到达目的地",
+            polyline: [p1, p2]
+        )
+        return NavigationRoute(
+            travelMode: .electrobike,
+            origin: p0,
+            destination: p2,
+            destinationName: "测试终点",
+            totalDistanceMeters: 1000,
+            totalDurationSeconds: 230,
+            steps: [step1, step2]
+        )
+    }
+
+    private static func gcjToApproxWgs(_ gcj: NavigationGeoPoint) -> NavigationGeoPoint {
+        // Invert wgs84ToGcj02 with 2 fixed-point iterations (< 0.1m error)
+        var wgs = gcj
+        for _ in 0..<3 {
+            let mapped = GeoCoordMath.wgs84ToGcj02(wgs)
+            wgs = NavigationGeoPoint(
+                latitude: wgs.latitude - (mapped.latitude - gcj.latitude),
+                longitude: wgs.longitude - (mapped.longitude - gcj.longitude)
+            )
+        }
+        return wgs
+    }
+
+    /// Regression 1: Confirm navigation -> lock screen for 40s (render paused, 1Hz background compute,
+    /// zero tile requests) -> vehicle unlock auto-cast resumes render without double-consuming fix
+    /// or re-emitting voice/reroute/arrival.
+    func testDecoupledNav_ConfirmThenLockScreen40sThenAutoCastResumeNoDoubleConsume() {
+        let engine = CyclingNavigationEngine()
+        let route = Self.makeStraightTestRoute()
+        engine.startRoute(route, at: 100.0, isReroute: false)
+
+        final class Counter: @unchecked Sendable {
+            private let lock = NSLock()
+            var tileCalls = 0
+            var logs: [String] = []
+            func incTile() { lock.withLock { tileCalls += 1 } }
+            func addLog(_ m: String) { lock.withLock { logs.append(m) } }
+        }
+        let counter = Counter()
+        let driver = DecoupledNavigationDriver(navEngine: engine) { msg in counter.addLog(msg) }
+        var voicePlanner = VoiceAnnouncementPlanner()
+        voicePlanner.beginRoute()
+
+        var lastFixPt = Self.gcjToApproxWgs(route.origin)
+        var lastFixUptime = 100.0
+        var voiceCueCount = 0
+
+        // 40 seconds of locked-screen 1 Hz background navigation (t = 101...140)
+        for sec in 1...40 {
+            let t = 100.0 + Double(sec)
+            let lng = 121.4700 + Double(sec) * 0.00008 // ~305m along step 1
+            lastFixPt = Self.gcjToApproxWgs(NavigationGeoPoint(latitude: 31.2300, longitude: lng))
+            lastFixUptime = t
+            let res = driver.step(
+                input: DecoupledNavigationDriver.StepInput(
+                    mode: .backgroundLowFreq,
+                    wgs84Point: lastFixPt,
+                    gpsAccuracyMeters: 8.0,
+                    headingDegrees: 90.0,
+                    speedKmh: 25.0,
+                    uptimeSec: t,
+                    fixUptimeSec: lastFixUptime,
+                    hasValidCourse: true
+                )
+            ) { _ in
+                counter.incTile()
+                return nil
+            }
+            XCTAssertTrue(res.consumedFreshFix)
+            XCTAssertFalse(res.duplicateFixSkipped)
+            XCTAssertFalse(res.arrived)
+            XCTAssertNil(res.rerouteOriginGcj)
+            if voicePlanner.plan(hud: res.updateOutput.hudState, now: t) != nil {
+                voiceCueCount += 1
+            }
+        }
+
+        // Zero tile requests during 40s background compute, and route genuinely progressed
+        XCTAssertEqual(counter.tileCalls, 0)
+        XCTAssertEqual(driver.diagnostics().backgroundComputeTicks, 40)
+        XCTAssertGreaterThan(voiceCueCount, 0)
+
+        // Vehicle unlocks & auto-cast resumes rendering at t=140.1 with the SAME GPS fix timestamp
+        let resumeSameFix = driver.step(
+            input: DecoupledNavigationDriver.StepInput(
+                mode: .renderAttached,
+                wgs84Point: lastFixPt,
+                gpsAccuracyMeters: 8.0,
+                headingDegrees: 90.0,
+                speedKmh: 25.0,
+                uptimeSec: 140.1,
+                fixUptimeSec: lastFixUptime,
+                hasValidCourse: true
+            )
+        ) { _ in
+            counter.incTile()
+            return nil
+        }
+        XCTAssertFalse(resumeSameFix.consumedFreshFix)
+        XCTAssertTrue(resumeSameFix.duplicateFixSkipped)
+        XCTAssertFalse(resumeSameFix.shouldPublishHud)
+        XCTAssertNil(resumeSameFix.rerouteOriginGcj)
+        XCTAssertNil(voicePlanner.plan(hud: resumeSameFix.updateOutput.hudState, now: 140.1))
+        XCTAssertEqual(counter.tileCalls, 1)
+    }
+
+    /// Regression 2: Mid-ride stream disconnect -> continuous movement & off-route reroute in 1Hz
+    /// background compute -> resume cast without duplicate reroute or voice announcement.
+    func testDecoupledNav_MidRideDisconnectOffRouteRerouteThenResumeCastNoDuplicates() {
+        let engine = CyclingNavigationEngine()
+        let route = Self.makeStraightTestRoute()
+        engine.startRoute(route, at: 200.0, isReroute: false)
+
+        final class TileCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func inc() { lock.withLock { count += 1 } }
+        }
+        let tiles = TileCounter()
+        let driver = DecoupledNavigationDriver(navEngine: engine)
+        var voicePlanner = VoiceAnnouncementPlanner()
+        voicePlanner.beginRoute()
+
+        // 1. On-route while rendering is attached (t=201..203)
+        for sec in 1...3 {
+            let t = 200.0 + Double(sec)
+            let pt = Self.gcjToApproxWgs(NavigationGeoPoint(latitude: 31.2300, longitude: 121.4700 + Double(sec) * 0.0001))
+            let res = driver.step(
+                input: DecoupledNavigationDriver.StepInput(
+                    mode: .renderAttached,
+                    wgs84Point: pt,
+                    gpsAccuracyMeters: 6.0,
+                    headingDegrees: 90.0,
+                    speedKmh: 22.0,
+                    uptimeSec: t,
+                    fixUptimeSec: t,
+                    hasValidCourse: true
+                )
+            ) { _ in
+                tiles.inc()
+                return nil
+            }
+            XCTAssertNil(res.rerouteOriginGcj)
+        }
+        let tilesBeforeDisconnect = tiles.count
+        XCTAssertEqual(tilesBeforeDisconnect, 3)
+
+        // 2. Stream disconnects -> switches to 1Hz background compute; rider veers ~110m north (off-route > 45m)
+        var rerouteTriggers = 0
+        var rerouteVoiceAnnouncements = 0
+        var lastOffRoutePt = Self.gcjToApproxWgs(NavigationGeoPoint(latitude: 31.2310, longitude: 121.4705))
+        var lastOffRouteUptime = 204.0
+
+        for sec in 4...10 {
+            let t = 200.0 + Double(sec)
+            lastOffRoutePt = Self.gcjToApproxWgs(NavigationGeoPoint(latitude: 31.2310, longitude: 121.4703 + Double(sec) * 0.0001))
+            lastOffRouteUptime = t
+            let res = driver.step(
+                input: DecoupledNavigationDriver.StepInput(
+                    mode: .backgroundLowFreq,
+                    wgs84Point: lastOffRoutePt,
+                    gpsAccuracyMeters: 8.0,
+                    headingDegrees: 0.0,
+                    speedKmh: 24.0,
+                    uptimeSec: t,
+                    fixUptimeSec: t,
+                    hasValidCourse: true
+                )
+            ) { _ in
+                tiles.inc()
+                return nil
+            }
+            if res.rerouteOriginGcj != nil {
+                rerouteTriggers += 1
+            }
+            if let cue = voicePlanner.plan(hud: res.updateOutput.hudState, now: t),
+               cue.text.contains("偏航") {
+                rerouteVoiceAnnouncements += 1
+            }
+        }
+        XCTAssertEqual(tiles.count, tilesBeforeDisconnect, "Background compute must never request map tiles")
+        XCTAssertEqual(rerouteTriggers, 1, "Off-route must trigger reroute exactly once in background")
+        XCTAssertEqual(rerouteVoiceAnnouncements, 1, "Reroute voice cue must announce once in background")
+
+        // 3. Cast resumes immediately with same GPS fix -> must NOT duplicate reroute or voice
+        let resumeRes = driver.step(
+            input: DecoupledNavigationDriver.StepInput(
+                mode: .renderAttached,
+                wgs84Point: lastOffRoutePt,
+                gpsAccuracyMeters: 8.0,
+                headingDegrees: 0.0,
+                speedKmh: 24.0,
+                uptimeSec: 210.2,
+                fixUptimeSec: lastOffRouteUptime,
+                hasValidCourse: true
+            )
+        ) { _ in
+            tiles.inc()
+            return nil
+        }
+        XCTAssertTrue(resumeRes.duplicateFixSkipped)
+        XCTAssertNil(resumeRes.rerouteOriginGcj)
+        XCTAssertNil(voicePlanner.plan(hud: resumeRes.updateOutput.hudState, now: 210.2))
+    }
+
+    /// Regression 3 & 4: Independent telemetry arbitration feeds GPS watchdog without rendering:
+    /// - Continuous fresh BLE 30 km/h + GPS stall > 25s -> triggers self-heal restart.
+    /// - Stationary, stale BLE, stopped navigation, and resumed fresh fix -> never false-triggers.
+    func testIndependentTelemetrySpeedArbitrationDrivesGPSWatchdogWithoutFalseTriggers() {
+        var wd = BackgroundGPSWatchdogState()
+        wd.reset(at: 100.0)
+        var speedHist: [Double] = []
+        var lastHistAt: TimeInterval = 0
+
+        func resolveWatchdogMoving(
+            now: TimeInterval,
+            bleConnected: Bool,
+            bleSpeedKmh: Double?,
+            bleSpeedUpdatedAt: TimeInterval?,
+            gpsValid: Bool,
+            gpsSpeedKmh: Double,
+            gpsAgeSec: TimeInterval?
+        ) -> Bool {
+            var bleTel = VehicleBLETelemetry()
+            bleTel.speedKmh = bleSpeedKmh
+            bleTel.lastSpeedUpdatedUptime = bleSpeedUpdatedAt
+            let baseSnap = TelemetrySnapshot(
+                speedKmh: gpsSpeedKmh,
+                gpsAccuracyMeters: gpsValid ? 10.0 : -1.0,
+                hasGPSFix: gpsValid,
+                telemetrySource: .gpsIMU
+            )
+            let arb = TelemetrySourceArbiter.merge(
+                baseGpsSnapshot: baseSnap,
+                nowUptime: now,
+                preferNinebotBLE: true,
+                ninebotConnected: bleConnected,
+                ninebotTelemetry: bleTel,
+                ninebotSpeedHz: 5.0,
+                controllerEnabled: false,
+                useControllerSpeed: false,
+                controllerConnected: false,
+                controllerTelemetry: ExternalControllerTelemetry(),
+                controllerSpeedHz: 0,
+                speedHistory: &speedHist,
+                lastHistoryUptime: &lastHistAt
+            )
+            let snap = arb.snapshot
+            let speed: Double?
+            switch snap.telemetrySource {
+            case .vehicleBLE, .externalController:
+                speed = snap.speedKmh.isFinite ? max(0.0, snap.speedKmh) : nil
+            case .gpsIMU:
+                if gpsValid, let age = gpsAgeSec, age <= 3.0 {
+                    speed = max(0.0, snap.speedKmh)
+                } else {
+                    speed = nil
+                }
+            case .demo:
+                speed = nil
+            }
+            return (speed ?? 0.0) >= 3.0
+        }
+
+        // Case A: Render paused, fresh BLE 30 km/h continuously, GPS stalled > 25s -> triggers self-heal
+        var triggeredAt: TimeInterval? = nil
+        for sec in stride(from: 5.0, through: 30.0, by: 5.0) {
+            let t = 100.0 + sec
+            let moving = resolveWatchdogMoving(
+                now: t,
+                bleConnected: true,
+                bleSpeedKmh: 30.0,
+                bleSpeedUpdatedAt: t - 0.2,
+                gpsValid: false,
+                gpsSpeedKmh: 0.0,
+                gpsAgeSec: sec
+            )
+            XCTAssertTrue(moving)
+            let d = wd.evaluate(
+                at: t,
+                backgroundLocationEnabled: true,
+                isLocationUpdating: true,
+                isNavigationActive: true,
+                isVehicleMoving: moving
+            )
+            if d.shouldRestartLocation {
+                triggeredAt = t
+                XCTAssertEqual(d.stallReason, .noSystemCallback)
+                break
+            }
+        }
+        XCTAssertNotNil(triggeredAt, "BLE 30 km/h with >25s GPS stall must trigger watchdog self-heal")
+
+        // Case B: Stationary (BLE 0 km/h) -> never triggers
+        var wdStationary = BackgroundGPSWatchdogState()
+        wdStationary.reset(at: 200.0)
+        for sec in stride(from: 5.0, through: 40.0, by: 5.0) {
+            let t = 200.0 + sec
+            let moving = resolveWatchdogMoving(
+                now: t, bleConnected: true, bleSpeedKmh: 0.0, bleSpeedUpdatedAt: t - 0.1,
+                gpsValid: false, gpsSpeedKmh: 0.0, gpsAgeSec: sec
+            )
+            XCTAssertFalse(moving)
+            let d = wdStationary.evaluate(at: t, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: moving)
+            XCTAssertFalse(d.shouldRestartLocation)
+        }
+
+        // Case C: Stale BLE (last update 10s ago > BLE freshness gate) + stale GPS -> arbiter falls back and watchdog does NOT false-trigger
+        var wdStaleBLE = BackgroundGPSWatchdogState()
+        wdStaleBLE.reset(at: 300.0)
+        for sec in stride(from: 10.0, through: 45.0, by: 5.0) {
+            let t = 300.0 + sec
+            let moving = resolveWatchdogMoving(
+                now: t, bleConnected: true, bleSpeedKmh: 30.0, bleSpeedUpdatedAt: 295.0,
+                gpsValid: false, gpsSpeedKmh: 18.0, gpsAgeSec: sec
+            )
+            XCTAssertFalse(moving, "Stale BLE + stale GPS must never be treated as moving")
+            let d = wdStaleBLE.evaluate(at: t, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: moving)
+            XCTAssertFalse(d.shouldRestartLocation)
+        }
+
+        // Case D: Stopped navigation (non-background) + fresh cast resume -> never false-triggers
+        var wdStopped = BackgroundGPSWatchdogState()
+        wdStopped.reset(at: 400.0)
+        let dStopped = wdStopped.evaluate(at: 440.0, backgroundLocationEnabled: false, isLocationUpdating: true, isNavigationActive: false, isVehicleMoving: true)
+        XCTAssertFalse(dStopped.shouldRestartLocation)
+
+        wdStopped.recordLocationCallback(receivedAt: 441.0, accuracyMeters: 10.0, fixAgeSeconds: 0.2)
+        let dResumed = wdStopped.evaluate(at: 441.0, backgroundLocationEnabled: true, isLocationUpdating: true, isNavigationActive: true, isVehicleMoving: true)
+        XCTAssertFalse(dResumed.shouldRestartLocation)
+        XCTAssertNil(dResumed.stallReason)
     }
 }

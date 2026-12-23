@@ -125,10 +125,31 @@ public struct CustomBatteryPackProfile: Codable, Equatable, Sendable {
         return nil
     }
 
+    /// Exact nominal pack voltage for navigation energy calculation: prefers explicit user-confirmed
+    /// nominal voltage, otherwise computes `cellCount * perCellNominal` without snapping to standard tiers.
+    public var exactNominalVoltageV: Double? {
+        if let v = nominalVoltageV, v.isFinite, v >= 24.0, v <= 120.0 {
+            return v
+        }
+        if let chem = chemistry, let cells = cellCount {
+            return CustomRideSessionHub.exactNominalVoltageForSpec(cellCount: cells, chemistry: chem)
+        }
+        return nil
+    }
+
     /// Deterministic pack energy in Wh when capacity and nominal voltage are available.
     public var effectivePackWh: Double? {
         guard let ah = capacityAh, ah.isFinite, ah > 1.0,
               let v = effectiveNominalVoltageV, v.isFinite, v >= 24.0 else {
+            return nil
+        }
+        return ah * v
+    }
+
+    /// Exact pack energy in Wh for navigation energy calculation (uses `exactNominalVoltageV`).
+    public var exactPackWh: Double? {
+        guard let ah = capacityAh, ah.isFinite, ah > 1.0,
+              let v = exactNominalVoltageV, v.isFinite, v >= 24.0 else {
             return nil
         }
         return ah * v
@@ -576,6 +597,9 @@ public struct CustomRideSessionConfig: Equatable, Sendable {
     public var minimumArchiveDistanceKm: Double = 0.10
     /// Maximum age (seconds) before YYBMS telemetry is treated as stale and excluded from power integration.
     public var bmsMaxAgeSec: TimeInterval = 5.0
+    /// Independent maximum age (seconds) for slowly-changing BMS SOC / remaining capacity fields.
+    /// Matches Yanyang BMS 4s+ slow polling cadence without relaxing the 5s power integration gate.
+    public var bmsSocMaxAgeSec: TimeInterval = 15.0
     /// Maximum age (seconds) for fallback GPS speed to contribute to distance integration.
     public var maxGPSAgeForDistanceSec: TimeInterval = 3.0
     /// Maximum age (seconds) for vehicle/controller power reading before treated as stale.
@@ -591,6 +615,7 @@ public struct CustomRideSessionConfig: Equatable, Sendable {
         powerOffDebounceSec: TimeInterval = 5.0,
         minimumArchiveDistanceKm: Double = 0.10,
         bmsMaxAgeSec: TimeInterval = 5.0,
+        bmsSocMaxAgeSec: TimeInterval = 15.0,
         maxGPSAgeForDistanceSec: TimeInterval = 3.0,
         vehiclePowerMaxAgeSec: TimeInterval = 6.0,
         configuredNominalVoltage: Double? = nil,
@@ -601,6 +626,7 @@ public struct CustomRideSessionConfig: Equatable, Sendable {
         self.powerOffDebounceSec = powerOffDebounceSec
         self.minimumArchiveDistanceKm = minimumArchiveDistanceKm
         self.bmsMaxAgeSec = bmsMaxAgeSec
+        self.bmsSocMaxAgeSec = bmsSocMaxAgeSec
         self.maxGPSAgeForDistanceSec = maxGPSAgeForDistanceSec
         self.vehiclePowerMaxAgeSec = vehiclePowerMaxAgeSec
         self.configuredNominalVoltage = configuredNominalVoltage
@@ -1580,13 +1606,14 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             return LiveBatteryEnergyInput(isDemoOrPreview: true)
         }
         return lock.withLock {
-            // NAV-08: Evaluate per-field 5s freshness independently for BMS SOC and remaining Ah so
-            // ongoing voltage/current/power frames NEVER extend expired SOC or remaining Ah.
-            let maxBmsAge = max(0.5, _config.bmsMaxAgeSec)
+            // NAV-08: Evaluate per-field freshness (default 15s via `bmsSocMaxAgeSec`) independently for BMS SOC
+            // and remaining Ah so ongoing voltage/current/power frames NEVER extend expired SOC or remaining Ah,
+            // while keeping the 5s power integration gate (`bmsMaxAgeSec`) untouched.
+            let maxBmsSocAge = max(0.5, _config.bmsSocMaxAgeSec)
             func isFieldFresh(_ fieldUptime: TimeInterval?) -> Bool {
                 guard _bmsConnected, let upd = fieldUptime, upd.isFinite else { return false }
                 let age = monotonicUptime - upd
-                return age.isFinite && age >= -1.0 && age <= maxBmsAge
+                return age.isFinite && age >= -1.0 && age <= maxBmsSocAge
             }
             let bmsSocFresh = isFieldFresh(_bmsSocUpdatedMonotonicUptime) && (_bmsTelemetry?.socPercent != nil)
             let bmsRemAhFresh = isFieldFresh(_bmsRemainingAhUpdatedMonotonicUptime)
@@ -1635,16 +1662,22 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             }
 
             // Pure read-only nominal voltage resolution for the BMS channel ONLY (never uses synthesized snapshot.batteryNominalVoltage).
+            // Navigation energy calculation prefers explicit user-confirmed nominal voltage, otherwise exact `cellCount * perCellNominal`
+            // without snapping to standard voltage tiers (e.g. 15S ternary lithium = 54.75V instead of 60V; 15S LFP = 48.0V).
             let bmsNominalV: Double? = {
                 guard bmsEnergyFresh else { return nil }
-                if let profileV = bmsProfile?.effectiveNominalVoltageV { return profileV }
+                if let profileV = bmsProfile?.exactNominalVoltageV { return profileV }
                 if let key = onlineBMSUUID,
                    let persistedV = _persistedNominalVoltageByDevice[key],
                    persistedV.isFinite, persistedV >= 24.0, persistedV <= 120.0 {
                     return persistedV
                 }
                 if let bms,
-                   let cellV = Self.nominalVoltageFromBMSCellSpec(bms, chemistry: bmsProfile?.chemistry) {
+                   let cellV = Self.nominalVoltageFromBMSCellSpec(
+                       bms,
+                       chemistry: bmsProfile?.chemistry ?? bms.batteryChemistry,
+                       snapToStandardTier: false
+                   ) {
                     return cellV
                 }
                 return nil
@@ -1664,8 +1697,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 vehicleSocPercent: vehicleSocFresh,
                 activeDeviceUUID: activeOnlineUUID,
                 confirmedProfilePackWh: nil,
-                bmsConfirmedProfilePackWh: bmsProfile?.effectivePackWh,
-                vehicleConfirmedProfilePackWh: vehicleProfile?.effectivePackWh
+                bmsConfirmedProfilePackWh: bmsProfile?.exactPackWh,
+                vehicleConfirmedProfilePackWh: vehicleProfile?.exactPackWh
             )
         }
     }
@@ -2225,9 +2258,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
     // MARK: - Static Helpers
 
-    /// Deterministically maps an explicit `(cellCount, chemistry)` pair to a standard nominal pack voltage.
-    /// NEVER reads instantaneous cell voltage and NEVER switches chemistry dynamically.
-    public static func nominalVoltageForSpec(cellCount: Int, chemistry: BatteryChemistry) -> Double? {
+    /// Computes exact nominal pack voltage (`cellCount * perCellNominal`) without snapping to standard tiers.
+    public static func exactNominalVoltageForSpec(cellCount: Int, chemistry: BatteryChemistry) -> Double? {
         guard cellCount >= 6, cellCount <= 36 else { return nil }
         let perCellNominal: Double
         switch chemistry {
@@ -2238,7 +2270,15 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         case .leadAcid:
             perCellNominal = 2.0
         }
-        let rawNominal = Double(cellCount) * perCellNominal
+        return Double(cellCount) * perCellNominal
+    }
+
+    /// Deterministically maps an explicit `(cellCount, chemistry)` pair to a standard nominal pack voltage.
+    /// NEVER reads instantaneous cell voltage and NEVER switches chemistry dynamically.
+    public static func nominalVoltageForSpec(cellCount: Int, chemistry: BatteryChemistry) -> Double? {
+        guard let rawNominal = exactNominalVoltageForSpec(cellCount: cellCount, chemistry: chemistry) else {
+            return nil
+        }
         let standardTiers: [Double] = [36.0, 48.0, 60.0, 72.0, 84.0, 96.0, 108.0, 120.0]
         if let nearest = standardTiers.min(by: { abs($0 - rawNominal) < abs($1 - rawNominal) }),
            abs(nearest - rawNominal) <= 8.0 {
@@ -2256,7 +2296,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     ///   return `nil` instead of guessing from terminal voltage.
     public static func nominalVoltageFromBMSCellSpec(
         _ telemetry: BMSTelemetry,
-        chemistry: BatteryChemistry? = nil
+        chemistry: BatteryChemistry? = nil,
+        snapToStandardTier: Bool = true
     ) -> Double? {
         let count: Int
         if let c = telemetry.cellCount, c >= 6, c <= 36 {
@@ -2268,7 +2309,9 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         }
 
         if let chemistry {
-            return nominalVoltageForSpec(cellCount: count, chemistry: chemistry)
+            return snapToStandardTier
+                ? nominalVoltageForSpec(cellCount: count, chemistry: chemistry)
+                : exactNominalVoltageForSpec(cellCount: count, chemistry: chemistry)
         }
 
         // Without explicit chemistry, only return unambiguous single-chemistry cell counts;
@@ -3173,10 +3216,10 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             return persistedV
         }
 
-        // 3. Deterministic fresh BMS cell-count spec (using user-confirmed chemistry if present, NEVER instantaneous cell voltage)
+        // 3. Deterministic fresh BMS cell-count spec (user-confirmed chemistry takes priority over BMS-reported chemistry; NEVER instantaneous cell voltage)
         if isBMSFreshLocked(atMonotonicUptime: monotonicUptime),
            let bms = _bmsTelemetry,
-           let bmsSpecV = Self.nominalVoltageFromBMSCellSpec(bms, chemistry: confirmedProfile?.chemistry) {
+           let bmsSpecV = Self.nominalVoltageFromBMSCellSpec(bms, chemistry: confirmedProfile?.chemistry ?? bms.batteryChemistry) {
             _lastResolvedNominalVoltageSource = .bmsCellSpec
             return bmsSpecV
         }

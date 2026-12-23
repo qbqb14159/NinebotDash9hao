@@ -15,10 +15,17 @@ public enum GlobalNavigationEnergyOverlay {
     private static var _navSessionID: UInt64 = 0
     private static var _lockedDestinationName: String = ""
     private static var _contextRevision: UInt64 = 0
+    private static var _onDiagnosticLog: (@Sendable (String) -> Void)? = nil
 
     public static var isEnabled: Bool {
         get { lock.withLock { _isEnabled } }
         set { lock.withLock { _isEnabled = newValue } }
+    }
+
+    /// Optional rate-limited diagnostic callback for unavailable arrival-SOC predictions.
+    public static var onDiagnosticLog: (@Sendable (String) -> Void)? {
+        get { lock.withLock { _onDiagnosticLog } }
+        set { lock.withLock { _onDiagnosticLog = newValue } }
     }
 
     public static var cachedBaseline: HistoricalEnergyBaseline {
@@ -229,11 +236,17 @@ public struct NavigationRouteSessionCoordinator: Sendable, Equatable {
 public final class NavigationEnergyOverlayState: @unchecked Sendable {
     private let lock = NSLock()
     private var smoother = NavigationEnergyPredictionSmoother()
+    private var lastDiagLogUptime: TimeInterval = -.infinity
+    private var lastDiagReason: NavigationEnergyUnavailableReason? = nil
 
     public init() {}
 
     public func reset() {
-        lock.withLock { smoother.reset() }
+        lock.withLock {
+            smoother.reset()
+            lastDiagLogUptime = -.infinity
+            lastDiagReason = nil
+        }
     }
 
     /// Computes compact pill rect anchored top-right, clear of status bar, floating keepout, and lower-right waveform card.
@@ -303,8 +316,8 @@ public final class NavigationEnergyOverlayState: @unchecked Sendable {
         // NAV-09: Derive source cache key strictly from the shared predictor battery resolver.
         let resolvedSourceKey = NavigationEnergyPredictor.resolvedBatterySourceCacheKey(batteryInput)
         let routeKey = "\(GlobalNavigationEnergyOverlay.navSessionID)|\(nav.destinationName)|\(Int((initialDistM ?? totalDistM ?? 0).rounded()))|\(hasRerouted ? 1 : 0)|\(resolvedSourceKey)|\(GlobalNavigationEnergyOverlay.contextRevision)"
-        return lock.withLock {
-            smoother.update(
+        let (prediction, diagMessage): (NavigationEnergyPrediction, String?) = lock.withLock {
+            let pred = smoother.update(
                 routeKey: routeKey,
                 uptimeSec: monotonicUptime,
                 battery: batteryInput,
@@ -312,7 +325,40 @@ public final class NavigationEnergyOverlayState: @unchecked Sendable {
                 baseline: baseline,
                 target: target
             )
+            if !pred.isAvailable {
+                let reasonChanged = pred.unavailableReason != lastDiagReason
+                let elapsed = monotonicUptime - lastDiagLogUptime
+                if reasonChanged || !lastDiagLogUptime.isFinite || elapsed >= 15.0 {
+                    lastDiagReason = pred.unavailableReason
+                    lastDiagLogUptime = monotonicUptime
+                    let reasonStr = pred.unavailableReason?.rawValue ?? "unknown"
+                    let socStr = batteryInput.bmsSocPercent.map { "\($0)%" } ?? "nil"
+                    let remAhStr = batteryInput.bmsRemainingAh.map { String(format: "%.2f", $0) } ?? "nil"
+                    let designAhStr = batteryInput.bmsDesignAh.map { String(format: "%.2f", $0) } ?? "nil"
+                    let nomVStr = batteryInput.bmsNominalVoltageV.map { String(format: "%.1f", $0) } ?? "nil"
+                    let msg = String(
+                        format: "到达电量不可用：unavailableReason=%@ | bmsConnected=%@ bmsIsFresh=%@ bmsSoc=%@ bmsRemAh=%@ bmsDesignAh=%@ bmsNominalV=%@ | baselineScope=%@ rollingWindowKm=%.2f",
+                        reasonStr,
+                        batteryInput.bmsConnected ? "true" : "false",
+                        batteryInput.bmsIsFresh ? "true" : "false",
+                        socStr,
+                        remAhStr,
+                        designAhStr,
+                        nomVStr,
+                        baseline.scope.rawValue,
+                        energyMetrics.windowDistanceKm
+                    )
+                    return (pred, msg)
+                }
+            } else {
+                lastDiagReason = nil
+            }
+            return (pred, nil)
         }
+        if let diagMessage {
+            GlobalNavigationEnergyOverlay.onDiagnosticLog?(diagMessage)
+        }
+        return prediction
     }
 
     public func evaluateAndDrawIfNeeded(

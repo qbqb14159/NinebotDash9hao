@@ -98,8 +98,6 @@ private final class RenderPipeline {
     private var lastLocalIPRefreshUptime: Double = 0
     private var lastReportedSource: TelemetrySource?
     private var lastReportedBattery: ResolvedBatteryState?
-    private var lastReportedNavUptime: Double = 0
-    private var lastReportedNavStatus: NavigationStatus?
     private var lastBLEDiagLogUptime: Double = 0
     private var lastNinebotYieldMode: Bool = false
     private var lastSentBmsMoving: Bool? = nil
@@ -107,6 +105,7 @@ private final class RenderPipeline {
     private var loggedXiaohaBgHold: Bool = false
     private var lastSnapshot: TelemetrySnapshot?
     private var wasStreamerReady: Bool = false
+    private var decoupledNavDriver: DecoupledNavigationDriver!
 
     private var pendingPreviewImage: CGImage?
     private var isDeliveringPreview: Bool = false
@@ -141,6 +140,13 @@ private final class RenderPipeline {
         self.bleTransport = bleTransport
         self.navEngine = navEngine
         self.tileProcessor = tileProcessor
+        self.decoupledNavDriver = DecoupledNavigationDriver(navEngine: navEngine) { [weak self] msg in
+            self?.onDiagnosticLog?(msg, "NAV")
+        }
+    }
+
+    func resetDecoupledNavigationSession() {
+        decoupledNavDriver.resetSessionState()
     }
 
     func evictHotThemeSprites(installId: String) {
@@ -330,8 +336,8 @@ private final class RenderPipeline {
     private func telemetryTickOnTelemetryQueue() {
         let now = ProcessInfo.processInfo.systemUptime
         let wallTs = Date().timeIntervalSince1970
-        let (curDemo, curRangeMode, curPreferBLE, curCtrlCfg, curBmsCfg, curMaxScale, curStreaming, curBat, curChg) = lock.withLock {
-            (demoMode, ninebotRangeMode, preferBLE, controllerConfig, bmsConfig, maxScaleKmh, streaming, batteryLevel, isCharging)
+        let (curDemo, curRangeMode, curPreferBLE, curCtrlCfg, curBmsCfg, curMaxScale, curStreaming, curBat, curChg, curThemeDesc, curSimpleNav, curNorthUp) = lock.withLock {
+            (demoMode, ninebotRangeMode, preferBLE, controllerConfig, bmsConfig, maxScaleKmh, streaming, batteryLevel, isCharging, themeDescriptor, navSimpleModeEnabled, navNorthUpEnabled)
         }
         guard !curDemo else { return }
 
@@ -339,8 +345,13 @@ private final class RenderPipeline {
         let ctrlConnected = externalControllerClient.state.isConnected
         let bmsConnected = smartBMSClient.state.isConnected
         let renderPaused = liveTelemetryScheduler.isRenderPaused
-        // When rendering is paused, only sample if a live vehicle/controller/BMS link is active.
-        if renderPaused && !bleConnected && !ctrlConnected && !bmsConnected {
+        let navStatusNow = navEngine.currentStatus
+        let navSessionActive = navStatusNow == .planning
+            || navStatusNow == .navigating
+            || navStatusNow == .rerouting
+        // When rendering is paused, continue sampling if a live vehicle/controller/BMS link OR an active
+        // navigation session needs 1 Hz background compute & watchdog speed arbitration.
+        if renderPaused && !bleConnected && !ctrlConnected && !bmsConnected && !navSessionActive {
             return
         }
 
@@ -423,7 +434,89 @@ private final class RenderPipeline {
             onlineNinebotDeviceUUID: onlineNinebotUUID,
             configuredNominalVoltage: nil
         )
-        _ = liveTelemetryScheduler.sampleAndIngest(raw)
+        let sampleResult = liveTelemetryScheduler.sampleAndIngest(raw)
+
+        // Feed freshness-gated, source-arbitrated vehicle speed into GPS watchdog on the independent
+        // telemetry path so moving-without-GPS detection keeps working even when video rendering is paused.
+        let arbitratedSnap = sampleResult.arbitrated.snapshot
+        let watchdogSpeedKmh: Double? = {
+            switch arbitratedSnap.telemetrySource {
+            case .vehicleBLE, .externalController:
+                return arbitratedSnap.speedKmh.isFinite ? max(0.0, arbitratedSnap.speedKmh) : nil
+            case .gpsIMU:
+                guard gpsValid,
+                      let age = gpsAge,
+                      age.isFinite,
+                      age <= CustomRideSessionHub.shared.config.maxGPSAgeForDistanceSec else {
+                    return nil
+                }
+                return arbitratedSnap.speedKmh.isFinite ? max(0.0, arbitratedSnap.speedKmh) : nil
+            case .demo:
+                return nil
+            }
+        }()
+        sensorProvider.updateExternalVehicleSpeedKmh(watchdogSpeedKmh, atUptime: now)
+
+        // Decoupled 1 Hz background navigation compute when rendering is paused:
+        // drives route progression, off-route reroute, arrival detection & voice guidance with ZERO
+        // video frame rendering and ZERO map tile requests.
+        if renderPaused && navSessionActive {
+            runBackgroundNavigationCompute(
+                baseSnap: baseSnap,
+                authoritativeSpeedKmh: watchdogSpeedKmh ?? 0.0,
+                themeDesc: curThemeDesc,
+                simpleNav: curSimpleNav,
+                northUp: curNorthUp,
+                now: now
+            )
+        }
+    }
+
+    private func runBackgroundNavigationCompute(
+        baseSnap: TelemetrySnapshot,
+        authoritativeSpeedKmh: Double,
+        themeDesc: AnyThemeDescriptor,
+        simpleNav: Bool,
+        northUp: Bool,
+        now: TimeInterval
+    ) {
+        let liveCoord = sensorProvider.latestCoordinate
+        let wgsPt = liveCoord.map { NavigationGeoPoint(latitude: $0.latitude, longitude: $0.longitude) }
+        let fullScreenMap = themeDesc.capabilities.usesFullScreenMap
+        let effectiveSimpleNav = simpleNav && !fullScreenMap
+
+        let stepRes = decoupledNavDriver.step(
+            input: DecoupledNavigationDriver.StepInput(
+                mode: .backgroundLowFreq,
+                wgs84Point: wgsPt,
+                gpsAccuracyMeters: liveCoord?.accuracyMeters ?? baseSnap.gpsAccuracyMeters,
+                headingDegrees: liveCoord?.courseDegrees ?? baseSnap.headingDegrees,
+                speedKmh: authoritativeSpeedKmh,
+                uptimeSec: now,
+                tileZoom: DarkMapTileProcessor.tileZoom,
+                fixUptimeSec: liveCoord?.fixUptime,
+                simpleMode: effectiveSimpleNav,
+                hasValidCourse: liveCoord?.courseDegrees != nil,
+                northUp: northUp
+            )
+        )
+        let navOut = stepRes.updateOutput
+        if stepRes.arrived {
+            let arrivedDestination = navOut.hudState.destinationName
+            navEngine.stopNavigation()
+            decoupledNavDriver.markArrivedReported(uptimeSec: now)
+            queue.async { [weak self] in
+                self?.frameGate.reset()
+            }
+            onNavigationArrived?(arrivedDestination)
+        } else {
+            if let gcj = stepRes.rerouteOriginGcj {
+                onRequestReroute?(gcj)
+            }
+            if stepRes.shouldPublishHud {
+                onNavigationHUDChanged?(navOut.hudState)
+            }
+        }
     }
 
     private func freshBMSPowerFallback(
@@ -795,17 +888,20 @@ private final class RenderPipeline {
                 && (fullScreenMap || (navSessionActive && !effectiveSimpleNav && curDarkMap))
             var tileAlign: NavigationTileAlignment?
             var resolvedTileImage: CGImage?
-            let navOut = navEngine.update(
-                wgs84Point: wgsPt,
-                gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
-                headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
-                speedKmh: authoritativeSpeedKmh,
-                uptime: now,
-                tileZoom: DarkMapTileProcessor.tileZoom,
-                fixUptime: liveCoord?.fixUptime,
-                simpleMode: effectiveSimpleNav,
-                hasValidCourse: liveCoord?.courseDegrees != nil,
-                northUp: curNorthUp
+            let stepRes = decoupledNavDriver.step(
+                input: DecoupledNavigationDriver.StepInput(
+                    mode: .renderAttached,
+                    wgs84Point: wgsPt,
+                    gpsAccuracyMeters: liveCoord?.accuracyMeters ?? snap.gpsAccuracyMeters,
+                    headingDegrees: liveCoord?.courseDegrees ?? snap.headingDegrees,
+                    speedKmh: authoritativeSpeedKmh,
+                    uptimeSec: now,
+                    tileZoom: DarkMapTileProcessor.tileZoom,
+                    fixUptimeSec: liveCoord?.fixUptime,
+                    simpleMode: effectiveSimpleNav,
+                    hasValidCourse: liveCoord?.courseDegrees != nil,
+                    northUp: curNorthUp
+                )
             ) { query in
                 guard wantsMapTiles, tileProcessor.canResolveTiles(apiKey: curAmapKey) else {
                     return nil
@@ -833,8 +929,9 @@ private final class RenderPipeline {
                 tileAlign = align
                 return align
             }
+            let navOut = stepRes.updateOutput
             renderer.setDynamicMapBackdrop(resolvedTileImage)
-            if navOut.hudState.status == .arrived {
+            if stepRes.arrived {
                 let arrivedDestination = navOut.hudState.destinationName
                 let travelMode = navOut.hudState.travelMode
                 navEngine.stopNavigation()
@@ -895,18 +992,15 @@ private final class RenderPipeline {
                     )
                     snap.navigation = NavigationHUDState(travelMode: travelMode)
                 }
-                lastReportedNavStatus = .idle
-                lastReportedNavUptime = now
+                decoupledNavDriver.markArrivedReported(uptimeSec: now)
                 frameGate.reset()
                 onNavigationArrived?(arrivedDestination)
             } else {
                 snap.navigation = navOut.hudState
-                if navOut.shouldRequestReroute, let gcj = navOut.currentGcj02 {
+                if let gcj = stepRes.rerouteOriginGcj {
                     onRequestReroute?(gcj)
                 }
-                if lastReportedNavStatus != navOut.hudState.status || (now - lastReportedNavUptime) >= 0.6 {
-                    lastReportedNavStatus = navOut.hudState.status
-                    lastReportedNavUptime = now
+                if stepRes.shouldPublishHud {
                     onNavigationHUDChanged?(navOut.hudState)
                 }
             }
@@ -1348,8 +1442,7 @@ private final class RenderPipeline {
                         )
                         snap.navigation = NavigationHUDState(travelMode: travelMode)
                     }
-                    lastReportedNavStatus = .idle
-                    lastReportedNavUptime = now
+                    decoupledNavDriver.markArrivedReported(uptimeSec: now)
                     frameGate.reset()
                     onNavigationArrived?(arrivedDestination)
                 } else {
@@ -3113,7 +3206,7 @@ final class DashboardController: ObservableObject {
         pipeline.update(streaming: true, targetIP: normalizedIP)
         isStreamingToNinebot = true
         pipeline.startTimer(fps: effectiveRenderFps)
-        sensorProvider.setBackgroundLocationEnabled(true)
+        syncBackgroundLocationState()
         syncIdleTimerDisabled()
         if keepAliveEnabled {
             keepAlive.start()
@@ -3158,7 +3251,7 @@ final class DashboardController: ObservableObject {
         pipeline.startTimer(fps: effectiveRenderFps)
         streamer.stop()
         keepAlive.stop()
-        sensorProvider.setBackgroundLocationEnabled(false)
+        syncBackgroundLocationState()
         syncBackgroundPowerState()
         syncIdleTimerDisabled()
         // Decision #1: Cancel any queued 0x23:0x71 start and send graceful [0x00] exit if started,
@@ -4295,13 +4388,27 @@ final class DashboardController: ObservableObject {
         }
     }
 
+    private func syncBackgroundLocationState() {
+        sensorProvider.setNavigationActive(isNavigationActive)
+        sensorProvider.setBackgroundLocationEnabled(isStreamingToNinebot || isNavigationActive)
+    }
+
     private func handleEnterBackground() {
         let changed = !isInBackgroundState
         isInBackgroundState = true
         pipeline.update(appForeground: false)
-        if isStreamingToNinebot {
+        if isStreamingToNinebot || isNavigationActive {
+            syncBackgroundLocationState()
             if changed {
-                appendLog("应用切入后台/锁屏（投屏保持运行，后台保活=\(keepAlive.isRunning ? "开" : "关")，省电模式=\(powerSavingEnabled ? "开" : "关")）", category: "SYS")
+                let modeDesc: String
+                if isStreamingToNinebot && isNavigationActive {
+                    modeDesc = "投屏+导航保持运行"
+                } else if isStreamingToNinebot {
+                    modeDesc = "投屏保持运行"
+                } else {
+                    modeDesc = "导航保持后台定位"
+                }
+                appendLog("应用切入后台/锁屏（\(modeDesc)，后台保活=\(keepAlive.isRunning ? "开" : "关")，省电模式=\(powerSavingEnabled ? "开" : "关")）", category: "SYS")
             }
         } else {
             sensorProvider.pauseForBackground()
@@ -4933,6 +5040,7 @@ final class DashboardController: ObservableObject {
             Task { @MainActor in
                 self?.navHUDState = hud
                 self?.voiceNav.consumeHUD(hud)
+                self?.syncBackgroundLocationState()
             }
         }
         pipeline.onNavigationArrived = { [weak self] destinationName in
@@ -4946,6 +5054,11 @@ final class DashboardController: ObservableObject {
             }
         }
         tileProcessor.onLog = { [weak self] msg in
+            Task { @MainActor in
+                self?.appendLog(msg, category: "NAV")
+            }
+        }
+        GlobalNavigationEnergyOverlay.onDiagnosticLog = { [weak self] msg in
             Task { @MainActor in
                 self?.appendLog(msg, category: "NAV")
             }
@@ -5629,7 +5742,10 @@ final class DashboardController: ObservableObject {
         isReroutingInFlight = false
         navErrorMessage = nil
 
+        pipeline.resetDecoupledNavigationSession()
         navEngine.startRoute(route, at: ProcessInfo.processInfo.systemUptime, isReroute: false)
+        navHUDState = navEngine.currentActiveNavigationHUDState() ?? NavigationHUDState(status: .navigating, travelMode: route.travelMode, destinationName: route.destinationName)
+        syncBackgroundLocationState()
         GlobalNavigationEnergyOverlay.beginNavigationSession(
             sessionID: committedSessionID,
             destinationName: route.destinationName,
@@ -5705,6 +5821,7 @@ final class DashboardController: ObservableObject {
         isReroutingInFlight = false
         navEngine.markPlanning(destinationName: poi.name, mode: mode)
         navHUDState = NavigationHUDState(status: .planning, travelMode: mode, destinationName: poi.name)
+        syncBackgroundLocationState()
         if autoSwitchTheme {
             if !activeThemeDescriptor.capabilities.supportsNavigation {
                 selectThemeSelection(.builtin(.navHud))
@@ -5731,6 +5848,7 @@ final class DashboardController: ObservableObject {
                       !self.isDemoMode,
                       let committedSessionID = self.navRouteCoordinator.commitNewSession(requestID: reqID, destination: poi) else { return }
                 self.activeDestinationPOI = self.navRouteCoordinator.activeDestination
+                pipeline.resetDecoupledNavigationSession()
                 navEngine.startRoute(route, at: ProcessInfo.processInfo.systemUptime, isReroute: false)
                 GlobalNavigationEnergyOverlay.beginNavigationSession(
                     sessionID: committedSessionID,
@@ -5777,6 +5895,7 @@ final class DashboardController: ObservableObject {
                     self.navHUDState = restoredHUD
                 }
                 self.isPlanningNavRoute = false
+                self.syncBackgroundLocationState()
             } catch {
                 let outcome = self.navRouteCoordinator.failOrCancelRouteRequest(requestID: reqID)
                 guard outcome.isCurrentRequest else { return }
@@ -5791,6 +5910,7 @@ final class DashboardController: ObservableObject {
                     navHUDState = restoredHUD
                 }
                 isPlanningNavRoute = false
+                syncBackgroundLocationState()
                 navErrorMessage = uiMessageForNavError(error, fallback: "路线规划失败，请稍后重试")
                 appendLog("高德\(mode.displayName)算路失败（code=\(diagnosticCategoryForNavError(error))）", category: "NAV")
             }
@@ -5803,6 +5923,7 @@ final class DashboardController: ObservableObject {
         activeRouteTask = nil
         activeDestinationPOI = nil
         navEngine.stopNavigation()
+        pipeline.resetDecoupledNavigationSession()
         GlobalNavigationEnergyOverlay.endNavigationSession()
         voiceNav.endSession()
         voiceNav.setSessionActive(false)
@@ -5811,6 +5932,7 @@ final class DashboardController: ObservableObject {
         navHUDState = NavigationHUDState(travelMode: navTravelMode)
         isPlanningNavRoute = false
         isReroutingInFlight = false
+        syncBackgroundLocationState()
         navInfoMessage = nil
         appendLog("已结束高德骑行导航", category: "NAV")
     }
@@ -5826,6 +5948,7 @@ final class DashboardController: ObservableObject {
         activeRouteTask?.cancel()
         activeRouteTask = nil
         activeDestinationPOI = nil
+        pipeline.resetDecoupledNavigationSession()
         GlobalNavigationEnergyOverlay.endNavigationSession()
         voiceNav.announceArrival(destination: destinationName)
         voiceNav.endSession(keepSpeaking: true)
@@ -5834,6 +5957,7 @@ final class DashboardController: ObservableObject {
         navHUDState = NavigationHUDState(travelMode: navTravelMode)
         isPlanningNavRoute = false
         isReroutingInFlight = false
+        syncBackgroundLocationState()
         navInfoMessage = "已到达\(label)，导航已自动结束"
     }
 

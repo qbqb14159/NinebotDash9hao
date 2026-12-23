@@ -196,6 +196,7 @@ public struct BMSTelemetry: Sendable, Equatable {
     public var cycleCount: Int?
 
     public var cellCount: Int?
+    public var batteryChemistry: BatteryChemistry? = nil
     public var cellVoltagesVolts: [Double] = []
     public var minCellVolts: Double?
     public var maxCellVolts: Double?
@@ -315,6 +316,7 @@ public struct BMSTelemetry: Sendable, Equatable {
         designCapacityAh = nil
         cycleCount = nil
         cellCount = nil
+        batteryChemistry = nil
         cellVoltagesVolts.removeAll()
         minCellVolts = nil
         maxCellVolts = nil

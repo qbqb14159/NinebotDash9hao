@@ -71,6 +71,10 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var speedHistory: [Double] = []
     private var lastHistoryRecordedAt: TimeInterval = 0
     private var lastGPSDiagLogAt: TimeInterval = 0
+    private var lastAccuracyDropLogUptime: TimeInterval = 0
+    private var externalVehicleSpeedKmh: Double = 0
+    private var externalVehicleSpeedUptime: TimeInterval = 0
+    private var watchdogState = BackgroundGPSWatchdogState()
 
     private var loggedFirstIMUSample: Bool = false
     private var imuRateWindowStart: TimeInterval = 0
@@ -81,10 +85,12 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var isStarted: Bool = false
     private var isPausedForBackground: Bool = false
     private var backgroundLocationEnabled: Bool = false
+    private var isNavigationActiveForWatchdog: Bool = false
     private var isLocationUpdating: Bool = false
     private var isMotionUpdating: Bool = false
     private var hasLoggedAuthReady: Bool = false
     private var hasLoggedMotionStart: Bool = false
+    private var backgroundStallWatchdogTimer: DispatchSourceTimer?
 
     var onLog: ((String) -> Void)?
 
@@ -174,9 +180,12 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                     self.startMotionTrackingIfNeeded()
                 }
                 if changed {
-                    self.onLog?("已开启后台定位（投屏期间生效）")
+                    self.onLog?("已开启后台定位（投屏/导航期间生效）")
                 }
             } else {
+                if !self.isNavigationActiveForWatchdog {
+                    self.stopBackgroundStallWatchdog()
+                }
                 self.locationManager.allowsBackgroundLocationUpdates = false
                 self.locationManager.showsBackgroundLocationIndicator = false
                 if UIApplication.shared.applicationState == .background {
@@ -184,6 +193,38 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 } else if changed {
                     self.onLog?("已关闭后台定位（仅前台活跃，退后台自动暂停）")
                 }
+            }
+        }
+    }
+
+    func setNavigationActive(_ active: Bool) {
+        performOnMain {
+            let changed = self.isNavigationActiveForWatchdog != active
+            self.isNavigationActiveForWatchdog = active
+            if active && self.isLocationUpdating {
+                if changed {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    self.lock.withLock {
+                        if self.watchdogState.lastNavUsableFixUptime <= 0 {
+                            self.watchdogState.reset(at: now)
+                        }
+                    }
+                }
+                self.startBackgroundStallWatchdogIfNeeded()
+            } else if !active && !self.backgroundLocationEnabled {
+                self.stopBackgroundStallWatchdog()
+            }
+        }
+    }
+
+    func updateExternalVehicleSpeedKmh(_ speedKmh: Double?, atUptime uptime: TimeInterval) {
+        lock.withLock {
+            if let s = speedKmh, s.isFinite, s >= 0 {
+                externalVehicleSpeedKmh = s
+                externalVehicleSpeedUptime = uptime
+            } else {
+                externalVehicleSpeedKmh = 0
+                externalVehicleSpeedUptime = 0
             }
         }
     }
@@ -215,6 +256,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             self.isStarted = false
             self.backgroundLocationEnabled = false
             self.isPausedForBackground = false
+            self.stopBackgroundStallWatchdog()
             self.locationManager.allowsBackgroundLocationUpdates = false
             self.locationManager.showsBackgroundLocationIndicator = false
             self.locationManager.stopUpdatingLocation()
@@ -332,11 +374,24 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         var diagLog: String?
 
         lock.withLock {
+            watchdogState.recordLocationCallback(
+                receivedAt: uptime,
+                accuracyMeters: acc,
+                fixAgeSeconds: fixAge
+            )
             gpsAccuracyMeters = acc
             hasGPSFix = validFix
             guard validFix else {
                 latestValidCoordinate = nil
                 latestGPSSample = nil
+                if uptime - lastAccuracyDropLogUptime >= 10.0 {
+                    lastAccuracyDropLogUptime = uptime
+                    diagLog = String(
+                        format: "丢弃低精度定位：acc=%.1fm fixAge=%.1fs",
+                        acc,
+                        fixAge
+                    )
+                }
                 return
             }
 
@@ -508,6 +563,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         guard !backgroundLocationEnabled else { return }
         let wasActive = isLocationUpdating || isMotionUpdating || !isPausedForBackground
         isPausedForBackground = true
+        stopBackgroundStallWatchdog()
         locationManager.allowsBackgroundLocationUpdates = false
         locationManager.showsBackgroundLocationIndicator = false
         if isLocationUpdating {
@@ -533,7 +589,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             fusion.reset()
         }
         if wasActive {
-            onLog?("未开启投屏，退入后台已暂停 GPS 与惯导采集")
+            onLog?("未开启投屏/导航，退入后台已暂停 GPS 与惯导采集")
         }
     }
 
@@ -546,6 +602,74 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 locationManager.startUpdatingHeading()
             }
             isLocationUpdating = true
+            let now = ProcessInfo.processInfo.systemUptime
+            lock.withLock {
+                watchdogState.reset(at: now)
+            }
+        }
+        if (backgroundLocationEnabled || isNavigationActiveForWatchdog) && isLocationUpdating {
+            startBackgroundStallWatchdogIfNeeded()
+        } else {
+            stopBackgroundStallWatchdog()
+        }
+    }
+
+    private func startBackgroundStallWatchdogIfNeeded() {
+        guard backgroundStallWatchdogTimer == nil else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        lock.withLock {
+            if watchdogState.lastSystemCallbackUptime <= 0 {
+                watchdogState.reset(at: now)
+            }
+        }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .seconds(1))
+        timer.setEventHandler { [weak self] in
+            self?.checkBackgroundLocationStallOnMain()
+        }
+        backgroundStallWatchdogTimer = timer
+        timer.resume()
+    }
+
+    private func stopBackgroundStallWatchdog() {
+        backgroundStallWatchdogTimer?.cancel()
+        backgroundStallWatchdogTimer = nil
+    }
+
+    private func checkBackgroundLocationStallOnMain() {
+        guard (backgroundLocationEnabled || isNavigationActiveForWatchdog), isLocationUpdating else {
+            stopBackgroundStallWatchdog()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        let bgEnabled = backgroundLocationEnabled
+        let navActive = isNavigationActiveForWatchdog
+        let decision: BackgroundGPSWatchdogDecision = lock.withLock {
+            let extMoving = externalVehicleSpeedUptime > 0
+                && (now - externalVehicleSpeedUptime) <= 3.0
+                && externalVehicleSpeedKmh >= 3.0
+            let gpsFresh = hasGPSFix
+                && (latestGPSSample.map { $0.ageSeconds(atUptime: now) <= 3.0 } ?? false)
+            let gpsMoving = gpsFresh && fusion.speedKmh >= 3.0
+            let isMoving = extMoving || gpsMoving
+            return watchdogState.evaluate(
+                at: now,
+                backgroundLocationEnabled: bgEnabled,
+                isLocationUpdating: true,
+                isNavigationActive: navActive,
+                isVehicleMoving: isMoving
+            )
+        }
+
+        if let log = decision.diagnosticLog {
+            onLog?(log)
+        }
+        if decision.shouldRestartLocation {
+            locationManager.stopUpdatingLocation()
+            locationManager.allowsBackgroundLocationUpdates = bgEnabled
+            locationManager.showsBackgroundLocationIndicator = bgEnabled
+            locationManager.pausesLocationUpdatesAutomatically = false
+            locationManager.startUpdatingLocation()
         }
     }
 

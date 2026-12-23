@@ -573,6 +573,15 @@ public final class YanyangBMSDriver: BMSDriver {
         }
 
         telemetry.cellCount = cellCount
+        // Verified against heltecmodbus.py (reg 75): 0 = Ternary Lithium, 1 = Iron Lithium (LFP), 2 = LTO
+        switch batteryType {
+        case 0:
+            telemetry.batteryChemistry = .ternaryLithium
+        case 1:
+            telemetry.batteryChemistry = .lfp
+        default:
+            telemetry.batteryChemistry = nil
+        }
         telemetry.packVoltageVolts = voltageVolts
         telemetry.currentAmps = currentAmps
         telemetry.powerUpdatedUptime = uptime

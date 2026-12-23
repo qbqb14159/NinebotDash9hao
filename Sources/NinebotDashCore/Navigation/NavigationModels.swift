@@ -564,3 +564,568 @@ public enum AmapKeyRedactor {
         return "\(prefix)****\(suffix)"
     }
 }
+
+// MARK: - Background & Navigation GPS Stall Watchdog Policy
+
+public enum BackgroundGPSStallReason: String, Equatable, Sendable {
+    case noSystemCallback = "no_system_callback"
+    case invalidAccuracyOver65m = "invalid_accuracy_over_65m"
+    case degradedAccuracyForNav = "degraded_accuracy_for_nav"
+    case staleFixAgeForNav = "stale_fix_age_for_nav"
+
+    public var chineseDescription: String {
+        switch self {
+        case .noSystemCallback:
+            return "无系统定位回调"
+        case .invalidAccuracyOver65m:
+            return "持续低精度(acc>65m)"
+        case .degradedAccuracyForNav:
+            return "精度不足导航门槛(35m<acc≤65m)"
+        case .staleFixAgeForNav:
+            return "持续过期定位(fixAge>5s)"
+        }
+    }
+}
+
+public struct BackgroundGPSWatchdogDecision: Equatable, Sendable {
+    public let shouldRestartLocation: Bool
+    public let diagnosticLog: String?
+    public let stallReason: BackgroundGPSStallReason?
+
+    public init(
+        shouldRestartLocation: Bool = false,
+        diagnosticLog: String? = nil,
+        stallReason: BackgroundGPSStallReason? = nil
+    ) {
+        self.shouldRestartLocation = shouldRestartLocation
+        self.diagnosticLog = diagnosticLog
+        self.stallReason = stallReason
+    }
+}
+
+/// Pure, time-injected watchdog state tracking three independent GPS freshness tiers:
+/// 1. System callback (`didUpdateLocations`)
+/// 2. Valid speed/general fix (`0 <= acc <= 65m`)
+/// 3. Navigation-usable fix (`0 <= acc <= 35m` and `-1s <= fixAge <= 5s`)
+///
+/// Prevents blind spots when iOS keeps emitting 50m or stale fixes during active moving navigation,
+/// while never restarting repeatedly during normal stationary stops.
+public struct BackgroundGPSWatchdogState: Equatable, Sendable {
+    public static let validFixMaxAccuracyMeters: Double = 65.0
+    public static let navUsableMaxAccuracyMeters: Double = 35.0
+    public static let navUsableMaxFixAgeSec: TimeInterval = 5.0
+
+    public var stallThresholdSec: TimeInterval
+    public var movingSustainSec: TimeInterval
+    public var restartCooldownSec: TimeInterval
+    public var diagnosticLogCooldownSec: TimeInterval
+
+    public private(set) var lastSystemCallbackUptime: TimeInterval = 0
+    public private(set) var lastValidFixUptime: TimeInterval = 0
+    public private(set) var lastNavUsableFixUptime: TimeInterval = 0
+    public private(set) var lastObservedAccuracyMeters: Double? = nil
+    public private(set) var lastObservedFixAgeSec: TimeInterval? = nil
+    public private(set) var lastRestartUptime: TimeInterval = -.infinity
+    public private(set) var lastDiagnosticLogUptime: TimeInterval = -.infinity
+    public private(set) var movingWithoutNavFixSinceUptime: TimeInterval? = nil
+
+    public init(
+        stallThresholdSec: TimeInterval = 15.0,
+        movingSustainSec: TimeInterval = 10.0,
+        restartCooldownSec: TimeInterval = 30.0,
+        diagnosticLogCooldownSec: TimeInterval = 15.0
+    ) {
+        self.stallThresholdSec = stallThresholdSec
+        self.movingSustainSec = movingSustainSec
+        self.restartCooldownSec = restartCooldownSec
+        self.diagnosticLogCooldownSec = diagnosticLogCooldownSec
+    }
+
+    public mutating func reset(at now: TimeInterval) {
+        lastSystemCallbackUptime = now
+        lastValidFixUptime = now
+        lastNavUsableFixUptime = now
+        lastObservedAccuracyMeters = nil
+        lastObservedFixAgeSec = nil
+        movingWithoutNavFixSinceUptime = nil
+    }
+
+    public mutating func recordLocationCallback(
+        receivedAt uptime: TimeInterval,
+        accuracyMeters: Double,
+        fixAgeSeconds: TimeInterval
+    ) {
+        guard uptime.isFinite else { return }
+        lastSystemCallbackUptime = max(lastSystemCallbackUptime, uptime)
+        lastObservedAccuracyMeters = accuracyMeters.isFinite ? accuracyMeters : nil
+        lastObservedFixAgeSec = fixAgeSeconds.isFinite ? fixAgeSeconds : nil
+
+        let isValidFix = accuracyMeters.isFinite
+            && accuracyMeters >= 0.0
+            && accuracyMeters <= Self.validFixMaxAccuracyMeters
+        if isValidFix {
+            lastValidFixUptime = max(lastValidFixUptime, uptime)
+        }
+
+        let isNavUsableFix = accuracyMeters.isFinite
+            && accuracyMeters >= 0.0
+            && accuracyMeters <= Self.navUsableMaxAccuracyMeters
+            && fixAgeSeconds.isFinite
+            && fixAgeSeconds >= -1.0
+            && fixAgeSeconds <= Self.navUsableMaxFixAgeSec
+        if isNavUsableFix {
+            lastNavUsableFixUptime = max(lastNavUsableFixUptime, uptime)
+            movingWithoutNavFixSinceUptime = nil
+        }
+    }
+
+    public mutating func evaluate(
+        at now: TimeInterval,
+        backgroundLocationEnabled: Bool,
+        isLocationUpdating: Bool,
+        isNavigationActive: Bool,
+        isVehicleMoving: Bool
+    ) -> BackgroundGPSWatchdogDecision {
+        guard now.isFinite, isLocationUpdating else {
+            movingWithoutNavFixSinceUptime = nil
+            return BackgroundGPSWatchdogDecision()
+        }
+
+        if lastSystemCallbackUptime <= 0 { lastSystemCallbackUptime = now }
+        if lastValidFixUptime <= 0 { lastValidFixUptime = now }
+        if lastNavUsableFixUptime <= 0 { lastNavUsableFixUptime = now }
+
+        // Never restart repeatedly during normal stationary stops.
+        guard isVehicleMoving else {
+            movingWithoutNavFixSinceUptime = nil
+            return BackgroundGPSWatchdogDecision()
+        }
+
+        let callbackAge = max(0.0, now - lastSystemCallbackUptime)
+        let validFixAge = max(0.0, now - lastValidFixUptime)
+        let navFixAge = max(0.0, now - lastNavUsableFixUptime)
+
+        // Mode 1: Active navigation while moving — monitor all three tiers (callback / <=65m valid / <=35m & <=5s nav-usable).
+        if isNavigationActive {
+            guard navFixAge > stallThresholdSec else {
+                movingWithoutNavFixSinceUptime = nil
+                return BackgroundGPSWatchdogDecision()
+            }
+
+            if movingWithoutNavFixSinceUptime == nil {
+                movingWithoutNavFixSinceUptime = now
+            }
+            let movingStalledDur = now - (movingWithoutNavFixSinceUptime ?? now)
+            guard movingStalledDur >= movingSustainSec else {
+                return BackgroundGPSWatchdogDecision()
+            }
+
+            let reason = classifyNavStallReason(
+                callbackAge: callbackAge,
+                validFixAge: validFixAge
+            )
+            let canRestart = !lastRestartUptime.isFinite || (now - lastRestartUptime) >= restartCooldownSec
+            let canLog = !lastDiagnosticLogUptime.isFinite || (now - lastDiagnosticLogUptime) >= diagnosticLogCooldownSec
+
+            if canRestart {
+                lastRestartUptime = now
+                lastDiagnosticLogUptime = now
+                movingWithoutNavFixSinceUptime = now
+                let msg = formatDiagnosticMessage(
+                    prefix: "导航移动中定位异常，自动重启位置更新",
+                    reason: reason,
+                    callbackAge: callbackAge,
+                    validFixAge: validFixAge,
+                    navFixAge: navFixAge
+                )
+                return BackgroundGPSWatchdogDecision(
+                    shouldRestartLocation: true,
+                    diagnosticLog: msg,
+                    stallReason: reason
+                )
+            }
+
+            if canLog {
+                lastDiagnosticLogUptime = now
+                let msg = formatDiagnosticMessage(
+                    prefix: "导航移动中持续无可用定位（冷却中暂不重启）",
+                    reason: reason,
+                    callbackAge: callbackAge,
+                    validFixAge: validFixAge,
+                    navFixAge: navFixAge
+                )
+                return BackgroundGPSWatchdogDecision(
+                    shouldRestartLocation: false,
+                    diagnosticLog: msg,
+                    stallReason: reason
+                )
+            }
+
+            return BackgroundGPSWatchdogDecision(
+                shouldRestartLocation: false,
+                diagnosticLog: nil,
+                stallReason: reason
+            )
+        }
+
+        // Mode 2: Non-navigation background projection while moving — monitor complete system callback stall.
+        movingWithoutNavFixSinceUptime = nil
+        guard backgroundLocationEnabled, callbackAge > stallThresholdSec else {
+            return BackgroundGPSWatchdogDecision()
+        }
+
+        let canRestart = !lastRestartUptime.isFinite || (now - lastRestartUptime) >= restartCooldownSec
+        guard canRestart else {
+            return BackgroundGPSWatchdogDecision(
+                shouldRestartLocation: false,
+                diagnosticLog: nil,
+                stallReason: .noSystemCallback
+            )
+        }
+
+        lastRestartUptime = now
+        lastDiagnosticLogUptime = now
+        lastSystemCallbackUptime = now
+        let msg = String(
+            format: "后台定位疑似断流（%.1fs 无回调），自动重启位置更新",
+            callbackAge
+        )
+        return BackgroundGPSWatchdogDecision(
+            shouldRestartLocation: true,
+            diagnosticLog: msg,
+            stallReason: .noSystemCallback
+        )
+    }
+
+    private func classifyNavStallReason(
+        callbackAge: TimeInterval,
+        validFixAge: TimeInterval
+    ) -> BackgroundGPSStallReason {
+        if callbackAge > stallThresholdSec {
+            return .noSystemCallback
+        }
+        if validFixAge > stallThresholdSec {
+            return .invalidAccuracyOver65m
+        }
+        if let age = lastObservedFixAgeSec, age > Self.navUsableMaxFixAgeSec {
+            return .staleFixAgeForNav
+        }
+        if let acc = lastObservedAccuracyMeters, acc > Self.navUsableMaxAccuracyMeters {
+            return .degradedAccuracyForNav
+        }
+        return .staleFixAgeForNav
+    }
+
+    private func formatDiagnosticMessage(
+        prefix: String,
+        reason: BackgroundGPSStallReason,
+        callbackAge: TimeInterval,
+        validFixAge: TimeInterval,
+        navFixAge: TimeInterval
+    ) -> String {
+        let accStr = lastObservedAccuracyMeters.map { String(format: "%.1fm", $0) } ?? "--"
+        let fixAgeStr = lastObservedFixAgeSec.map { String(format: "%.1fs", $0) } ?? "--"
+        return String(
+            format: "%@：原因=%@ | 回调=%.1fs前 有效=%.1fs前 导航可用=%.1fs前 | 最近acc=%@ fixAge=%@",
+            prefix,
+            reason.chineseDescription,
+            callbackAge,
+            validFixAge,
+            navFixAge,
+            accStr,
+            fixAgeStr
+        )
+    }
+}
+
+// MARK: - Decoupled Navigation Driver (Cross-Platform Parity with Android DecoupledNavigationDriver)
+
+/// Decouples active navigation computation (GPS fix consumption, off-route detection & reroute
+/// trigger, arrival detection, voice guidance, and HUD state progression) from video frame
+/// rendering.
+///
+/// Production contract:
+/// - When video rendering is active (`.renderAttached`), the render loop drives this coordinator
+///   with map tile resolution enabled.
+/// - When video rendering is paused (`.backgroundLowFreq`, e.g. screen locked before vehicle
+///   unlock/auto-cast, or mid-ride stream disconnect), the 1 Hz telemetry loop drives this
+///   coordinator with zero map tile requests and zero canvas rendering.
+/// - Both paths share a single synchronized monotonic GPS fix watermark (`lastConsumedFixUptime`)
+///   so resuming rendering after background compute NEVER double-consumes the same GPS fix,
+///   nor re-emits duplicate reroute/voice/arrival events.
+public final class DecoupledNavigationDriver: @unchecked Sendable {
+    public enum ComputeMode: String, Equatable, Sendable {
+        case renderAttached = "render_attached"
+        case backgroundLowFreq = "background_low_freq"
+
+        public var label: String {
+            switch self {
+            case .renderAttached: return "渲染通道"
+            case .backgroundLowFreq: return "1Hz 后台独立驱动"
+            }
+        }
+    }
+
+    public struct StepInput: Sendable {
+        public let mode: ComputeMode
+        public let wgs84Point: NavigationGeoPoint?
+        public let gpsAccuracyMeters: Double
+        public let headingDegrees: Double
+        public let speedKmh: Double
+        public let uptimeSec: TimeInterval
+        public let tileZoom: Int
+        public let fixUptimeSec: TimeInterval?
+        public let simpleMode: Bool
+        public let hasValidCourse: Bool
+        public let northUp: Bool
+
+        public init(
+            mode: ComputeMode,
+            wgs84Point: NavigationGeoPoint?,
+            gpsAccuracyMeters: Double,
+            headingDegrees: Double,
+            speedKmh: Double,
+            uptimeSec: TimeInterval,
+            tileZoom: Int = 17,
+            fixUptimeSec: TimeInterval?,
+            simpleMode: Bool = false,
+            hasValidCourse: Bool = false,
+            northUp: Bool = false
+        ) {
+            self.mode = mode
+            self.wgs84Point = wgs84Point
+            self.gpsAccuracyMeters = gpsAccuracyMeters
+            self.headingDegrees = headingDegrees
+            self.speedKmh = speedKmh
+            self.uptimeSec = uptimeSec
+            self.tileZoom = tileZoom
+            self.fixUptimeSec = fixUptimeSec
+            self.simpleMode = simpleMode
+            self.hasValidCourse = hasValidCourse
+            self.northUp = northUp
+        }
+    }
+
+    public struct StepResult: Sendable {
+        public let updateOutput: CyclingNavigationEngine.UpdateOutput
+        public let consumedFreshFix: Bool
+        public let duplicateFixSkipped: Bool
+        public let arrived: Bool
+        public let rerouteOriginGcj: NavigationGeoPoint?
+        public let shouldPublishHud: Bool
+        public let remainingWaypoints: [NavigationWaypoint]
+    }
+
+    public struct DiagnosticsSnapshot: Equatable, Sendable {
+        public let activeMode: ComputeMode?
+        public let lastConsumedFixUptimeSec: TimeInterval
+        public let consumedFreshFixCount: UInt64
+        public let duplicateFixSkipCount: UInt64
+        public let backgroundComputeTicks: UInt64
+        public let renderComputeTicks: UInt64
+    }
+
+    public static let fixDedupEpsilonSec: TimeInterval = 1e-4
+    public static let hudPublishIntervalSec: TimeInterval = 0.6
+    public static let diagLogMinIntervalSec: TimeInterval = 15.0
+
+    private let navEngine: CyclingNavigationEngine
+    private let onDiagnosticLog: (@Sendable (String) -> Void)?
+    private let lock = NSLock()
+
+    private var activeMode: ComputeMode?
+    private var lastConsumedFixUptime: TimeInterval = -.infinity
+    private var lastReportedNavStatus: NavigationStatus?
+    private var lastReportedNavUptime: TimeInterval = 0.0
+    private var lastDiagReason: String?
+    private var lastDiagLogUptime: TimeInterval = -.infinity
+    private var suppressedDiagCount: UInt64 = 0
+
+    private var consumedFreshFixCount: UInt64 = 0
+    private var duplicateFixSkipCount: UInt64 = 0
+    private var backgroundComputeTicks: UInt64 = 0
+    private var renderComputeTicks: UInt64 = 0
+
+    public init(
+        navEngine: CyclingNavigationEngine,
+        onDiagnosticLog: (@Sendable (String) -> Void)? = nil
+    ) {
+        self.navEngine = navEngine
+        self.onDiagnosticLog = onDiagnosticLog
+    }
+
+    public func diagnostics() -> DiagnosticsSnapshot {
+        lock.withLock {
+            DiagnosticsSnapshot(
+                activeMode: activeMode,
+                lastConsumedFixUptimeSec: lastConsumedFixUptime,
+                consumedFreshFixCount: consumedFreshFixCount,
+                duplicateFixSkipCount: duplicateFixSkipCount,
+                backgroundComputeTicks: backgroundComputeTicks,
+                renderComputeTicks: renderComputeTicks
+            )
+        }
+    }
+
+    public func resetSessionState() {
+        lock.withLock {
+            lastConsumedFixUptime = -.infinity
+            lastReportedNavStatus = nil
+            lastReportedNavUptime = 0.0
+            lastDiagReason = nil
+            lastDiagLogUptime = -.infinity
+            suppressedDiagCount = 0
+        }
+    }
+
+    public func markArrivedReported(uptimeSec: TimeInterval) {
+        lock.withLock {
+            lastReportedNavStatus = .idle
+            lastReportedNavUptime = uptimeSec
+        }
+    }
+
+    /// Executes one synchronized navigation computation tick.
+    /// In `.backgroundLowFreq`, `resolveTileAlignment` is never invoked so no map tiles or
+    /// canvas bitmaps are touched while video rendering is paused.
+    public func step(
+        input: StepInput,
+        resolveTileAlignment: (NavigationTileQuery) -> NavigationTileAlignment? = { _ in nil }
+    ) -> StepResult {
+        var modeTransitionLog: String?
+        var periodicDiagLog: String?
+
+        let result: StepResult = lock.withLock {
+            let prevMode = activeMode
+            if prevMode != input.mode {
+                activeMode = input.mode
+                switch (prevMode, input.mode) {
+                case (nil, .backgroundLowFreq):
+                    modeTransitionLog = "渲染已暂停，导航计算启动 1Hz 后台独立驱动（不空跑视频帧渲染）"
+                case (.renderAttached?, .backgroundLowFreq):
+                    modeTransitionLog = "渲染暂停/断屏，导航计算已无缝切换至 1Hz 后台独立驱动（持续推进偏航与语音引导）"
+                case (.backgroundLowFreq?, .renderAttached):
+                    modeTransitionLog = "视频渲染已恢复，导航计算无缝切回渲染通道（单调时间戳去重，累计后台推进=\(backgroundComputeTicks)次）"
+                default:
+                    break
+                }
+            }
+
+            if input.mode == .backgroundLowFreq {
+                backgroundComputeTicks &+= 1
+            } else {
+                renderComputeTicks &+= 1
+            }
+
+            let fixUptime = input.fixUptimeSec
+            let isDuplicateFix: Bool
+            let consumedFreshFix: Bool
+            if input.wgs84Point != nil, let fu = fixUptime, fu.isFinite {
+                if fu > lastConsumedFixUptime + Self.fixDedupEpsilonSec {
+                    lastConsumedFixUptime = fu
+                    consumedFreshFixCount &+= 1
+                    consumedFreshFix = true
+                    isDuplicateFix = false
+                } else {
+                    duplicateFixSkipCount &+= 1
+                    consumedFreshFix = false
+                    isDuplicateFix = true
+                }
+            } else {
+                consumedFreshFix = (input.wgs84Point != nil && fixUptime == nil)
+                isDuplicateFix = false
+            }
+
+            let effectiveTileResolver: (NavigationTileQuery) -> NavigationTileAlignment? = { query in
+                if input.mode == .backgroundLowFreq {
+                    return nil
+                }
+                return resolveTileAlignment(query)
+            }
+
+            let navOut = navEngine.update(
+                wgs84Point: input.wgs84Point,
+                gpsAccuracyMeters: input.gpsAccuracyMeters,
+                headingDegrees: input.headingDegrees,
+                speedKmh: input.speedKmh,
+                uptime: input.uptimeSec,
+                tileZoom: input.tileZoom,
+                fixUptime: fixUptime,
+                simpleMode: input.simpleMode,
+                hasValidCourse: input.hasValidCourse,
+                northUp: input.northUp,
+                resolveTileAlignment: effectiveTileResolver
+            )
+
+            if input.mode == .backgroundLowFreq {
+                let diagReason: String? = {
+                    if input.wgs84Point == nil { return "bg_nav_no_gps_fix" }
+                    if isDuplicateFix { return "bg_nav_duplicate_fix" }
+                    return nil
+                }()
+                if let diagReason {
+                    let detail = (diagReason == "bg_nav_no_gps_fix")
+                        ? "后台导航 1Hz 驱动运行中，暂未收到有效 GPS 定位点"
+                        : "后台导航 1Hz 驱动跳过重复时间戳定位（已拦截重复消费=\(duplicateFixSkipCount)次）"
+                    periodicDiagLog = buildRateLimitedDiagLocked(
+                        reason: diagReason,
+                        now: input.uptimeSec,
+                        detail: detail
+                    )
+                } else if let recovered = lastDiagReason {
+                    let suppressed = suppressedDiagCount
+                    lastDiagReason = nil
+                    suppressedDiagCount = 0
+                    lastDiagLogUptime = input.uptimeSec
+                    periodicDiagLog = "后台导航定位恢复正常消费（此前状态=\(recovered)，期间限频折叠=\(suppressed)次）"
+                }
+            }
+
+            let arrived = (navOut.hudState.status == .arrived)
+            let rerouteGcj = (!arrived && navOut.shouldRequestReroute) ? navOut.currentGcj02 : nil
+            let shouldPublishHud = !arrived && (
+                lastReportedNavStatus != navOut.hudState.status
+                    || (input.uptimeSec - lastReportedNavUptime) >= Self.hudPublishIntervalSec
+            )
+            if shouldPublishHud {
+                lastReportedNavStatus = navOut.hudState.status
+                lastReportedNavUptime = input.uptimeSec
+            }
+            let remainingWaypoints = shouldPublishHud ? navEngine.remainingWaypoints : []
+
+            return StepResult(
+                updateOutput: navOut,
+                consumedFreshFix: consumedFreshFix,
+                duplicateFixSkipped: isDuplicateFix,
+                arrived: arrived,
+                rerouteOriginGcj: rerouteGcj,
+                shouldPublishHud: shouldPublishHud,
+                remainingWaypoints: remainingWaypoints
+            )
+        }
+
+        if let modeTransitionLog {
+            onDiagnosticLog?(modeTransitionLog)
+        }
+        if let periodicDiagLog {
+            onDiagnosticLog?(periodicDiagLog)
+        }
+        return result
+    }
+
+    private func buildRateLimitedDiagLocked(reason: String, now: TimeInterval, detail: String) -> String? {
+        let reasonChanged = (lastDiagReason != reason)
+        if reasonChanged || !lastDiagLogUptime.isFinite || (now - lastDiagLogUptime) >= Self.diagLogMinIntervalSec {
+            let suppressed = suppressedDiagCount
+            lastDiagReason = reason
+            lastDiagLogUptime = now
+            suppressedDiagCount = 0
+            if !reasonChanged && suppressed > 0 {
+                return "\(detail)（近15s折叠=\(suppressed)次）"
+            }
+            return detail
+        }
+        suppressedDiagCount &+= 1
+        return nil
+    }
+}
