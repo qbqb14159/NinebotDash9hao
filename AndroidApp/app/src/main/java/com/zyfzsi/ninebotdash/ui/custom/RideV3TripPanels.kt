@@ -6,6 +6,7 @@ package com.zyfzsi.ninebotdash.ui.custom
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,13 +24,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Map
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -68,6 +73,9 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationConstants
+import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationReport
+import com.zyfzsi.ninebotdash.core.custom.OdometerCrossCheckCredibility
 import com.zyfzsi.ninebotdash.core.custom.RideAnalyticsTrip
 import com.zyfzsi.ninebotdash.core.custom.RideBatteryAnalyzer
 import com.zyfzsi.ninebotdash.core.custom.RideBatteryConfig
@@ -835,7 +843,215 @@ private fun SegmentedRouteCanvas(
 }
 
 /**
- * V3-02: Privacy-masked share card dialog (never falls back to raw route when <2 points remain after masking).
+ * DIST-07: Single-trip odometer cross-check & independent multiplier calibration card.
+ * Strictly hides full-trip diff and suggested multiplier when GPS coverage < 80% or full-trip diff is null,
+ * and requires explicit AlertDialog confirmation before applying a suggested multiplier.
+ */
+@Composable
+fun RideV3OdometerCalibrationCard(
+    report: OdometerCalibrationReport,
+    currentEffectiveMultiplier: Double,
+    onApplySuggestedMultiplier: (Double) -> Unit
+) {
+    var pendingSuggestedMultiplier by remember { mutableStateOf<Double?>(null) }
+
+    val credibilityColor = when (report.credibility) {
+        OdometerCrossCheckCredibility.HIGH -> Color(0xFF34C759)
+        OdometerCrossCheckCredibility.MEDIUM -> Color(0xFF0A84FF)
+        OdometerCrossCheckCredibility.LOW -> Color(0xFFFF9500)
+        OdometerCrossCheckCredibility.UNAVAILABLE -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Icon(
+                    Icons.Default.Tune,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "仪表里程交叉核验",
+                    fontWeight = FontWeight.SemiBold,
+                    fontSize = 15.sp,
+                    modifier = Modifier.weight(1f)
+                )
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = credibilityColor.copy(alpha = 0.16f)
+                ) {
+                    Text(
+                        text = report.credibility.displayLabel,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = credibilityColor,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            if (!report.isAvailable) {
+                Text(
+                    text = report.unavailableReason?.displayText ?: "当前行程缺少可用的车辆仪表里程快照。",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                V3StatRow(
+                    "独立 GPS 里程" to String.format(Locale.US, "%.2f km", report.independentGpsKm),
+                    "当前生效里程倍率" to String.format(Locale.US, "%.3fx", currentEffectiveMultiplier)
+                )
+            } else {
+                V3StatRow(
+                    "原车仪表里程" to (report.rawVehicleOdoKm?.let { String.format(Locale.US, "%.2f km", it) } ?: "--"),
+                    "独立 GPS 里程" to String.format(Locale.US, "%.2f km", report.independentGpsKm)
+                )
+                V3StatRow(
+                    "校准仪表里程" to (
+                        report.calibratedVehicleOdoKm?.let {
+                            String.format(Locale.US, "%.2f km (%.3fx)", it, report.appliedMultiplier ?: 1.0)
+                        } ?: "--"
+                    ),
+                    "有效 GPS 覆盖率" to String.format(
+                        Locale.US,
+                        "%.0f%% (配对 %.0f%%)",
+                        report.gpsCoverageRatio * 100.0,
+                        report.pairedCoverageRatio * 100.0
+                    )
+                )
+
+                val allowFullTripDiff =
+                    report.gpsCoverageRatio >= OdometerCalibrationConstants.MIN_COVERAGE_FOR_FULL_TRIP_DIFF &&
+                        report.rawDeltaVsGpsPercent != null
+
+                if (allowFullTripDiff) {
+                    val rawPct = report.rawDeltaVsGpsPercent ?: 0.0
+                    val rawKm = report.rawDeltaVsGpsKm ?: 0.0
+                    val calPct = report.calibratedDeltaVsGpsPercent ?: 0.0
+                    val calKm = report.calibratedDeltaVsGpsKm ?: 0.0
+                    V3StatRow(
+                        "整趟原表偏差" to String.format(Locale.US, "%+.2f km (%+.1f%%)", rawKm, rawPct),
+                        "整趟校准偏差" to String.format(Locale.US, "%+.2f km (%+.1f%%)", calKm, calPct)
+                    )
+                } else {
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFFFF9500).copy(alpha = 0.14f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "有效 GPS 覆盖率不足 80% 或行程存在断点，已隐藏整趟偏差，仅展示重叠有效区间局部对照。",
+                            fontSize = 11.5.sp,
+                            color = Color(0xFFFF9500),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                        )
+                    }
+                    if (report.pairedValidOdoKm != null && report.pairedValidGpsKm != null) {
+                        V3StatRow(
+                            "重叠区间仪表 / GPS" to String.format(
+                                Locale.US,
+                                "%.2f / %.2f km",
+                                report.pairedValidOdoKm,
+                                report.pairedValidGpsKm
+                            ),
+                            "重叠区间原表偏差" to (
+                                report.pairedRawDeltaVsGpsPercent?.let {
+                                    String.format(Locale.US, "%+.2f km (%+.1f%%)", report.pairedRawDeltaVsGpsKm ?: 0.0, it)
+                                } ?: "--"
+                            )
+                        )
+                    }
+                }
+
+                val suggested = report.suggestedMultiplier?.takeIf {
+                    report.gpsCoverageRatio >= OdometerCalibrationConstants.MIN_COVERAGE_FOR_FULL_TRIP_DIFF
+                }
+                if (suggested != null) {
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("建议独立里程倍率", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text(
+                                    text = String.format(Locale.US, "%.3fx（当前 %.3fx）", suggested, currentEffectiveMultiplier),
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                            }
+                            Button(onClick = { pendingSuggestedMultiplier = suggested }) {
+                                Text("应用建议倍率", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                } else if (!report.suggestionSkipReason.isNullOrBlank()) {
+                    Text(
+                        text = "建议倍率：${report.suggestionSkipReason}",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                report.notes.take(4).forEach { note ->
+                    Text(
+                        text = "• $note",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+    }
+
+    val pending = pendingSuggestedMultiplier
+    if (pending != null) {
+        AlertDialog(
+            onDismissRequest = { pendingSuggestedMultiplier = null },
+            title = { Text("确认应用建议里程倍率？", fontWeight = FontWeight.Bold) },
+            text = {
+                Text(
+                    text = String.format(
+                        Locale.US,
+                        "将切换为独立里程倍率 %.3fx（不修改霍尔车速倍率）。新倍率仅对未来新骑行生效，不会改写任何历史行程的冻结里程快照。",
+                        pending
+                    ),
+                    fontSize = 13.sp
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        pendingSuggestedMultiplier = null
+                        onApplySuggestedMultiplier(pending)
+                    }
+                ) {
+                    Text("确认应用")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingSuggestedMultiplier = null }) { Text("取消") }
+            }
+        )
+    }
+}
+
+/**
+ * V3-02 / REPORT-08/11/12: Privacy-masked segmented share card dialog.
+ * Uses [RideSharePrivacyHelper.maskedSegments] + [RideSharePrivacyHelper.unwrapSegmentsForPlanarCanvas]
+ * + [RideSharePrivacyHelper.validateProjectedMapSegments] with zero chords across 300m privacy circles,
+ * and never falls back to raw track when <2 points remain after masking.
  */
 @Composable
 fun RideV3SharePosterDialog(
@@ -846,13 +1062,17 @@ fun RideV3SharePosterDialog(
     val scope = rememberCoroutineScope()
     var showMapBackdrop by remember { mutableStateOf(true) }
     var maskStartEnd by remember { mutableStateOf(true) }
-    val coords = remember(coreTrip.id, maskStartEnd) {
-        RideSharePrivacyHelper.maskedCoordinates(
+    val maskedSegments = remember(coreTrip.id, maskStartEnd) {
+        RideSharePrivacyHelper.maskedSegments(
             points = coreTrip.trackPoints,
             maskStartEndRegion = maskStartEnd,
             maskRadiusMeters = 300.0
-        )
+        ).filter { it.size >= 2 }
     }
+    val unwrappedSegments = remember(maskedSegments) {
+        RideSharePrivacyHelper.unwrapSegmentsForPlanarCanvas(maskedSegments)
+    }
+    val flatGeoCoords = remember(maskedSegments) { maskedSegments.flatten() }
     val requestGuard = remember(coreTrip.id) { PosterBackdropRequestGuard() }
     var mapBackdrop by remember(coreTrip.id) { mutableStateOf<AmapHDTileFetcher.PosterMapBackdrop?>(null) }
     var isLoadingBackdrop by remember(coreTrip.id) { mutableStateOf(false) }
@@ -871,7 +1091,7 @@ fun RideV3SharePosterDialog(
         mapBackdrop = null
         val requestId = requestGuard.beginRequest(
             showMapBackdrop = showMapBackdrop,
-            coordsCount = coords.size
+            coordsCount = flatGeoCoords.size
         )
         if (requestId == null) {
             isLoadingBackdrop = false
@@ -881,23 +1101,26 @@ fun RideV3SharePosterDialog(
         val fetched = withContext(Dispatchers.IO) {
             AmapHDTileFetcher.fetchPosterDarkMapBackdrop(
                 context = context,
-                wgsCoords = coords,
+                wgsCoords = flatGeoCoords,
                 widthPx = 960,
                 heightPx = 540
             )
         }
-        if (requestGuard.isCurrent(requestId, showMapBackdrop = showMapBackdrop, coordsCount = coords.size)) {
+        if (requestGuard.isCurrent(requestId, showMapBackdrop = showMapBackdrop, coordsCount = flatGeoCoords.size)) {
             mapBackdrop = fetched
             isLoadingBackdrop = false
         }
     }
 
     val s = coreTrip.summary
-    val readyBackdrop = mapBackdrop?.takeIf { RideV3SharePosterRenderer.isBackdropFullyCoveringRoute(it) }
+    val validatedBackdropSegments = remember(maskedSegments, mapBackdrop) {
+        RideV3SharePosterRenderer.validateBackdropSegments(maskedSegments, mapBackdrop)
+    }
+    val readyBackdrop = if (validatedBackdropSegments != null) mapBackdrop else null
     val renderMode = RideV3SharePosterRenderer.resolvePosterRenderMode(
         showMapBackdrop = showMapBackdrop,
-        coordsCount = coords.size,
-        hasReadyBackdrop = readyBackdrop != null
+        coordsCount = flatGeoCoords.size,
+        hasReadyBackdrop = validatedBackdropSegments != null
     )
 
     AlertDialog(
@@ -927,6 +1150,7 @@ fun RideV3SharePosterDialog(
                 when (renderMode) {
                     PosterRenderMode.MAP_BACKDROP -> {
                         val backdrop = readyBackdrop!!
+                        val segs = validatedBackdropSegments!!
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -948,27 +1172,28 @@ fun RideV3SharePosterDialog(
                             Canvas(modifier = Modifier.fillMaxSize()) {
                                 val sx = size.width / backdrop.widthPx.toFloat().coerceAtLeast(1f)
                                 val sy = size.height / backdrop.heightPx.toFloat().coerceAtLeast(1f)
-                                val pts = backdrop.alignedPoints
-                                for (i in 0 until pts.lastIndex) {
-                                    val p0 = Offset(pts[i].first * sx, pts[i].second * sy)
-                                    val p1 = Offset(pts[i + 1].first * sx, pts[i + 1].second * sy)
-                                    drawLine(
-                                        color = Color.Black.copy(alpha = 0.45f),
-                                        start = p0,
-                                        end = p1,
-                                        strokeWidth = 5.dp.toPx(),
-                                        cap = StrokeCap.Round
-                                    )
-                                    drawLine(
-                                        color = Color(0xFF32D2FF),
-                                        start = p0,
-                                        end = p1,
-                                        strokeWidth = 3.dp.toPx(),
-                                        cap = StrokeCap.Round
-                                    )
+                                for (pts in segs) {
+                                    for (i in 0 until pts.lastIndex) {
+                                        val p0 = Offset(pts[i].first * sx, pts[i].second * sy)
+                                        val p1 = Offset(pts[i + 1].first * sx, pts[i + 1].second * sy)
+                                        drawLine(
+                                            color = Color.Black.copy(alpha = 0.45f),
+                                            start = p0,
+                                            end = p1,
+                                            strokeWidth = 5.dp.toPx(),
+                                            cap = StrokeCap.Round
+                                        )
+                                        drawLine(
+                                            color = Color(0xFF32D2FF),
+                                            start = p0,
+                                            end = p1,
+                                            strokeWidth = 3.dp.toPx(),
+                                            cap = StrokeCap.Round
+                                        )
+                                    }
                                 }
-                                val startPt = Offset(pts.first().first * sx, pts.first().second * sy)
-                                val endPt = Offset(pts.last().first * sx, pts.last().second * sy)
+                                val startPt = Offset(segs.first().first().first * sx, segs.first().first().second * sy)
+                                val endPt = Offset(segs.last().last().first * sx, segs.last().last().second * sy)
                                 drawCircle(Color(0xFF34C759), radius = 4.dp.toPx(), center = startPt)
                                 drawCircle(Color(0xFFFF9500), radius = 4.dp.toPx(), center = endPt)
                             }
@@ -981,7 +1206,7 @@ fun RideV3SharePosterDialog(
                                 .aspectRatio(16f / 9f)
                         ) {
                             SegmentedRouteCanvas(
-                                segments = listOf(coords),
+                                segments = unwrappedSegments,
                                 cursorLat = null,
                                 cursorLon = null,
                                 isGap = false,
@@ -1050,17 +1275,17 @@ fun RideV3SharePosterDialog(
                     isExporting = true
                     exportError = null
                     // Capture current snapshot immediately — never block on network for basemap.
-                    val snapshotCoords = coords
+                    val snapshotSegments = maskedSegments
                     val snapshotMask = maskStartEnd
                     val snapshotShowMap = showMapBackdrop
                     val snapshotBackdrop = readyBackdrop
                     scope.launch {
                         val result = withContext(Dispatchers.IO) {
                             runCatching {
-                                RideV3SharePosterRenderer.exportSharePosterPng(
+                                RideV3SharePosterRenderer.exportSharePosterPngSegments(
                                     context = context,
                                     coreTrip = coreTrip,
-                                    coords = snapshotCoords,
+                                    geoSegments = snapshotSegments,
                                     maskStartEnd = snapshotMask,
                                     showMapBackdrop = snapshotShowMap,
                                     backdrop = snapshotBackdrop
@@ -1110,6 +1335,7 @@ fun RideV3HistoryStatsPanel(
         RideHistoryPeriod.All
     )
     var selectedPeriod by remember { mutableStateOf<RideHistoryPeriod>(RideHistoryPeriod.All) }
+    var showPeriodicReport by remember { mutableStateOf(false) }
 
     var bundle by remember { mutableStateOf<RideV3HistoryStatsComputation?>(null) }
     var isComputing by remember { mutableStateOf(false) }
@@ -1129,11 +1355,64 @@ fun RideV3HistoryStatsPanel(
         isComputing = false
     }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        // §2.3 周期报告入口卡（ISO 周一首日周报 / 月报 / 年报 + 高清长图海报分享）
+        Card(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { showPeriodicReport = true },
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(
+                containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f)
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                ) {
+                    Icon(
+                        Icons.Default.BarChart,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier
+                            .padding(8.dp)
+                            .size(20.dp)
+                    )
+                }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "骑行周期报告（周报 / 月报 / 年报）",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 14.5.sp
+                    )
+                    Text(
+                        text = "环比对比、时段分布、PR 纪录、300m 脱敏足迹与高清海报分享",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                Icon(
+                    Icons.Default.ChevronRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("周期统计与常用路线", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
@@ -1193,6 +1472,14 @@ fun RideV3HistoryStatsPanel(
                 }
             }
         }
+        }
+    }
+
+    if (showPeriodicReport) {
+        RidePeriodicReportScreen(
+            customStore = customStore,
+            onDismiss = { showPeriodicReport = false }
+        )
     }
 }
 

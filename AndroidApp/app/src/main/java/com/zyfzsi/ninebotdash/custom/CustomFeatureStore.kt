@@ -12,7 +12,13 @@ import android.provider.OpenableColumns
 import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.battery.BatterySettingsConfig
 import com.zyfzsi.ninebotdash.core.battery.BatteryVoltagePlatform
+import com.zyfzsi.ninebotdash.core.custom.GlobalNavigationEnergyOverlay
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
+import com.zyfzsi.ninebotdash.core.custom.HistoricalEnergyBaseline
+import com.zyfzsi.ninebotdash.core.custom.NavigationEnergyPredictor
+import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationConfig
+import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationConstants
+import com.zyfzsi.ninebotdash.core.custom.RideTripSidecarMetadata
 import com.zyfzsi.ninebotdash.core.custom.RideTripSidecarStore
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
@@ -34,6 +40,7 @@ import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.max
 import kotlin.math.roundToInt
 
@@ -53,10 +60,15 @@ data class CustomFeatureUiState(
     val hallAutoCalibrateEnabled: Boolean = true,
     val hallLeadCompensationEnabled: Boolean = false,
     val hallLeadSeconds: Double = 0.16,
+    val odometerFollowsHallMultiplier: Boolean = true,
+    val odometerCustomMultiplier: Double = OdometerCalibrationConstants.DEFAULT_MULTIPLIER,
     val mapTileProvider: MapTileProviderMode = MapTileProviderMode.AMAP_HD,
     val colorSchemePreference: CustomColorSchemePreference = CustomColorSchemePreference.SYSTEM,
     val dashboardLightModeEnabled: Boolean = false,
     val powerWaveformOverlayEnabled: Boolean = false,
+    val navigationEnergyOverlayEnabled: Boolean = true,
+    val electricityCostEnabled: Boolean = true,
+    val electricityUnitPriceCny: Double = 0.6,
     val safetyGuardianEnabled: Boolean = true,
     val safetyCellDeltaThresholdMv: Int = 50,
     val safetyCellTempThresholdC: Double = 55.0,
@@ -78,7 +90,13 @@ data class CustomFeatureUiState(
     val batteryConfigIsUserConfirmed: Boolean = false,
     val activeBatteryProfileTarget: CustomBatteryProfileTarget = CustomBatteryProfileTarget.GlobalDefault,
     val activeBatteryProfileDeviceId: String? = null
-)
+) {
+    val effectiveOdometerMultiplier: Double
+        get() = OdometerCalibrationConfig(
+            followHallSpeedMultiplier = odometerFollowsHallMultiplier,
+            independentMultiplier = odometerCustomMultiplier
+        ).effectiveMultiplier(hallSpeedMultiplier)
+}
 
 /**
  * Fork 独立增量功能状态中心（与上游 DashboardRuntime 解耦，最大化减少 rebase 冲突）：
@@ -86,7 +104,12 @@ data class CustomFeatureUiState(
  * 2. 高清高德 scale=2 瓦片 / 原版高德静态图 切换
  * 3. 自定义外观偏好（浅色 / 深色 / 跟随系统）
  */
-class CustomFeatureStore private constructor(context: Context) {
+class CustomFeatureStore internal constructor(
+    context: Context,
+    prefsName: String = PREFS_NAME,
+    tripsDir: File = File(context.applicationContext.filesDir, "CustomTrips"),
+    private val startBackgroundManagers: Boolean = true
+) {
 
     data class LiveCalibrationParams(
         val multiplier: Double,
@@ -96,9 +119,33 @@ class CustomFeatureStore private constructor(context: Context) {
     )
 
     private val appContext = context.applicationContext
-    private val prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    val rideSidecarStore: RideTripSidecarStore = RideTripSidecarStore(SharedPreferencesRideSidecarStorage(prefs))
-    val tripRecorderStore: TripRecorderStore = TripRecorderStore(File(appContext.filesDir, "CustomTrips"))
+    private val prefs = appContext.getSharedPreferences(prefsName, Context.MODE_PRIVATE)
+
+    private val _navigationEnergyOverlayEnabled = MutableStateFlow(true)
+    val navigationEnergyOverlayEnabled: StateFlow<Boolean> = _navigationEnergyOverlayEnabled.asStateFlow()
+
+    private val _cachedNavEnergyBaseline = MutableStateFlow<HistoricalEnergyBaseline?>(null)
+    val cachedNavEnergyBaseline: StateFlow<HistoricalEnergyBaseline?> = _cachedNavEnergyBaseline.asStateFlow()
+
+    private val _tripsContentRevision = MutableStateFlow(0L)
+    val tripsContentRevision: StateFlow<Long> = _tripsContentRevision.asStateFlow()
+
+    private val _metadataRevision = MutableStateFlow(0L)
+    val metadataRevision: StateFlow<Long> = _metadataRevision.asStateFlow()
+
+    private val navEnergyBaselineGeneration = AtomicLong(0L)
+    private var navEnergyBaselineJob: Job? = null
+    @Volatile
+    private var isInitialized = false
+
+    val rideSidecarStore: RideTripSidecarStore = RideTripSidecarStore(
+        SharedPreferencesRideSidecarStorage(prefs, onWrite = {
+            if (isInitialized) {
+                bumpMetadataRevision()
+            }
+        })
+    )
+    val tripRecorderStore: TripRecorderStore = TripRecorderStore(tripsDir)
     val tripDraftCoordinator: TripDraftCoordinator = TripDraftCoordinator(
         sessionHub = CustomRideSessionHub.shared,
         recorderStore = tripRecorderStore
@@ -108,7 +155,11 @@ class CustomFeatureStore private constructor(context: Context) {
         tripRecorderStore = tripRecorderStore,
         onLocalTripsChanged = { reloadRecordedTrips() }
     )
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler: Handler? = runCatching { Looper.getMainLooper()?.let(::Handler) }.getOrNull()
+    private fun postToMain(block: () -> Unit) {
+        val h = mainHandler
+        if (h != null) h.post(block) else block()
+    }
     private val lock = Any()
     private val calibrator = HallGPSSpeedCalibrator()
     private val amapHDFetcher = AmapHDTileFetcher(appContext)
@@ -132,6 +183,9 @@ class CustomFeatureStore private constructor(context: Context) {
     private val _uiState: MutableStateFlow<CustomFeatureUiState>
     val uiState: StateFlow<CustomFeatureUiState>
 
+    val effectiveOdometerMultiplier: Double
+        get() = _uiState.value.effectiveOdometerMultiplier
+
     init {
         val savedMult = if (prefs.contains(KEY_HALL_MULTIPLIER)) {
             HallGPSSpeedCalibrator.clampMultiplier(prefs.getFloat(KEY_HALL_MULTIPLIER, 1.0f).toDouble())
@@ -142,12 +196,26 @@ class CustomFeatureStore private constructor(context: Context) {
         val savedLead = prefs.getBoolean(KEY_HALL_LEAD_ENABLED, false)
         val savedLeadSec = prefs.getFloat(KEY_HALL_LEAD_SECONDS, 0.16f).toDouble()
             .coerceIn(0.0, HallGPSSpeedCalibrator.MAX_LEAD_SECONDS)
+        val savedOdoFollowsHall = prefs.getBoolean(KEY_ODOMETER_FOLLOWS_HALL, true)
+        val savedOdoCustomMult = if (prefs.contains(KEY_ODOMETER_CUSTOM_MULTIPLIER)) {
+            OdometerCalibrationConstants.clampMultiplier(
+                prefs.getFloat(KEY_ODOMETER_CUSTOM_MULTIPLIER, 1.0f).toDouble()
+            )
+        } else {
+            OdometerCalibrationConstants.DEFAULT_MULTIPLIER
+        }
         val savedProvider = MapTileProviderMode.fromRaw(prefs.getString(KEY_MAP_TILE_PROVIDER, null))
         val savedScheme = CustomColorSchemePreference.fromRaw(prefs.getString(KEY_COLOR_SCHEME, null))
         val savedLightMode = prefs.getBoolean(KEY_DASHBOARD_LIGHT_MODE, false)
         GlobalDashboardLightMode.isEnabled = savedLightMode
         val savedWaveformOverlay = prefs.getBoolean(KEY_POWER_WAVEFORM_OVERLAY, false)
         GlobalPowerWaveformOverlay.isEnabled = savedWaveformOverlay
+        val savedNavEnergyOverlay = prefs.getBoolean(KEY_NAV_ENERGY_OVERLAY_ENABLED, true)
+        _navigationEnergyOverlayEnabled.value = savedNavEnergyOverlay
+        GlobalNavigationEnergyOverlay.isEnabled = savedNavEnergyOverlay
+        val savedElectricityCostEnabled = prefs.getBoolean(KEY_ELECTRICITY_COST_ENABLED, true)
+        val savedElectricityUnitPrice = prefs.getFloat(KEY_ELECTRICITY_UNIT_PRICE_CNY, 0.6f).toDouble()
+            .coerceIn(0.1, 5.0)
         val savedSafetyEnabled = prefs.getBoolean(KEY_SAFETY_GUARDIAN_ENABLED, true)
         val savedCellDelta = prefs.getInt(KEY_SAFETY_CELL_DELTA_MV, 50).coerceIn(20, 300)
         val savedCellTemp = prefs.getFloat(KEY_SAFETY_CELL_TEMP_C, 55.0f).toDouble().coerceIn(35.0, 85.0)
@@ -193,10 +261,15 @@ class CustomFeatureStore private constructor(context: Context) {
                 hallAutoCalibrateEnabled = savedAuto,
                 hallLeadCompensationEnabled = savedLead,
                 hallLeadSeconds = savedLeadSec,
+                odometerFollowsHallMultiplier = savedOdoFollowsHall,
+                odometerCustomMultiplier = savedOdoCustomMult,
                 mapTileProvider = savedProvider,
                 colorSchemePreference = savedScheme,
                 dashboardLightModeEnabled = savedLightMode,
                 powerWaveformOverlayEnabled = savedWaveformOverlay,
+                navigationEnergyOverlayEnabled = savedNavEnergyOverlay,
+                electricityCostEnabled = savedElectricityCostEnabled,
+                electricityUnitPriceCny = savedElectricityUnitPrice,
                 safetyGuardianEnabled = savedSafetyEnabled,
                 safetyCellDeltaThresholdMv = savedCellDelta,
                 safetyCellTempThresholdC = savedCellTemp,
@@ -215,8 +288,10 @@ class CustomFeatureStore private constructor(context: Context) {
             )
         )
         uiState = _uiState.asStateFlow()
+        isInitialized = true
         syncSafetyGuardianConfig()
         syncRideSessionConfig()
+        syncOdometerCalibrationToHub()
         tripDraftCoordinator.setOnStateChanged { coordinatorState ->
             _uiState.update {
                 it.copy(
@@ -231,16 +306,19 @@ class CustomFeatureStore private constructor(context: Context) {
                 sessionId = savedTrip.id,
                 into = rideSidecarStore
             )
+            bindFrozenOdometerSnapshotIfAbsent(savedTrip.id)
             _uiState.update { it.copy(lastAutoArchivedTrip = savedTrip.summary) }
             reloadRecordedTrips()
         }
-        tripCloudFolderManager.attachDraftCoordinator(tripDraftCoordinator)
-        tripDraftCoordinator.startMonitoring()
-        tripDraftCoordinator.performStartupRecoveryAsync {
+        if (startBackgroundManagers) {
+            tripCloudFolderManager.attachDraftCoordinator(tripDraftCoordinator)
+            tripDraftCoordinator.startMonitoring()
+            tripDraftCoordinator.performStartupRecoveryAsync {
+                reloadRecordedTrips()
+            }
+            tripCloudFolderManager.start()
             reloadRecordedTrips()
         }
-        tripCloudFolderManager.start()
-        reloadRecordedTrips()
     }
 
     fun liveCalibrationParams(): LiveCalibrationParams = liveParams
@@ -268,6 +346,46 @@ class CustomFeatureStore private constructor(context: Context) {
         }
         _uiState.update { it.copy(hallSpeedMultiplier = clamped) }
         syncLiveParams()
+        syncOdometerCalibrationToHub()
+    }
+
+    fun setOdometerCalibration(followsHall: Boolean, customMultiplier: Double) {
+        val clamped = OdometerCalibrationConstants.clampMultiplier(customMultiplier)
+        prefs.edit()
+            .putBoolean(KEY_ODOMETER_FOLLOWS_HALL, followsHall)
+            .putFloat(KEY_ODOMETER_CUSTOM_MULTIPLIER, clamped.toFloat())
+            .apply()
+        _uiState.update {
+            it.copy(
+                odometerFollowsHallMultiplier = followsHall,
+                odometerCustomMultiplier = clamped
+            )
+        }
+        syncOdometerCalibrationToHub()
+    }
+
+    fun setOdometerFollowsHallMultiplier(followsHall: Boolean) {
+        setOdometerCalibration(followsHall, _uiState.value.odometerCustomMultiplier)
+    }
+
+    fun setOdometerCustomMultiplier(customMultiplier: Double) {
+        setOdometerCalibration(_uiState.value.odometerFollowsHallMultiplier, customMultiplier)
+    }
+
+    fun resetOdometerCalibrationToDefault() {
+        setOdometerCalibration(true, OdometerCalibrationConstants.DEFAULT_MULTIPLIER)
+    }
+
+    fun applySuggestedOdometerMultiplier(suggested: Double) {
+        setOdometerCalibration(followsHall = false, customMultiplier = suggested)
+    }
+
+    private fun syncOdometerCalibrationToHub() {
+        val cur = _uiState.value
+        CustomRideSessionHub.shared.updateOdometerCalibrationSetting(
+            effectiveMultiplier = cur.effectiveOdometerMultiplier,
+            followsHall = cur.odometerFollowsHallMultiplier
+        )
     }
 
     fun setHallAutoCalibrateEnabled(enabled: Boolean) {
@@ -316,6 +434,26 @@ class CustomFeatureStore private constructor(context: Context) {
         prefs.edit().putBoolean(KEY_POWER_WAVEFORM_OVERLAY, enabled).apply()
         GlobalPowerWaveformOverlay.isEnabled = enabled
         _uiState.update { it.copy(powerWaveformOverlayEnabled = enabled) }
+    }
+
+    fun setNavigationEnergyOverlayEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NAV_ENERGY_OVERLAY_ENABLED, enabled).apply()
+        _navigationEnergyOverlayEnabled.value = enabled
+        GlobalNavigationEnergyOverlay.isEnabled = enabled
+        _uiState.update { it.copy(navigationEnergyOverlayEnabled = enabled) }
+    }
+
+    fun setElectricityCostEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_ELECTRICITY_COST_ENABLED, enabled).apply()
+        _uiState.update { it.copy(electricityCostEnabled = enabled) }
+        bumpMetadataRevision()
+    }
+
+    fun setElectricityUnitPriceCny(price: Double) {
+        val clamped = if (price.isFinite()) price.coerceIn(0.1, 5.0) else 0.6
+        prefs.edit().putFloat(KEY_ELECTRICITY_UNIT_PRICE_CNY, clamped.toFloat()).apply()
+        _uiState.update { it.copy(electricityUnitPriceCny = clamped) }
+        bumpMetadataRevision()
     }
 
     fun setSafetyGuardianEnabled(enabled: Boolean) {
@@ -473,6 +611,7 @@ class CustomFeatureStore private constructor(context: Context) {
                 batteryConfigIsUserConfirmed = true
             )
         }
+        refreshNavEnergyBaselineAsync(clearExisting = false)
         return profile
     }
 
@@ -504,6 +643,140 @@ class CustomFeatureStore private constructor(context: Context) {
                 batteryConfigIsUserConfirmed = profile?.isUserConfirmed == true
             )
         }
+        // NAV-01/06: Clear stale baseline immediately on device/battery target switch to prevent cross-battery contamination.
+        refreshNavEnergyBaselineAsync(clearExisting = true)
+    }
+
+    fun bindFrozenOdometerSnapshotIfAbsent(sessionId: String): Boolean {
+        val frozen = CustomRideSessionHub.shared.consumeFrozenOdometerSnapshot(sessionId) ?: return false
+        val existing = rideSidecarStore.metadata(sessionId)
+        if (existing.odometerSnapshot != null) return false
+        rideSidecarStore.updateMetadata(sessionId) { meta ->
+            if (meta.odometerSnapshot == null) meta.copy(odometerSnapshot = frozen) else meta
+        }
+        return true
+    }
+
+    fun applyReloadedTrips(loaded: List<RecordedTrip>) {
+        _uiState.update { it.copy(recordedTrips = loaded) }
+        _tripsContentRevision.update { it + 1L }
+        refreshNavEnergyBaselineAsync(clearExisting = false)
+    }
+
+    fun bumpMetadataRevision() {
+        _metadataRevision.update { it + 1L }
+        refreshNavEnergyBaselineAsync(clearExisting = false)
+    }
+
+    /** Returns preset tags (通勤/跑山/夜骑/长途/测试) merged with deduplicated historical tags. */
+    fun allKnownTripTags(): List<String> {
+        val merged = LinkedHashSet<String>(PRESET_TRIP_TAGS)
+        for (meta in rideSidecarStore.allMetadata().values) {
+            for (tag in meta.tags) {
+                val cleaned = sanitizeTripTag(tag)
+                if (cleaned != null) merged.add(cleaned)
+            }
+        }
+        return merged.toList()
+    }
+
+    /** Returns current sidecar metadata for [tripId]. */
+    fun tripMetadata(tripId: String): RideTripSidecarMetadata = rideSidecarStore.metadata(tripId)
+
+    /** Toggles [tag] on [tripId], persists to sidecar, bumps metadataRevision, and refreshes baseline. */
+    fun toggleTripTag(tripId: String, tag: String): RideTripSidecarMetadata {
+        val cleaned = sanitizeTripTag(tag) ?: return rideSidecarStore.metadata(tripId)
+        return rideSidecarStore.updateMetadata(forTripId = tripId) { meta ->
+            val nextTags = if (meta.tags.contains(cleaned)) {
+                meta.tags.filterNot { it == cleaned }
+            } else {
+                meta.tags + cleaned
+            }
+            meta.copy(tags = nextTags)
+        }
+    }
+
+    /** Adds a custom tag to [tripId] (idempotent), persists to sidecar, bumps metadataRevision, and refreshes baseline. */
+    fun addCustomTripTag(tripId: String, rawTag: String): RideTripSidecarMetadata {
+        val cleaned = sanitizeTripTag(rawTag) ?: return rideSidecarStore.metadata(tripId)
+        return rideSidecarStore.updateMetadata(forTripId = tripId) { meta ->
+            if (meta.tags.contains(cleaned)) meta else meta.copy(tags = meta.tags + cleaned)
+        }
+    }
+
+    /** Sets or clears the modification comparison tag (`modTag`) for [tripId]. */
+    fun setTripModificationTag(tripId: String, rawModTag: String?): RideTripSidecarMetadata {
+        val cleaned = rawModTag?.trim()?.takeIf { it.isNotEmpty() }
+        return rideSidecarStore.updateMetadata(forTripId = tripId) { meta ->
+            meta.copy(modTag = cleaned)
+        }
+    }
+
+    /** Atomically updates vehicle, battery, and modification snapshots for [tripId]. */
+    fun updateTripConfigSnapshot(
+        tripId: String,
+        vehicleSnapshotName: String?,
+        batterySnapshotLabel: String?,
+        modTag: String?
+    ): RideTripSidecarMetadata {
+        val cleanVehicle = vehicleSnapshotName?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanBattery = batterySnapshotLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanMod = modTag?.trim()?.takeIf { it.isNotEmpty() }
+        return rideSidecarStore.updateMetadata(forTripId = tripId) { meta ->
+            meta.copy(
+                vehicleSnapshotName = cleanVehicle,
+                batterySnapshotLabel = cleanBattery,
+                modTag = cleanMod
+            )
+        }
+    }
+
+    private fun sanitizeTripTag(raw: String): String? {
+        val cleaned = raw.trim().removePrefix("#").trim()
+        return cleaned.takeIf { it.isNotEmpty() }
+    }
+
+    fun refreshNavEnergyBaselineAsync(clearExisting: Boolean = false): Job {
+        val gen = navEnergyBaselineGeneration.incrementAndGet()
+        if (clearExisting) {
+            _cachedNavEnergyBaseline.value = null
+            GlobalNavigationEnergyOverlay.cachedBaseline = HistoricalEnergyBaseline()
+        }
+        val stateSnapshot = _uiState.value
+        val tripsSnapshot = stateSnapshot.recordedTrips
+        val metadataSnapshot = rideSidecarStore.allMetadata()
+        val activeDeviceId = stateSnapshot.activeBatteryProfileDeviceId
+        val activeBatteryLabel = buildActiveBatteryLabel(stateSnapshot)
+        val job = storeScope.launch(Dispatchers.Default) {
+            val coreTrips = tripsSnapshot.map { it.toCoreTrip() }
+            val computed = NavigationEnergyPredictor.buildHistoricalBaseline(
+                trips = coreTrips,
+                metadataByTripId = metadataSnapshot,
+                activeDeviceUUID = activeDeviceId,
+                activeBatteryLabel = activeBatteryLabel
+            )
+            if (gen == navEnergyBaselineGeneration.get()) {
+                _cachedNavEnergyBaseline.value = computed
+                GlobalNavigationEnergyOverlay.cachedBaseline = computed
+            }
+        }
+        synchronized(lock) {
+            navEnergyBaselineJob = job
+        }
+        return job
+    }
+
+    private fun buildActiveBatteryLabel(state: CustomFeatureUiState): String? {
+        if (!state.batteryConfigIsUserConfirmed) return null
+        val parts = mutableListOf<String>()
+        if (state.batteryConfigNominalVoltage in 24.0..120.0) {
+            parts.add("${state.batteryConfigNominalVoltage.roundToInt()}V")
+        }
+        if (state.batteryConfigCapacityAh in 5.0..300.0) {
+            parts.add("${state.batteryConfigCapacityAh.roundToInt()}Ah")
+        }
+        state.batteryConfigChemistry?.let { parts.add(it.displayName) }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" ")
     }
 
     /**
@@ -644,7 +917,7 @@ class CustomFeatureStore private constructor(context: Context) {
     fun reloadRecordedTrips() {
         storeScope.launch(Dispatchers.IO) {
             val loaded = runCatching { tripRecorderStore.loadAll() }.getOrDefault(emptyList())
-            _uiState.update { it.copy(recordedTrips = loaded) }
+            applyReloadedTrips(loaded)
         }
     }
 
@@ -715,7 +988,7 @@ class CustomFeatureStore private constructor(context: Context) {
                 reloadRecordedTrips()
             }
             if (onComplete != null) {
-                mainHandler.post { onComplete(result) }
+                postToMain { onComplete(result) }
             }
         }
     }
@@ -753,7 +1026,7 @@ class CustomFeatureStore private constructor(context: Context) {
                 val fileName = resolveContentDisplayName(uri)
                 val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
                 if (bytes == null) {
-                    mainHandler.post {
+                    postToMain {
                         onComplete(
                             TripImportReport(
                                 detectedFormat = "unknown",
@@ -784,7 +1057,7 @@ class CustomFeatureStore private constructor(context: Context) {
             if (report.importedCount > 0 || report.updatedCount > 0) {
                 reloadRecordedTrips()
             }
-            mainHandler.post { onComplete(report) }
+            postToMain { onComplete(report) }
         }
     }
 
@@ -803,8 +1076,13 @@ class CustomFeatureStore private constructor(context: Context) {
     private fun persistRecordedTripAsync(trip: RecordedTrip) {
         storeScope.launch(Dispatchers.IO) {
             runCatching { tripRecorderStore.save(trip) }
+            CustomRideSessionHub.shared.batterySnapshotCoordinator.consumeAndBindIfEligible(
+                sessionId = trip.id,
+                into = rideSidecarStore
+            )
+            bindFrozenOdometerSnapshotIfAbsent(trip.id)
             val loaded = runCatching { tripRecorderStore.loadAll() }.getOrDefault(emptyList())
-            _uiState.update { it.copy(recordedTrips = loaded) }
+            applyReloadedTrips(loaded)
         }
     }
 
@@ -1000,15 +1278,21 @@ class CustomFeatureStore private constructor(context: Context) {
     }
 
     companion object {
+        val PRESET_TRIP_TAGS: List<String> = listOf("通勤", "跑山", "夜骑", "长途", "测试")
         private const val PREFS_NAME = "ninebotdash_custom_prefs"
         private const val KEY_HALL_MULTIPLIER = "custom.hallSpeedMultiplier"
         private const val KEY_HALL_AUTO_CALIBRATE = "custom.hallAutoCalibrateEnabled"
         private const val KEY_HALL_LEAD_ENABLED = "custom.hallLeadCompensationEnabled"
         private const val KEY_HALL_LEAD_SECONDS = "custom.hallLeadSeconds"
+        private const val KEY_ODOMETER_FOLLOWS_HALL = "custom.odometerFollowsHallMultiplier"
+        private const val KEY_ODOMETER_CUSTOM_MULTIPLIER = "custom.odometerCustomMultiplier"
         private const val KEY_MAP_TILE_PROVIDER = "custom.mapTileProvider"
         private const val KEY_COLOR_SCHEME = "custom.colorSchemePreference"
         private const val KEY_DASHBOARD_LIGHT_MODE = "custom.dashboardLightModeEnabled"
         private const val KEY_POWER_WAVEFORM_OVERLAY = "custom.powerWaveformOverlayEnabled"
+        private const val KEY_NAV_ENERGY_OVERLAY_ENABLED = "custom.navigationEnergyOverlayEnabled"
+        private const val KEY_ELECTRICITY_COST_ENABLED = "custom.electricityCostEnabled"
+        private const val KEY_ELECTRICITY_UNIT_PRICE_CNY = "custom.electricityUnitPriceCny"
         private const val KEY_SAFETY_GUARDIAN_ENABLED = "custom.safetyGuardianEnabled"
         private const val KEY_SAFETY_CELL_DELTA_MV = "custom.safetyCellDeltaThresholdMv"
         private const val KEY_SAFETY_CELL_TEMP_C = "custom.safetyCellTempThresholdC"

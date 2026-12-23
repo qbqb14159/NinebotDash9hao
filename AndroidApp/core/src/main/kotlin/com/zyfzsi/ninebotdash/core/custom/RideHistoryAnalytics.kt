@@ -33,10 +33,14 @@ sealed class RideHistoryPeriod {
 
 data class RideHistoryFilter(
     val vehicleOrTag: String? = null,
-    val batteryProfileId: String? = null
+    val batteryProfileId: String? = null,
+    val tag: String? = null,
+    val vehicleName: String? = null
 ) {
-    val normalizedVehicleOrTag: String? = vehicleOrTag?.takeIf { it.isNotEmpty() }
-    val normalizedBatteryProfileId: String? = batteryProfileId?.takeIf { it.isNotEmpty() }
+    val normalizedVehicleOrTag: String? = vehicleOrTag?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedBatteryProfileId: String? = batteryProfileId?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedTag: String? = tag?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedVehicleName: String? = vehicleName?.trim()?.takeIf { it.isNotEmpty() }
 
     companion object {
         val NONE = RideHistoryFilter()
@@ -179,18 +183,29 @@ object RideHistoryAnalyzer {
             }
         }
 
+        val strictTag = filter.normalizedTag
+        val strictVehicle = filter.normalizedVehicleName
         val tagFilter = filter.normalizedVehicleOrTag
         val batFilter = filter.normalizedBatteryProfileId
 
         val filteredAll = dedup.values.filter { trip ->
             val meta = metadataByTripId[trip.id]
+            if (strictTag != null) {
+                val tags = meta?.tags ?: emptyList()
+                if (strictTag !in tags) return@filter false
+            }
+            if (strictVehicle != null) {
+                if ((meta?.vehicleSnapshotName ?: "") != strictVehicle) return@filter false
+            }
             if (tagFilter != null) {
                 val tags = meta?.tags ?: emptyList()
                 val veh = meta?.vehicleSnapshotName ?: ""
                 if (tagFilter !in tags && veh != tagFilter) return@filter false
             }
             if (batFilter != null) {
-                if (meta?.batterySnapshotLabel != batFilter) return@filter false
+                val normLabel = RideBatterySnapshotResolver.normalizedLabel(meta?.batterySnapshotLabel)
+                val normUUID = RideBatterySnapshotResolver.normalizedUUID(meta?.batteryDeviceUUID)
+                if (normLabel != batFilter && normUUID != batFilter.uppercase(Locale.US)) return@filter false
             }
             true
         }.sortedByDescending { it.summary.startedAt }

@@ -4,6 +4,7 @@
 
 package com.zyfzsi.ninebotdash.core.bms
 
+import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.ble.BLEDiscoveredDevice
 import com.zyfzsi.ninebotdash.core.custom.YanyangPollGroup
 import com.zyfzsi.ninebotdash.core.custom.YanyangPollScheduler
@@ -659,9 +660,17 @@ class YanyangBMSDriver : BMSDriver {
             list.forEach { stepQueue.addLast(it) }
         }
 
+        // Verified in NIUyy & heltecmodbus.py reg 75 high byte: 0 = ternary lithium (NMC), 1 = LFP.
+        val batteryChemistry: BatteryChemistry? = when (batteryType) {
+            0 -> BatteryChemistry.TERNARY_LITHIUM
+            1 -> BatteryChemistry.LFP
+            else -> null
+        }
+
         val updated = stampProtocolMeta(
             telemetry.copy(
                 cellCount = cellCount,
+                batteryChemistry = batteryChemistry,
                 packVoltageVolts = voltageVolts,
                 currentAmps = currentAmps,
                 powerUpdatedUptimeSec = uptimeSec
@@ -699,7 +708,7 @@ class YanyangBMSDriver : BMSDriver {
         )
         val designAh = BMSChecksum.readUInt16LE(payload, 12).toDouble() / 10.0
         val actualAh = BMSChecksum.readUInt16LE(payload, 14).toDouble() / 10.0
-        next = applyCapacityAndSoc(designAh, actualAh, socRaw, next)
+        next = applyCapacityAndSoc(designAh, actualAh, socRaw, uptimeSec, next)
         next = stampProtocolMeta(next, nowWallMs, uptimeSec).withRefreshedDerivedMetrics()
 
         hasReceivedValidDataFrame = true
@@ -752,7 +761,7 @@ class YanyangBMSDriver : BMSDriver {
         val designAh = BMSChecksum.readUInt16LE(payload, 0).toDouble() / 10.0
         val actualAh = BMSChecksum.readUInt16LE(payload, 2).toDouble() / 10.0
         val next = stampProtocolMeta(
-            applyCapacityAndSoc(designAh, actualAh, socRaw, telemetry),
+            applyCapacityAndSoc(designAh, actualAh, socRaw, uptimeSec, telemetry),
             nowWallMs,
             uptimeSec
         ).withRefreshedDerivedMetrics()
@@ -955,19 +964,43 @@ class YanyangBMSDriver : BMSDriver {
         designAh: Double,
         actualAh: Double,
         soc: Int,
+        uptimeSec: Double,
         telemetry: BMSTelemetry
     ): BMSTelemetry {
         val clampedSoc = soc.coerceIn(0, 100)
-        val nextDesign = if (designAh > 0.0) designAh else telemetry.designCapacityAh
-        val nextRemaining = when {
-            actualAh > 0.0 -> actualAh
-            designAh > 0.0 -> designAh * clampedSoc / 100.0
-            else -> telemetry.remainingCapacityAh
+        val nextDesign = if (designAh > 0.0) designAh else null
+        val nextRemaining: Double?
+        val nextRemainingUptime: Double?
+        val derivedFromSoc: Boolean
+        when {
+            actualAh > 0.0 -> {
+                nextRemaining = actualAh
+                nextRemainingUptime = uptimeSec
+                derivedFromSoc = false
+            }
+            clampedSoc == 0 -> {
+                nextRemaining = 0.0
+                nextRemainingUptime = uptimeSec
+                derivedFromSoc = false
+            }
+            designAh > 0.0 -> {
+                nextRemaining = designAh * clampedSoc / 100.0
+                nextRemainingUptime = null
+                derivedFromSoc = true
+            }
+            else -> {
+                nextRemaining = null
+                nextRemainingUptime = null
+                derivedFromSoc = false
+            }
         }
         return telemetry.copy(
             socPercent = clampedSoc,
+            socUpdatedUptimeSec = uptimeSec,
             designCapacityAh = nextDesign,
-            remainingCapacityAh = nextRemaining
+            remainingCapacityAh = nextRemaining,
+            remainingCapacityUpdatedUptimeSec = nextRemainingUptime,
+            isRemainingCapacityDerivedFromSoc = derivedFromSoc
         )
     }
 

@@ -4,12 +4,18 @@
 package com.zyfzsi.ninebotdash.custom
 
 import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
+import com.zyfzsi.ninebotdash.core.bms.BMSLiveUpdateEnvelope
 import com.zyfzsi.ninebotdash.core.bms.BMSTelemetry
 import com.zyfzsi.ninebotdash.core.controller.TelemetryPowerSource
 import com.zyfzsi.ninebotdash.core.custom.CoulombCrossCheckResult
 import com.zyfzsi.ninebotdash.core.custom.EnergyCredibilityPolicy
+import com.zyfzsi.ninebotdash.core.custom.GlobalNavigationEnergyOverlay
+import com.zyfzsi.ninebotdash.core.custom.LiveBatteryEnergyInput
+import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationConstants
 import com.zyfzsi.ninebotdash.core.custom.RideBatteryProfileTarget
 import com.zyfzsi.ninebotdash.core.custom.RideSessionBatterySnapshotCoordinator
+import com.zyfzsi.ninebotdash.core.custom.RideSessionOdometerAccumulator
+import com.zyfzsi.ninebotdash.core.custom.RideTripOdometerSnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import java.util.Locale
@@ -98,11 +104,35 @@ data class CustomBatteryPackProfile(
             return null
         }
 
+    /**
+     * Exact physical nominal pack voltage (without snapping to a commercial tier) for energy & SOC-Wh
+     * calculations (e.g. 15S ternary = 54.75 V, 15S LFP = 48.0 V).
+     */
+    val exactNominalVoltageV: Double?
+        get() {
+            sanitizedNominalVoltageV?.let { return it }
+            val chem = chemistry
+            val cells = sanitizedCellCount
+            if (chem != null && cells != null) {
+                return CustomRideSessionHub.exactNominalVoltageForSpec(cellCount = cells, chemistry = chem)
+            }
+            return null
+        }
+
     /** Deterministic pack energy in Wh when capacity and nominal voltage are available. */
     val effectivePackWh: Double?
         get() {
             val ah = sanitizedCapacityAh ?: return null
             val v = effectiveNominalVoltageV ?: return null
+            if (ah <= 1.0 || v < 24.0) return null
+            return ah * v
+        }
+
+    /** Exact physical pack energy in Wh for navigation arrival SOC prediction. */
+    val exactPackWh: Double?
+        get() {
+            val ah = sanitizedCapacityAh ?: return null
+            val v = exactNominalVoltageV ?: return null
             if (ah <= 1.0 || v < 24.0) return null
             return ah * v
         }
@@ -170,6 +200,10 @@ data class LiveRideTelemetryInput(
     val deviceId: String? = null,
     val bmsConnected: Boolean? = null,
     val onlineBMSDeviceUUID: String? = null,
+    val ninebotBleConnected: Boolean? = null,
+    val onlineNinebotDeviceUUID: String? = null,
+    val rawNinebotTripDistanceKm: Double? = null,
+    val rawNinebotTripDistanceUpdatedUptime: Double? = null,
     val configuredNominalVoltage: Double? = null,
     val powerSource: TelemetryPowerSource? = null,
     val powerAgeSeconds: Double? = null,
@@ -356,6 +390,8 @@ data class CustomRideSessionConfig(
     val minimumArchiveDistanceKm: Double = CustomRideSessionHub.MIN_ARCHIVE_DISTANCE_KM,
     /** Maximum age (seconds) before YYBMS telemetry is treated as stale and excluded from power integration. */
     val bmsMaxAgeSec: Double = 5.0,
+    /** Maximum age (seconds) before YYBMS SOC / remaining Ah registers are treated as stale (NAV-08). */
+    val bmsSocMaxAgeSec: Double = 15.0,
     /** Maximum age (seconds) for fallback GPS speed to contribute to distance integration. */
     val maxGPSAgeForDistanceSec: Double = 3.0,
     /** Maximum age (seconds) for vehicle/controller power reading before treated as stale. */
@@ -402,8 +438,16 @@ class CustomRideSessionHub(
     private var _bmsLastCaptureWallTimestamp: Double? = null
     private var _bmsLastConnectionGeneration: Long? = null
     private var _bmsPowerUpdatedMonotonicUptime: Double? = null
+    private var _bmsSocUpdatedMonotonicUptime: Double? = null
+    private var _bmsRemainingAhUpdatedMonotonicUptime: Double? = null
     private var lastResetBMSPowerMonotonicUptime: Double? = null
     private var _bmsDeviceId: String? = null
+
+    // Dedicated Vehicle BLE battery channel (strictly separated from synthesized TelemetrySnapshot values, NAV-02/03/05)
+    private var _vehicleBleConnected: Boolean = false
+    private var _vehicleBleDeviceId: String? = null
+    private var _rawVehicleBleSocPercent: Int? = null
+    private var _rawVehicleBleSocUpdatedUptime: Double? = null
 
     // Per-device user-confirmed battery specs persisted strictly by stable device ID
     private val _persistedBatteryProfilesById = HashMap<String, CustomBatteryPackProfile>()
@@ -425,6 +469,16 @@ class CustomRideSessionHub(
     private var lastVehicleOdoKm: Double? = null
     private var lastBleConnected: Boolean = false
     private var observedVehicleOdoDeltaKm: Double = 0.0
+    // DIST-02/03/05/07/09/10/11/12 dual odometer & BLE+GPS paired accumulator
+    private var currentOdometerMultiplier: Double = OdometerCalibrationConstants.DEFAULT_MULTIPLIER
+    private var currentOdometerFollowsHall: Boolean = true
+    private var odometerAccumulator: RideSessionOdometerAccumulator = RideSessionOdometerAccumulator(
+        appliedMultiplier = currentOdometerMultiplier,
+        followHallMultiplier = currentOdometerFollowsHall
+    )
+    private var lastNinebotBleConnectedForOdo: Boolean = false
+    private var lastGpsValidForOdo: Boolean = false
+    private val frozenOdometerSnapshotsBySessionId = LinkedHashMap<String, RideTripOdometerSnapshot>()
     private var sessionDistanceKm: Double = 0.0
     private var consumedWh: Double = 0.0
     private var regenWh: Double = 0.0
@@ -572,6 +626,7 @@ class CustomRideSessionHub(
             }
             callback = _onDeviceBatteryProfileUpdated
         }
+        GlobalNavigationEnergyOverlay.bumpContextRevision()
         callback?.invoke(normKey, profile)
         return true
     }
@@ -610,6 +665,7 @@ class CustomRideSessionHub(
                 _persistedBatteryProfilesById.remove(normKey)
             }
         }
+        GlobalNavigationEnergyOverlay.bumpContextRevision()
         if (voltage != null && voltage.isFinite() && voltage in 24.0..120.0) {
             callback?.invoke(normKey, voltage)
         }
@@ -662,6 +718,94 @@ class CustomRideSessionHub(
 
     val vehicleOdometerCheckDeltaKm: Double
         get() = synchronized(lock) { observedVehicleOdoDeltaKm }
+
+    /** Updates the odometer calibration multiplier setting; marks active session as mid-trip modified if changed (DIST-03). */
+    fun updateOdometerCalibrationSetting(effectiveMultiplier: Double, followsHall: Boolean) {
+        val clamped = OdometerCalibrationConstants.clampMultiplier(effectiveMultiplier)
+        synchronized(lock) {
+            val changed = abs(clamped - currentOdometerMultiplier) > 1e-4
+            currentOdometerMultiplier = clamped
+            currentOdometerFollowsHall = followsHall
+            if (sessionActive) {
+                if (changed || abs(clamped - odometerAccumulator.lockedAppliedMultiplier) > 1e-4) {
+                    odometerAccumulator.markMultiplierChangedMidTrip()
+                }
+            } else {
+                odometerAccumulator = RideSessionOdometerAccumulator(
+                    appliedMultiplier = currentOdometerMultiplier,
+                    followHallMultiplier = currentOdometerFollowsHall
+                )
+            }
+        }
+    }
+
+    /** Returns a live read-only odometer calibration snapshot for the active session. */
+    fun currentOdometerSnapshot(): RideTripOdometerSnapshot? = synchronized(lock) {
+        odometerAccumulator.makeSnapshot()
+    }
+
+    /** Consumes and removes the frozen odometer snapshot captured when [sessionId] was archived. */
+    fun consumeFrozenOdometerSnapshot(sessionId: String): RideTripOdometerSnapshot? = synchronized(lock) {
+        frozenOdometerSnapshotsBySessionId.remove(sessionId)
+    }
+
+    /** Peeks at the frozen odometer snapshot captured when [sessionId] was archived without removing it. */
+    fun peekFrozenOdometerSnapshot(sessionId: String): RideTripOdometerSnapshot? = synchronized(lock) {
+        frozenOdometerSnapshotsBySessionId[sessionId]
+    }
+
+    /** Updates Vehicle BLE connection state and stable device identity (NAV-02/03/06). */
+    fun updateVehicleBLEConnection(connected: Boolean, deviceId: String?) {
+        val changed = synchronized(lock) {
+            val normId = if (connected && isValidStableDeviceId(deviceId)) {
+                deviceId!!.trim().uppercase(Locale.US)
+            } else {
+                null
+            }
+            val didChange = (_vehicleBleConnected != connected) || (_vehicleBleDeviceId != normId)
+            _vehicleBleConnected = connected
+            _vehicleBleDeviceId = normId
+            if (!connected) {
+                _rawVehicleBleSocPercent = null
+                _rawVehicleBleSocUpdatedUptime = null
+            }
+            didChange
+        }
+        if (changed) {
+            GlobalNavigationEnergyOverlay.bumpContextRevision()
+        }
+    }
+
+    /** Updates raw freshness-stamped Vehicle BLE SOC strictly separated from synthesized snapshot values (NAV-02/03/05). */
+    fun updateVehicleBLEBatteryState(
+        connected: Boolean,
+        deviceId: String?,
+        rawSocPercent: Int?,
+        socUpdatedUptimeSec: Double?
+    ) {
+        val changed = synchronized(lock) {
+            val normId = if (connected && isValidStableDeviceId(deviceId)) {
+                deviceId!!.trim().uppercase(Locale.US)
+            } else {
+                null
+            }
+            val validSoc = if (connected && rawSocPercent != null && rawSocPercent in 0..100) rawSocPercent else null
+            val validUptime = if (validSoc != null && socUpdatedUptimeSec != null && socUpdatedUptimeSec.isFinite()) {
+                socUpdatedUptimeSec
+            } else {
+                null
+            }
+            val didChange = (_vehicleBleConnected != connected) || (_vehicleBleDeviceId != normId)
+            _vehicleBleConnected = connected
+            _vehicleBleDeviceId = normId
+            _rawVehicleBleSocPercent = validSoc
+            _rawVehicleBleSocUpdatedUptime = validUptime
+            didChange
+        }
+        if (changed) {
+            GlobalNavigationEnergyOverlay.bumpContextRevision()
+        }
+    }
 
     /** Read-only BMS coulomb-counter consumed capacity delta (Ah) for the current session. */
     val bmsConsumedAhDelta: Double?
@@ -797,7 +941,26 @@ class CustomRideSessionHub(
     }
 
     /**
-     * Updates the latest YYBMS telemetry observed from the telemetry layer (1:1 Rev 4-7 parity with Swift).
+     * Atomic live update entry point from [SmartBMSBLEClient.onLiveUpdate] (NAV-11C).
+     * Guarantees telemetry, connection state, device ID, and generation are ingested atomically.
+     */
+    fun updateBMSLiveEnvelope(
+        envelope: BMSLiveUpdateEnvelope,
+        atTimestampSec: Double = System.currentTimeMillis() / 1000.0
+    ) {
+        updateBMSTelemetry(
+            telemetry = envelope.telemetry,
+            connected = envelope.isConnected,
+            atTimestampSec = atTimestampSec,
+            monotonicUptimeSec = envelope.capturedUptimeSec,
+            deviceId = envelope.deviceUUID,
+            captureWallTimestampSec = atTimestampSec,
+            connectionGeneration = envelope.connectionGeneration
+        )
+    }
+
+    /**
+     * Updates the latest YYBMS telemetry observed from the telemetry layer (1:1 Rev 4-7 + NAV-08/11C parity with Swift).
      */
     fun updateBMSTelemetry(
         telemetry: BMSTelemetry,
@@ -808,7 +971,22 @@ class CustomRideSessionHub(
         captureWallTimestampSec: Double? = null,
         connectionGeneration: Long? = null
     ) {
+        var shouldBumpNavContext = false
         synchronized(lock) {
+            // NAV-11C: Reject internally inconsistent telemetry payload vs deviceId / generation.
+            if (connected) {
+                val payloadUuid = telemetry.sourceDeviceUUID?.trim()?.takeIf { it.isNotEmpty() }
+                val argUuid = deviceId?.trim()?.takeIf { it.isNotEmpty() }
+                if (payloadUuid != null && argUuid != null && !payloadUuid.equals(argUuid, ignoreCase = true)) {
+                    return@synchronized
+                }
+                val payloadGen = telemetry.connectionGeneration
+                if (payloadGen != null && connectionGeneration != null && payloadGen != connectionGeneration) {
+                    return@synchronized
+                }
+            }
+            val prevBmsConnected = _bmsConnected
+            val prevBmsId = _bmsDeviceId
             val hasInvalidExplicitMono = when {
                 monotonicUptimeSec != null && !monotonicUptimeSec.isFinite() -> true
                 monotonicUptimeSec == null && telemetry.lastUpdatedUptimeSec != null && !telemetry.lastUpdatedUptimeSec!!.isFinite() -> true
@@ -964,6 +1142,27 @@ class CustomRideSessionHub(
                     telemetry.dischargePowerWatts != null -> generalUptime
                     else -> null
                 }
+                // NAV-08: Track SOC and remaining capacity freshness independently.
+                val explicitSocUptime = telemetry.effectiveSocUpdatedUptimeSec
+                _bmsSocUpdatedMonotonicUptime = when {
+                    explicitSocUptime != null && explicitSocUptime.isFinite() -> explicitSocUptime
+                    telemetry.socPercent != null -> generalUptime
+                    else -> null
+                }
+                val explicitRemAhUptime = if (telemetry.isRemainingCapacityDerivedFromSoc) {
+                    null
+                } else {
+                    telemetry.effectiveRemainingCapacityUpdatedUptimeSec
+                }
+                _bmsRemainingAhUpdatedMonotonicUptime = when {
+                    telemetry.isRemainingCapacityDerivedFromSoc -> null
+                    explicitRemAhUptime != null && explicitRemAhUptime.isFinite() -> explicitRemAhUptime
+                    telemetry.remainingCapacityAh != null -> generalUptime
+                    else -> null
+                }
+                if (prevBmsConnected != _bmsConnected || prevBmsId != _bmsDeviceId) {
+                    shouldBumpNavContext = true
+                }
                 if (sessionActive) {
                     val powerFresh = isBMSPowerEligibleForCurrentSessionLocked(generalUptime)
                     updateSessionBMSExtremesLocked(telemetry, includePowerExtremes = powerFresh)
@@ -1007,6 +1206,8 @@ class CustomRideSessionHub(
                 _bmsLastExplicitMonotonicUptime = null
                 _bmsLastCaptureWallTimestamp = null
                 _bmsPowerUpdatedMonotonicUptime = null
+                _bmsSocUpdatedMonotonicUptime = null
+                _bmsRemainingAhUpdatedMonotonicUptime = null
                 lastResetBMSPowerMonotonicUptime = null
                 _bmsDeviceId = null
                 sessionLockedTransientNominalV = null
@@ -1023,7 +1224,13 @@ class CustomRideSessionHub(
                         connectionGeneration = connectionGeneration
                     )
                 }
+                if (prevBmsConnected != _bmsConnected || prevBmsId != _bmsDeviceId) {
+                    shouldBumpNavContext = true
+                }
             }
+        }
+        if (shouldBumpNavContext) {
+            GlobalNavigationEnergyOverlay.bumpContextRevision()
         }
     }
 
@@ -1048,6 +1255,94 @@ class CustomRideSessionHub(
             bmsTelemetry = if (fresh) _bmsTelemetry else null,
             bmsConnected = _bmsConnected,
             bmsIsFresh = fresh
+        )
+    }
+
+    /**
+     * Pure read-only battery energy input for [NavigationEnergyPredictor] and [NavigationEnergyOverlayState] (NAV-02/03/05/08).
+     * Strictly isolates BMS vs Vehicle BLE channels, evaluates SOC & remainingAh freshness independently,
+     * excludes derived remainingAh, and NEVER reads synthesized `snapshot.vehicleBatteryPercent` or `snapshot.batteryNominalVoltage`.
+     */
+    fun currentBatteryEnergyInput(
+        snapshot: TelemetrySnapshot? = null,
+        atMonotonicUptimeSec: Double = clockSec(),
+        deviceId: String? = null,
+        isDemoOrPreview: Boolean = false
+    ): LiveBatteryEnergyInput = synchronized(lock) {
+        val isDemo = isDemoOrPreview ||
+            (snapshot?.isSimulated == true) ||
+            (snapshot?.telemetrySource == TelemetrySource.DEMO)
+        if (isDemo) {
+            return@synchronized LiveBatteryEnergyInput(isDemoOrPreview = true)
+        }
+
+        val bmsSocFresh = isBMSSocFreshLocked(atMonotonicUptimeSec)
+        val bmsRemAhFresh = isBMSRemainingAhFreshLocked(atMonotonicUptimeSec)
+        val bmsAnyFresh = bmsSocFresh || bmsRemAhFresh
+        val tel = _bmsTelemetry
+
+        val bmsSoc = if (bmsSocFresh) tel?.socPercent?.takeIf { it in 0..100 } else null
+        val bmsRemAh = if (bmsRemAhFresh && tel?.isRemainingCapacityDerivedFromSoc != true) {
+            tel?.remainingCapacityAh?.takeIf { it.isFinite() && it >= 0.0 }
+        } else {
+            null
+        }
+        val bmsDesignAh = if (bmsAnyFresh) tel?.designCapacityAh?.takeIf { it.isFinite() && it > 1.0 } else null
+
+        // BMS nominal voltage strictly from BMS device profile / persisted nominal / BMS cell spec (NEVER synthesized snapshot).
+        val bmsDeviceUUID = _bmsDeviceId?.takeIf { isValidStableDeviceId(it) }
+        val bmsProfile = bmsDeviceUUID?.let { _persistedBatteryProfilesById[it]?.takeIf { p -> p.isUserConfirmed } }
+            ?: if (bmsDeviceUUID == null) _config.defaultBatteryProfile?.takeIf { it.isUserConfirmed } else null
+        val bmsNominalV: Double? = when {
+            bmsProfile?.exactNominalVoltageV != null -> bmsProfile.exactNominalVoltageV
+            bmsDeviceUUID != null && _persistedNominalVoltageByDevice[bmsDeviceUUID] != null ->
+                _persistedNominalVoltageByDevice[bmsDeviceUUID]
+            bmsAnyFresh && tel != null -> nominalVoltageFromBMSCellSpec(
+                tel,
+                chemistry = bmsProfile?.chemistry ?: tel.batteryChemistry,
+                snapToStandardTier = false
+            )
+            else -> null
+        }
+        val bmsConfirmedPackWh = bmsProfile?.exactPackWh
+
+        // Vehicle BLE channel: strictly fresh raw Ninebot BLE SOC (45s window), strictly bound to Vehicle BLE UUID.
+        val vehicleSocFresh = run {
+            val vSoc = _rawVehicleBleSocPercent
+            val vAt = _rawVehicleBleSocUpdatedUptime
+            if (!_vehicleBleConnected || vSoc == null || vSoc !in 0..100 || vAt == null || !atMonotonicUptimeSec.isFinite()) {
+                false
+            } else {
+                val age = atMonotonicUptimeSec - vAt
+                age.isFinite() && age >= -1.0 && age <= VEHICLE_BLE_SOC_MAX_AGE_SEC
+            }
+        }
+        val vehicleDeviceUUID = _vehicleBleDeviceId?.takeIf { isValidStableDeviceId(it) }
+        val vehicleProfile = vehicleDeviceUUID?.let { _persistedBatteryProfilesById[it]?.takeIf { p -> p.isUserConfirmed } }
+            ?: if (vehicleDeviceUUID == null && bmsDeviceUUID == null) _config.defaultBatteryProfile?.takeIf { it.isUserConfirmed } else null
+        val vehicleConfirmedPackWh = vehicleProfile?.exactPackWh
+
+        val activeDeviceUUID = when {
+            _bmsConnected && bmsAnyFresh && bmsDeviceUUID != null -> bmsDeviceUUID
+            _vehicleBleConnected && vehicleDeviceUUID != null -> vehicleDeviceUUID
+            deviceId != null && isValidStableDeviceId(deviceId) -> deviceId.trim().uppercase(Locale.US)
+            else -> null
+        }
+
+        LiveBatteryEnergyInput(
+            isDemoOrPreview = false,
+            bmsConnected = _bmsConnected,
+            bmsIsFresh = bmsAnyFresh,
+            bmsSocPercent = bmsSoc,
+            bmsRemainingAh = bmsRemAh,
+            bmsDesignAh = bmsDesignAh,
+            bmsNominalVoltageV = bmsNominalV,
+            vehicleBleConnected = _vehicleBleConnected,
+            vehicleSocPercent = if (vehicleSocFresh) _rawVehicleBleSocPercent else null,
+            activeDeviceUUID = activeDeviceUUID,
+            confirmedProfilePackWh = null,
+            bmsConfirmedProfilePackWh = bmsConfirmedPackWh,
+            vehicleConfirmedProfilePackWh = vehicleConfirmedPackWh
         )
     }
 
@@ -1106,6 +1401,11 @@ class CustomRideSessionHub(
                 sessionDeviceId = input.deviceId ?: _bmsDeviceId
                 lastMonotonicUptimeSec = mono
                 lastVehicleOdoKm = null
+                odometerAccumulator = RideSessionOdometerAccumulator(
+                    appliedMultiplier = currentOdometerMultiplier,
+                    followHallMultiplier = currentOdometerFollowsHall,
+                    sessionStartUptimeSec = mono
+                )
                 val bms = _bmsTelemetry
                 if (isBMSFreshLocked(mono) && bms != null) {
                     updateSessionBMSExtremesLocked(
@@ -1167,7 +1467,11 @@ class CustomRideSessionHub(
             val bleJustReconnected = snapshot.bleConnected && !lastBleConnected
             lastBleConnected = snapshot.bleConnected
 
-            updateVehicleOdometerCheckLocked(snapshot, resetBaseline = bleJustReconnected || sessionJustStarted)
+            updateOdometerAccumulatorLocked(
+                input = input,
+                validSpeedKmh = validSpeedKmh,
+                resetBaseline = bleJustReconnected || sessionJustStarted
+            )
 
             val effectivePower = resolvePowerWattsLocked(input)
 
@@ -1592,6 +1896,12 @@ class CustomRideSessionHub(
         lastVehicleOdoKm = null
         lastBleConnected = false
         observedVehicleOdoDeltaKm = 0.0
+        odometerAccumulator = RideSessionOdometerAccumulator(
+            appliedMultiplier = currentOdometerMultiplier,
+            followHallMultiplier = currentOdometerFollowsHall
+        )
+        lastNinebotBleConnectedForOdo = false
+        lastGpsValidForOdo = false
         sessionDistanceKm = 0.0
         consumedWh = 0.0
         regenWh = 0.0
@@ -1672,6 +1982,13 @@ class CustomRideSessionHub(
         val discardedId: String?
         if (summary != null) {
             batterySnapshotCoordinator.freezeSession(sid)
+            odometerAccumulator.makeSnapshot()?.let { odoSnap ->
+                frozenOdometerSnapshotsBySessionId[sid] = odoSnap
+                if (frozenOdometerSnapshotsBySessionId.size > 64) {
+                    val oldestKey = frozenOdometerSnapshotsBySessionId.keys.firstOrNull()
+                    if (oldestKey != null) frozenOdometerSnapshotsBySessionId.remove(oldestKey)
+                }
+            }
             archivedTripsHistory.add(0, summary)
             if (archivedTripsHistory.size > 50) {
                 archivedTripsHistory.subList(50, archivedTripsHistory.size).clear()
@@ -1721,6 +2038,30 @@ class CustomRideSessionHub(
         }
         val age = atMonotonicUptimeSec - updatedAt
         return age >= -1.0 && age <= max(0.5, _config.bmsMaxAgeSec)
+    }
+
+    private fun isBMSSocFreshLocked(atMonotonicUptimeSec: Double): Boolean {
+        val updatedAt = _bmsSocUpdatedMonotonicUptime
+        if (!_bmsConnected || _bmsTelemetry?.socPercent == null || updatedAt == null ||
+            !atMonotonicUptimeSec.isFinite() || !updatedAt.isFinite()
+        ) {
+            return false
+        }
+        val age = atMonotonicUptimeSec - updatedAt
+        return age >= -1.0 && age <= max(1.0, _config.bmsSocMaxAgeSec)
+    }
+
+    private fun isBMSRemainingAhFreshLocked(atMonotonicUptimeSec: Double): Boolean {
+        val tel = _bmsTelemetry
+        val updatedAt = _bmsRemainingAhUpdatedMonotonicUptime
+        if (!_bmsConnected || tel == null || tel.isRemainingCapacityDerivedFromSoc ||
+            tel.remainingCapacityAh == null || updatedAt == null ||
+            !atMonotonicUptimeSec.isFinite() || !updatedAt.isFinite()
+        ) {
+            return false
+        }
+        val age = atMonotonicUptimeSec - updatedAt
+        return age >= -1.0 && age <= max(1.0, _config.bmsSocMaxAgeSec)
     }
 
     private fun isBMSPowerFreshLocked(atMonotonicUptimeSec: Double): Boolean {
@@ -1774,8 +2115,80 @@ class CustomRideSessionHub(
         return null
     }
 
-    private fun updateVehicleOdometerCheckLocked(snapshot: TelemetrySnapshot, resetBaseline: Boolean) {
-        if (!snapshot.bleConnected || !snapshot.tripDistanceKm.isFinite() || snapshot.tripDistanceKm < 0.0) {
+    private fun updateOdometerAccumulatorLocked(
+        input: LiveRideTelemetryInput,
+        validSpeedKmh: Double?,
+        resetBaseline: Boolean
+    ) {
+        val snapshot = input.snapshot
+        val mono = input.monotonicUptimeSec
+        val maxCoordAge = max(0.5, _config.maxGPSAgeForDistanceSec)
+
+        // 1. Feed GPS side of paired accumulator (strictly fresh valid WGS-84 coordinates).
+        val effectiveCoord = input.coordinateSample ?: latestCoordinate
+        val gpsFreshValid = effectiveCoord != null &&
+            effectiveCoord.isValidFix &&
+            snapshot.hasGPSFix &&
+            TripGeoMath.isValidCoordinate(effectiveCoord.latitude, effectiveCoord.longitude) &&
+            run {
+                val age = mono - effectiveCoord.fixUptimeSec
+                age.isFinite() && age >= -1.0 && age <= maxCoordAge
+            }
+        if (gpsFreshValid && effectiveCoord != null) {
+            lastGpsValidForOdo = true
+            odometerAccumulator.recordGpsPoint(
+                latitude = effectiveCoord.latitude,
+                longitude = effectiveCoord.longitude,
+                speedKmh = validSpeedKmh ?: 0.0,
+                timestamp = effectiveCoord.sampleTimestampSec ?: effectiveCoord.fixUptimeSec,
+                fixUptimeSec = effectiveCoord.fixUptimeSec
+            )
+        } else if (lastGpsValidForOdo) {
+            lastGpsValidForOdo = false
+            odometerAccumulator.recordGpsPoint(Double.NaN, Double.NaN, 0.0, mono, mono)
+        }
+
+        // 2. Feed pure Ninebot BLE odometer channel (DIST-02: never consume fused snapshot.tripDistanceKm when explicit Ninebot flag is provided).
+        val hasExplicitNinebotChannel = input.ninebotBleConnected != null || input.rawNinebotTripDistanceKm != null
+        if (hasExplicitNinebotChannel) {
+            val nbConnected = input.ninebotBleConnected == true
+            if (lastNinebotBleConnectedForOdo && !nbConnected) {
+                odometerAccumulator.markVehicleBleDisconnected()
+            }
+            lastNinebotBleConnectedForOdo = nbConnected
+            if (!nbConnected) {
+                observedVehicleOdoDeltaKm = odometerAccumulator.rawVehicleOdoKm
+                return
+            }
+            val rawOdo = input.rawNinebotTripDistanceKm
+            val explicitOdoUptime = input.rawNinebotTripDistanceUpdatedUptime
+            val odoUptime = explicitOdoUptime ?: mono
+            val sessionStartMono = sessionStartedMonotonicUptime
+            // P2-03: Do not inherit cached previous-trip odometer packets stamped before this session started.
+            if (explicitOdoUptime != null && explicitOdoUptime.isFinite() &&
+                sessionStartMono != null && sessionStartMono.isFinite() &&
+                explicitOdoUptime < sessionStartMono - 1e-6
+            ) {
+                observedVehicleOdoDeltaKm = odometerAccumulator.rawVehicleOdoKm
+                return
+            }
+            if (rawOdo != null && rawOdo.isFinite() && rawOdo >= 0.0 && odoUptime.isFinite()) {
+                odometerAccumulator.recordVehicleTripOdometer(
+                    rawOdoKm = rawOdo,
+                    timestamp = mono,
+                    odoUpdateUptime = odoUptime
+                )
+            } else {
+                odometerAccumulator.recordVehicleTripOdometer(Double.NaN, mono, mono)
+            }
+            observedVehicleOdoDeltaKm = odometerAccumulator.rawVehicleOdoKm
+            return
+        }
+
+        // Legacy compatibility path when caller invokes ingestTelemetry() without explicit Ninebot BLE channel.
+        if (!snapshot.bleConnected || snapshot.telemetrySource != TelemetrySource.VEHICLE_BLE ||
+            !snapshot.tripDistanceKm.isFinite() || snapshot.tripDistanceKm < 0.0
+        ) {
             return
         }
         if (resetBaseline || lastVehicleOdoKm == null) {
@@ -1952,19 +2365,25 @@ class CustomRideSessionHub(
             configuredNominalVoltage = configuredNominalVoltage
         )
 
-        val bmsFresh = isBMSFreshLocked(monotonicUptimeSec)
+        val bmsSocFresh = isBMSSocFreshLocked(monotonicUptimeSec)
+        val bmsRemAhFresh = isBMSRemainingAhFreshLocked(monotonicUptimeSec)
+        val bmsFresh = isBMSFreshLocked(monotonicUptimeSec) || bmsSocFresh || bmsRemAhFresh
         val confirmedProfile = resolveConfirmedBatteryProfileLocked(deviceId)
+        val bmsSoc = if (bmsSocFresh) _bmsTelemetry?.socPercent else null
 
-        // 1. Prefer direct fresh BMS remainingCapacityAh * nominalV
-        if (bmsFresh) {
+        // 1. Prefer direct fresh non-derived BMS remainingCapacityAh * nominalV (NAV-08 / NAV-13)
+        if (bmsRemAhFresh) {
             val remAh = _bmsTelemetry?.remainingCapacityAh
-            if (remAh != null && remAh.isFinite() && remAh > 0.0) {
-                return remAh * nominalV
+            if (remAh != null && remAh.isFinite() && remAh >= 0.0) {
+                // Reject contradictory 0% SOC with positive remainingAh
+                if (bmsSoc == 0 && remAh > 1e-6) return null
+                if (remAh > 0.0) return remAh * nominalV
+                if (bmsSoc == 0) return 0.0
             }
         }
 
         // 2. Fallback to SOC% * packWh (prefer fresh BMS designCapacityAh, then user-confirmed capacityAh).
-        val soc = (if (bmsFresh) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
+        val soc = bmsSoc ?: snapshot.vehicleBatteryPercent
         if (soc == null || soc < 0 || soc > 100) return null
 
         val candidateId = deviceId ?: _bmsDeviceId
@@ -2271,6 +2690,7 @@ class CustomRideSessionHub(
         const val RIDE_START_SPEED_THRESHOLD_KMH: Double = 3.0
         const val TRACK_SAMPLE_INTERVAL_SEC: Double = 1.0
         const val TRACK_SAMPLE_MIN_DISPLACEMENT_METERS: Double = 5.0
+        const val VEHICLE_BLE_SOC_MAX_AGE_SEC: Double = 45.0
 
         private val MAC_REGEX = Regex("^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
         private val UUID_REGEX = Regex("^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$")
@@ -2314,13 +2734,7 @@ class CustomRideSessionHub(
          * NEVER reads instantaneous cell voltage and NEVER switches chemistry dynamically.
          */
         fun nominalVoltageForSpec(cellCount: Int, chemistry: BatteryChemistry): Double? {
-            if (cellCount !in 6..36) return null
-            val perCellNominal = when (chemistry) {
-                BatteryChemistry.LFP -> 3.2
-                BatteryChemistry.TERNARY_LITHIUM -> 3.65
-                BatteryChemistry.LEAD_ACID -> 2.0
-            }
-            val rawNominal = cellCount.toDouble() * perCellNominal
+            val rawNominal = exactNominalVoltageForSpec(cellCount = cellCount, chemistry = chemistry) ?: return null
             val standardTiers = listOf(36.0, 48.0, 60.0, 72.0, 84.0, 96.0, 108.0, 120.0)
             val nearest = standardTiers.minByOrNull { abs(it - rawNominal) }
             if (nearest != null && abs(nearest - rawNominal) <= 8.0) {
@@ -2330,11 +2744,26 @@ class CustomRideSessionHub(
         }
 
         /**
+         * Returns exact physical nominal pack voltage (`cellCount * perCellNominal`) without snapping
+         * to a commercial voltage tier (e.g. 15S ternary = 54.75 V, 15S LFP = 48.0 V).
+         */
+        fun exactNominalVoltageForSpec(cellCount: Int, chemistry: BatteryChemistry): Double? {
+            if (cellCount !in 6..36) return null
+            val perCellNominal = when (chemistry) {
+                BatteryChemistry.LFP -> 3.2
+                BatteryChemistry.TERNARY_LITHIUM -> 3.65
+                BatteryChemistry.LEAD_ACID -> 2.0
+            }
+            return cellCount.toDouble() * perCellNominal
+        }
+
+        /**
          * Computes a deterministic nominal pack voltage from BMS cell count and an optional known chemistry.
          */
         fun nominalVoltageFromBMSCellSpec(
             telemetry: BMSTelemetry,
-            chemistry: BatteryChemistry? = null
+            chemistry: BatteryChemistry? = null,
+            snapToStandardTier: Boolean = true
         ): Double? {
             val count = when {
                 telemetry.cellCount != null && telemetry.cellCount in 6..36 -> telemetry.cellCount!!
@@ -2343,7 +2772,11 @@ class CustomRideSessionHub(
             }
 
             if (chemistry != null) {
-                return nominalVoltageForSpec(cellCount = count, chemistry = chemistry)
+                return if (snapToStandardTier) {
+                    nominalVoltageForSpec(cellCount = count, chemistry = chemistry)
+                } else {
+                    exactNominalVoltageForSpec(cellCount = count, chemistry = chemistry)
+                }
             }
 
             return when (count) {

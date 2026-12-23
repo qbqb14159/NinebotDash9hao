@@ -4,8 +4,14 @@
 package com.zyfzsi.ninebotdash.custom
 
 import android.os.SystemClock
+import com.zyfzsi.ninebotdash.core.custom.LiveEnergyConsumptionInput
+import com.zyfzsi.ninebotdash.core.custom.NavigationEnergyOverlayState
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.renderer.DashCanvas
+import com.zyfzsi.ninebotdash.renderer.DashColor
+import com.zyfzsi.ninebotdash.renderer.DashFontWeight
+import com.zyfzsi.ninebotdash.renderer.DashRect
+import com.zyfzsi.ninebotdash.renderer.DashTextAlign
 
 /**
  * Unified monotonic telemetry clock for Android production runtime.
@@ -41,11 +47,13 @@ object AndroidTelemetryClock {
 class CustomOverlayHub(
     val powerWaveform: PowerWaveformOverlayState = PowerWaveformOverlayState(),
     val safetyGuardian: SafetyGuardianState = SafetyGuardianState(),
+    val navigationEnergy: NavigationEnergyOverlayState = NavigationEnergyOverlayState(),
     private val clockSec: () -> Double = { AndroidTelemetryClock.nowUptimeSec() }
 ) {
     fun reset() {
         powerWaveform.reset()
         safetyGuardian.reset()
+        navigationEnergy.reset()
     }
 
     /** Executes all custom post-frame overlays in a single unified read-only pass. */
@@ -82,5 +90,140 @@ class CustomOverlayHub(
             bmsConnected = overlaySnapshot.bmsIsFresh && overlaySnapshot.bmsConnected,
             isLightTheme = isLightTheme
         )
+
+        if (!isDemo && sessionHub != null) {
+            val batteryInput = sessionHub.currentBatteryEnergyInput(
+                snapshot = snapshot,
+                atMonotonicUptimeSec = monotonicUptimeSec,
+                isDemoOrPreview = false
+            )
+            val m = overlaySnapshot.energyMetrics
+            val liveEnergy = LiveEnergyConsumptionInput(
+                rollingWhPerKm = m.whPerKm,
+                rollingWindowKm = m.windowDistanceKm,
+                sessionDistanceKm = m.sessionDistanceKm,
+                sessionConsumedWh = m.consumedWh,
+                sessionRegenWh = m.regenWh
+            )
+            val prediction = navigationEnergy.evaluatePrediction(
+                navigation = snapshot.navigation,
+                batteryInput = batteryInput,
+                liveEnergy = liveEnergy,
+                monotonicUptime = monotonicUptimeSec
+            )
+            if (prediction != null) {
+                drawNavigationEnergyPill(
+                    canvas = canvas,
+                    pill = NavigationEnergyOverlayState.compactPillText(prediction),
+                    isLightTheme = isLightTheme
+                )
+            }
+        }
+    }
+
+    companion object {
+        private fun drawNavigationEnergyPill(
+            canvas: DashCanvas,
+            pill: NavigationEnergyOverlayState.CompactPillPresentation,
+            isLightTheme: Boolean
+        ) {
+            val screen = canvas.screen
+            val keepout = screen.floatingKeepout
+            val topRightKeepoutMaxY = if (keepout != null && keepout.maxX > screen.width * 0.55) {
+                keepout.maxY
+            } else {
+                null
+            }
+            val bounds = NavigationEnergyOverlayState.pillBounds(
+                screenWidth = screen.width,
+                screenHeight = screen.height,
+                topInset = screen.topInset,
+                bottomInset = screen.bottomInset,
+                floatingTopRightKeepoutMaxY = topRightKeepoutMaxY,
+                textLength = pill.text.length
+            )
+            val rect = DashRect(x = bounds.x, y = bounds.y, width = bounds.width, height = bounds.height)
+
+            val accent: DashColor
+            val fill: DashColor
+            val stroke: DashColor
+            val textColor: DashColor
+
+            if (isLightTheme) {
+                when (pill.tone) {
+                    NavigationEnergyOverlayState.PillTone.SAFE -> {
+                        accent = DashColor(r = 16.0, g = 185.0, b = 129.0, a = 1.0)
+                        fill = DashColor(r = 236.0, g = 253.0, b = 245.0, a = 0.94)
+                        stroke = DashColor(r = 16.0, g = 185.0, b = 129.0, a = 0.85)
+                        textColor = DashColor(r = 6.0, g = 95.0, b = 70.0, a = 1.0)
+                    }
+                    NavigationEnergyOverlayState.PillTone.WARNING -> {
+                        accent = DashColor(r = 217.0, g = 119.0, b = 6.0, a = 1.0)
+                        fill = DashColor(r = 255.0, g = 251.0, b = 235.0, a = 0.94)
+                        stroke = DashColor(r = 245.0, g = 158.0, b = 11.0, a = 0.88)
+                        textColor = DashColor(r = 146.0, g = 64.0, b = 14.0, a = 1.0)
+                    }
+                    NavigationEnergyOverlayState.PillTone.DANGER -> {
+                        accent = DashColor(r = 220.0, g = 38.0, b = 38.0, a = 1.0)
+                        fill = DashColor(r = 254.0, g = 242.0, b = 242.0, a = 0.94)
+                        stroke = DashColor(r = 239.0, g = 68.0, b = 68.0, a = 0.90)
+                        textColor = DashColor(r = 153.0, g = 27.0, b = 27.0, a = 1.0)
+                    }
+                    NavigationEnergyOverlayState.PillTone.MUTED -> {
+                        accent = DashColor(r = 100.0, g = 116.0, b = 139.0, a = 1.0)
+                        fill = DashColor(r = 248.0, g = 250.0, b = 252.0, a = 0.92)
+                        stroke = DashColor(r = 148.0, g = 163.0, b = 184.0, a = 0.80)
+                        textColor = DashColor(r = 51.0, g = 65.0, b = 85.0, a = 1.0)
+                    }
+                }
+            } else {
+                when (pill.tone) {
+                    NavigationEnergyOverlayState.PillTone.SAFE -> {
+                        accent = DashColor(r = 52.0, g = 211.0, b = 153.0, a = 1.0)
+                        fill = DashColor(r = 12.0, g = 42.0, b = 32.0, a = 0.88)
+                        stroke = DashColor(r = 52.0, g = 211.0, b = 153.0, a = 0.80)
+                        textColor = DashColor(r = 236.0, g = 253.0, b = 245.0, a = 0.96)
+                    }
+                    NavigationEnergyOverlayState.PillTone.WARNING -> {
+                        accent = DashColor(r = 255.0, g = 179.0, b = 48.0, a = 1.0)
+                        fill = DashColor(r = 52.0, g = 34.0, b = 10.0, a = 0.90)
+                        stroke = DashColor(r = 255.0, g = 179.0, b = 48.0, a = 0.85)
+                        textColor = DashColor(r = 255.0, g = 251.0, b = 235.0, a = 0.96)
+                    }
+                    NavigationEnergyOverlayState.PillTone.DANGER -> {
+                        accent = DashColor(r = 255.0, g = 79.0, b = 79.0, a = 1.0)
+                        fill = DashColor(r = 56.0, g = 14.0, b = 18.0, a = 0.90)
+                        stroke = DashColor(r = 255.0, g = 79.0, b = 79.0, a = 0.88)
+                        textColor = DashColor(r = 255.0, g = 255.0, b = 255.0, a = 0.96)
+                    }
+                    NavigationEnergyOverlayState.PillTone.MUTED -> {
+                        accent = DashColor(r = 148.0, g = 163.0, b = 184.0, a = 1.0)
+                        fill = DashColor(r = 24.0, g = 30.0, b = 40.0, a = 0.86)
+                        stroke = DashColor(r = 148.0, g = 163.0, b = 184.0, a = 0.65)
+                        textColor = DashColor(r = 226.0, g = 232.0, b = 240.0, a = 0.92)
+                    }
+                }
+            }
+
+            canvas.save()
+            canvas.drawPill(rect = rect, fill = fill, stroke = stroke, radius = rect.height * 0.5)
+            canvas.fillCircle(
+                cx = rect.minX + 12.0,
+                cy = rect.midY,
+                radius = 3.5,
+                color = accent
+            )
+            canvas.drawText(
+                text = pill.text,
+                x = rect.minX + 21.0,
+                y = rect.midY,
+                size = 11.5,
+                weight = DashFontWeight.BOLD,
+                color = textColor,
+                align = DashTextAlign.LEFT,
+                monoDigits = true
+            )
+            canvas.restore()
+        }
     }
 }

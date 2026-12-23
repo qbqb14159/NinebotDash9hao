@@ -115,6 +115,7 @@ import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.battery.BatteryVoltagePlatform
 import com.zyfzsi.ninebotdash.core.bms.BMSKind
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
+import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationConstants
 import com.zyfzsi.ninebotdash.core.navigation.NavigationStatus
 import com.zyfzsi.ninebotdash.core.navigation.NavigationTravelMode
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
@@ -1506,6 +1507,12 @@ private fun NavigationTabContent(
             .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
+        // 0. 导航到达电量预测卡（零侵入挂载在导航 Tab 顶部，不改动上游 NavigationSheet）
+        NavigationEnergyCard(
+            state = state,
+            customStore = customStore
+        )
+
         // 1. 高清底图源切换卡
         CustomSectionCard {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -2128,6 +2135,18 @@ private fun SettingsTabContent(
             Spacer(Modifier.height(6.dp))
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
             CustomToggleRow(
+                title = "投屏显示导航到达电量",
+                checked = customState.navigationEnergyOverlayEnabled,
+                onCheckedChange = { customStore.setNavigationEnergyOverlayEnabled(it) }
+            )
+            Text(
+                text = "导航进行中在仪表右上安全区叠加预计到达剩余电量胶囊，关闭后仅在手机导航页展示。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(6.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            CustomToggleRow(
                 title = "电池 & 胎压主动安全告警条",
                 checked = customState.safetyGuardianEnabled,
                 onCheckedChange = { customStore.setSafetyGuardianEnabled(it) }
@@ -2288,6 +2307,53 @@ private fun SettingsTabContent(
             }
             Text(
                 text = "显示车速 = 原始霍尔车速 × 倍率。稳态巡航检测到霍尔与 GPS 存在持续偏差时自动弹窗提示一键校准。",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(Modifier.height(10.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+            Spacer(Modifier.height(8.dp))
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("独立仪表里程倍率校准", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, modifier = Modifier.weight(1f))
+                Text(
+                    text = String.format(Locale.US, "生效 %.3f×", customState.effectiveOdometerMultiplier),
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            CustomToggleRow(
+                title = "跟随霍尔车速倍率",
+                checked = customState.odometerFollowsHallMultiplier,
+                onCheckedChange = { customStore.setOdometerFollowsHallMultiplier(it) }
+            )
+            if (!customState.odometerFollowsHallMultiplier) {
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                    Text("自定义里程倍率", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+                    Text(
+                        text = String.format(Locale.US, "%.3f×", customState.odometerCustomMultiplier),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                Slider(
+                    value = customState.odometerCustomMultiplier.toFloat(),
+                    onValueChange = { customStore.setOdometerCustomMultiplier(it.toDouble()) },
+                    valueRange = OdometerCalibrationConstants.MIN_MULTIPLIER.toFloat()..OdometerCalibrationConstants.MAX_MULTIPLIER.toFloat(),
+                    steps = 99
+                )
+            }
+            TextButton(
+                onClick = { customStore.resetOdometerCalibrationToDefault() },
+                contentPadding = PaddingValues(0.dp)
+            ) {
+                Text("恢复里程倍率默认（跟随霍尔 / 1.000×）", color = Color(0xFFFF9500), fontWeight = FontWeight.Medium, fontSize = 13.sp)
+            }
+            Text(
+                text = "仅影响后续新骑行的原车仪表累计里程修正，绝不改写历史已归档行程里程。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

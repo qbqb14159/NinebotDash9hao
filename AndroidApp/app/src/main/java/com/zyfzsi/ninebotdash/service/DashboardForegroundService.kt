@@ -249,7 +249,8 @@ class DashboardForegroundService : Service() {
                     if (pendingStartTokens.isEmpty()) {
                         stopRequestedWhilePending = false
                     }
-                    deferredStop || !DashboardRuntime.get(this).uiState.value.isStreamingToNinebot
+                    val runtime = DashboardRuntime.get(this)
+                    deferredStop || (!runtime.uiState.value.isStreamingToNinebot && !runtime.isNavigationActiveForKeepAlive())
                 }
                 if (shouldStopNow) {
                     // Always stop only after startForegroundSafe() has satisfied Android O+ FGS contract,

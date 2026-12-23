@@ -358,6 +358,7 @@ class SmartBMSTest {
 
         val transport = MockBMSBLETransport().apply {
             simulatedDeviceName = "MyRenamedPack"
+            simulatedDeviceID = "AA:BB:CC:DD:EE:FF"
             simulatedServiceUUID = "FF00"
         }
         var nowSec = 100.0

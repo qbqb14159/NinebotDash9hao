@@ -4,6 +4,7 @@
 
 package com.zyfzsi.ninebotdash.core.bms
 
+import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.ble.BLEAdapterState
 import com.zyfzsi.ninebotdash.core.ble.BLEDiscoveredDevice
 import kotlin.math.abs
@@ -156,6 +157,8 @@ data class BMSTelemetry(
     val cycleCount: Int? = null,
 
     val cellCount: Int? = null,
+    /** Hardware-reported battery chemistry when available from BMS registers (e.g. Yanyang reg 75). */
+    val batteryChemistry: BatteryChemistry? = null,
     val cellVoltagesVolts: List<Double> = emptyList(),
     val minCellVolts: Double? = null,
     val maxCellVolts: Double? = null,
@@ -177,10 +180,52 @@ data class BMSTelemetry(
 
     val lastUpdatedMs: Long? = null,
     val lastUpdatedUptimeSec: Double? = null,
-    val powerUpdatedUptimeSec: Double? = null
+    /** Dedicated monotonic uptime stamped ONLY by frames that actually refresh voltage & current (power). */
+    val powerUpdatedUptimeSec: Double? = null,
+    /** Dedicated monotonic uptime stamped ONLY by frames that actually carry a valid SOC reading. */
+    val socUpdatedUptimeSec: Double? = null,
+    /** Dedicated monotonic uptime stamped ONLY by frames that actually carry a valid remaining capacity (Ah) reading. */
+    val remainingCapacityUpdatedUptimeSec: Double? = null,
+    /** True when [remainingCapacityAh] was derived from `designCapacityAh * socPercent / 100` rather than measured by hardware. */
+    val isRemainingCapacityDerivedFromSoc: Boolean = false,
+    /** Capture-time online BMS peripheral UUID bound atomically when this telemetry snapshot was produced. */
+    val sourceDeviceUUID: String? = null,
+    /** Capture-time monotonic connection generation bound atomically when this telemetry snapshot was produced. */
+    val connectionGeneration: Long? = null
 ) {
+    private val hasAnyFieldLevelTimestamp: Boolean
+        get() = powerUpdatedUptimeSec != null ||
+            socUpdatedUptimeSec != null ||
+            remainingCapacityUpdatedUptimeSec != null
+
+    /**
+     * Authoritative monotonic uptime for [dischargePowerWatts] freshness.
+     * Uses dedicated [powerUpdatedUptimeSec] whenever stamped by a driver (e.g. [YanyangBMSDriver]);
+     * falls back to [lastUpdatedUptimeSec] only for legacy/direct callers that never stamp field-level uptimes.
+     */
     val effectivePowerUpdatedUptimeSec: Double?
-        get() = powerUpdatedUptimeSec ?: if (dischargePowerWatts != null) lastUpdatedUptimeSec else null
+        get() = powerUpdatedUptimeSec
+            ?: if (!hasAnyFieldLevelTimestamp && dischargePowerWatts != null) lastUpdatedUptimeSec else null
+
+    /**
+     * Authoritative monotonic uptime for [socPercent] freshness (NAV-08).
+     * Never extended by unrelated pack/voltage/current/temperature frames once field-level timestamps are in use.
+     */
+    val effectiveSocUpdatedUptimeSec: Double?
+        get() = socUpdatedUptimeSec
+            ?: if (!hasAnyFieldLevelTimestamp && socPercent != null) lastUpdatedUptimeSec else null
+
+    /**
+     * Authoritative monotonic uptime for [remainingCapacityAh] freshness (NAV-08 / NAV-11).
+     * Never extended by unrelated pack/voltage/current/temperature frames once field-level timestamps are in use,
+     * and never treats SOC-derived capacity as independently measured Ah.
+     */
+    val effectiveRemainingCapacityUpdatedUptimeSec: Double?
+        get() {
+            if (isRemainingCapacityDerivedFromSoc) return null
+            return remainingCapacityUpdatedUptimeSec
+                ?: if (!hasAnyFieldLevelTimestamp && remainingCapacityAh != null) lastUpdatedUptimeSec else null
+        }
 
     val hasValidBatteryData: Boolean
         get() = socPercent != null || (packVoltageVolts != null && packVoltageVolts in 10.0..130.0)
@@ -240,6 +285,7 @@ data class BMSTelemetry(
         designCapacityAh = null,
         cycleCount = null,
         cellCount = null,
+        batteryChemistry = null,
         cellVoltagesVolts = emptyList(),
         minCellVolts = null,
         maxCellVolts = null,
@@ -253,8 +299,725 @@ data class BMSTelemetry(
         faultSummary = null,
         lastUpdatedMs = null,
         lastUpdatedUptimeSec = null,
-        powerUpdatedUptimeSec = null
+        powerUpdatedUptimeSec = null,
+        socUpdatedUptimeSec = null,
+        remainingCapacityUpdatedUptimeSec = null,
+        isRemainingCapacityDerivedFromSoc = false,
+        sourceDeviceUUID = null,
+        connectionGeneration = null
     )
+}
+
+/**
+ * Atomic capture-time BMS update envelope binding telemetry, connection state, peripheral UUID,
+ * and monotonic connection generation together so late UI/async deliveries can never
+ * re-tag an old battery's sample with a newly connected battery's UUID (NAV-11C).
+ */
+data class BMSLiveUpdateEnvelope(
+    val telemetry: BMSTelemetry,
+    val state: BMSConnectionState,
+    val deviceUUID: String?,
+    val connectionGeneration: Long,
+    val capturedUptimeSec: Double
+) {
+    val sourceDeviceUUID: String? get() = deviceUUID
+    val isConnected: Boolean get() = state.isConnected
+}
+
+/**
+ * Unified BMS target matching policy shared between AndroidBleTransport and SmartBMSBLEClient (NAV-17).
+ * - When a non-empty [configuredDeviceID] (UUID/MAC) is explicitly configured, ONLY that exact ID may match
+ *   (case-insensitive); same-name devices with different IDs MUST NOT hijack or replace the target.
+ * - When [configuredDeviceID] is null/empty (first-time discovery), name-hint matching is permitted.
+ */
+object BMSDeviceTargetMatcher {
+    fun normalizedUUID(raw: String?): String? {
+        val trimmed = raw?.trim() ?: return null
+        return if (trimmed.isEmpty()) null else trimmed.uppercase()
+    }
+
+    fun matchesNameHint(candidateName: String?, targetHint: String?): Boolean {
+        val rawTarget = targetHint?.trim() ?: return false
+        val rawName = candidateName?.trim() ?: return false
+        if (rawTarget.isEmpty() || rawName.isEmpty()) return false
+        val target = rawTarget.uppercase()
+        val name = rawName.uppercase()
+        return name == target || name.contains(target) || target.contains(name)
+    }
+
+    fun matches(
+        configuredDeviceID: String?,
+        nameHint: String?,
+        candidateDeviceID: String,
+        candidateNames: List<String?>
+    ): Boolean {
+        val expectedUUID = normalizedUUID(configuredDeviceID)
+        if (expectedUUID != null) {
+            val actualUUID = normalizedUUID(candidateDeviceID) ?: return false
+            return actualUUID == expectedUUID
+        }
+        for (name in candidateNames) {
+            if (matchesNameHint(name, targetHint = nameHint)) {
+                return true
+            }
+        }
+        return false
+    }
+}
+
+/**
+ * Discovered BMS BLE candidate preserving both advertisement local name and GAP peripheral name
+ * across scan discovery, cached lookup, and lifecycle initiation (NAV-21 / NAV-24).
+ */
+data class BMSDiscoveredCandidate(
+    val peripheralKey: String,
+    val advertisedName: String? = null,
+    val peripheralName: String? = null
+) {
+    val normalizedAdvertisedName: String? = advertisedName?.trim()?.takeIf { it.isNotEmpty() }
+    val normalizedPeripheralName: String? = peripheralName?.trim()?.takeIf { it.isNotEmpty() }
+
+    val candidateNames: List<String?>
+        get() = listOf(normalizedAdvertisedName, normalizedPeripheralName)
+
+    val displayName: String
+        get() = normalizedAdvertisedName ?: normalizedPeripheralName ?: ""
+
+    /**
+     * Merges a newer split-packet observation field-by-field so a missing [advertisedName] or
+     * [peripheralName] in a subsequent packet never overwrites an existing valid name (NAV-24).
+     */
+    fun merged(with: BMSDiscoveredCandidate): BMSDiscoveredCandidate = BMSDiscoveredCandidate(
+        peripheralKey = peripheralKey,
+        advertisedName = with.normalizedAdvertisedName ?: normalizedAdvertisedName,
+        peripheralName = with.normalizedPeripheralName ?: normalizedPeripheralName
+    )
+
+    companion object {
+        fun of(
+            peripheralKey: String,
+            advertisedName: String? = null,
+            peripheralName: String? = null
+        ): BMSDiscoveredCandidate = BMSDiscoveredCandidate(
+            peripheralKey = peripheralKey,
+            advertisedName = advertisedName?.trim()?.takeIf { it.isNotEmpty() },
+            peripheralName = peripheralName?.trim()?.takeIf { it.isNotEmpty() }
+        )
+    }
+}
+
+/** Per-peripheral cache merging split BLE advertisement and scan-response packets field-by-field (NAV-24). */
+class BMSDiscoveredCandidateCache {
+    private val entries = LinkedHashMap<String, BMSDiscoveredCandidate>()
+
+    private fun cacheKey(peripheralKey: String): String =
+        BMSDeviceTargetMatcher.normalizedUUID(peripheralKey) ?: peripheralKey
+
+    fun upsert(
+        peripheralKey: String,
+        advertisedName: String? = null,
+        peripheralName: String? = null
+    ): BMSDiscoveredCandidate {
+        val key = cacheKey(peripheralKey)
+        val incoming = BMSDiscoveredCandidate.of(
+            peripheralKey = peripheralKey,
+            advertisedName = advertisedName,
+            peripheralName = peripheralName
+        )
+        val merged = entries[key]?.merged(incoming) ?: incoming
+        if (merged.normalizedAdvertisedName != null || merged.normalizedPeripheralName != null) {
+            entries[key] = merged
+        }
+        return merged
+    }
+
+    fun candidate(peripheralKey: String, livePeripheralName: String? = null): BMSDiscoveredCandidate {
+        val key = cacheKey(peripheralKey)
+        val live = BMSDiscoveredCandidate.of(
+            peripheralKey = peripheralKey,
+            advertisedName = null,
+            peripheralName = livePeripheralName
+        )
+        val cached = entries[key]
+        return cached?.merged(live) ?: live
+    }
+
+    fun removeAll() {
+        entries.clear()
+    }
+}
+
+/** Observable physical state of the underlying BLE GATT peripheral (NAV-19). */
+enum class BMSPhysicalPeripheralState {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    DISCONNECTING,
+    UNKNOWN
+}
+
+/** Physical termination callback kind delivered by BLE stack (NAV-19). */
+enum class BMSTerminationEventKind {
+    DID_DISCONNECT,
+    DID_FAIL_TO_CONNECT
+}
+
+/**
+ * Production BMS BLE connection lifecycle coordinator used directly by `AndroidBleTransport`
+ * (NAV-16 / NAV-17 / NAV-19 / NAV-20 / NAV-21 / NAV-22 / NAV-23 / NAV-25 / NAV-26).
+ * Exact 1:1 Kotlin port of Swift `BMSConnectionLifecycleCoordinator`.
+ */
+class BMSConnectionLifecycleCoordinator {
+    companion object {
+        const val MAX_CANCEL_DRAIN_RETRIES: Int = 2
+
+        /**
+         * Authoritative gate for attempting the next candidate GATT channel on an already-connected BMS link.
+         * Must check [remainingChannelCount] directly rather than `profile.additionalChannels`, because drivers
+         * like Yanyang declare backup services (`FFF0`) in `fallbackServiceUUIDs` with empty `additionalChannels`.
+         */
+        fun canAdvanceToNextReadChannel(
+            isConnected: Boolean,
+            isNotifiedReady: Boolean,
+            remainingChannelCount: Int
+        ): Boolean = isConnected && isNotifiedReady && remainingChannelCount > 0
+
+        fun channelSignature(serviceUUID: String?, writeUUID: String?, notifyUUID: String): String =
+            "${BMSChecksum.normalizeUUID(serviceUUID.orEmpty())}|${BMSChecksum.normalizeUUID(writeUUID.orEmpty())}|${BMSChecksum.normalizeUUID(notifyUUID)}"
+
+        fun notifyCharacteristicKey(serviceUUID: String?, notifyUUID: String): String =
+            "${BMSChecksum.normalizeUUID(serviceUUID.orEmpty())}|${BMSChecksum.normalizeUUID(notifyUUID)}"
+    }
+
+    enum class LinkPhase {
+        CONNECTING,
+        CONNECTED,
+        READY
+    }
+
+    data class ActiveRequest(
+        val attemptToken: Long,
+        val targetDeviceID: String?,
+        val nameHint: String
+    )
+
+    data class ActiveLink(
+        val attemptToken: Long,
+        val peripheralKey: String,
+        val phase: LinkPhase,
+        val channelToken: Long,
+        val hasUnconfirmedPriorCancel: Boolean,
+        val usedNotifyKeys: Set<String> = emptySet()
+    )
+
+    data class CancellingLink(
+        val attemptToken: Long,
+        val drainTimeoutCount: Int = 0
+    )
+
+    data class DeferredConnect(
+        val attemptToken: Long,
+        val peripheralKey: String,
+        val isSavedUUIDAttempt: Boolean
+    )
+
+    sealed class BeginRequestAction {
+        data object None : BeginRequestAction()
+        data class CancelPeripheral(val peripheralKey: String, val cancelledToken: Long) : BeginRequestAction()
+    }
+
+    sealed class InitiateAction {
+        data object RejectTargetMismatch : InitiateAction()
+        data object IgnoreNoActiveRequest : InitiateAction()
+        data class DeferUntilCancelDrains(val peripheralKey: String, val attemptToken: Long) : InitiateAction()
+        data class ConnectNow(val peripheralKey: String, val attemptToken: Long) : InitiateAction()
+    }
+
+    sealed class DidConnectAction {
+        data class ProceedDiscoverServices(val attemptToken: Long, val channelToken: Long) : DidConnectAction()
+        data object IgnoreDuplicateOrStale : DidConnectAction()
+        data class CancelUnexpectedPeripheral(val peripheralKey: String) : DidConnectAction()
+    }
+
+    sealed class ChannelSwitchAction {
+        data class Switched(val attemptToken: Long, val channelToken: Long) : ChannelSwitchAction()
+        data class ReconnectRequired(val peripheralKey: String, val attemptToken: Long) : ChannelSwitchAction()
+        data object IgnoreStale : ChannelSwitchAction()
+    }
+
+    sealed class ChannelReadyAction {
+        data class EmitConnected(val attemptToken: Long, val channelToken: Long) : ChannelReadyAction()
+        data object IgnoreStale : ChannelReadyAction()
+    }
+
+    sealed class NotificationAction {
+        data class EmitNotification(val attemptToken: Long) : NotificationAction()
+        data object IgnoreStale : NotificationAction()
+    }
+
+    sealed class TerminationAction {
+        data class IgnoredStaleCancel(val cancelledToken: Long) : TerminationAction()
+        data class StartDeferredConnect(
+            val peripheralKey: String,
+            val attemptToken: Long,
+            val isSavedUUIDAttempt: Boolean
+        ) : TerminationAction()
+        data class ReissueConnectAfterLateCancel(val peripheralKey: String, val attemptToken: Long) : TerminationAction()
+        data class RetryCancel(val peripheralKey: String) : TerminationAction()
+        data class AbortDeferredDueToStuckCancel(val peripheralKey: String, val attemptToken: Long) : TerminationAction()
+        data class EmitDisconnected(val attemptToken: Long) : TerminationAction()
+        data object IgnoreUnknown : TerminationAction()
+    }
+
+    var activeRequest: ActiveRequest? = null
+        private set
+    var activeLink: ActiveLink? = null
+        private set
+    private val _cancellingLinksByPeripheral = LinkedHashMap<String, MutableList<CancellingLink>>()
+    val cancellingLinksByPeripheral: Map<String, List<CancellingLink>>
+        get() = _cancellingLinksByPeripheral.mapValues { it.value.toList() }
+
+    private val _unconfirmedPriorCancelsByPeripheral = LinkedHashMap<String, Int>()
+    val unconfirmedPriorCancelsByPeripheral: Map<String, Int>
+        get() = _unconfirmedPriorCancelsByPeripheral.toMap()
+
+    var deferredConnect: DeferredConnect? = null
+        private set
+
+    private val _triedChannelSignatures = LinkedHashSet<String>()
+    val triedChannelSignatures: Set<String>
+        get() = _triedChannelSignatures.toSet()
+
+    fun hasTriedChannelSignature(signature: String): Boolean =
+        _triedChannelSignatures.contains(signature)
+
+    fun recordTriedChannelSignature(signature: String) {
+        val trimmed = signature.trim()
+        if (trimmed.isNotEmpty()) {
+            _triedChannelSignatures.add(trimmed)
+        }
+    }
+
+    fun isActivePeripheral(peripheralKey: String): Boolean =
+        activeLink?.peripheralKey == peripheralKey
+
+    fun isReadyPeripheral(peripheralKey: String): Boolean =
+        activeLink?.peripheralKey == peripheralKey && activeLink?.phase == LinkPhase.READY
+
+    fun hasPendingCancel(peripheralKey: String): Boolean =
+        !_cancellingLinksByPeripheral[peripheralKey].isNullOrEmpty()
+
+    fun hasUnconfirmedPriorCancel(peripheralKey: String): Boolean =
+        (_unconfirmedPriorCancelsByPeripheral[peripheralKey] ?: 0) > 0
+
+    private fun decrementUnconfirmedPriorCancel(peripheralKey: String): Boolean {
+        val count = _unconfirmedPriorCancelsByPeripheral[peripheralKey] ?: return false
+        if (count <= 0) return false
+        if (count <= 1) {
+            _unconfirmedPriorCancelsByPeripheral.remove(peripheralKey)
+        } else {
+            _unconfirmedPriorCancelsByPeripheral[peripheralKey] = count - 1
+        }
+        return true
+    }
+
+    private fun consumeOneUnconfirmedPriorCancel(peripheralKey: String, link: ActiveLink): ActiveLink {
+        decrementUnconfirmedPriorCancel(peripheralKey)
+        return link.copy(hasUnconfirmedPriorCancel = hasUnconfirmedPriorCancel(peripheralKey))
+    }
+
+    /**
+     * Registers a brand-new connection request ([attemptToken]).
+     * Any previously active link is transitioned into [cancellingLinksByPeripheral] so its late
+     * disconnect/fail callbacks are absorbed without ever touching the new request or token.
+     */
+    fun beginRequest(
+        attemptToken: Long,
+        targetDeviceID: String?,
+        nameHint: String
+    ): BeginRequestAction {
+        val cleanedID = BMSDeviceTargetMatcher.normalizedUUID(targetDeviceID)
+        val cleanedHint = nameHint.trim()
+        activeRequest = ActiveRequest(
+            attemptToken = attemptToken,
+            targetDeviceID = cleanedID,
+            nameHint = cleanedHint
+        )
+        deferredConnect = null
+        _triedChannelSignatures.clear()
+        val existing = activeLink
+        if (existing != null) {
+            activeLink = null
+            _cancellingLinksByPeripheral.getOrPut(existing.peripheralKey) { ArrayList() }
+                .add(CancellingLink(attemptToken = existing.attemptToken))
+            return BeginRequestAction.CancelPeripheral(
+                peripheralKey = existing.peripheralKey,
+                cancelledToken = existing.attemptToken
+            )
+        }
+        return BeginRequestAction.None
+    }
+
+    /** Cancels all active/pending BMS connection intent (explicit `disconnect()`). */
+    fun cancelAll(): BeginRequestAction {
+        activeRequest = null
+        deferredConnect = null
+        _triedChannelSignatures.clear()
+        val existing = activeLink
+        if (existing != null) {
+            activeLink = null
+            _cancellingLinksByPeripheral.getOrPut(existing.peripheralKey) { ArrayList() }
+                .add(CancellingLink(attemptToken = existing.attemptToken))
+            return BeginRequestAction.CancelPeripheral(
+                peripheralKey = existing.peripheralKey,
+                cancelledToken = existing.attemptToken
+            )
+        }
+        return BeginRequestAction.None
+    }
+
+    /** Evaluates a discovered BMS candidate and attempts to initiate a physical connection (NAV-21). */
+    fun initiateCandidate(
+        candidate: BMSDiscoveredCandidate,
+        isSavedUUIDAttempt: Boolean
+    ): InitiateAction = initiatePeripheral(
+        peripheralKey = candidate.peripheralKey,
+        candidateNames = candidate.candidateNames,
+        isSavedUUIDAttempt = isSavedUUIDAttempt
+    )
+
+    /** Attempts to start a physical BLE connection to [peripheralKey] for the currently active request. */
+    fun initiatePeripheral(
+        peripheralKey: String,
+        candidateNames: List<String?>,
+        isSavedUUIDAttempt: Boolean
+    ): InitiateAction {
+        val req = activeRequest ?: return InitiateAction.IgnoreNoActiveRequest
+        if (!BMSDeviceTargetMatcher.matches(
+                configuredDeviceID = req.targetDeviceID,
+                nameHint = req.nameHint,
+                candidateDeviceID = peripheralKey,
+                candidateNames = candidateNames
+            )
+        ) {
+            return InitiateAction.RejectTargetMismatch
+        }
+        if (hasPendingCancel(peripheralKey)) {
+            deferredConnect = DeferredConnect(
+                attemptToken = req.attemptToken,
+                peripheralKey = peripheralKey,
+                isSavedUUIDAttempt = isSavedUUIDAttempt
+            )
+            return InitiateAction.DeferUntilCancelDrains(
+                peripheralKey = peripheralKey,
+                attemptToken = req.attemptToken
+            )
+        }
+        deferredConnect = null
+        activeLink = ActiveLink(
+            attemptToken = req.attemptToken,
+            peripheralKey = peripheralKey,
+            phase = LinkPhase.CONNECTING,
+            channelToken = 1L,
+            hasUnconfirmedPriorCancel = hasUnconfirmedPriorCancel(peripheralKey)
+        )
+        return InitiateAction.ConnectNow(
+            peripheralKey = peripheralKey,
+            attemptToken = req.attemptToken
+        )
+    }
+
+    /** Handles physical GATT connect callback for [peripheralKey]. */
+    fun handleDidConnect(peripheralKey: String): DidConnectAction {
+        val link = activeLink
+        if (link != null &&
+            link.peripheralKey == peripheralKey &&
+            (link.phase == LinkPhase.CONNECTED || link.phase == LinkPhase.READY) &&
+            activeRequest?.attemptToken == link.attemptToken
+        ) {
+            return DidConnectAction.IgnoreDuplicateOrStale
+        }
+        if (link == null ||
+            link.peripheralKey != peripheralKey ||
+            link.phase != LinkPhase.CONNECTING ||
+            activeRequest?.attemptToken != link.attemptToken
+        ) {
+            return DidConnectAction.CancelUnexpectedPeripheral(peripheralKey)
+        }
+        val nextLink = link.copy(phase = LinkPhase.CONNECTED)
+        activeLink = nextLink
+        return DidConnectAction.ProceedDiscoverServices(
+            attemptToken = nextLink.attemptToken,
+            channelToken = nextLink.channelToken
+        )
+    }
+
+    /**
+     * Transitions an already-connected physical link to a new candidate GATT channel (NAV-20 / NAV-23 / NAV-26).
+     * When [nextNotifyKey] reuses ANY previously used notify characteristic on the same physical link
+     * (adjacent OR non-adjacent) OR [sharesNotifyCharacteristic] is true, returns [ChannelSwitchAction.ReconnectRequired]
+     * to force physical reconnect isolation while preserving [triedChannelSignatures].
+     */
+    fun beginChannelSwitch(
+        peripheralKey: String,
+        nextNotifyKey: String? = null,
+        sharesNotifyCharacteristic: Boolean = false
+    ): ChannelSwitchAction {
+        val link = activeLink
+        if (link == null ||
+            link.peripheralKey != peripheralKey ||
+            (link.phase != LinkPhase.CONNECTED && link.phase != LinkPhase.READY) ||
+            activeRequest?.attemptToken != link.attemptToken
+        ) {
+            return ChannelSwitchAction.IgnoreStale
+        }
+        val normalizedNextNotifyKey = nextNotifyKey?.trim()?.takeIf { it.isNotEmpty() }
+        val reusesPriorNotify = sharesNotifyCharacteristic ||
+            (normalizedNextNotifyKey != null && link.usedNotifyKeys.contains(normalizedNextNotifyKey))
+        if (reusesPriorNotify) {
+            activeLink = null
+            _cancellingLinksByPeripheral.getOrPut(peripheralKey) { ArrayList() }
+                .add(CancellingLink(attemptToken = link.attemptToken))
+            deferredConnect = DeferredConnect(
+                attemptToken = link.attemptToken,
+                peripheralKey = peripheralKey,
+                isSavedUUIDAttempt = true
+            )
+            return ChannelSwitchAction.ReconnectRequired(
+                peripheralKey = peripheralKey,
+                attemptToken = link.attemptToken
+            )
+        }
+        val nextUsedKeys = if (normalizedNextNotifyKey != null) {
+            link.usedNotifyKeys + normalizedNextNotifyKey
+        } else {
+            link.usedNotifyKeys
+        }
+        val nextChannelToken = link.channelToken + 1L
+        activeLink = link.copy(
+            phase = LinkPhase.CONNECTED,
+            channelToken = nextChannelToken,
+            usedNotifyKeys = nextUsedKeys
+        )
+        return ChannelSwitchAction.Switched(
+            attemptToken = link.attemptToken,
+            channelToken = nextChannelToken
+        )
+    }
+
+    /** Handles GATT notify channel readiness for [peripheralKey] and optional [channelToken]. */
+    fun handleChannelReady(
+        peripheralKey: String,
+        channelToken: Long? = null
+    ): ChannelReadyAction {
+        val link = activeLink
+        if (link == null ||
+            link.peripheralKey != peripheralKey ||
+            link.phase != LinkPhase.CONNECTED ||
+            activeRequest?.attemptToken != link.attemptToken
+        ) {
+            return ChannelReadyAction.IgnoreStale
+        }
+        if (channelToken != null && channelToken != link.channelToken) {
+            return ChannelReadyAction.IgnoreStale
+        }
+        val nextLink = link.copy(phase = LinkPhase.READY)
+        activeLink = nextLink
+        return ChannelReadyAction.EmitConnected(
+            attemptToken = nextLink.attemptToken,
+            channelToken = nextLink.channelToken
+        )
+    }
+
+    /** Handles incoming GATT notification chunk for [peripheralKey] and optional [channelToken]. */
+    fun handleNotification(
+        peripheralKey: String,
+        channelToken: Long? = null
+    ): NotificationAction {
+        val link = activeLink
+        if (link == null ||
+            link.peripheralKey != peripheralKey ||
+            link.phase != LinkPhase.READY ||
+            activeRequest?.attemptToken != link.attemptToken
+        ) {
+            return NotificationAction.IgnoreStale
+        }
+        if (channelToken != null && channelToken != link.channelToken) {
+            return NotificationAction.IgnoreStale
+        }
+        return NotificationAction.EmitNotification(attemptToken = link.attemptToken)
+    }
+
+    /**
+     * Handles physical disconnect or connect failure for [peripheralKey] using observable
+     * physical state ([observedPhysicalState]) and callback [kind] (NAV-16 / NAV-19 / NAV-22 / NAV-25).
+     */
+    fun handleTermination(
+        peripheralKey: String,
+        kind: BMSTerminationEventKind = BMSTerminationEventKind.DID_DISCONNECT,
+        observedPhysicalState: BMSPhysicalPeripheralState = BMSPhysicalPeripheralState.DISCONNECTED
+    ): TerminationAction {
+        val pending = _cancellingLinksByPeripheral[peripheralKey]
+        if (!pending.isNullOrEmpty()) {
+            // NAV-25: While physical peripheral is NOT yet DISCONNECTED, never pop pending or release deferredConnect.
+            if (observedPhysicalState != BMSPhysicalPeripheralState.DISCONNECTED) {
+                decrementUnconfirmedPriorCancel(peripheralKey)
+                return TerminationAction.IgnoredStaleCancel(cancelledToken = 0L)
+            }
+            val cancelled = pending.removeAt(0)
+            if (pending.isEmpty()) {
+                _cancellingLinksByPeripheral.remove(peripheralKey)
+            }
+            val deferred = deferredConnect
+            if (pending.isEmpty() &&
+                deferred != null &&
+                deferred.peripheralKey == peripheralKey &&
+                deferred.attemptToken == activeRequest?.attemptToken &&
+                activeLink == null
+            ) {
+                deferredConnect = null
+                activeLink = ActiveLink(
+                    attemptToken = deferred.attemptToken,
+                    peripheralKey = deferred.peripheralKey,
+                    phase = LinkPhase.CONNECTING,
+                    channelToken = 1L,
+                    hasUnconfirmedPriorCancel = hasUnconfirmedPriorCancel(deferred.peripheralKey)
+                )
+                return TerminationAction.StartDeferredConnect(
+                    peripheralKey = deferred.peripheralKey,
+                    attemptToken = deferred.attemptToken,
+                    isSavedUUIDAttempt = deferred.isSavedUUIDAttempt
+                )
+            }
+            return TerminationAction.IgnoredStaleCancel(cancelledToken = cancelled.attemptToken)
+        }
+
+        val link = activeLink
+        if (link == null || link.peripheralKey != peripheralKey) {
+            return if (decrementUnconfirmedPriorCancel(peripheralKey)) {
+                TerminationAction.IgnoredStaleCancel(cancelledToken = 0L)
+            } else {
+                TerminationAction.IgnoreUnknown
+            }
+        }
+
+        // NAV-19 / NAV-22: A link already CONNECTED or READY cannot legitimately emit DID_FAIL_TO_CONNECT.
+        if (kind == BMSTerminationEventKind.DID_FAIL_TO_CONNECT &&
+            (link.phase == LinkPhase.CONNECTED || link.phase == LinkPhase.READY)
+        ) {
+            if (link.hasUnconfirmedPriorCancel || hasUnconfirmedPriorCancel(peripheralKey)) {
+                activeLink = consumeOneUnconfirmedPriorCancel(peripheralKey, link)
+            }
+            return TerminationAction.IgnoredStaleCancel(cancelledToken = 0L)
+        }
+
+        if (link.hasUnconfirmedPriorCancel || hasUnconfirmedPriorCancel(peripheralKey)) {
+            when (link.phase) {
+                LinkPhase.CONNECTING -> {
+                    activeLink = consumeOneUnconfirmedPriorCancel(peripheralKey, link)
+                    if (observedPhysicalState == BMSPhysicalPeripheralState.CONNECTING ||
+                        observedPhysicalState == BMSPhysicalPeripheralState.CONNECTED
+                    ) {
+                        return TerminationAction.IgnoredStaleCancel(cancelledToken = 0L)
+                    }
+                    return TerminationAction.ReissueConnectAfterLateCancel(
+                        peripheralKey = link.peripheralKey,
+                        attemptToken = link.attemptToken
+                    )
+                }
+
+                LinkPhase.CONNECTED, LinkPhase.READY -> {
+                    if (observedPhysicalState == BMSPhysicalPeripheralState.CONNECTED) {
+                        activeLink = consumeOneUnconfirmedPriorCancel(peripheralKey, link)
+                        return TerminationAction.IgnoredStaleCancel(cancelledToken = 0L)
+                    }
+                    activeLink = null
+                    return TerminationAction.EmitDisconnected(attemptToken = link.attemptToken)
+                }
+            }
+        }
+
+        activeLink = null
+        return TerminationAction.EmitDisconnected(attemptToken = link.attemptToken)
+    }
+
+    /**
+     * Safety timeout when the BLE stack has not yet delivered a disconnect callback for a cancelled peripheral
+     * (NAV-19 / NAV-22 / NAV-25).
+     */
+    fun handleCancelDrainTimeout(
+        peripheralKey: String,
+        observedPhysicalState: BMSPhysicalPeripheralState = BMSPhysicalPeripheralState.DISCONNECTED
+    ): TerminationAction {
+        val pending = _cancellingLinksByPeripheral[peripheralKey]
+        if (pending.isNullOrEmpty()) {
+            return TerminationAction.IgnoreUnknown
+        }
+
+        if (observedPhysicalState != BMSPhysicalPeripheralState.DISCONNECTED) {
+            val head = pending[0]
+            val nextCount = head.drainTimeoutCount + 1
+            pending[0] = head.copy(drainTimeoutCount = nextCount)
+            if (nextCount <= MAX_CANCEL_DRAIN_RETRIES) {
+                return TerminationAction.RetryCancel(peripheralKey)
+            }
+            val deferred = deferredConnect
+            if (deferred != null &&
+                deferred.peripheralKey == peripheralKey &&
+                deferred.attemptToken == activeRequest?.attemptToken
+            ) {
+                deferredConnect = null
+                return TerminationAction.AbortDeferredDueToStuckCancel(
+                    peripheralKey = peripheralKey,
+                    attemptToken = deferred.attemptToken
+                )
+            }
+            return TerminationAction.IgnoreUnknown
+        }
+
+        _unconfirmedPriorCancelsByPeripheral[peripheralKey] =
+            (_unconfirmedPriorCancelsByPeripheral[peripheralKey] ?: 0) + pending.size
+        _cancellingLinksByPeripheral.remove(peripheralKey)
+        val deferred = deferredConnect
+        if (deferred != null &&
+            deferred.peripheralKey == peripheralKey &&
+            deferred.attemptToken == activeRequest?.attemptToken &&
+            activeLink == null
+        ) {
+            deferredConnect = null
+            activeLink = ActiveLink(
+                attemptToken = deferred.attemptToken,
+                peripheralKey = deferred.peripheralKey,
+                phase = LinkPhase.CONNECTING,
+                channelToken = 1L,
+                hasUnconfirmedPriorCancel = hasUnconfirmedPriorCancel(deferred.peripheralKey)
+            )
+            return TerminationAction.StartDeferredConnect(
+                peripheralKey = deferred.peripheralKey,
+                attemptToken = deferred.attemptToken,
+                isSavedUUIDAttempt = deferred.isSavedUUIDAttempt
+            )
+        }
+        return TerminationAction.IgnoreUnknown
+    }
+
+    /**
+     * Handles Bluetooth poweredOff / unauthorized / resetting: clears all pending cancel queues,
+     * unconfirmed prior cancel evidence, tried channel signatures, and active links while preserving
+     * [activeRequest] so poweredOn can resume.
+     */
+    fun handleBluetoothUnavailable(): Long? {
+        _cancellingLinksByPeripheral.clear()
+        _unconfirmedPriorCancelsByPeripheral.clear()
+        _triedChannelSignatures.clear()
+        deferredConnect = null
+        val link = activeLink
+        if (link != null) {
+            activeLink = null
+            return link.attemptToken
+        }
+        return activeRequest?.attemptToken
+    }
 }
 
 /** A request and notification endpoint belonging to a single GATT service. */
@@ -361,12 +1124,26 @@ interface BMSBLETransport {
     var onNotification: ((ByteArray) -> Unit)?
     var onLog: ((String) -> Unit)?
 
+    /** Attempt-token-bound transport callbacks (NAV-14) preserving the originating connection request identity. */
+    var onConnectedAttempt: ((attemptToken: Long, deviceName: String, deviceID: String, activeServiceUUID: String?) -> Unit)?
+        get() = null
+        set(_) {}
+    var onDisconnectedAttempt: ((attemptToken: Long, reason: String?) -> Unit)?
+        get() = null
+        set(_) {}
+    var onNotificationAttempt: ((attemptToken: Long, payload: ByteArray) -> Unit)?
+        get() = null
+        set(_) {}
+
     fun startScan()
     fun stopScan()
     fun connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile)
+    fun connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: Long) {
+        connect(deviceID, nameHint, profile)
+    }
     fun disconnect()
     fun write(data: ByteArray, preferWithResponse: Boolean)
-    /** Starts the next endpoint on the same connection. Readiness is reported via [onConnected]. */
+    /** Starts the next endpoint on the same connection. Readiness is reported via [onConnected] / [onConnectedAttempt]. */
     fun tryNextReadChannel(): Boolean = false
 }
 
@@ -378,6 +1155,9 @@ class MockBMSBLETransport : BMSBLETransport {
     override var onDisconnected: ((String?) -> Unit)? = null
     override var onNotification: ((ByteArray) -> Unit)? = null
     override var onLog: ((String) -> Unit)? = null
+    override var onConnectedAttempt: ((attemptToken: Long, deviceName: String, deviceID: String, activeServiceUUID: String?) -> Unit)? = null
+    override var onDisconnectedAttempt: ((attemptToken: Long, reason: String?) -> Unit)? = null
+    override var onNotificationAttempt: ((attemptToken: Long, payload: ByteArray) -> Unit)? = null
 
     private val lock = Any()
     private val _writtenFrames = ArrayList<ByteArray>()
@@ -392,9 +1172,12 @@ class MockBMSBLETransport : BMSBLETransport {
         private set
     var lastConnectedProfile: BMSBLEProfile? = null
         private set
+    var lastAttemptToken: Long = 0L
+        private set
     var simulatedDeviceName: String = "JK-BMS-72V"
     var simulatedDeviceID: String = "MOCK-BMS-01"
     var simulatedServiceUUID: String? = "FFE0"
+    var autoConnectOnRequest: Boolean = true
     var onWriteHook: ((ByteArray, Boolean) -> Unit)? = null
     var onTryNextReadChannel: (() -> Boolean)? = null
 
@@ -402,28 +1185,51 @@ class MockBMSBLETransport : BMSBLETransport {
     override fun stopScan() {}
 
     override fun connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile) {
-        val triple = synchronized(lock) {
+        connect(deviceID, nameHint, profile, attemptToken = 0L)
+    }
+
+    override fun connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: Long) {
+        val quad = synchronized(lock) {
             connectCount += 1
-            isConnected = true
             lastConnectedProfile = profile
-            Triple(
+            lastAttemptToken = attemptToken
+            if (!autoConnectOnRequest) {
+                isConnected = false
+                return
+            }
+            isConnected = true
+            arrayOf(
                 if (nameHint.isEmpty()) simulatedDeviceName else nameHint,
                 deviceID ?: simulatedDeviceID,
                 simulatedServiceUUID
             )
         }
-        onConnected?.invoke(triple.first, triple.second, triple.third)
+        val devName = quad[0] ?: ""
+        val devID = quad[1] ?: ""
+        val svcUUID = quad[2]
+        val cb = onConnectedAttempt
+        if (cb != null && attemptToken != 0L) {
+            cb.invoke(attemptToken, devName, devID, svcUUID)
+        } else {
+            onConnected?.invoke(devName, devID, svcUUID)
+        }
     }
 
     override fun disconnect() {
-        val wasConnected = synchronized(lock) {
+        val (wasConnected, token) = synchronized(lock) {
             val prev = isConnected
+            val tok = lastAttemptToken
             isConnected = false
             disconnectCount += 1
-            prev
+            prev to tok
         }
         if (wasConnected) {
-            onDisconnected?.invoke("主动断开")
+            val cb = onDisconnectedAttempt
+            if (cb != null && token != 0L) {
+                cb.invoke(token, "主动断开")
+            } else {
+                onDisconnected?.invoke("主动断开")
+            }
         }
     }
 
@@ -438,12 +1244,30 @@ class MockBMSBLETransport : BMSBLETransport {
     override fun tryNextReadChannel(): Boolean = onTryNextReadChannel?.invoke() ?: false
 
     fun simulateNotification(chunk: ByteArray) {
-        onNotification?.invoke(chunk.copyOf())
+        val token = synchronized(lock) { lastAttemptToken }
+        val cb = onNotificationAttempt
+        if (cb != null && token != 0L) {
+            cb.invoke(token, chunk.copyOf())
+        } else {
+            onNotification?.invoke(chunk.copyOf())
+        }
+    }
+
+    fun simulateNotification(attemptToken: Long, chunk: ByteArray) {
+        onNotificationAttempt?.invoke(attemptToken, chunk.copyOf())
     }
 
     fun simulateUnexpectedDisconnect(reason: String = "模拟 BMS 断链") {
-        synchronized(lock) { isConnected = false }
-        onDisconnected?.invoke(reason)
+        val token = synchronized(lock) {
+            isConnected = false
+            lastAttemptToken
+        }
+        val cb = onDisconnectedAttempt
+        if (cb != null && token != 0L) {
+            cb.invoke(token, reason)
+        } else {
+            onDisconnected?.invoke(reason)
+        }
     }
 
     fun clearRecordedWrites() {

@@ -16,12 +16,14 @@ import com.zyfzsi.ninebotdash.core.custom.RideSidecarKeyValueStorage
  * Keeps V1/V2 trip JSON files 100% untouched (zero schema change).
  */
 class SharedPreferencesRideSidecarStorage(
-    private val prefs: SharedPreferences
+    private val prefs: SharedPreferences,
+    private val onWrite: (() -> Unit)? = null
 ) : RideSidecarKeyValueStorage {
     override fun getString(key: String): String? = prefs.getString(key, null)
 
     override fun putString(key: String, value: String) {
         prefs.edit().putString(key, value).apply()
+        onWrite?.invoke()
     }
 }
 

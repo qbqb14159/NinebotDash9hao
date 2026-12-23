@@ -40,6 +40,7 @@ class LiveTelemetryScheduler(
         val isStreaming: Boolean = false,
         val preferNinebotBLE: Boolean = true,
         val ninebotConnected: Boolean = false,
+        val onlineNinebotDeviceId: String? = null,
         val ninebotTelemetry: VehicleBLETelemetry = VehicleBLETelemetry(),
         val ninebotSpeedHz: Double = 10.0,
         val ninebotRangeMode: NinebotRangeMode = NinebotRangeMode.STANDARD,
@@ -209,6 +210,20 @@ class LiveTelemetryScheduler(
             )
         }
 
+        // Pure freshness-gated Ninebot BLE readings for custom battery/odometer pipelines
+        // (never consume synthesized fallback values from TelemetrySnapshot).
+        val freshNinebotForCustom = if (raw.ninebotConnected) {
+            raw.ninebotTelemetry.freshReadings(now)
+        } else {
+            VehicleBLETelemetry()
+        }
+        sessionHub.updateVehicleBLEBatteryState(
+            connected = raw.ninebotConnected,
+            deviceId = if (raw.ninebotConnected) raw.onlineNinebotDeviceId else null,
+            rawSocPercent = if (raw.ninebotConnected) raw.ninebotTelemetry.batteryPercent else null,
+            socUpdatedUptimeSec = if (raw.ninebotConnected) raw.ninebotTelemetry.lastBatteryUpdatedUptimeSec else null
+        )
+
         advanceScheduleLocked(now)
         val input = LiveRideTelemetryInput(
             snapshot = finalSnap,
@@ -221,6 +236,14 @@ class LiveTelemetryScheduler(
             deviceId = raw.stableDeviceId,
             bmsConnected = raw.bmsConnected,
             onlineBMSDeviceUUID = if (raw.bmsConnected) raw.onlineBmsDeviceId else null,
+            ninebotBleConnected = raw.ninebotConnected,
+            onlineNinebotDeviceUUID = if (raw.ninebotConnected) raw.onlineNinebotDeviceId else null,
+            rawNinebotTripDistanceKm = if (raw.ninebotConnected) freshNinebotForCustom.tripDistanceKm else null,
+            rawNinebotTripDistanceUpdatedUptime = if (raw.ninebotConnected && freshNinebotForCustom.tripDistanceKm != null) {
+                raw.ninebotTelemetry.lastTripDistanceUpdatedUptimeSec
+            } else {
+                null
+            },
             configuredNominalVoltage = raw.configuredNominalVoltage,
             powerSource = finalArb.powerSource,
             powerAgeSeconds = finalArb.powerAgeSec,

@@ -17,9 +17,13 @@ import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.zyfzsi.ninebotdash.core.navigation.BackgroundGPSWatchdogDecision
+import com.zyfzsi.ninebotdash.core.navigation.BackgroundGPSWatchdogState
 import com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath
 import com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint
 import com.zyfzsi.ninebotdash.core.telemetry.SpeedFusionEngine
@@ -97,6 +101,24 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
     private val locationManager = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
     private var sensorThread: HandlerThread? = null
+    private val watchdogHandler: Handler? = runCatching { Looper.getMainLooper()?.let(::Handler) }.getOrNull()
+    private var watchdogRunning = false
+    private val watchdogState = BackgroundGPSWatchdogState()
+    private var lastAccuracyDropLogUptime = Double.NEGATIVE_INFINITY
+    private var backgroundLocationEnabled = false
+    private var isNavigationActiveForWatchdog = false
+    private var externalVehicleSpeedKmh = 0.0
+    private var externalVehicleSpeedUptime = Double.NEGATIVE_INFINITY
+    private val watchdogRunnable = object : Runnable {
+        override fun run() {
+            checkBackgroundLocationStall()
+            synchronized(lifecycleLock) {
+                if (watchdogRunning) {
+                    watchdogHandler?.postDelayed(this, 5_000L)
+                }
+            }
+        }
+    }
     @Volatile
     private var started = false
     @Volatile
@@ -161,6 +183,127 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
 
     var onLog: ((String) -> Unit)? = null
 
+    fun setBackgroundLocationEnabled(enabled: Boolean) {
+        val shouldRunWatchdog: Boolean
+        synchronized(lock) {
+            backgroundLocationEnabled = enabled
+            shouldRunWatchdog = backgroundLocationEnabled || isNavigationActiveForWatchdog
+        }
+        syncWatchdogTimer(shouldRunWatchdog)
+    }
+
+    fun setNavigationActive(active: Boolean) {
+        val nowUptime = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
+        val shouldRunWatchdog: Boolean
+        synchronized(lock) {
+            val changed = isNavigationActiveForWatchdog != active
+            isNavigationActiveForWatchdog = active
+            if (changed && active) {
+                watchdogState.reset(atNow = nowUptime)
+            }
+            shouldRunWatchdog = backgroundLocationEnabled || isNavigationActiveForWatchdog
+        }
+        syncWatchdogTimer(shouldRunWatchdog)
+    }
+
+    fun updateExternalVehicleSpeedKmh(
+        speedKmh: Double,
+        atUptimeSec: Double = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
+    ) {
+        if (!speedKmh.isFinite() || speedKmh < 0.0 || !atUptimeSec.isFinite()) return
+        synchronized(lock) {
+            externalVehicleSpeedKmh = speedKmh
+            externalVehicleSpeedUptime = atUptimeSec
+        }
+    }
+
+    private fun syncWatchdogTimer(shouldRun: Boolean) {
+        synchronized(lifecycleLock) {
+            val wantActive = shouldRun && started && !pausedForBackground
+            if (wantActive && !watchdogRunning) {
+                watchdogRunning = true
+                watchdogHandler?.removeCallbacks(watchdogRunnable)
+                watchdogHandler?.postDelayed(watchdogRunnable, 5_000L)
+            } else if (!wantActive && watchdogRunning) {
+                watchdogRunning = false
+                watchdogHandler?.removeCallbacks(watchdogRunnable)
+            }
+        }
+    }
+
+    private var lastWatchdogSkipLogSec = -1e9
+
+    internal fun evaluateBackgroundLocationStallAt(
+        nowUptimeSec: Double,
+        isLocationUpdatingOverride: Boolean? = null
+    ): BackgroundGPSWatchdogDecision = synchronized(lock) {
+        val externalMoving = externalVehicleSpeedUptime.isFinite() &&
+            (nowUptimeSec - externalVehicleSpeedUptime) <= 5.0 &&
+            externalVehicleSpeedKmh >= 3.0
+        val isMoving = externalMoving || fusion.speedKmh >= 3.0
+        watchdogState.evaluate(
+            atNow = nowUptimeSec,
+            backgroundLocationEnabled = backgroundLocationEnabled,
+            isLocationUpdating = isLocationUpdatingOverride ?: (locationListening && !pausedForBackground),
+            isNavigationActive = isNavigationActiveForWatchdog,
+            isVehicleMoving = isMoving
+        )
+    }
+
+    internal fun recordWatchdogLocationFix(
+        atNowUptimeSec: Double,
+        accuracyMeters: Double,
+        fixAgeSeconds: Double
+    ) {
+        synchronized(lock) {
+            watchdogState.recordLocationCallback(
+                receivedAtUptime = atNowUptimeSec,
+                accuracyMeters = accuracyMeters,
+                fixAgeSeconds = fixAgeSeconds
+            )
+        }
+    }
+
+    internal fun configureWatchdogStateForTest(
+        backgroundEnabled: Boolean,
+        navigationActive: Boolean,
+        resetAtUptimeSec: Double
+    ) {
+        synchronized(lock) {
+            backgroundLocationEnabled = backgroundEnabled
+            isNavigationActiveForWatchdog = navigationActive
+            watchdogState.reset(atNow = resetAtUptimeSec)
+            externalVehicleSpeedKmh = 0.0
+            externalVehicleSpeedUptime = Double.NEGATIVE_INFINITY
+        }
+    }
+
+    private fun checkBackgroundLocationStall() {
+        val now = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
+        val decision = evaluateBackgroundLocationStallAt(now)
+        decision.diagnosticLog?.let { onLog?.invoke(it) }
+        if (decision.shouldRestartLocation) {
+            var restarted = false
+            var skipReason: String? = null
+            synchronized(lifecycleLock) {
+                when {
+                    !started || pausedForBackground -> skipReason = "定位服务未运行或已暂停"
+                    !hasLocationPermission() -> skipReason = "缺少定位权限"
+                    else -> {
+                        runCatching { locationManager?.removeUpdates(this) }
+                        locationListening = false
+                        startGpsUpdates()
+                        restarted = true
+                    }
+                }
+            }
+            if (!restarted && skipReason != null && (now - lastWatchdogSkipLogSec) >= 15.0) {
+                lastWatchdogSkipLogSec = now
+                onLog?.invoke("后台定位看门狗跳过自愈重启：$skipReason")
+            }
+        }
+    }
+
     var imuFusionEnabled: Boolean
         get() = synchronized(lock) { fusion.fusionEnabled }
         set(value) = synchronized(lock) { fusion.fusionEnabled = value }
@@ -213,6 +356,9 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             val thread = HandlerThread("NinebotDash-Sensors").apply { start() }
             sensorThread = thread
             if (!pausedForBackground) {
+                synchronized(lock) {
+                    watchdogState.reset(atNow = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0)
+                }
                 startImuSensors(thread)
                 if (hasLocationPermission()) {
                     startGpsUpdates()
@@ -221,6 +367,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 }
             }
         }
+        syncWatchdogTimer(synchronized(lock) { backgroundLocationEnabled || isNavigationActiveForWatchdog })
         if (missingPermLog) {
             onLog?.invoke("尚未授予精确定位权限，暂无法读取 GPS 车速（可在设置或首页授权）")
         }
@@ -263,6 +410,10 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 locationListening = false
                 didPauseActiveSensors = true
             }
+            if (watchdogRunning) {
+                watchdogRunning = false
+                watchdogHandler?.removeCallbacks(watchdogRunnable)
+            }
         }
         synchronized(lock) {
             fusion.reset()
@@ -298,11 +449,15 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             if (!imuListening) {
                 startImuSensors(thread)
             }
+            synchronized(lock) {
+                watchdogState.reset(atNow = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0)
+            }
             if (!locationListening && hasLocationPermission()) {
                 startGpsUpdates()
             }
             didResume = true
         }
+        syncWatchdogTimer(synchronized(lock) { backgroundLocationEnabled || isNavigationActiveForWatchdog })
         if (didResume) {
             onLog?.invoke("回到前台或开始投屏，已恢复 GPS 与惯导采集")
         }
@@ -320,6 +475,10 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             if (locationListening) {
                 runCatching { locationManager?.removeUpdates(this) }
                 locationListening = false
+            }
+            if (watchdogRunning) {
+                watchdogRunning = false
+                watchdogHandler?.removeCallbacks(watchdogRunnable)
             }
             sensorThread?.quitSafely()
             sensorThread = null
@@ -527,15 +686,33 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
         val fixAgeSec = max(0.0, (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000_000.0)
 
         var diagLog: String? = null
+        var dropLog: String? = null
+        var dropped = false
         synchronized(lock) {
             if (pausedForBackground) return
+            watchdogState.recordLocationCallback(
+                receivedAtUptime = uptimeSec,
+                accuracyMeters = acc,
+                fixAgeSeconds = fixAgeSec
+            )
             gpsAccuracyMeters = acc
             hasGpsFix = validFix
             if (!validFix) {
                 latestValidCoordinate = null
                 latestGpsSample = null
-                return
+                dropped = true
+                if (!lastAccuracyDropLogUptime.isFinite() || (uptimeSec - lastAccuracyDropLogUptime) >= 10.0) {
+                    lastAccuracyDropLogUptime = uptimeSec
+                    dropLog = String.format(Locale.US, "丢弃低精度定位：acc=%.1fm fixAge=%.1fs", acc, fixAgeSec)
+                }
             }
+        }
+        if (dropped) {
+            dropLog?.let { onLog?.invoke(it) }
+            return
+        }
+        synchronized(lock) {
+            if (pausedForBackground) return
 
             if (tripStartedMs == null) tripStartedMs = System.currentTimeMillis()
 

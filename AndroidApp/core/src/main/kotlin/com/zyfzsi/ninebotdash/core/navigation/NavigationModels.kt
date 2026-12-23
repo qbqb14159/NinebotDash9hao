@@ -286,3 +286,257 @@ object AmapKeyRedactor {
         return "${trimmed.take(4)}****${trimmed.takeLast(4)}"
     }
 }
+
+enum class BackgroundGPSStallReason(
+    val rawValue: String,
+    val chineseDescription: String
+) {
+    NO_SYSTEM_CALLBACK("no_system_callback", "无系统定位回调"),
+    INVALID_ACCURACY_OVER_65M("invalid_accuracy_over_65m", "持续低精度(acc>65m)"),
+    DEGRADED_ACCURACY_FOR_NAV("degraded_accuracy_for_nav", "精度不足导航门槛(35m<acc≤65m)"),
+    STALE_FIX_AGE_FOR_NAV("stale_fix_age_for_nav", "持续过期定位(fixAge>5s)")
+}
+
+data class BackgroundGPSWatchdogDecision(
+    val shouldRestartLocation: Boolean = false,
+    val diagnosticLog: String? = null,
+    val stallReason: BackgroundGPSStallReason? = null
+)
+
+/**
+ * Pure, time-injected watchdog state tracking three independent GPS freshness tiers:
+ * 1. System callback (`onLocationChanged`)
+ * 2. Valid speed/general fix (`0 <= acc <= 65m`)
+ * 3. Navigation-usable fix (`0 <= acc <= 35m` and `-1s <= fixAge <= 5s`)
+ *
+ * Exact 1:1 Kotlin port of iOS `BackgroundGPSWatchdogState`.
+ */
+class BackgroundGPSWatchdogState(
+    var stallThresholdSec: Double = 15.0,
+    var movingSustainSec: Double = 10.0,
+    var restartCooldownSec: Double = 30.0,
+    var diagnosticLogCooldownSec: Double = 15.0
+) {
+    companion object {
+        const val VALID_FIX_MAX_ACCURACY_METERS: Double = 65.0
+        const val NAV_USABLE_MAX_ACCURACY_METERS: Double = 35.0
+        const val NAV_USABLE_MAX_FIX_AGE_SEC: Double = 5.0
+    }
+
+    var lastSystemCallbackUptime: Double = 0.0
+        private set
+    var lastValidFixUptime: Double = 0.0
+        private set
+    var lastNavUsableFixUptime: Double = 0.0
+        private set
+    var lastObservedAccuracyMeters: Double? = null
+        private set
+    var lastObservedFixAgeSec: Double? = null
+        private set
+    var lastRestartUptime: Double = Double.NEGATIVE_INFINITY
+        private set
+    var lastDiagnosticLogUptime: Double = Double.NEGATIVE_INFINITY
+        private set
+    var movingWithoutNavFixSinceUptime: Double? = null
+        private set
+
+    fun reset(atNow: Double) {
+        lastSystemCallbackUptime = atNow
+        lastValidFixUptime = atNow
+        lastNavUsableFixUptime = atNow
+        lastObservedAccuracyMeters = null
+        lastObservedFixAgeSec = null
+        movingWithoutNavFixSinceUptime = null
+    }
+
+    fun recordLocationCallback(
+        receivedAtUptime: Double,
+        accuracyMeters: Double,
+        fixAgeSeconds: Double
+    ) {
+        if (!receivedAtUptime.isFinite()) return
+        lastSystemCallbackUptime = maxOf(lastSystemCallbackUptime, receivedAtUptime)
+        lastObservedAccuracyMeters = if (accuracyMeters.isFinite()) accuracyMeters else null
+        lastObservedFixAgeSec = if (fixAgeSeconds.isFinite()) fixAgeSeconds else null
+
+        val isValidFix = accuracyMeters.isFinite() &&
+            accuracyMeters >= 0.0 &&
+            accuracyMeters <= VALID_FIX_MAX_ACCURACY_METERS
+        if (isValidFix) {
+            lastValidFixUptime = maxOf(lastValidFixUptime, receivedAtUptime)
+        }
+
+        val isNavUsableFix = accuracyMeters.isFinite() &&
+            accuracyMeters >= 0.0 &&
+            accuracyMeters <= NAV_USABLE_MAX_ACCURACY_METERS &&
+            fixAgeSeconds.isFinite() &&
+            fixAgeSeconds >= -1.0 &&
+            fixAgeSeconds <= NAV_USABLE_MAX_FIX_AGE_SEC
+        if (isNavUsableFix) {
+            lastNavUsableFixUptime = maxOf(lastNavUsableFixUptime, receivedAtUptime)
+            movingWithoutNavFixSinceUptime = null
+        }
+    }
+
+    fun evaluate(
+        atNow: Double,
+        backgroundLocationEnabled: Boolean,
+        isLocationUpdating: Boolean,
+        isNavigationActive: Boolean,
+        isVehicleMoving: Boolean
+    ): BackgroundGPSWatchdogDecision {
+        if (!atNow.isFinite() || !isLocationUpdating) {
+            movingWithoutNavFixSinceUptime = null
+            return BackgroundGPSWatchdogDecision()
+        }
+
+        if (lastSystemCallbackUptime <= 0.0) lastSystemCallbackUptime = atNow
+        if (lastValidFixUptime <= 0.0) lastValidFixUptime = atNow
+        if (lastNavUsableFixUptime <= 0.0) lastNavUsableFixUptime = atNow
+
+        // Never restart repeatedly during normal stationary stops.
+        if (!isVehicleMoving) {
+            movingWithoutNavFixSinceUptime = null
+            return BackgroundGPSWatchdogDecision()
+        }
+
+        val callbackAge = maxOf(0.0, atNow - lastSystemCallbackUptime)
+        val validFixAge = maxOf(0.0, atNow - lastValidFixUptime)
+        val navFixAge = maxOf(0.0, atNow - lastNavUsableFixUptime)
+
+        // Mode 1: Active navigation while moving — monitor all three tiers (callback / <=65m valid / <=35m & <=5s nav-usable).
+        if (isNavigationActive) {
+            if (navFixAge <= stallThresholdSec) {
+                movingWithoutNavFixSinceUptime = null
+                return BackgroundGPSWatchdogDecision()
+            }
+
+            if (movingWithoutNavFixSinceUptime == null) {
+                movingWithoutNavFixSinceUptime = atNow
+            }
+            val movingStalledDur = atNow - (movingWithoutNavFixSinceUptime ?: atNow)
+            if (movingStalledDur < movingSustainSec) {
+                return BackgroundGPSWatchdogDecision()
+            }
+
+            val reason = classifyNavStallReason(
+                callbackAge = callbackAge,
+                validFixAge = validFixAge
+            )
+            val canRestart = !lastRestartUptime.isFinite() || (atNow - lastRestartUptime) >= restartCooldownSec
+            val canLog = !lastDiagnosticLogUptime.isFinite() || (atNow - lastDiagnosticLogUptime) >= diagnosticLogCooldownSec
+
+            if (canRestart) {
+                lastRestartUptime = atNow
+                lastDiagnosticLogUptime = atNow
+                movingWithoutNavFixSinceUptime = atNow
+                val msg = formatDiagnosticMessage(
+                    prefix = "导航移动中定位异常，自动重启位置更新",
+                    reason = reason,
+                    callbackAge = callbackAge,
+                    validFixAge = validFixAge,
+                    navFixAge = navFixAge
+                )
+                return BackgroundGPSWatchdogDecision(
+                    shouldRestartLocation = true,
+                    diagnosticLog = msg,
+                    stallReason = reason
+                )
+            }
+
+            if (canLog) {
+                lastDiagnosticLogUptime = atNow
+                val msg = formatDiagnosticMessage(
+                    prefix = "导航移动中持续无可用定位（冷却中暂不重启）",
+                    reason = reason,
+                    callbackAge = callbackAge,
+                    validFixAge = validFixAge,
+                    navFixAge = navFixAge
+                )
+                return BackgroundGPSWatchdogDecision(
+                    shouldRestartLocation = false,
+                    diagnosticLog = msg,
+                    stallReason = reason
+                )
+            }
+
+            return BackgroundGPSWatchdogDecision(
+                shouldRestartLocation = false,
+                diagnosticLog = null,
+                stallReason = reason
+            )
+        }
+
+        // Mode 2: Non-navigation background projection while moving — monitor complete system callback stall.
+        movingWithoutNavFixSinceUptime = null
+        if (!backgroundLocationEnabled || callbackAge <= stallThresholdSec) {
+            return BackgroundGPSWatchdogDecision()
+        }
+
+        val canRestart = !lastRestartUptime.isFinite() || (atNow - lastRestartUptime) >= restartCooldownSec
+        if (!canRestart) {
+            return BackgroundGPSWatchdogDecision(
+                shouldRestartLocation = false,
+                diagnosticLog = null,
+                stallReason = BackgroundGPSStallReason.NO_SYSTEM_CALLBACK
+            )
+        }
+
+        lastRestartUptime = atNow
+        lastDiagnosticLogUptime = atNow
+        lastSystemCallbackUptime = atNow
+        val msg = String.format(
+            Locale.US,
+            "后台定位疑似断流（%.1fs 无回调），自动重启位置更新",
+            callbackAge
+        )
+        return BackgroundGPSWatchdogDecision(
+            shouldRestartLocation = true,
+            diagnosticLog = msg,
+            stallReason = BackgroundGPSStallReason.NO_SYSTEM_CALLBACK
+        )
+    }
+
+    private fun classifyNavStallReason(
+        callbackAge: Double,
+        validFixAge: Double
+    ): BackgroundGPSStallReason {
+        if (callbackAge > stallThresholdSec) {
+            return BackgroundGPSStallReason.NO_SYSTEM_CALLBACK
+        }
+        if (validFixAge > stallThresholdSec) {
+            return BackgroundGPSStallReason.INVALID_ACCURACY_OVER_65M
+        }
+        val age = lastObservedFixAgeSec
+        if (age != null && age > NAV_USABLE_MAX_FIX_AGE_SEC) {
+            return BackgroundGPSStallReason.STALE_FIX_AGE_FOR_NAV
+        }
+        val acc = lastObservedAccuracyMeters
+        if (acc != null && acc > NAV_USABLE_MAX_ACCURACY_METERS) {
+            return BackgroundGPSStallReason.DEGRADED_ACCURACY_FOR_NAV
+        }
+        return BackgroundGPSStallReason.STALE_FIX_AGE_FOR_NAV
+    }
+
+    private fun formatDiagnosticMessage(
+        prefix: String,
+        reason: BackgroundGPSStallReason,
+        callbackAge: Double,
+        validFixAge: Double,
+        navFixAge: Double
+    ): String {
+        val accStr = lastObservedAccuracyMeters?.let { String.format(Locale.US, "%.1fm", it) } ?: "--"
+        val fixAgeStr = lastObservedFixAgeSec?.let { String.format(Locale.US, "%.1fs", it) } ?: "--"
+        return String.format(
+            Locale.US,
+            "%s：原因=%s | 回调=%.1fs前 有效=%.1fs前 导航可用=%.1fs前 | 最近acc=%s fixAge=%s",
+            prefix,
+            reason.chineseDescription,
+            callbackAge,
+            validFixAge,
+            navFixAge,
+            accStr,
+            fixAgeStr
+        )
+    }
+}

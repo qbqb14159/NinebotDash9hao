@@ -16,6 +16,7 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import androidx.core.content.FileProvider
 import com.zyfzsi.ninebotdash.core.custom.RideAnalyticsTrip
+import com.zyfzsi.ninebotdash.core.custom.RideSharePrivacyHelper
 import com.zyfzsi.ninebotdash.custom.AmapHDTileFetcher
 import java.io.File
 import java.io.FileOutputStream
@@ -134,12 +135,127 @@ internal object RideV3SharePosterRenderer {
     }
 
     /**
+     * Slices flat aligned points returned by [AmapHDTileFetcher] back into per-segment point lists
+     * matching [geoSegments] sizes. Returns null if counts do not match or no segment has >= 2 points.
+     */
+    fun sliceAlignedPointsBySegments(
+        geoSegments: List<List<Pair<Double, Double>>>,
+        flatAlignedPoints: List<Pair<Float, Float>>
+    ): List<List<Pair<Float, Float>>>? {
+        val validSegments = geoSegments.filter { it.size >= 2 }
+        if (validSegments.isEmpty()) return null
+        val expectedCount = validSegments.sumOf { it.size }
+        if (flatAlignedPoints.size != expectedCount) return null
+        val out = ArrayList<List<Pair<Float, Float>>>(validSegments.size)
+        var offset = 0
+        for (seg in validSegments) {
+            out.add(flatAlignedPoints.subList(offset, offset + seg.size))
+            offset += seg.size
+        }
+        return out
+    }
+
+    /**
+     * Validates a fetched [AmapHDTileFetcher.PosterMapBackdrop] against [geoSegments] using
+     * [RideSharePrivacyHelper.validateProjectedMapSegments] and canvas bounds.
+     * Returns per-segment projected pixel lists if valid, or null to trigger segmented vector fallback.
+     */
+    fun validateBackdropSegments(
+        geoSegments: List<List<Pair<Double, Double>>>,
+        backdrop: AmapHDTileFetcher.PosterMapBackdrop?
+    ): List<List<Pair<Float, Float>>>? {
+        if (backdrop == null || backdrop.bitmap.isRecycled) return null
+        if (!areAlignedPointsWithinCanvas(backdrop.widthPx, backdrop.heightPx, backdrop.alignedPoints)) {
+            return null
+        }
+        val validGeo = geoSegments.filter { it.size >= 2 }
+        val sliced = sliceAlignedPointsBySegments(validGeo, backdrop.alignedPoints) ?: return null
+        val projectedDouble = sliced.map { seg ->
+            seg.map { (x, y) -> x.toDouble() to y.toDouble() }
+        }
+        val valid = RideSharePrivacyHelper.validateProjectedMapSegments(
+            geoSegments = validGeo,
+            projectedSegments = projectedDouble,
+            canvasWidth = backdrop.widthPx.toDouble(),
+            canvasHeight = backdrop.heightPx.toDouble(),
+            projectedPrivacyCircles = emptyList()
+        )
+        return if (valid) sliced else null
+    }
+
+    /**
+     * Projects multi-segment unwrapped coordinates onto a shared planar canvas rectangle,
+     * preserving independent segments (zero chords across 300m privacy circles or gaps).
+     */
+    fun computeVectorRouteSegmentOffsets(
+        unwrappedSegments: List<List<Pair<Double, Double>>>,
+        rectLeft: Float,
+        rectTop: Float,
+        rectWidth: Float,
+        rectHeight: Float,
+        paddingPx: Float
+    ): List<List<Pair<Float, Float>>> {
+        val validSegs = unwrappedSegments.filter { it.size >= 2 }
+        val allCoords = validSegs.flatten()
+        if (allCoords.size < 2 || rectWidth <= 0f || rectHeight <= 0f) return emptyList()
+        val avgLatRad = (allCoords.sumOf { it.first } / allCoords.size) * PI / 180.0
+        val cosLat = cos(avgLatRad).coerceAtLeast(0.1)
+        val xs = allCoords.map { it.second * cosLat }
+        val ys = allCoords.map { it.first }
+        val minX = xs.minOrNull() ?: 0.0
+        val maxX = xs.maxOrNull() ?: 0.0
+        val minY = ys.minOrNull() ?: 0.0
+        val maxY = ys.maxOrNull() ?: 0.0
+        val spanX = max(1e-6, maxX - minX)
+        val spanY = max(1e-6, maxY - minY)
+        val drawW = (rectWidth - paddingPx * 2f).coerceAtLeast(1f)
+        val drawH = (rectHeight - paddingPx * 2f).coerceAtLeast(1f)
+        val scale = min(drawW / spanX.toFloat(), drawH / spanY.toFloat())
+        val offX = rectLeft + paddingPx + (drawW - spanX.toFloat() * scale) * 0.5f
+        val offY = rectTop + paddingPx + (drawH - spanY.toFloat() * scale) * 0.5f
+        val rectBottom = rectTop + rectHeight
+        return validSegs.map { seg ->
+            seg.map { (lat, lon) ->
+                val x = offX + ((lon * cosLat - minX).toFloat() * scale)
+                val y = rectBottom - ((offY - rectTop) + ((lat - minY).toFloat() * scale))
+                x to y
+            }
+        }
+    }
+
+    /**
      * Renders a crisp high-resolution share poster Bitmap using native Android Canvas (zero extra deps).
      * Caller owns the returned Bitmap and MUST call [Bitmap.recycle] after encoding.
      */
     fun renderSharePosterBitmap(
         coreTrip: RideAnalyticsTrip,
         coords: List<Pair<Double, Double>>,
+        maskStartEnd: Boolean,
+        showMapBackdrop: Boolean,
+        backdrop: AmapHDTileFetcher.PosterMapBackdrop?,
+        widthPx: Int = DEFAULT_POSTER_WIDTH_PX,
+        heightPx: Int = DEFAULT_POSTER_HEIGHT_PX
+    ): Bitmap {
+        val segments = if (coords.size >= 2) listOf(coords) else emptyList()
+        return renderSharePosterBitmapSegments(
+            coreTrip = coreTrip,
+            geoSegments = segments,
+            maskStartEnd = maskStartEnd,
+            showMapBackdrop = showMapBackdrop,
+            backdrop = backdrop,
+            widthPx = widthPx,
+            heightPx = heightPx
+        )
+    }
+
+    /**
+     * Multi-segment privacy-aware share poster renderer (REPORT-08/11/12):
+     * validates backdrop projection via [RideSharePrivacyHelper.validateProjectedMapSegments]
+     * and strokes each segment independently with zero chords across privacy circles.
+     */
+    fun renderSharePosterBitmapSegments(
+        coreTrip: RideAnalyticsTrip,
+        geoSegments: List<List<Pair<Double, Double>>>,
         maskStartEnd: Boolean,
         showMapBackdrop: Boolean,
         backdrop: AmapHDTileFetcher.PosterMapBackdrop?,
@@ -156,7 +272,7 @@ internal object RideV3SharePosterRenderer {
                 widthPx = safeW.toFloat(),
                 heightPx = safeH.toFloat(),
                 coreTrip = coreTrip,
-                coords = coords,
+                geoSegments = geoSegments.filter { it.size >= 2 },
                 maskStartEnd = maskStartEnd,
                 showMapBackdrop = showMapBackdrop,
                 backdrop = backdrop
@@ -181,14 +297,33 @@ internal object RideV3SharePosterRenderer {
         showMapBackdrop: Boolean,
         backdrop: AmapHDTileFetcher.PosterMapBackdrop?
     ): File {
+        val segments = if (coords.size >= 2) listOf(coords) else emptyList()
+        return exportSharePosterPngSegments(
+            context = context,
+            coreTrip = coreTrip,
+            geoSegments = segments,
+            maskStartEnd = maskStartEnd,
+            showMapBackdrop = showMapBackdrop,
+            backdrop = backdrop
+        )
+    }
+
+    fun exportSharePosterPngSegments(
+        context: Context,
+        coreTrip: RideAnalyticsTrip,
+        geoSegments: List<List<Pair<Double, Double>>>,
+        maskStartEnd: Boolean,
+        showMapBackdrop: Boolean,
+        backdrop: AmapHDTileFetcher.PosterMapBackdrop?
+    ): File {
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val safeId = coreTrip.id.replace(Regex("[^A-Za-z0-9_-]"), "").take(12).ifEmpty { "trip" }
         val outFile = File(exportDir, "$POSTER_FILE_PREFIX$safeId-$stamp.png")
 
-        val bitmap = renderSharePosterBitmap(
+        val bitmap = renderSharePosterBitmapSegments(
             coreTrip = coreTrip,
-            coords = coords,
+            geoSegments = geoSegments,
             maskStartEnd = maskStartEnd,
             showMapBackdrop = showMapBackdrop,
             backdrop = backdrop
@@ -234,7 +369,7 @@ internal object RideV3SharePosterRenderer {
         widthPx: Float,
         heightPx: Float,
         coreTrip: RideAnalyticsTrip,
-        coords: List<Pair<Double, Double>>,
+        geoSegments: List<List<Pair<Double, Double>>>,
         maskStartEnd: Boolean,
         showMapBackdrop: Boolean,
         backdrop: AmapHDTileFetcher.PosterMapBackdrop?
@@ -309,11 +444,12 @@ internal object RideV3SharePosterRenderer {
         cursorY += dp(36f)
         val heroHeight = contentWidth * 9f / 16f
         val heroRect = RectF(contentLeft, cursorY, contentRight, cursorY + heroHeight)
-        val hasReadyBackdrop = isBackdropFullyCoveringRoute(backdrop)
+        val totalDrawablePoints = geoSegments.sumOf { it.size }
+        val validatedBackdropSegments = validateBackdropSegments(geoSegments, backdrop)
         val renderMode = resolvePosterRenderMode(
             showMapBackdrop = showMapBackdrop,
-            coordsCount = coords.size,
-            hasReadyBackdrop = hasReadyBackdrop
+            coordsCount = totalDrawablePoints,
+            hasReadyBackdrop = validatedBackdropSegments != null
         )
 
         canvas.save()
@@ -326,6 +462,7 @@ internal object RideV3SharePosterRenderer {
         when (renderMode) {
             PosterRenderMode.MAP_BACKDROP -> {
                 val ready = backdrop!!
+                val segs = validatedBackdropSegments!!
                 val bmpPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
                 val src = Rect(0, 0, ready.bitmap.width, ready.bitmap.height)
                 canvas.drawBitmap(ready.bitmap, src, heroRect, bmpPaint)
@@ -338,22 +475,25 @@ internal object RideV3SharePosterRenderer {
 
                 val sx = heroRect.width() / ready.widthPx.toFloat().coerceAtLeast(1f)
                 val sy = heroRect.height() / ready.heightPx.toFloat().coerceAtLeast(1f)
-                val mappedPts = ready.alignedPoints.map { (px, py) ->
-                    (heroRect.left + px * sx) to (heroRect.top + py * sy)
+                val mappedSegments = segs.map { seg ->
+                    seg.map { (px, py) ->
+                        (heroRect.left + px * sx) to (heroRect.top + py * sy)
+                    }
                 }
-                drawRoutePolylineAndMarkers(canvas, mappedPts, scale)
+                drawSegmentedRoutesAndMarkers(canvas, mappedSegments, scale)
             }
             PosterRenderMode.VECTOR_FALLBACK -> {
                 drawHeroGrid(canvas, heroRect, scale)
-                val offsets = computeVectorRouteOffsets(
-                    coords = coords,
+                val unwrapped = RideSharePrivacyHelper.unwrapSegmentsForPlanarCanvas(geoSegments)
+                val segmentOffsets = computeVectorRouteSegmentOffsets(
+                    unwrappedSegments = unwrapped,
                     rectLeft = heroRect.left,
                     rectTop = heroRect.top,
                     rectWidth = heroRect.width(),
                     rectHeight = heroRect.height(),
                     paddingPx = dp(44f)
                 )
-                drawRoutePolylineAndMarkers(canvas, offsets, scale)
+                drawSegmentedRoutesAndMarkers(canvas, segmentOffsets, scale)
             }
             PosterRenderMode.ROUTE_HIDDEN_PRIVACY -> {
                 drawHeroGrid(canvas, heroRect, scale)
@@ -460,18 +600,13 @@ internal object RideV3SharePosterRenderer {
         }
     }
 
-    private fun drawRoutePolylineAndMarkers(
+    private fun drawSegmentedRoutesAndMarkers(
         canvas: Canvas,
-        points: List<Pair<Float, Float>>,
+        segments: List<List<Pair<Float, Float>>>,
         scale: Float
     ) {
-        if (points.size < 2) return
-        val path = Path().apply {
-            moveTo(points.first().first, points.first().second)
-            for (i in 1 until points.size) {
-                lineTo(points[i].first, points[i].second)
-            }
-        }
+        val validSegments = segments.filter { it.size >= 2 }
+        if (validSegments.isEmpty()) return
         val haloPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.argb(130, 0, 0, 0)
             style = Paint.Style.STROKE
@@ -486,8 +621,16 @@ internal object RideV3SharePosterRenderer {
             strokeCap = Paint.Cap.ROUND
             strokeJoin = Paint.Join.ROUND
         }
-        canvas.drawPath(path, haloPaint)
-        canvas.drawPath(path, linePaint)
+        for (points in validSegments) {
+            val path = Path().apply {
+                moveTo(points.first().first, points.first().second)
+                for (i in 1 until points.size) {
+                    lineTo(points[i].first, points[i].second)
+                }
+            }
+            canvas.drawPath(path, haloPaint)
+            canvas.drawPath(path, linePaint)
+        }
 
         val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.WHITE
@@ -501,8 +644,8 @@ internal object RideV3SharePosterRenderer {
             color = Color.rgb(255, 149, 0)
             style = Paint.Style.FILL
         }
-        val startPt = points.first()
-        val endPt = points.last()
+        val startPt = validSegments.first().first()
+        val endPt = validSegments.last().last()
         canvas.drawCircle(startPt.first, startPt.second, 13f * scale, ringPaint)
         canvas.drawCircle(startPt.first, startPt.second, 9f * scale, startPaint)
         canvas.drawCircle(endPt.first, endPt.second, 13f * scale, ringPaint)

@@ -7,6 +7,8 @@ import android.content.Context
 import android.content.Intent
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -24,8 +26,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Code
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.LocationOff
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
@@ -51,6 +57,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -71,6 +78,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
+import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationAnalyzer
+import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationReport
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomTripArchiveSummary
 import com.zyfzsi.ninebotdash.custom.RecordedTrip
@@ -112,14 +121,35 @@ fun TripDetailScreen(
     var exportError by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showSharePoster by remember { mutableStateOf(false) }
+    val customState by customStore.uiState.collectAsState()
+    val metadataRevision by customStore.metadataRevision.collectAsState()
+    val tripSidecarMeta = remember(currentTrip.id, metadataRevision) {
+        customStore.tripMetadata(currentTrip.id)
+    }
+    val knownTags = remember(metadataRevision) { customStore.allKnownTripTags() }
+    var expandTagsSnapshot by remember(trip.id) { mutableStateOf(false) }
+    var customTagDraft by remember(trip.id) { mutableStateOf("") }
+    var vehicleSnapshotDraft by remember(trip.id) { mutableStateOf(tripSidecarMeta.vehicleSnapshotName.orEmpty()) }
+    var batterySnapshotDraft by remember(trip.id) { mutableStateOf(tripSidecarMeta.batterySnapshotLabel.orEmpty()) }
+    var modTagDraft by remember(trip.id) { mutableStateOf(tripSidecarMeta.modTag.orEmpty()) }
+    var snapshotFeedback by remember(trip.id) { mutableStateOf<String?>(null) }
     var noteDraft by remember(trip.id) { mutableStateOf(trip.summary.note.orEmpty()) }
     var isSavingNote by remember(trip.id) { mutableStateOf(false) }
     var noteFeedback by remember(trip.id) { mutableStateOf<String?>(null) }
     var v3Bundle by remember(trip.id) { mutableStateOf<RideV3TripDetailBundle?>(null) }
+    var odometerReport by remember(trip.id) { mutableStateOf<OdometerCalibrationReport?>(null) }
 
-    LaunchedEffect(currentTrip.id, currentTrip.trackPoints.size) {
+    LaunchedEffect(currentTrip.id, currentTrip.trackPoints.size, customState.effectiveOdometerMultiplier, metadataRevision) {
         val sidecarMeta = customStore.rideSidecarStore.metadata(currentTrip.id)
-        v3Bundle = computeRideV3TripDetailBundle(currentTrip, sidecarMeta)
+        val bundle = computeRideV3TripDetailBundle(currentTrip, sidecarMeta)
+        v3Bundle = bundle
+        odometerReport = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            OdometerCalibrationAnalyzer.analyze(
+                trip = bundle.coreTrip,
+                snapshot = sidecarMeta.odometerSnapshot,
+                currentEffectiveMultiplier = customState.effectiveOdometerMultiplier
+            )
+        }
     }
 
     val v2Cells = remember(summary) { buildExtendedV2Cells(summary) }
@@ -369,12 +399,176 @@ fun TripDetailScreen(
                 }
             }
 
-            // 5.5 Ride V3 双曲线图表、深度分析面板与独立时钟离线数值回放
+            // 5.5 Ride V3 双曲线图表、深度分析面板、仪表里程核验与独立时钟离线数值回放
             val activeV3 = v3Bundle
             if (activeV3 != null) {
                 RideV3DualCurveCard(rows = activeV3.chartRows)
                 RideV3AnalyticsTabsCard(bundle = activeV3)
+                odometerReport?.let { odoReport ->
+                    RideV3OdometerCalibrationCard(
+                        report = odoReport,
+                        currentEffectiveMultiplier = customState.effectiveOdometerMultiplier,
+                        onApplySuggestedMultiplier = { suggested ->
+                            customStore.applySuggestedOdometerMultiplier(suggested)
+                        }
+                    )
+                }
                 RideV3OfflinePlaybackCard(coreTrip = activeV3.coreTrip)
+            }
+
+            // 5.8 标签与车辆配置快照（与 iOS TripDetailView 1:1 对齐）
+            DetailSectionCard {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { expandTagsSnapshot = !expandTagsSnapshot },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.LocalOffer,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = "标签与车辆配置快照",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (tripSidecarMeta.tags.isNotEmpty()) {
+                        Text(
+                            text = tripSidecarMeta.tags.joinToString("·"),
+                            fontSize = 11.5.sp,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(end = 4.dp)
+                        )
+                    }
+                    Icon(
+                        imageVector = if (expandTagsSnapshot) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = if (expandTagsSnapshot) "收起" else "展开",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                if (expandTagsSnapshot) {
+                    Spacer(Modifier.height(10.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        for (tag in knownTags) {
+                            val selected = tripSidecarMeta.tags.contains(tag)
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    customStore.toggleTripTag(currentTrip.id, tag)
+                                    snapshotFeedback = null
+                                },
+                                label = { Text("#$tag", fontSize = 12.sp) }
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = customTagDraft,
+                            onValueChange = { customTagDraft = it },
+                            placeholder = { Text("自定义标签", fontSize = 12.5.sp) },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp)
+                        )
+                        OutlinedButton(
+                            enabled = customTagDraft.trim().removePrefix("#").trim().isNotEmpty(),
+                            onClick = {
+                                customStore.addCustomTripTag(currentTrip.id, customTagDraft)
+                                customTagDraft = ""
+                                snapshotFeedback = "已添加标签"
+                            }
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(2.dp))
+                            Text("添加", fontSize = 12.sp)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = vehicleSnapshotDraft,
+                        onValueChange = {
+                            vehicleSnapshotDraft = it
+                            snapshotFeedback = null
+                        },
+                        placeholder = { Text("车辆快照（如：九号 M95c）", fontSize = 12.5.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = batterySnapshotDraft,
+                        onValueChange = {
+                            batterySnapshotDraft = it
+                            snapshotFeedback = null
+                        },
+                        placeholder = { Text("电池快照（如：72V50Ah 磷酸铁锂）", fontSize = 12.5.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    OutlinedTextField(
+                        value = modTagDraft,
+                        onValueChange = {
+                            modTagDraft = it
+                            snapshotFeedback = null
+                        },
+                        placeholder = { Text("改装对照标签（如：半热熔胎 / 原厂控）", fontSize = 12.5.sp) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (!snapshotFeedback.isNullOrEmpty()) {
+                            Text(
+                                text = snapshotFeedback ?: "",
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                        } else {
+                            Spacer(Modifier.weight(1f))
+                        }
+                        FilledTonalButton(
+                            onClick = {
+                                customStore.updateTripConfigSnapshot(
+                                    tripId = currentTrip.id,
+                                    vehicleSnapshotName = vehicleSnapshotDraft,
+                                    batterySnapshotLabel = batterySnapshotDraft,
+                                    modTag = modTagDraft
+                                )
+                                snapshotFeedback = "已保存快照"
+                            }
+                        ) {
+                            Icon(Icons.Default.Save, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("保存快照", fontSize = 12.sp)
+                        }
+                    }
+                }
             }
 
             // 6. 行程备注编辑与保存

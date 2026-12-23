@@ -400,6 +400,7 @@ class NinebotBLETelemetryClient(
         NinebotTelemetryField.TIRE_PRESSURE,
         NinebotTelemetryField.REMAINING_RANGE,
         NinebotTelemetryField.ESTIMATED_RANGE,
+        NinebotTelemetryField.TRIP_DISTANCE,
         NinebotTelemetryField.MAIN_POWER
     )
 

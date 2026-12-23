@@ -65,6 +65,13 @@ class SmartBMSBLEClient(
 
     private var _state: BMSConnectionState = BMSConnectionState.Disconnected
     private var _connectedDeviceID: String? = null
+    private var _connectionGeneration: Long = 0L
+    /** Monotonic connection request token incremented on every connect/reconnect/disconnect (NAV-14). */
+    private var _activeConnectAttemptToken: Long = 0L
+    /** Attempt token of the currently established live session, or null when not connected. */
+    private var _connectedAttemptToken: Long? = null
+    /** Target device UUID bound when the current connection request started (null for first-time discovery). */
+    private var expectedTargetDeviceID: String? = null
     private var _rawTelemetry = BMSTelemetry()
     private var _telemetry = BMSTelemetry()
     private var _peakPowerWatts: Double = 0.0
@@ -74,11 +81,16 @@ class SmartBMSBLEClient(
 
     var onStateChanged: ((BMSConnectionState) -> Unit)? = null
     var onTelemetryUpdated: ((BMSTelemetry) -> Unit)? = null
+    /** Atomic connection + device UUID + generation + telemetry update envelope (NAV-11). */
+    var onLiveUpdate: ((BMSLiveUpdateEnvelope) -> Unit)? = null
     var onConnectedDeviceUpdated: ((deviceName: String, deviceID: String) -> Unit)? = null
+    /** Generation-bound connected device callback (NAV-14) so UI preferred-device persistence rejects stale callbacks. */
+    var onConnectedDeviceUpdatedWithGeneration: ((deviceName: String, deviceID: String, generation: Long) -> Unit)? = null
     var onLog: ((String) -> Unit)? = null
 
     val state: BMSConnectionState get() = synchronized(stateLock) { _state }
     val connectedDeviceID: String? get() = synchronized(stateLock) { _connectedDeviceID }
+    val connectionGeneration: Long get() = synchronized(stateLock) { _connectionGeneration }
     val telemetry: BMSTelemetry get() = synchronized(stateLock) { _telemetry }
     val frameStats: Pair<Long, Long> get() = synchronized(stateLock) { _validFrames to _droppedBytes }
 
@@ -86,12 +98,53 @@ class SmartBMSBLEClient(
         wireTransportCallbacks()
     }
 
+    private data class PolarityUpdate(
+        val telemetry: BMSTelemetry,
+        val state: BMSConnectionState,
+        val deviceID: String?,
+        val generation: Long
+    )
+
+    private data class ConnectTransition(
+        val telemetry: BMSTelemetry,
+        val generation: Long,
+        val attemptToken: Long,
+        val stateChanged: Boolean
+    )
+
+    private data class StateTransition(
+        val telemetry: BMSTelemetry,
+        val generation: Long,
+        val stateChanged: Boolean
+    )
+
     fun updateConfig(config: BMSConfig) {
         worker.execute {
             val normalized = config.normalized()
+            val prevTargetID = activeConfig.preferredDeviceID?.trim()?.takeIf { it.isNotEmpty() }
+            val nextTargetID = normalized.preferredDeviceID?.trim()?.takeIf { it.isNotEmpty() }
+            val connectedID = synchronized(stateLock) { _connectedDeviceID }?.trim()?.takeIf { it.isNotEmpty() }
+            val connectedMismatch = nextTargetID != null && connectedID != null &&
+                !connectedID.equals(nextTargetID, ignoreCase = true)
+            // When already connected to `connectedID`, filling in the same MAC (`null -> connectedID`)
+            // is a harmless bind-back and MUST NOT disconnect the live link.
+            val targetChanged = when {
+                connectedID != null && nextTargetID != null -> !connectedID.equals(nextTargetID, ignoreCase = true)
+                else -> (prevTargetID != null || nextTargetID != null) &&
+                    !(prevTargetID != null && nextTargetID != null && prevTargetID.equals(nextTargetID, ignoreCase = true))
+            }
             val kindChanged = activeConfig.kind != normalized.kind
             val matchCodeChanged = activeConfig.lanbaoMatchCode != normalized.lanbaoMatchCode
             val polarityChanged = activeConfig.invertCurrentDirection != normalized.invertCurrentDirection
+
+            if (userWantsConnection && normalized.enabled && normalized.isDeviceConfigured &&
+                (targetChanged || connectedMismatch || kindChanged || matchCodeChanged)
+            ) {
+                emitLog("检测到 BMS 目标或协议变更，主动断开旧连接并切换新目标")
+                connectOnWorker(normalized, disconnectExistingFirst = true)
+                return@execute
+            }
+
             activeConfig = normalized
             if ((kindChanged || matchCodeChanged) && !userWantsConnection) {
                 driver = BMSDriverRegistry.makeDriver(normalized.kind, normalized.lanbaoMatchCode)
@@ -111,11 +164,16 @@ class SmartBMSBLEClient(
                     }
                     _telemetry = polarized.copy(
                         peakPowerWatts = _peakPowerWatts,
-                        peakRegenWatts = _peakRegenWatts
+                        peakRegenWatts = _peakRegenWatts,
+                        sourceDeviceUUID = _connectedDeviceID,
+                        connectionGeneration = _connectionGeneration
                     )
-                    _telemetry
+                    PolarityUpdate(_telemetry, _state, _connectedDeviceID, _connectionGeneration)
                 }
-                updated?.let { onTelemetryUpdated?.invoke(it) }
+                if (updated != null) {
+                    onTelemetryUpdated?.invoke(updated.telemetry)
+                    emitLiveUpdate(updated.state, updated.deviceID, updated.generation, updated.telemetry)
+                }
             }
         }
     }
@@ -123,51 +181,75 @@ class SmartBMSBLEClient(
     fun connect(config: BMSConfig) {
         worker.execute {
             val normalized = config.normalized()
-            if (!normalized.isDeviceConfigured) {
-                setState(BMSConnectionState.Error("请先扫描并选择蓝牙 BMS / 计量模块"))
-                return@execute
+            val hadExistingLink = synchronized(stateLock) {
+                _state.isConnected || _state is BMSConnectionState.Connecting || _connectedDeviceID != null
             }
-
-            cancelTimers()
-            activeConfig = normalized
-            driver = BMSDriverRegistry.makeDriver(normalized.kind, normalized.lanbaoMatchCode)
-            driver.reset()
-            userWantsConnection = true
-            isReconnectingDisconnect = false
-            reconnectAttempt = 0
-            reconnectBackoff.reset()
-            connectedAtUptimeSec = 0.0
-            lastValidFrameUptimeSec = null
-            lastPollUptimeSec = null
-            preferWriteWithResponse = false
-            hasFlippedWriteModeInSession = false
-
-            val cleared = synchronized(stateLock) {
-                _connectedDeviceID = null
-                _peakPowerWatts = 0.0
-                _peakRegenWatts = 0.0
-                _rawTelemetry = _rawTelemetry.clearLiveReadings().copy(
-                    detectedKind = null,
-                    detectedProtocolLabel = null,
-                    deviceModel = null,
-                    firmwareVersion = null
-                )
-                _telemetry = _rawTelemetry
-                _telemetry
-            }
-            onTelemetryUpdated?.invoke(cleared)
-
-            setState(BMSConnectionState.Connecting)
-            val label = normalized.deviceNameHint.ifEmpty {
-                normalized.preferredDeviceID ?: normalized.kind.displayName
-            }
-            emitLog("正在连接蓝牙 BMS / 计量模块（${normalized.kind.displayName} · 目标=$label）")
-            transport.connect(
-                deviceID = normalized.preferredDeviceID,
-                nameHint = normalized.deviceNameHint,
-                profile = driver.bleProfileForDeviceNameHint(normalized.deviceNameHint)
-            )
+            connectOnWorker(normalized, disconnectExistingFirst = hadExistingLink)
         }
+    }
+
+    private fun connectOnWorker(normalized: BMSConfig, disconnectExistingFirst: Boolean) {
+        if (!normalized.isDeviceConfigured) {
+            setState(BMSConnectionState.Error("请先扫描并选择蓝牙 BMS / 计量模块"))
+            return
+        }
+
+        cancelTimers()
+        activeConfig = normalized
+        driver = BMSDriverRegistry.makeDriver(normalized.kind, normalized.lanbaoMatchCode)
+        driver.reset()
+        userWantsConnection = true
+        isReconnectingDisconnect = false
+        reconnectAttempt = 0
+        reconnectBackoff.reset()
+        connectedAtUptimeSec = 0.0
+        lastValidFrameUptimeSec = null
+        lastPollUptimeSec = null
+        preferWriteWithResponse = false
+        hasFlippedWriteModeInSession = false
+        expectedTargetDeviceID = normalized.preferredDeviceID?.trim()?.takeIf { it.isNotEmpty() }
+
+        val transition = synchronized(stateLock) {
+            _activeConnectAttemptToken += 1L
+            _connectedAttemptToken = null
+            _connectionGeneration += 1L
+            _connectedDeviceID = null
+            _peakPowerWatts = 0.0
+            _peakRegenWatts = 0.0
+            _rawTelemetry = _rawTelemetry.clearLiveReadings().copy(
+                detectedKind = null,
+                detectedProtocolLabel = null,
+                deviceModel = null,
+                firmwareVersion = null,
+                sourceDeviceUUID = null,
+                connectionGeneration = _connectionGeneration
+            )
+            _telemetry = _rawTelemetry
+            val changed = _state != BMSConnectionState.Connecting
+            _state = BMSConnectionState.Connecting
+            ConnectTransition(_telemetry, _connectionGeneration, _activeConnectAttemptToken, changed)
+        }
+        if (disconnectExistingFirst) {
+            isReconnectingDisconnect = true
+            transport.disconnect()
+            isReconnectingDisconnect = false
+        }
+        onTelemetryUpdated?.invoke(transition.telemetry)
+        if (transition.stateChanged) {
+            onStateChanged?.invoke(BMSConnectionState.Connecting)
+        }
+        emitLiveUpdate(BMSConnectionState.Connecting, null, transition.generation, transition.telemetry)
+
+        val label = normalized.deviceNameHint.ifEmpty {
+            normalized.preferredDeviceID ?: normalized.kind.displayName
+        }
+        emitLog("正在连接蓝牙 BMS / 计量模块（${normalized.kind.displayName} · 目标=$label）")
+        transport.connect(
+            deviceID = normalized.preferredDeviceID,
+            nameHint = normalized.deviceNameHint,
+            profile = driver.bleProfileForDeviceNameHint(normalized.deviceNameHint),
+            attemptToken = transition.attemptToken
+        )
     }
 
     fun disconnect() {
@@ -182,17 +264,29 @@ class SmartBMSBLEClient(
             driver.reset()
             lastValidFrameUptimeSec = null
             lastPollUptimeSec = null
-            val cleared = synchronized(stateLock) {
+            expectedTargetDeviceID = null
+            val transition = synchronized(stateLock) {
+                _activeConnectAttemptToken += 1L
+                _connectedAttemptToken = null
+                _connectionGeneration += 1L
                 _connectedDeviceID = null
                 _peakPowerWatts = 0.0
                 _peakRegenWatts = 0.0
-                _rawTelemetry = _rawTelemetry.clearLiveReadings()
+                _rawTelemetry = _rawTelemetry.clearLiveReadings().copy(
+                    sourceDeviceUUID = null,
+                    connectionGeneration = _connectionGeneration
+                )
                 _telemetry = _rawTelemetry
-                _telemetry
+                val changed = _state != BMSConnectionState.Disconnected
+                _state = BMSConnectionState.Disconnected
+                StateTransition(_telemetry, _connectionGeneration, changed)
             }
-            onTelemetryUpdated?.invoke(cleared)
+            onTelemetryUpdated?.invoke(transition.telemetry)
             transport.disconnect()
-            setState(BMSConnectionState.Disconnected)
+            if (transition.stateChanged) {
+                onStateChanged?.invoke(BMSConnectionState.Disconnected)
+            }
+            emitLiveUpdate(BMSConnectionState.Disconnected, null, transition.generation, transition.telemetry)
             emitLog("已主动断开蓝牙 BMS 连接")
         }
     }
@@ -203,9 +297,10 @@ class SmartBMSBLEClient(
                 _peakPowerWatts = 0.0
                 _peakRegenWatts = 0.0
                 _telemetry = _telemetry.copy(peakPowerWatts = 0.0, peakRegenWatts = 0.0)
-                _telemetry
+                PolarityUpdate(_telemetry, _state, _connectedDeviceID, _connectionGeneration)
             }
-            onTelemetryUpdated?.invoke(updated)
+            onTelemetryUpdated?.invoke(updated.telemetry)
+            emitLiveUpdate(updated.state, updated.deviceID, updated.generation, updated.telemetry)
         }
     }
 
@@ -277,12 +372,19 @@ class SmartBMSBLEClient(
                     if (state is BMSConnectionState.Connecting) return@execute
                     reconnectAttempt = 0
                     isReconnectingDisconnect = false
+                    expectedTargetDeviceID = activeConfig.preferredDeviceID?.trim()?.takeIf { it.isNotEmpty() }
+                    val attemptToken = synchronized(stateLock) {
+                        _activeConnectAttemptToken += 1L
+                        _connectedAttemptToken = null
+                        _activeConnectAttemptToken
+                    }
                     setState(BMSConnectionState.Connecting)
                     emitLog("回到前台或开始推流，蓝牙 BMS 已重置退避并立即重连…")
                     transport.connect(
                         deviceID = activeConfig.preferredDeviceID,
                         nameHint = activeConfig.deviceNameHint,
-                        profile = driver.bleProfileForDeviceNameHint(activeConfig.deviceNameHint)
+                        profile = driver.bleProfileForDeviceNameHint(activeConfig.deviceNameHint),
+                        attemptToken = attemptToken
                     )
                 }
             }
@@ -294,20 +396,54 @@ class SmartBMSBLEClient(
     }
 
     private fun wireTransportCallbacks() {
+        transport.onConnectedAttempt = { attemptToken, name, id, serviceUUID ->
+            worker.execute { handleConnectedOnWorker(attemptToken, name, id, serviceUUID) }
+        }
+        transport.onDisconnectedAttempt = { attemptToken, reason ->
+            worker.execute { handleDisconnectedOnWorker(attemptToken, reason) }
+        }
+        transport.onNotificationAttempt = { attemptToken, chunk ->
+            worker.execute { handleNotificationOnWorker(attemptToken, chunk) }
+        }
+        // Fallback wiring for legacy transports that only emit un-tokenized callbacks:
+        // capture active attempt token synchronously at callback origin BEFORE hopping onto worker.
         transport.onConnected = { name, id, serviceUUID ->
-            worker.execute { handleConnectedOnWorker(name, id, serviceUUID) }
+            val capturedToken = synchronized(stateLock) { _activeConnectAttemptToken }
+            worker.execute { handleConnectedOnWorker(capturedToken, name, id, serviceUUID) }
         }
         transport.onDisconnected = { reason ->
-            worker.execute { handleDisconnectedOnWorker(reason) }
+            val capturedToken = synchronized(stateLock) { _activeConnectAttemptToken }
+            worker.execute { handleDisconnectedOnWorker(capturedToken, reason) }
         }
         transport.onNotification = { chunk ->
-            worker.execute { handleNotificationOnWorker(chunk) }
+            val capturedToken = synchronized(stateLock) { _connectedAttemptToken ?: 0L }
+            worker.execute { handleNotificationOnWorker(capturedToken, chunk) }
         }
         transport.onLog = { msg -> emitLog(msg) }
     }
 
-    private fun handleConnectedOnWorker(deviceName: String, deviceID: String, activeServiceUUID: String?) {
+    private fun handleConnectedOnWorker(
+        attemptToken: Long,
+        deviceName: String,
+        deviceID: String,
+        activeServiceUUID: String?
+    ) {
         if (!userWantsConnection) return
+        val currentToken = synchronized(stateLock) { _activeConnectAttemptToken }
+        if (attemptToken == 0L || attemptToken != currentToken) return
+
+        val resolvedID = deviceID.trim().takeIf { it.isNotEmpty() }
+        // NAV-14 / NAV-17: When user explicitly requested a target UUID, reject callbacks from any other device UUID,
+        // and actively disconnect + recover rather than leaving the client permanently stuck in Connecting.
+        val expected = expectedTargetDeviceID
+        if (!expected.isNullOrEmpty()) {
+            if (resolvedID == null || !resolvedID.equals(expected, ignoreCase = true)) {
+                emitLog("收到非目标 BMS 设备建链回调（实际=${resolvedID ?: "未知"}，预期=$expected），已安全断开并恢复目标连接")
+                forceReconnectOnWorker("目标 BMS 设备 UUID 不匹配")
+                return
+            }
+        }
+
         cancelTimers()
         driver.reset()
         driver.onConnected(deviceName, activeServiceUUID)
@@ -322,16 +458,34 @@ class SmartBMSBLEClient(
         preferWriteWithResponse = false
         hasFlippedWriteModeInSession = false
 
-        val cleanedID = deviceID.trim()
-        synchronized(stateLock) {
-            _connectedDeviceID = cleanedID.ifEmpty { null }
-        }
         val displayLabel = deviceName.ifEmpty {
             activeConfig.deviceNameHint.ifEmpty { activeConfig.kind.displayName }
         }
-        setState(BMSConnectionState.Connected(displayLabel))
+        val nextState = BMSConnectionState.Connected(displayLabel)
+        val transition = synchronized(stateLock) {
+            _connectedAttemptToken = attemptToken
+            _connectionGeneration += 1L
+            _connectedDeviceID = resolvedID
+            _peakPowerWatts = 0.0
+            _peakRegenWatts = 0.0
+            _rawTelemetry = _rawTelemetry.clearLiveReadings().copy(
+                sourceDeviceUUID = resolvedID,
+                connectionGeneration = _connectionGeneration
+            )
+            _telemetry = _rawTelemetry
+            val changed = _state != nextState
+            _state = nextState
+            StateTransition(_telemetry, _connectionGeneration, changed)
+        }
+        onTelemetryUpdated?.invoke(transition.telemetry)
+        if (transition.stateChanged) {
+            onStateChanged?.invoke(nextState)
+        }
+        emitLiveUpdate(nextState, resolvedID, transition.generation, transition.telemetry)
         emitLog("蓝牙 BMS 已建链（$displayLabel · 服务=${activeServiceUUID ?: "默认"}），开始只读采集电量…")
-        onConnectedDeviceUpdated?.invoke(deviceName.trim(), deviceID)
+        val trimmedName = deviceName.trim()
+        onConnectedDeviceUpdated?.invoke(trimmedName, deviceID)
+        onConnectedDeviceUpdatedWithGeneration?.invoke(trimmedName, deviceID, transition.generation)
 
         hasSentInitialHandshake = false
         if (!backgroundStandbyMode) {
@@ -342,7 +496,10 @@ class SmartBMSBLEClient(
         }
     }
 
-    private fun handleDisconnectedOnWorker(reason: String?) {
+    private fun handleDisconnectedOnWorker(attemptToken: Long, reason: String?) {
+        val currentToken = synchronized(stateLock) { _activeConnectAttemptToken }
+        if (attemptToken == 0L || attemptToken != currentToken) return
+
         if (isReconnectingDisconnect) {
             isReconnectingDisconnect = false
             return
@@ -354,14 +511,20 @@ class SmartBMSBLEClient(
         lastPollUptimeSec = null
 
         val cleared = synchronized(stateLock) {
+            _connectedAttemptToken = null
+            _connectionGeneration += 1L
             _connectedDeviceID = null
             _peakPowerWatts = 0.0
             _peakRegenWatts = 0.0
-            _rawTelemetry = _rawTelemetry.clearLiveReadings()
+            _rawTelemetry = _rawTelemetry.clearLiveReadings().copy(
+                sourceDeviceUUID = null,
+                connectionGeneration = _connectionGeneration
+            )
             _telemetry = _rawTelemetry
-            _telemetry
+            _telemetry to _connectionGeneration
         }
-        onTelemetryUpdated?.invoke(cleared)
+        onTelemetryUpdated?.invoke(cleared.first)
+        emitLiveUpdate(BMSConnectionState.Disconnected, null, cleared.second, cleared.first)
 
         if (!userWantsConnection) {
             if (state != BMSConnectionState.Disconnected) {
@@ -372,12 +535,15 @@ class SmartBMSBLEClient(
         scheduleReconnectOnWorker(reason ?: "连接中断")
     }
 
-    private fun handleNotificationOnWorker(chunk: ByteArray) {
+    private fun handleNotificationOnWorker(attemptToken: Long, chunk: ByteArray) {
         if (!userWantsConnection || !state.isConnected || backgroundStandbyMode) return
+        val activeConnectedToken = synchronized(stateLock) { _connectedAttemptToken }
+        if (attemptToken == 0L || activeConnectedToken != attemptToken) return
+
         val nowUptime = clockSec()
         val nowWall = System.currentTimeMillis()
         var decodeResult = BMSDecodeResult()
-        var snapshot: BMSTelemetry? = null
+        var snapshot: PolarityUpdate? = null
 
         val invertPolarity = activeConfig.invertCurrentDirection
         synchronized(stateLock) {
@@ -394,9 +560,11 @@ class SmartBMSBLEClient(
                 }
                 _telemetry = polarized.copy(
                     peakPowerWatts = _peakPowerWatts,
-                    peakRegenWatts = _peakRegenWatts
+                    peakRegenWatts = _peakRegenWatts,
+                    sourceDeviceUUID = _connectedDeviceID,
+                    connectionGeneration = _connectionGeneration
                 )
-                snapshot = _telemetry
+                snapshot = PolarityUpdate(_telemetry, _state, _connectedDeviceID, _connectionGeneration)
             }
         }
 
@@ -408,7 +576,10 @@ class SmartBMSBLEClient(
                 emitLog("BMS 协议数据就绪：${decodeResult.protocolLabel}")
             }
         }
-        snapshot?.let { onTelemetryUpdated?.invoke(it) }
+        snapshot?.let { snap ->
+            onTelemetryUpdated?.invoke(snap.telemetry)
+            emitLiveUpdate(snap.state, snap.deviceID, snap.generation, snap.telemetry)
+        }
     }
 
     private fun sendFramesOnWorker(frames: List<ByteArray>, now: Double) {
@@ -500,16 +671,23 @@ class SmartBMSBLEClient(
     private fun forceReconnectOnWorker(reason: String) {
         cancelTimers()
         isReconnectingDisconnect = true
-        transport.disconnect()
         val cleared = synchronized(stateLock) {
+            _activeConnectAttemptToken += 1L
+            _connectedAttemptToken = null
+            _connectionGeneration += 1L
             _connectedDeviceID = null
             _peakPowerWatts = 0.0
             _peakRegenWatts = 0.0
-            _rawTelemetry = _rawTelemetry.clearLiveReadings()
+            _rawTelemetry = _rawTelemetry.clearLiveReadings().copy(
+                sourceDeviceUUID = null,
+                connectionGeneration = _connectionGeneration
+            )
             _telemetry = _rawTelemetry
-            _telemetry
+            _telemetry to _connectionGeneration
         }
-        onTelemetryUpdated?.invoke(cleared)
+        transport.disconnect()
+        onTelemetryUpdated?.invoke(cleared.first)
+        emitLiveUpdate(BMSConnectionState.Disconnected, null, cleared.second, cleared.first)
         scheduleReconnectOnWorker(reason)
     }
 
@@ -544,11 +722,18 @@ class SmartBMSBLEClient(
         reconnectFuture = worker.schedule({
             if (!userWantsConnection) return@schedule
             isReconnectingDisconnect = false
+            expectedTargetDeviceID = activeConfig.preferredDeviceID?.trim()?.takeIf { it.isNotEmpty() }
+            val attemptToken = synchronized(stateLock) {
+                _activeConnectAttemptToken += 1L
+                _connectedAttemptToken = null
+                _activeConnectAttemptToken
+            }
             setState(BMSConnectionState.Connecting)
             transport.connect(
                 deviceID = activeConfig.preferredDeviceID,
                 nameHint = activeConfig.deviceNameHint,
-                profile = driver.bleProfileForDeviceNameHint(activeConfig.deviceNameHint)
+                profile = driver.bleProfileForDeviceNameHint(activeConfig.deviceNameHint),
+                attemptToken = attemptToken
             )
         }, (delaySec * 1000.0).roundToLong(), TimeUnit.MILLISECONDS)
     }
@@ -565,14 +750,35 @@ class SmartBMSBLEClient(
     }
 
     private fun setState(newState: BMSConnectionState) {
-        val changed = synchronized(stateLock) {
-            if (_state == newState) false
-            else {
+        val update = synchronized(stateLock) {
+            if (_state == newState) {
+                null
+            } else {
                 _state = newState
-                true
+                PolarityUpdate(_telemetry, _state, _connectedDeviceID, _connectionGeneration)
             }
         }
-        if (changed) onStateChanged?.invoke(newState)
+        if (update != null) {
+            onStateChanged?.invoke(newState)
+            emitLiveUpdate(update.state, update.deviceID, update.generation, update.telemetry)
+        }
+    }
+
+    private fun emitLiveUpdate(
+        state: BMSConnectionState,
+        deviceID: String?,
+        generation: Long,
+        telemetry: BMSTelemetry
+    ) {
+        onLiveUpdate?.invoke(
+            BMSLiveUpdateEnvelope(
+                telemetry = telemetry,
+                state = state,
+                deviceUUID = deviceID,
+                connectionGeneration = generation,
+                capturedUptimeSec = clockSec()
+            )
+        )
     }
 
     private fun emitLog(message: String) {

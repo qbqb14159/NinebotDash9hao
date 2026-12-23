@@ -65,7 +65,9 @@ import com.zyfzsi.ninebotdash.core.controller.ExternalControllerKind
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerRegistry
 import com.zyfzsi.ninebotdash.core.custom.DashboardTargetIPPolicy
 import com.zyfzsi.ninebotdash.core.custom.DashboardTargetIPValidationResult
+import com.zyfzsi.ninebotdash.core.custom.GlobalNavigationEnergyOverlay
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
+import com.zyfzsi.ninebotdash.core.custom.NavigationRouteSessionCoordinator
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerTelemetry
 import com.zyfzsi.ninebotdash.core.controller.TelemetrySourceArbiter
 import com.zyfzsi.ninebotdash.custom.CustomRideSessionHub
@@ -88,6 +90,7 @@ import com.zyfzsi.ninebotdash.core.navigation.AmapKeyRedactor
 import com.zyfzsi.ninebotdash.core.navigation.AmapNavigationException
 import com.zyfzsi.ninebotdash.core.navigation.AmapWebServiceClient
 import com.zyfzsi.ninebotdash.core.navigation.CyclingNavigationEngine
+import com.zyfzsi.ninebotdash.core.navigation.DecoupledNavigationDriver
 import com.zyfzsi.ninebotdash.core.navigation.ExternalRouteImportException
 import com.zyfzsi.ninebotdash.core.navigation.ExternalRouteImporter
 import com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath
@@ -104,6 +107,7 @@ import com.zyfzsi.ninebotdash.core.navigation.NavigationTravelMode
 import com.zyfzsi.ninebotdash.core.stream.AnnexBHelper
 import com.zyfzsi.ninebotdash.core.stream.BackgroundPowerPolicy
 import com.zyfzsi.ninebotdash.core.stream.DashboardFrameGate
+import com.zyfzsi.ninebotdash.core.stream.DashboardWiFiBackgroundApplier
 import com.zyfzsi.ninebotdash.core.stream.NinebotDashboardModel
 import com.zyfzsi.ninebotdash.core.stream.NinebotPacketizer
 import com.zyfzsi.ninebotdash.core.stream.NinebotStreamStats
@@ -410,6 +414,25 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             if (isDemoMode || !bmsConnected) return null
             return speedKmh.isFinite() && speedKmh >= 2.0
         }
+
+        /**
+         * Resolves the arbitrated, freshness-validated authoritative vehicle speed for the
+         * background GPS stall watchdog. Returns null in Demo/simulated mode so simulated speed
+         * never feeds live GPS recovery.
+         */
+        internal fun resolveWatchdogExternalVehicleSpeedKmh(
+            isDemoMode: Boolean,
+            arbitratedSnapshot: TelemetrySnapshot
+        ): Double? {
+            if (isDemoMode ||
+                arbitratedSnapshot.isSimulated ||
+                arbitratedSnapshot.telemetrySource == TelemetrySource.DEMO
+            ) {
+                return null
+            }
+            val speed = arbitratedSnapshot.speedKmh
+            return if (speed.isFinite() && speed >= 0.0) speed else null
+        }
     }
 
     private val prefs = appContext.getSharedPreferences("ninebotdash_prefs", Context.MODE_PRIVATE)
@@ -562,6 +585,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     @Volatile
     private var uiLogsDirtyInBackground = false
     private val powerStateLock = Any()
+    private val wifiBackgroundApplier = DashboardWiFiBackgroundApplier()
+    @Volatile
+    private var idle5013ConsecutiveMisses: Int = 0
     private val renderTimerLock = Any()
     private var renderTimer: ScheduledFuture<*>? = null
     private var renderPaused = false
@@ -688,6 +714,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         connectionOpener = { url -> AndroidDarkMapTileManager.openInternetConnection(appContext, url) }
     )
     private val navEngine = CyclingNavigationEngine()
+    private val decoupledNavDriver = DecoupledNavigationDriver(navEngine = navEngine) { msg -> appendLog(msg, "NAV") }
     private val voiceCoach = NavigationVoiceCoach(appContext) { msg -> appendLog(msg, "VOICE") }
     private val weatherExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "NinebotDash-Weather").apply { isDaemon = true }
@@ -709,6 +736,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     private var activeDestinationPoi: NavigationPOI? = null
     @Volatile
     private var pendingImportedPlanAfterKey: ImportedRoutePlan? = null
+    private val navRouteCoordinator = NavigationRouteSessionCoordinator()
+    private val navCoordinatorLock = Any()
+    private val lastAppliedBmsLiveGeneration = AtomicLong(0L)
     private val navSessionId = AtomicLong(0L)
     private val navRouteRequestId = AtomicLong(0L)
     private val navCandidateRequestId = AtomicLong(0L)
@@ -1130,11 +1160,50 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         }
     }
 
-    private fun syncBackgroundPowerState() {
+    private fun currentDashboardWiFiBackgroundInput(
+        state: DashboardUiState = _uiState.value
+    ): BackgroundPowerPolicy.DashboardWiFiBackgroundInput {
+        val p2p = state.p2pState
+        val hasDetectedDashboardWiFi = p2p.isGroupFormed && !p2p.groupOwnerAddress.isNullOrBlank()
+        val hasAutoCastDelayTarget = synchronized(autoWakeDelayLock) { autoCastDelayTargetKey != null }
+        return BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
+            appForeground = appForeground,
+            powerSavingEnabled = state.powerSavingEnabled,
+            isStreaming = state.isStreamingToNinebot,
+            hasHTTPStreamClients = previewServer.hasActiveStreamClients,
+            isVehicleBLEConnected = state.bleState.isConnected,
+            hasEverConnectedBLE = state.hasEverConnectedBle,
+            autoConnectAndCastEnabled = state.autoConnectAndCastOnP2p,
+            hasDetectedDashboardWiFi = hasDetectedDashboardWiFi,
+            isUnambiguousDashboardSubnet = p2p.isVerifiedNinebotGo,
+            isAmbiguousSubnetSuppressed = hasDetectedDashboardWiFi && !p2p.isVerifiedNinebotGo,
+            hasActivePendingAutoCastWindow = pendingStreamStartAfterP2pReconnect,
+            hasAutoCastDelayTarget = hasAutoCastDelayTarget,
+            stoppedByDashboardExit = stoppedByDashboardExitP2pKey != null,
+            idle5013ConsecutiveMisses = idle5013ConsecutiveMisses
+        )
+    }
+
+    private fun currentDashboardWiFiBackgroundDecision(
+        state: DashboardUiState = _uiState.value
+    ): BackgroundPowerPolicy.DashboardWiFiBackgroundDecision =
+        BackgroundPowerPolicy.evaluateDashboardWiFiBackground(currentDashboardWiFiBackgroundInput(state))
+
+    internal fun isNavigationActiveForKeepAlive(state: DashboardUiState = _uiState.value): Boolean {
+        val engStatus = navEngine.currentStatus
+        return state.isNavigationActive ||
+            engStatus == NavigationStatus.NAVIGATING ||
+            engStatus == NavigationStatus.REROUTING ||
+            engStatus == NavigationStatus.PLANNING
+    }
+
+    private fun syncBackgroundPowerState(force: Boolean = false) {
         synchronized(powerStateLock) {
             val state = _uiState.value
             val isFg = appForeground
             val isStreaming = state.isStreamingToNinebot
+            val navActive = isNavigationActiveForKeepAlive(state)
+            val keepLocationAlive = isStreaming || navActive
             val hasHttpClients = previewServer.hasActiveStreamClients
             val streamerReady = isStreaming && streamer.acceptsVideoFrames
 
@@ -1146,9 +1215,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             )
             setRenderPaused(!needRender)
 
+            sensorProvider.setNavigationActive(navActive)
+            sensorProvider.setBackgroundLocationEnabled(keepLocationAlive)
+
             if (BackgroundPowerPolicy.shouldPauseSensorsInBackground(
                     appForeground = isFg,
-                    isStreaming = isStreaming,
+                    isStreaming = keepLocationAlive,
                     hasHttpStreamClients = hasHttpClients,
                     powerSavingEnabled = state.powerSavingEnabled
                 )
@@ -1158,22 +1230,27 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 sensorProvider.resumeFromBackgroundIfNeeded()
             }
 
-            val bleStandby = BackgroundPowerPolicy.shouldUseBleBackgroundStandby(
-                appForeground = isFg,
-                isStreaming = isStreaming,
-                hasHttpStreamClients = hasHttpClients,
-                powerSavingEnabled = state.powerSavingEnabled
-            )
-            bleClient.setBackgroundStandbyMode(bleStandby)
-            externalControllerClient.setBackgroundStandbyMode(bleStandby)
-            smartBMSClient.setBackgroundStandbyMode(bleStandby)
             val pauseXiaoha = !isFg && !hasHttpClients && (!isStreaming || (state.powerSavingEnabled && !streamerReady))
-            bleTransport.setAppBackgroundState(
-                inBackground = !isFg,
+            // WIFI-01 / WIFI-02: Deduplicated state-transition applier keeps BLE standby and background scan
+            // permission strictly aligned with iOS BackgroundPowerPolicy without redundant churn.
+            val applied = wifiBackgroundApplier.apply(
+                input = currentDashboardWiFiBackgroundInput(state),
                 pauseXiaoha = pauseXiaoha,
-                allowBackgroundConnectScan = !bleStandby,
-                lowPowerConnectionPriority = bleStandby
+                force = force
             )
+            if (applied.shouldUpdateBLEStandby) {
+                bleClient.setBackgroundStandbyMode(applied.bleStandby)
+                externalControllerClient.setBackgroundStandbyMode(applied.bleStandby)
+                smartBMSClient.setBackgroundStandbyMode(applied.bleStandby)
+            }
+            if (applied.shouldUpdateTransportBackground) {
+                bleTransport.setAppBackgroundState(
+                    inBackground = !isFg,
+                    pauseXiaoha = pauseXiaoha,
+                    allowBackgroundConnectScan = applied.decision.allowBackgroundConnectScan,
+                    lowPowerConnectionPriority = applied.bleStandby
+                )
+            }
         }
     }
 
@@ -2273,6 +2350,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             stoppedByDashboardExitP2pKey = null
             confirmedPowerOffSinceDashboardExit = false
             lastIdle5013Reachable = null
+            idle5013ConsecutiveMisses = 0
             autoTriggeredP2pKey = null
             userCancelledBleAutoP2p = false
             userManuallyDisconnectedBle = false
@@ -2291,6 +2369,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             cancelPendingAutoCastDelay()
             cancelPendingAutoBleP2pDelay()
         }
+        syncBackgroundPowerState()
     }
 
     fun setBleProjectionTriggerEnabled(enabled: Boolean) {
@@ -2512,6 +2591,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         stoppedByDashboardExitP2pKey = null
         confirmedPowerOffSinceDashboardExit = false
         lastIdle5013Reachable = null
+        idle5013ConsecutiveMisses = 0
         if (!isAutoInitiated) {
             userStoppedZeehoAutoCast = false
             zeehoPauseClearsOnDisconnect = false
@@ -2623,7 +2703,15 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             _uiState.update { it.copy(isStreamingToNinebot = false, activeStreamTargetIP = null) }
             startRenderTimer(effectiveRenderFps())
             streamer.stop()
-            DashboardForegroundService.stop(appContext)
+            if (!isNavigationActiveForKeepAlive()) {
+                DashboardForegroundService.stop(appContext)
+            } else {
+                DashboardForegroundService.updateNotification(
+                    appContext,
+                    "后台导航定位保持运行中",
+                    "NinebotDash 正在后台骑行导航"
+                )
+            }
             // Decision #1: Cancel any queued 0x23:0x71 start (even while tftProjectionState is still Idle)
             // and enqueue graceful [0x00] exit inside streamLifecycleLock so it is strictly FIFO-ordered
             // before any subsequent session's requestTFTProjectionStart().
@@ -3007,14 +3095,37 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     fun updateBmsConfig(updated: BMSConfig) {
         val prev = _uiState.value.bmsConfig
         val next = updated.normalized()
+        val prevTarget = prev.preferredDeviceID?.trim()?.takeIf { it.isNotEmpty() }
+        val nextTarget = next.preferredDeviceID?.trim()?.takeIf { it.isNotEmpty() }
+        val connectedId = connectedBmsDeviceId?.trim()?.takeIf { it.isNotEmpty() }
+        val targetChanged = (prevTarget != null || nextTarget != null) &&
+            !(prevTarget != null && nextTarget != null && prevTarget.equals(nextTarget, ignoreCase = true))
+        val connectedMismatch = nextTarget != null && connectedId != null &&
+            !connectedId.equals(nextTarget, ignoreCase = true)
+        val protocolChanged = prev.kind != next.kind || prev.lanbaoMatchCode != next.lanbaoMatchCode
+
         saveBmsConfig(next)
         _uiState.update { it.copy(bmsConfig = next) }
-        smartBMSClient.updateConfig(next)
+        if (targetChanged || connectedMismatch) {
+            // P1-02: Immediately invalidate old navigation prediction context & battery baseline on target BMS switch.
+            GlobalNavigationEnergyOverlay.bumpContextRevision()
+            CustomFeatureStore.get(appContext).syncBatteryProfileTarget(
+                onlineBmsDeviceId = if (targetChanged || connectedMismatch) null else connectedId,
+                onlineVehicleBleDeviceId = connectedVehicleBleDeviceId,
+                preferredBmsDeviceId = nextTarget
+            )
+        }
         if (prev.enabled && !next.enabled && _uiState.value.isBmsActive) {
+            smartBMSClient.updateConfig(next)
             smartBMSClient.disconnect()
             appendLog("已关闭蓝牙 BMS / 计量模块连接并断开链路", "BMS")
-        } else if ((prev.kind != next.kind || prev.lanbaoMatchCode != next.lanbaoMatchCode) && _uiState.value.isBmsActive) {
+        } else if (next.enabled && next.isDeviceConfigured && _uiState.value.isBmsActive &&
+            (targetChanged || connectedMismatch || protocolChanged)
+        ) {
+            appendLog("检测到 BMS 目标设备或协议变更，已立即断开旧连接并切换新目标", "BMS")
             smartBMSClient.connect(next)
+        } else {
+            smartBMSClient.updateConfig(next)
         }
     }
 
@@ -3770,7 +3881,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             )
         }
         // QA-F1-02: 统计与轨迹入口严格固定零超前预测量，严禁把展示层超前量注入权威车速。
-        liveTelemetryScheduler.sampleAndIngest(
+        val sampled = liveTelemetryScheduler.sampleAndIngest(
             LiveTelemetryScheduler.RawSampleInput(
                 baseGpsSnapshot = baseSnap,
                 monotonicUptimeSec = now,
@@ -3779,6 +3890,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 isStreaming = state.isStreamingToNinebot,
                 preferNinebotBLE = state.preferBleTelemetry,
                 ninebotConnected = bleConnected,
+                onlineNinebotDeviceId = if (bleConnected) connectedVehicleBleDeviceId else null,
                 ninebotTelemetry = ble,
                 ninebotSpeedHz = bleClient.speedPollHz,
                 ninebotRangeMode = state.vehicleProfile.rangeMode,
@@ -3801,12 +3913,96 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 stableDeviceId = activeOnlineDeviceId
             )
         )
+        // P1: Feed arbitrated, freshness-validated authoritative vehicle speed to the background
+        // GPS stall watchdog from independent telemetry scheduling (decoupled from video rendering).
+        resolveWatchdogExternalVehicleSpeedKmh(
+            isDemoMode = state.isDemoMode,
+            arbitratedSnapshot = sampled.arbitrated.snapshot
+        )?.let { watchdogSpeedKmh ->
+            sensorProvider.updateExternalVehicleSpeedKmh(watchdogSpeedKmh, now)
+        }
         val liveSpeedKmh = when {
             state.externalControllerConfig.enabled && state.externalControllerConfig.useControllerSpeed && ctrlConnected && ctrl.speedKmh != null -> ctrl.speedKmh!!
             state.preferBleTelemetry && bleConnected && ble.speedKmh != null -> ble.speedKmh!!
             else -> baseSnap.speedKmh
         }
         syncBmsVehicleMoving(isDemoMode = state.isDemoMode, bmsConnected = bmsConnected, speedKmh = liveSpeedKmh)
+
+        // P1-01: When high-FPS video rendering is paused (e.g. screen locked before vehicle unlock
+        // or mid-ride stream drop), keep advancing active navigation at 1 Hz without Canvas rendering.
+        val needRender = BackgroundPowerPolicy.shouldRunRenderLoop(
+            appForeground = appForeground,
+            isStreaming = state.isStreamingToNinebot,
+            streamerAcceptsVideoFrames = state.isStreamingToNinebot && streamer.acceptsVideoFrames,
+            hasHttpStreamClients = previewServer.hasActiveStreamClients
+        )
+        if (BackgroundPowerPolicy.shouldRunBackgroundNavigationCompute(
+                navigationActive = isNavigationActiveForKeepAlive(state),
+                isDemoMode = state.isDemoMode,
+                shouldRunRenderLoop = needRender
+            )
+        ) {
+            runBackgroundNavigationCompute(
+                state = state,
+                baseSnap = baseSnap,
+                authoritativeSpeedKmh = liveSpeedKmh,
+                now = now
+            )
+        }
+    }
+
+    private fun runBackgroundNavigationCompute(
+        state: DashboardUiState,
+        baseSnap: TelemetrySnapshot,
+        authoritativeSpeedKmh: Double,
+        now: Double
+    ) {
+        val liveCoord = sensorProvider.latestCoordinate
+        val wgsPt = liveCoord?.let { NavigationGeoPoint(it.latitude, it.longitude) }
+        val fullScreenMap = state.activeThemeDescriptor.capabilities.usesFullScreenMap
+        val effectiveSimpleNav = state.navSimpleModeEnabled && !fullScreenMap
+        val navSessionBeforeUpdate = navSessionId.get()
+        val stepRes = decoupledNavDriver.step(
+            input = DecoupledNavigationDriver.StepInput(
+                mode = DecoupledNavigationDriver.ComputeMode.BACKGROUND_LOW_FREQ,
+                wgs84Point = wgsPt,
+                gpsAccuracyMeters = liveCoord?.accuracyMeters ?: baseSnap.gpsAccuracyMeters,
+                headingDegrees = liveCoord?.bearingDegrees ?: baseSnap.headingDegrees,
+                speedKmh = authoritativeSpeedKmh,
+                uptimeSec = now,
+                tileZoom = AndroidDarkMapTileManager.TILE_ZOOM,
+                fixUptimeSec = liveCoord?.fixUptimeSec,
+                simpleMode = effectiveSimpleNav,
+                hasValidCourse = liveCoord?.bearingDegrees != null,
+                northUp = state.navNorthUp,
+                activeSessionId = navSessionBeforeUpdate
+            )
+        )
+        val navOut = stepRes.updateOutput
+        if (stepRes.arrived) {
+            stopNavigationOnArrival(
+                navOut.hudState.destinationName,
+                expectedSessionId = navSessionBeforeUpdate,
+                keepMapBackdrop = false
+            )
+            decoupledNavDriver.markArrivedReported(now)
+            lastReportedNavStatus = NavigationStatus.IDLE
+            lastReportedNavUptime = now
+            renderExecutor.execute { frameGate.reset() }
+        } else {
+            stepRes.rerouteOriginGcj?.let { triggerAutomaticReroute(it) }
+            if (stepRes.shouldPublishHud) {
+                lastReportedNavStatus = navOut.hudState.status
+                lastReportedNavUptime = now
+                _uiState.update {
+                    it.copy(
+                        navHudState = navOut.hudState,
+                        navActiveRemainingWaypoints = stepRes.remainingWaypoints
+                    )
+                }
+            }
+            voiceCoach.consume(navOut.hudState)
+        }
     }
 
     private fun syncBmsVehicleMoving(isDemoMode: Boolean, bmsConnected: Boolean, speedKmh: Double) {
@@ -3937,7 +4133,14 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val bmsStateSnapshot = smartBMSClient.state
             val bmsConnected = bmsStateSnapshot.isConnected
             val bmsTel = smartBMSClient.telemetry
-            val bmsPowerFallback = if (state.bmsConfig.enabled && state.bmsConfig.usePowerFallbackWhenNoVehicleOrController && bmsConnected) {
+            val bmsPowerFresh = bmsTel.effectivePowerUpdatedUptimeSec?.let {
+                (now - it) in -1.0..CustomRideSessionHub.shared.config.bmsMaxAgeSec
+            } == true
+            val bmsPowerFallback = if (state.bmsConfig.enabled &&
+                state.bmsConfig.usePowerFallbackWhenNoVehicleOrController &&
+                bmsConnected &&
+                bmsPowerFresh
+            ) {
                 bmsTel.dischargePowerWatts
             } else {
                 null
@@ -4160,17 +4363,21 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val navSessionBeforeUpdate = navSessionId.get()
             var tileAlign: NavigationTileAlignment? = null
             var resolvedTileBitmap: android.graphics.Bitmap? = null
-            val navOut = navEngine.update(
-                wgs84Point = wgsPt,
-                gpsAccuracyMeters = liveCoord?.accuracyMeters ?: snap.gpsAccuracyMeters,
-                headingDegrees = liveCoord?.bearingDegrees ?: snap.headingDegrees,
-                speedKmh = authoritativeSpeedKmh,
-                uptime = now,
-                tileZoom = AndroidDarkMapTileManager.TILE_ZOOM,
-                fixUptime = liveCoord?.fixUptimeSec,
-                simpleMode = effectiveSimpleNav,
-                hasValidCourse = liveCoord?.bearingDegrees != null,
-                northUp = state.navNorthUp,
+            val stepRes = decoupledNavDriver.step(
+                input = DecoupledNavigationDriver.StepInput(
+                    mode = DecoupledNavigationDriver.ComputeMode.RENDER_ATTACHED,
+                    wgs84Point = wgsPt,
+                    gpsAccuracyMeters = liveCoord?.accuracyMeters ?: snap.gpsAccuracyMeters,
+                    headingDegrees = liveCoord?.bearingDegrees ?: snap.headingDegrees,
+                    speedKmh = authoritativeSpeedKmh,
+                    uptimeSec = now,
+                    tileZoom = AndroidDarkMapTileManager.TILE_ZOOM,
+                    fixUptimeSec = liveCoord?.fixUptimeSec,
+                    simpleMode = effectiveSimpleNav,
+                    hasValidCourse = liveCoord?.bearingDegrees != null,
+                    northUp = state.navNorthUp,
+                    activeSessionId = navSessionBeforeUpdate
+                ),
                 resolveTileAlignment = { query ->
                     if (!wantsMapTiles || !darkMapTiles.canResolveTiles(curKey)) {
                         null
@@ -4201,8 +4408,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     }
                 }
             )
+            val navOut = stepRes.updateOutput
             renderer.setDynamicMapBackdrop(resolvedTileBitmap)
-            if (navOut.hudState.status == NavigationStatus.ARRIVED) {
+            if (stepRes.arrived) {
                 val arrivedDestination = navOut.hudState.destinationName
                 val travelMode = navOut.hudState.travelMode
                 stopNavigationOnArrival(
@@ -4270,23 +4478,20 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     )
                     snap = snap.copy(navigation = NavigationHUDState(travelMode = travelMode))
                 }
+                decoupledNavDriver.markArrivedReported(now)
                 lastReportedNavStatus = NavigationStatus.IDLE
                 lastReportedNavUptime = now
                 frameGate.reset()
             } else {
                 snap = snap.copy(navigation = navOut.hudState)
-                val rerouteGcj = navOut.currentGcj02
-                if (navOut.shouldRequestReroute && rerouteGcj != null) {
-                    triggerAutomaticReroute(rerouteGcj)
-                }
-                if (lastReportedNavStatus != navOut.hudState.status || (now - lastReportedNavUptime) >= 0.6) {
+                stepRes.rerouteOriginGcj?.let { triggerAutomaticReroute(it) }
+                if (stepRes.shouldPublishHud) {
                     lastReportedNavStatus = navOut.hudState.status
                     lastReportedNavUptime = now
-                    val remWps = navEngine.remainingWaypoints
                     _uiState.update {
                         it.copy(
                             navHudState = navOut.hudState,
-                            navActiveRemainingWaypoints = remWps
+                            navActiveRemainingWaypoints = stepRes.remainingWaypoints
                         )
                     }
                 }
@@ -4675,6 +4880,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     }
 
     private fun setupCallbacks() {
+        GlobalNavigationEnergyOverlay.onDiagnosticLog = { msg -> appendLog(msg, "NAV") }
         streamer.onStats = { stats ->
             val wasConnected = wasStreamHeartbeatConnected
             wasStreamHeartbeatConnected = stats.isConnected
@@ -4854,6 +5060,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 streamer.setP2pGroupFormed(true)
                 maybeAutoConnectAndCastOnP2p(goIp, name, ifaceName)
             }
+            syncBackgroundPowerState()
         }
         linkManager.p2pManager.onDisconnected = {
             pendingZeehoAutoReconnect = false
@@ -4869,9 +5076,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             stoppedByDashboardExitP2pKey = null
             confirmedPowerOffSinceDashboardExit = false
             lastIdle5013Reachable = null
+            idle5013ConsecutiveMisses = 0
             autoTriggeredP2pKey = null
             setPendingStreamAfterP2p(false)
             streamer.setP2pGroupFormed(false)
+            syncBackgroundPowerState()
             val cur = _uiState.value
             if (cur.dashboardModel.brand == DashboardBrand.NINEBOT && cur.isStreamingToNinebot && cur.linkMode == LinkMode.WIFI_DIRECT_P2P) {
                 needsTftReopenAfterP2pRecovery = true
@@ -4930,6 +5139,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             }
             val wasConnected = _uiState.value.bleState.isConnected
             _uiState.update { it.copy(bleState = st) }
+            CustomRideSessionHub.shared.updateVehicleBLEConnection(
+                connected = st.isConnected,
+                deviceId = if (st.isConnected) bleTransport.connectedDeviceAddress else null
+            )
             if (st.isConnected && !wasConnected) {
                 autoBleConnectInFlight = false
                 val connectedMac = bleTransport.connectedDeviceAddress
@@ -5079,6 +5292,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     }
                 }
             }
+            syncBackgroundPowerState()
         }
         bleClient.onTelemetryUpdated = { tel ->
             _uiState.update { it.copy(bleTelemetry = tel) }
@@ -5133,11 +5347,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 handleObservedVehiclePowerState(isOn = isOn)
             }
 
-            // Lightweight 3s idle UDP 5013 probe after 0xFF exit for fast wake
+            // WIFI-02: Re-evaluate background Wi-Fi policy before idle UDP 5013 probe so ambiguous subnets
+            // back off from 3.0s -> 30.0s after 3 consecutive misses.
             val cur = _uiState.value
             val p2p = cur.p2pState
             val goIp = p2p.groupOwnerAddress
             val nowSec = uptimeSec()
+            val idleProbeInterval = currentDashboardWiFiBackgroundDecision(cur).idle5013ProbeIntervalSec
             if (cur.dashboardModel.brand == DashboardBrand.NINEBOT &&
                 cur.hasEverConnectedBle &&
                 cur.autoConnectAndCastOnP2p &&
@@ -5145,7 +5361,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 stoppedByDashboardExitP2pKey != null &&
                 p2p.isVerifiedNinebotGo &&
                 !goIp.isNullOrBlank() &&
-                nowSec - lastIdle5013ProbeUptime >= 3.0
+                idleProbeInterval != null &&
+                nowSec - lastIdle5013ProbeUptime >= idleProbeInterval
             ) {
                 lastIdle5013ProbeUptime = nowSec
                 idle5013Counter += 1L
@@ -5164,6 +5381,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 if (_uiState.value.dashboardModel.brand == DashboardBrand.NINEBOT && _uiState.value.isStreamingToNinebot) {
                     confirmedPowerOffSinceDashboardExit = (_uiState.value.bleTelemetry.effectiveVehiclePoweredOn == false)
                     lastIdle5013Reachable = null
+                    idle5013ConsecutiveMisses = 0
                     lastIdle5013ProbeUptime = 0.0
                     appendLog("收到车机 0x23:0x71/0xFF 退出通知，已回空载荷 ACK 并自动停止推流（保留蓝牙遥测）", "BLE")
                     stopNinebotStreaming(sendBleStop = false, recordManualStop = false, fromDashboardExit = true)
@@ -5265,28 +5483,36 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         bleTransport.controllerChannel.onDiscoveredDevice = { dev ->
             controllerDeviceScan.receive(dev)
         }
-        smartBMSClient.onStateChanged = { st ->
-            _uiState.update { it.copy(bmsState = st) }
-            if (!st.isConnected) {
-                syncBmsVehicleMoving(isDemoMode = _uiState.value.isDemoMode, bmsConnected = false, speedKmh = 0.0)
+        smartBMSClient.onLiveUpdate = { env ->
+            val prevGen = lastAppliedBmsLiveGeneration.get()
+            if (env.connectionGeneration >= prevGen) {
+                lastAppliedBmsLiveGeneration.set(env.connectionGeneration)
+                _uiState.update { it.copy(bmsState = env.state, bmsTelemetry = env.telemetry) }
+                CustomRideSessionHub.shared.updateBMSLiveEnvelope(env)
+                if (!env.state.isConnected) {
+                    syncBmsVehicleMoving(isDemoMode = _uiState.value.isDemoMode, bmsConnected = false, speedKmh = 0.0)
+                }
             }
         }
-        smartBMSClient.onTelemetryUpdated = { tel ->
-            _uiState.update { it.copy(bmsTelemetry = tel) }
-        }
-        smartBMSClient.onConnectedDeviceUpdated = { deviceName, deviceID ->
-            val cur = _uiState.value.bmsConfig
-            val trimmedID = deviceID.trim().takeIf { it.isNotEmpty() }
-            val trimmedName = deviceName.trim()
-            val needSave = (trimmedID != null && cur.preferredDeviceID != trimmedID) ||
-                (cur.deviceNameHint.isEmpty() && trimmedName.isNotEmpty())
-            if (needSave) {
-                val updated = cur.copy(
-                    preferredDeviceID = trimmedID ?: cur.preferredDeviceID,
-                    deviceNameHint = cur.deviceNameHint.ifEmpty { trimmedName }
-                ).normalized()
-                saveBmsConfig(updated)
-                _uiState.update { it.copy(bmsConfig = updated) }
+        smartBMSClient.onConnectedDeviceUpdatedWithGeneration = { deviceName, deviceID, generation ->
+            if (generation >= lastAppliedBmsLiveGeneration.get()) {
+                val cur = _uiState.value.bmsConfig
+                val trimmedID = deviceID.trim().takeIf { it.isNotEmpty() }
+                val trimmedName = deviceName.trim()
+                // NAV-14: Only auto-fill preferredDeviceID when it is empty; never overwrite a different configured target.
+                val existingPreferred = cur.preferredDeviceID?.trim()?.takeIf { it.isNotEmpty() }
+                val canFillPreferred = existingPreferred == null && trimmedID != null
+                val matchesExistingOrEmpty = existingPreferred == null ||
+                    (trimmedID != null && existingPreferred.equals(trimmedID, ignoreCase = true))
+                val canFillHint = matchesExistingOrEmpty && cur.deviceNameHint.isEmpty() && trimmedName.isNotEmpty()
+                if (canFillPreferred || canFillHint) {
+                    val updated = cur.copy(
+                        preferredDeviceID = if (canFillPreferred) trimmedID else cur.preferredDeviceID,
+                        deviceNameHint = if (canFillHint) trimmedName else cur.deviceNameHint
+                    ).normalized()
+                    saveBmsConfig(updated)
+                    _uiState.update { it.copy(bmsConfig = updated) }
+                }
             }
         }
         smartBMSClient.onLog = { msg -> appendLog(msg, "BMS") }
@@ -5455,9 +5681,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val bmsStateSnapshot = smartBMSClient.state
             val bmsConnected = bmsStateSnapshot.isConnected
             val bmsTel = smartBMSClient.telemetry
+            val bmsPowerFresh = bmsTel.effectivePowerUpdatedUptimeSec?.let {
+                (now - it) in -1.0..CustomRideSessionHub.shared.config.bmsMaxAgeSec
+            } == true
             val bmsPowerFallback = if (state.bmsConfig.enabled &&
                 state.bmsConfig.usePowerFallbackWhenNoVehicleOrController &&
-                bmsConnected
+                bmsConnected &&
+                bmsPowerFresh
             ) {
                 bmsTel.dischargePowerWatts
             } else {
@@ -6002,11 +6232,15 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             val prev = lastIdle5013Reachable
             lastIdle5013Reachable = reachable
             if (!reachable) {
+                idle5013ConsecutiveMisses = minOf(idle5013ConsecutiveMisses + 1, 1000)
                 if (prev == null || prev == true) {
                     appendLog("0xFF 退屏后 5013 探活：仪表已休眠($replyDesc)", "NINEBOT")
                 }
+                syncBackgroundPowerState()
                 return@execute
             }
+            idle5013ConsecutiveMisses = 0
+            syncBackgroundPowerState()
             if (prev == false) {
                 appendLog("0xFF 退屏后 5013 探活：仪表已重新上线($replyDesc)", "NINEBOT")
                 val allowFastWake = (!cur.bleTelemetry.disStatusSupported && cur.bleTelemetry.disStatusRaw == null) || confirmedPowerOffSinceDashboardExit
@@ -6659,12 +6893,21 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         cancelNavigationSearch(clearResults = true)
         activeRouteFuture?.cancel(true)
         activeRouteFuture = null
-        navSessionId.incrementAndGet()
-        navRouteRequestId.incrementAndGet()
+        val committedSessionId = synchronized(navCoordinatorLock) {
+            navRouteCoordinator.commitImmediateSession(poi)
+        }
+        navSessionId.set(committedSessionId)
+        navRouteRequestId.set(synchronized(navCoordinatorLock) { navRouteCoordinator.routeRequestID })
         activeDestinationPoi = poi
         isReroutingInFlight = false
 
+        decoupledNavDriver.resetSessionState()
         navEngine.startRoute(route, uptimeSec(), isReroute = false)
+        GlobalNavigationEnergyOverlay.beginNavigationSession(
+            sessionID = committedSessionId,
+            destinationName = route.destinationName,
+            initialTotalDistanceMeters = route.totalDistanceMeters
+        )
         voiceCoach.isEnabled = _uiState.value.navVoiceEnabled
         voiceCoach.beginSession(route.destinationName, route.totalDistanceMeters, isReroute = false)
         recordRecentDestination(poi)
@@ -6692,6 +6935,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 navErrorMessage = null,
                 navInfoMessage = readyMsg
             )
+        }
+        syncBackgroundPowerState()
+        if (_uiState.value.keepAliveEnabled && !_uiState.value.isStreamingToNinebot && appForeground) {
+            DashboardForegroundService.start(appContext, "NinebotDash 正在后台骑行导航")
         }
         appendLog(
             String.format(
@@ -6729,12 +6976,14 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
         cancelNavigationSearch(clearResults = false)
         activeRouteFuture?.cancel(true)
-        val sessionId = navSessionId.incrementAndGet()
-        val reqId = navRouteRequestId.incrementAndGet()
+        // NAV-12 / NAV-15: Begin planning request without disturbing activeSessionID or activeDestinationPoi.
+        val reqToken = synchronized(navCoordinatorLock) {
+            navRouteCoordinator.beginRouteRequest(poi)
+        }
+        navRouteRequestId.set(reqToken.requestID)
         val mode = _uiState.value.navTravelMode
         val avoidHighway = _uiState.value.navMotorcycleAvoidHighway
 
-        activeDestinationPoi = poi
         isReroutingInFlight = false
         navEngine.markPlanning(poi.name, mode)
         _uiState.update {
@@ -6765,14 +7014,42 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     waypoints = waypoints
                 )
                 if (Thread.currentThread().isInterrupted ||
-                    navSessionId.get() != sessionId ||
-                    navRouteRequestId.get() != reqId ||
                     storedAmapKey.isEmpty() ||
                     _uiState.value.isDemoMode
                 ) {
+                    val cancelOutcome = synchronized(navCoordinatorLock) {
+                        navRouteCoordinator.failOrCancelRouteRequest(reqToken.requestID)
+                    }
+                    if (cancelOutcome.isCurrentRequest) {
+                        navEngine.markPlanningFailed()
+                        activeDestinationPoi = cancelOutcome.activeDestination
+                        val restoredHud = NavigationRouteSessionCoordinator.resolveHUDStateAfterPlanningEnded(
+                            outcome = cancelOutcome,
+                            engineRestoredHUD = navEngine.currentActiveNavigationHUDState(),
+                            fallbackMode = mode,
+                            isCancellation = true
+                        )
+                        _uiState.update {
+                            it.copy(
+                                isPlanningNavRoute = false,
+                                navHudState = restoredHud ?: it.navHudState
+                            )
+                        }
+                    }
                     return@submit
                 }
+                val committedSessionId = synchronized(navCoordinatorLock) {
+                    navRouteCoordinator.commitNewSession(reqToken.requestID, poi)
+                } ?: return@submit
+                navSessionId.set(committedSessionId)
+                activeDestinationPoi = poi
+                decoupledNavDriver.resetSessionState()
                 navEngine.startRoute(route, uptimeSec(), isReroute = false)
+                GlobalNavigationEnergyOverlay.beginNavigationSession(
+                    sessionID = committedSessionId,
+                    destinationName = route.destinationName,
+                    initialTotalDistanceMeters = route.totalDistanceMeters
+                )
                 voiceCoach.isEnabled = _uiState.value.navVoiceEnabled
                 voiceCoach.beginSession(route.destinationName, route.totalDistanceMeters, isReroute = false)
                 recordRecentDestination(poi)
@@ -6788,6 +7065,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                         navInfoMessage = readyMsg
                     )
                 }
+                syncBackgroundPowerState()
+                if (_uiState.value.keepAliveEnabled && !_uiState.value.isStreamingToNinebot && appForeground) {
+                    DashboardForegroundService.start(appContext, "NinebotDash 正在后台骑行导航")
+                }
                 appendLog(
                     String.format(
                         Locale.US,
@@ -6802,22 +7083,33 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     "NAV"
                 )
             } catch (t: Throwable) {
-                if (t is InterruptedException || Thread.currentThread().isInterrupted) {
-                    if (navSessionId.get() == sessionId && navRouteRequestId.get() == reqId) {
-                        _uiState.update { it.copy(isPlanningNavRoute = false) }
+                val isCancel = t is InterruptedException || Thread.currentThread().isInterrupted
+                val outcome = synchronized(navCoordinatorLock) {
+                    navRouteCoordinator.failOrCancelRouteRequest(reqToken.requestID)
+                }
+                if (!outcome.isCurrentRequest) return@submit
+                navEngine.markPlanningFailed()
+                activeDestinationPoi = outcome.activeDestination
+                val restoredHud = NavigationRouteSessionCoordinator.resolveHUDStateAfterPlanningEnded(
+                    outcome = outcome,
+                    engineRestoredHUD = navEngine.currentActiveNavigationHUDState(),
+                    fallbackMode = mode,
+                    isCancellation = isCancel
+                )
+                if (isCancel) {
+                    _uiState.update {
+                        it.copy(
+                            isPlanningNavRoute = false,
+                            navHudState = restoredHud ?: it.navHudState
+                        )
                     }
                     return@submit
-                }
-                if (navSessionId.get() != sessionId || navRouteRequestId.get() != reqId) return@submit
-                navEngine.markPlanningFailed()
-                if (navEngine.currentRoute == null) {
-                    activeDestinationPoi = null
                 }
                 val msg = uiMessageForNavError(t, "路线规划失败，请稍后重试")
                 _uiState.update {
                     it.copy(
                         isPlanningNavRoute = false,
-                        navHudState = if (navEngine.currentRoute == null) NavigationHUDState(status = NavigationStatus.ERROR, travelMode = mode) else it.navHudState,
+                        navHudState = restoredHud ?: it.navHudState,
                         navErrorMessage = msg
                     )
                 }
@@ -6827,12 +7119,17 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     }
 
     fun stopNavigation() {
-        navSessionId.incrementAndGet()
-        navRouteRequestId.incrementAndGet()
+        synchronized(navCoordinatorLock) {
+            navRouteCoordinator.endSession()
+            navRouteRequestId.set(navRouteCoordinator.routeRequestID)
+        }
+        navSessionId.set(0L)
         activeRouteFuture?.cancel(true)
         activeRouteFuture = null
         activeDestinationPoi = null
         navEngine.stopNavigation()
+        decoupledNavDriver.resetSessionState()
+        GlobalNavigationEnergyOverlay.endNavigationSession()
         voiceCoach.endSession(keepSpeaking = false)
         darkMapTiles.clearCache()
         renderer.setDynamicMapBackdrop(null)
@@ -6846,6 +7143,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 navInfoMessage = null
             )
         }
+        syncBackgroundPowerState()
+        if (!_uiState.value.isStreamingToNinebot) {
+            DashboardForegroundService.stop(appContext)
+        }
         appendLog("已结束高德骑行导航", "NAV")
     }
 
@@ -6856,14 +7157,23 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     ) {
         val label = if (destinationName.isEmpty()) "目的地" else "「$destinationName」"
         appendLog("已到达终点$label，已自动停止导航", "NAV")
-        if (!navSessionId.compareAndSet(expectedSessionId, expectedSessionId + 1L)) {
-            return
+        val ended = synchronized(navCoordinatorLock) {
+            if (expectedSessionId == 0L || navRouteCoordinator.activeSessionID != expectedSessionId) {
+                false
+            } else {
+                navRouteCoordinator.endSession()
+                navRouteRequestId.set(navRouteCoordinator.routeRequestID)
+                navSessionId.set(0L)
+                true
+            }
         }
-        navRouteRequestId.incrementAndGet()
+        if (!ended) return
         activeRouteFuture?.cancel(true)
         activeRouteFuture = null
         activeDestinationPoi = null
         navEngine.stopNavigation()
+        decoupledNavDriver.resetSessionState()
+        GlobalNavigationEnergyOverlay.endNavigationSession()
         voiceCoach.announceArrival(destinationName)
         voiceCoach.endSession(keepSpeaking = true)
         if (!keepMapBackdrop) {
@@ -6879,6 +7189,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 navInfoMessage = "已到达$label，导航已自动结束"
             )
         }
+        syncBackgroundPowerState()
+        if (!_uiState.value.isStreamingToNinebot) {
+            DashboardForegroundService.stop(appContext)
+        }
     }
 
     fun clearRecentNavDestinations() {
@@ -6891,8 +7205,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         val key = storedAmapKey
         val current = navEngine.currentRoute ?: return
         if (key.isEmpty()) return
-        val sessionId = navSessionId.get()
-        val reqId = navRouteRequestId.incrementAndGet()
+        val rerouteToken = synchronized(navCoordinatorLock) {
+            navRouteCoordinator.beginRerouteRequest()
+        } ?: return
+        navRouteRequestId.set(rerouteToken.requestID)
         isReroutingInFlight = true
         appendLog("检测到偏航，自动重新规划至「${current.destinationName}」", "NAV")
         val avoidHighway = _uiState.value.navMotorcycleAvoidHighway
@@ -6909,27 +7225,35 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     avoidHighwayForMotorcycle = avoidHighway,
                     waypoints = remainingWaypoints
                 )
-                if (Thread.currentThread().isInterrupted ||
-                    navSessionId.get() != sessionId ||
-                    navRouteRequestId.get() != reqId ||
-                    storedAmapKey.isEmpty() ||
-                    _uiState.value.isDemoMode ||
-                    navEngine.currentRoute == null
-                ) {
+                val canApply = !Thread.currentThread().isInterrupted &&
+                    storedAmapKey.isNotEmpty() &&
+                    !_uiState.value.isDemoMode &&
+                    navEngine.currentRoute != null &&
+                    synchronized(navCoordinatorLock) {
+                        navRouteCoordinator.canApplyReroute(rerouteToken.requestID, rerouteToken.sessionID)
+                    }
+                if (!canApply) {
                     return@submit
                 }
                 navEngine.startRoute(route, uptimeSec(), isReroute = true)
+                GlobalNavigationEnergyOverlay.markRerouted(rerouteToken.sessionID, route.totalDistanceMeters)
                 voiceCoach.beginSession(route.destinationName, route.totalDistanceMeters, isReroute = true)
                 appendLog(String.format(Locale.US, "偏航重算成功：新距离=%.0fm", route.totalDistanceMeters), "NAV")
             } catch (t: Throwable) {
                 if (t is InterruptedException || Thread.currentThread().isInterrupted) return@submit
-                if (navSessionId.get() != sessionId || navRouteRequestId.get() != reqId) return@submit
+                val stillValid = synchronized(navCoordinatorLock) {
+                    navRouteCoordinator.canApplyReroute(rerouteToken.requestID, rerouteToken.sessionID)
+                }
+                if (!stillValid) return@submit
                 if (navEngine.currentRoute != null) {
                     navEngine.markRerouteFailed()
                 }
                 appendLog("偏航重算失败（保留原路线等待恢复，code=${diagnosticCategoryForNavError(t)}）", "NAV")
             } finally {
-                if (navSessionId.get() == sessionId && navRouteRequestId.get() == reqId) {
+                val stillCurrent = synchronized(navCoordinatorLock) {
+                    navRouteCoordinator.canApplyReroute(rerouteToken.requestID, rerouteToken.sessionID)
+                }
+                if (stillCurrent) {
                     isReroutingInFlight = false
                 }
             }

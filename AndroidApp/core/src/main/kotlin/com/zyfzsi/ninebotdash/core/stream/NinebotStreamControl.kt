@@ -754,6 +754,17 @@ object BackgroundPowerPolicy {
     ): Boolean = appForeground || hasHttpStreamClients || (isStreaming && streamerAcceptsVideoFrames)
 
     /**
+     * Returns true when active navigation must keep advancing on the low-frequency (1 Hz)
+     * background telemetry path because high-FPS video rendering is paused
+     * (e.g. screen locked before vehicle unlock / auto-cast, or mid-ride stream drop).
+     */
+    fun shouldRunBackgroundNavigationCompute(
+        navigationActive: Boolean,
+        isDemoMode: Boolean,
+        shouldRunRenderLoop: Boolean
+    ): Boolean = navigationActive && !isDemoMode && !shouldRunRenderLoop
+
+    /**
      * Returns true when vehicle BLE should throttle down to low-power background standby
      * (0.5 Hz power/lock register polling, balanced connection priority, no background connect scan).
      */
@@ -775,6 +786,168 @@ object BackgroundPowerPolicy {
         hasHttpStreamClients: Boolean = false,
         powerSavingEnabled: Boolean = true
     ): Boolean = powerSavingEnabled && !appForeground && !isStreaming && !hasHttpStreamClients
+
+    /**
+     * Unified input snapshot for evaluating background dashboard Wi-Fi, BLE scan, and idle 5013 probe policy
+     * (WIFI-01 / WIFI-02). Exact 1:1 port of Swift `BackgroundPowerPolicy.DashboardWiFiBackgroundInput`.
+     */
+    data class DashboardWiFiBackgroundInput(
+        val appForeground: Boolean,
+        val powerSavingEnabled: Boolean,
+        val isStreaming: Boolean,
+        val hasHTTPStreamClients: Boolean,
+        val isVehicleBLEConnected: Boolean,
+        val hasEverConnectedBLE: Boolean,
+        val autoConnectAndCastEnabled: Boolean,
+        val hasDetectedDashboardWiFi: Boolean,
+        val isUnambiguousDashboardSubnet: Boolean,
+        val isAmbiguousSubnetSuppressed: Boolean,
+        val hasActivePendingAutoCastWindow: Boolean,
+        val hasAutoCastDelayTarget: Boolean,
+        val stoppedByDashboardExit: Boolean,
+        val idle5013ConsecutiveMisses: Int
+    ) {
+        val clampedIdle5013ConsecutiveMisses: Int
+            get() = max(0, idle5013ConsecutiveMisses)
+    }
+
+    /**
+     * Pure decision emitted by [evaluateDashboardWiFiBackground].
+     * Exact 1:1 port of Swift `BackgroundPowerPolicy.DashboardWiFiBackgroundDecision`.
+     */
+    data class DashboardWiFiBackgroundDecision(
+        val isAmbiguousHomeQuiet: Boolean,
+        val allowBackgroundConnectScan: Boolean,
+        val shouldRunPeriodicWiFiPoll: Boolean,
+        val idle5013ProbeIntervalSec: Double?
+    )
+
+    /**
+     * Evaluates dashboard Wi-Fi background policy:
+     * - Home ambiguous subnet (e.g. 192.168.1.x / 192.168.0.x) quiet mode silences background BLE connect scans
+     *   and periodic Wi-Fi polling INDEPENDENT of [DashboardWiFiBackgroundInput.powerSavingEnabled] (WIFI-01).
+     * - Idle 5013 probe interval backs off from 3.0s to 30.0s after 3 consecutive misses on ambiguous subnets (WIFI-02).
+     */
+    fun evaluateDashboardWiFiBackground(
+        input: DashboardWiFiBackgroundInput
+    ): DashboardWiFiBackgroundDecision {
+        val bleStandby = shouldUseBleBackgroundStandby(
+            appForeground = input.appForeground,
+            isStreaming = input.isStreaming,
+            hasHttpStreamClients = input.hasHTTPStreamClients,
+            powerSavingEnabled = input.powerSavingEnabled
+        )
+        val isAmbiguousHomeQuiet = input.hasDetectedDashboardWiFi &&
+            !input.isUnambiguousDashboardSubnet &&
+            !input.isVehicleBLEConnected &&
+            !input.isStreaming &&
+            !input.hasHTTPStreamClients &&
+            (input.isAmbiguousSubnetSuppressed || !input.appForeground)
+
+        val allowBackgroundConnectScan = if (!input.appForeground && isAmbiguousHomeQuiet) {
+            false
+        } else {
+            !bleStandby ||
+                (input.hasActivePendingAutoCastWindow && input.isUnambiguousDashboardSubnet) ||
+                input.hasAutoCastDelayTarget
+        }
+
+        val shouldRunPeriodicWiFiPoll = input.hasEverConnectedBLE &&
+            input.autoConnectAndCastEnabled &&
+            !isAmbiguousHomeQuiet &&
+            (input.appForeground || !input.powerSavingEnabled)
+
+        val idle5013ProbeIntervalSec: Double? = if (!input.isStreaming &&
+            input.stoppedByDashboardExit &&
+            input.hasDetectedDashboardWiFi &&
+            (input.isUnambiguousDashboardSubnet || input.isVehicleBLEConnected)
+        ) {
+            if (!input.isUnambiguousDashboardSubnet && input.clampedIdle5013ConsecutiveMisses >= 3) {
+                30.0
+            } else {
+                3.0
+            }
+        } else {
+            null
+        }
+
+        return DashboardWiFiBackgroundDecision(
+            isAmbiguousHomeQuiet = isAmbiguousHomeQuiet,
+            allowBackgroundConnectScan = allowBackgroundConnectScan,
+            shouldRunPeriodicWiFiPoll = shouldRunPeriodicWiFiPoll,
+            idle5013ProbeIntervalSec = idle5013ProbeIntervalSec
+        )
+    }
+}
+
+/**
+ * Deduplicating applier for [BackgroundPowerPolicy.evaluateDashboardWiFiBackground] (WIFI-01 / WIFI-02).
+ * Exact 1:1 port of Swift `DashboardWiFiBackgroundApplier`.
+ */
+class DashboardWiFiBackgroundApplier {
+    data class AppliedSnapshot(
+        val inBackground: Boolean,
+        val pauseXiaoha: Boolean,
+        val bleStandby: Boolean,
+        val decision: BackgroundPowerPolicy.DashboardWiFiBackgroundDecision
+    )
+
+    data class ApplyResult(
+        val decision: BackgroundPowerPolicy.DashboardWiFiBackgroundDecision,
+        val bleStandby: Boolean,
+        val shouldUpdateBLEStandby: Boolean,
+        val shouldUpdateTransportBackground: Boolean,
+        val shouldUpdateWiFiTimer: Boolean
+    )
+
+    var lastApplied: AppliedSnapshot? = null
+        private set
+
+    fun reset() {
+        lastApplied = null
+    }
+
+    fun apply(
+        input: BackgroundPowerPolicy.DashboardWiFiBackgroundInput,
+        pauseXiaoha: Boolean,
+        force: Boolean = false
+    ): ApplyResult {
+        val bleStandby = BackgroundPowerPolicy.shouldUseBleBackgroundStandby(
+            appForeground = input.appForeground,
+            isStreaming = input.isStreaming,
+            hasHttpStreamClients = input.hasHTTPStreamClients,
+            powerSavingEnabled = input.powerSavingEnabled
+        )
+        val decision = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(input)
+        val next = AppliedSnapshot(
+            inBackground = !input.appForeground,
+            pauseXiaoha = pauseXiaoha,
+            bleStandby = bleStandby,
+            decision = decision
+        )
+        val prev = lastApplied
+        lastApplied = next
+        if (force || prev == null) {
+            return ApplyResult(
+                decision = decision,
+                bleStandby = bleStandby,
+                shouldUpdateBLEStandby = true,
+                shouldUpdateTransportBackground = true,
+                shouldUpdateWiFiTimer = true
+            )
+        }
+        return ApplyResult(
+            decision = decision,
+            bleStandby = bleStandby,
+            shouldUpdateBLEStandby = prev.bleStandby != next.bleStandby,
+            shouldUpdateTransportBackground = prev.inBackground != next.inBackground ||
+                prev.pauseXiaoha != next.pauseXiaoha ||
+                prev.bleStandby != next.bleStandby ||
+                prev.decision.allowBackgroundConnectScan != next.decision.allowBackgroundConnectScan,
+            shouldUpdateWiFiTimer = prev.decision.shouldRunPeriodicWiFiPoll != next.decision.shouldRunPeriodicWiFiPoll ||
+                prev.decision.idle5013ProbeIntervalSec != next.decision.idle5013ProbeIntervalSec
+        )
+    }
 }
 
 /**

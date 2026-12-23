@@ -3770,7 +3770,7 @@ class NinebotDashCoreTest {
         assertEquals(2, client.telemetry.gearRaw)
         val readReqs = vehicle.auditedRequests.filter { !it.isHandshake && it.command == 0x01 }
         assertFalse(readReqs.any { it.board == 0x01 && (it.register == 0x26 || it.register == 0xBD) })
-        assertFalse(readReqs.any { it.board == 0x01 && (it.register == 0xB9 || it.register == 0xBA) })
+        assertFalse(readReqs.any { it.board == 0x01 && it.register == 0xBA })
 
         // 2. Single transient TPMS timeout must preserve existing reading and recover on fast retry cooldown
         val failsBefore = client.readStats.second
@@ -6073,5 +6073,67 @@ class NinebotDashCoreTest {
         assertEquals(0.0, stats.renderMsP50, 0.001)
         assertEquals(0.0, stats.renderMsP95, 0.001)
         assertEquals(0L, stats.keyframeDeferrals)
+    }
+
+    @Test
+    fun testExternalControllerYieldModePollsTripDistanceWithinFreshnessBudgetWithoutSpeedOrPowerInterference() {
+        val transport = MockBLETransport()
+        val vehicle = MockNinebotV2VehicleResponder(VEC_SN, VEC_BLE_KEY_HEX_16).apply {
+            setRegisterUInt16LE(0x01, 0x26, 450)  // 45.0 km/h (must NOT be polled in yield mode)
+            setRegisterInt16LE(0x01, 0xBD, 1800)  // 1800 W (must NOT be polled in yield mode)
+            setRegisterUInt16LE(0x01, 0xB2, 0xD801)
+            setRegisterUInt16LE(0x01, 0xB5, 78)
+            setRegisterUInt16LE(0x01, 0x33, 7450)
+            setRegisterUInt16LE(0x01, 0x25, 420)
+            setRegisterUInt16LE(0x01, 0xB9, 123)   // 12.3 km trip distance
+            setRegisterUInt16LE(0x09, 0x03, 0x057E)
+            attach(transport)
+        }
+        val fastTiming = NinebotBLETelemetryClient.TimingConfig(
+            authTimeoutSec = 1.0,
+            requestTimeoutSec = 0.05,
+            pollIntervalSec = 0.01,
+            externalControllerYieldPollIntervalSec = 0.015,
+            registerCooldownSec = 0.5,
+            maxRegisterCooldownSec = 2.0,
+            maxConsecutiveTimeouts = 4,
+            maxConsecutiveMACErrors = 2,
+            reconnectBaseDelaySec = 0.1,
+            reconnectMaxDelaySec = 0.2
+        )
+        val client = NinebotBLETelemetryClient(transport, fastTiming)
+        client.setExternalControllerYieldMode(true)
+        client.connect(NinebotBLECredentials(VEC_SN, VEC_BLE_KEY_HEX_16), NinebotVehicleProfile.DEFAULT_TWO_WHEELER)
+
+        // Wait for at least 2 polls of TRIP_DISTANCE (0x01:0xB9) to verify continuous refresh
+        val d1 = System.currentTimeMillis() + 2500L
+        while (System.currentTimeMillis() < d1 &&
+            vehicle.auditedRequests.count { !it.isHandshake && it.command == 0x01 && it.board == 0x01 && it.register == 0xB9 } < 2
+        ) {
+            Thread.sleep(10)
+        }
+        client.syncBarrier()
+        assertEquals(12.3, client.telemetry.tripDistanceKm ?: -1.0, 0.01)
+
+        // Advance odometer by 0.1 km and verify yield mode picks it up promptly
+        vehicle.setRegisterUInt16LE(0x01, 0xB9, 124)
+        val d2 = System.currentTimeMillis() + 2500L
+        while (System.currentTimeMillis() < d2 && kotlin.math.abs((client.telemetry.tripDistanceKm ?: 0.0) - 12.4) > 0.01) {
+            Thread.sleep(10)
+        }
+        client.syncBarrier()
+        assertEquals(12.4, client.telemetry.tripDistanceKm ?: -1.0, 0.01)
+
+        val readReqs = vehicle.auditedRequests.filter { !it.isHandshake && it.command == 0x01 }
+        val tripDistPolls = readReqs.count { it.board == 0x01 && it.register == 0xB9 }
+        assertTrue("Expected continuous TRIP_DISTANCE (0x01:0xB9) polling in yield mode, got $tripDistPolls", tripDistPolls >= 2)
+        // Must preserve external controller speed/power priority: zero 0x26 or 0xBD reads
+        assertFalse("Yield mode must never poll speed (0x01:0x26)", readReqs.any { it.board == 0x01 && it.register == 0x26 })
+        assertFalse("Yield mode must never poll power (0x01:0xBD)", readReqs.any { it.board == 0x01 && it.register == 0xBD })
+
+        // Verify standard timing cycle math: 8 low-freq entries * 1.2s = 9.6s << 45.0s staleness window
+        val stdInterval = NinebotBLETelemetryClient.TimingConfig.STANDARD.externalControllerYieldPollIntervalSec
+        assertTrue("Max yield low-freq cycle (${8.0 * stdInterval}s) must stay well below 45s staleness window", 8.0 * stdInterval < 15.0)
+        client.shutdown()
     }
 }

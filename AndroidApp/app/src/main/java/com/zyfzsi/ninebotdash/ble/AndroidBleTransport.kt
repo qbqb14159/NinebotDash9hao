@@ -41,7 +41,13 @@ import com.zyfzsi.ninebotdash.core.bms.AutoDetectBMSDriver
 import com.zyfzsi.ninebotdash.core.bms.BMSBLECharacteristic
 import com.zyfzsi.ninebotdash.core.bms.BMSBLEProfile
 import com.zyfzsi.ninebotdash.core.bms.BMSBLETransport
+import com.zyfzsi.ninebotdash.core.bms.BMSConnectionLifecycleCoordinator
+import com.zyfzsi.ninebotdash.core.bms.BMSDeviceTargetMatcher
+import com.zyfzsi.ninebotdash.core.bms.BMSDiscoveredCandidate
+import com.zyfzsi.ninebotdash.core.bms.BMSDiscoveredCandidateCache
 import com.zyfzsi.ninebotdash.core.bms.BMSDriverRegistry
+import com.zyfzsi.ninebotdash.core.bms.BMSPhysicalPeripheralState
+import com.zyfzsi.ninebotdash.core.bms.BMSTerminationEventKind
 import com.zyfzsi.ninebotdash.core.controller.ControllerBLEProfile
 import com.zyfzsi.ninebotdash.core.controller.ControllerBLETransport
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerRegistry
@@ -396,6 +402,11 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     )
 
     // Independent tertiary GATT slot for smart BMS protection boards (runs simultaneously with Ninebot NUS & controller)
+    private val bmsLifecycle = BMSConnectionLifecycleCoordinator()
+    private val bmsCandidateCache = BMSDiscoveredCandidateCache()
+    private val bmsCancellingGattsByKey = LinkedHashMap<String, MutableList<BluetoothGatt>>()
+    private val bmsCancelDrainFuturesByKey = LinkedHashMap<String, ScheduledFuture<*>>()
+    private val bmsDeferredDevicesByKey = LinkedHashMap<String, BluetoothDevice>()
     @Volatile
     private var bmsGatt: BluetoothGatt? = null
     @Volatile
@@ -404,6 +415,12 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     private var bmsNotifyChar: BluetoothGattCharacteristic? = null
     @Volatile
     private var bmsActiveServiceUuid: String? = null
+    @Volatile
+    private var bmsActiveNotifyKey: String? = null
+    @Volatile
+    private var bmsActiveAttemptToken: Long = 0L
+    @Volatile
+    private var bmsActiveChannelToken: Long = 0L
     @Volatile
     private var bmsProfile: BMSBLEProfile? = null
     @Volatile
@@ -443,6 +460,9 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         override var onDisconnected: ((String?) -> Unit)? = null
         override var onNotification: ((ByteArray) -> Unit)? = null
         override var onLog: ((String) -> Unit)? = null
+        override var onConnectedAttempt: ((attemptToken: Long, deviceName: String, deviceID: String, activeServiceUUID: String?) -> Unit)? = null
+        override var onDisconnectedAttempt: ((attemptToken: Long, reason: String?) -> Unit)? = null
+        override var onNotificationAttempt: ((attemptToken: Long, payload: ByteArray) -> Unit)? = null
 
         override fun startScan() {
             worker.execute {
@@ -460,21 +480,44 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         }
 
         override fun connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile) {
+            connect(deviceID, nameHint, profile, attemptToken = 0L)
+        }
+
+        override fun connect(deviceID: String?, nameHint: String, profile: BMSBLEProfile, attemptToken: Long) {
             worker.execute {
-                cleanupBmsGatt(closeGatt = true)
+                val cleanId = BMSDeviceTargetMatcher.normalizedUUID(deviceID)
+                val cleanHint = nameHint.trim()
+                val action = bmsLifecycle.beginRequest(
+                    attemptToken = attemptToken,
+                    targetDeviceID = cleanId,
+                    nameHint = cleanHint
+                )
+                if (action is BMSConnectionLifecycleCoordinator.BeginRequestAction.CancelPeripheral) {
+                    cancelActiveBmsGattWithDrainOnWorker(action.peripheralKey)
+                } else {
+                    cleanupBmsGatt(closeGatt = true)
+                }
+                bmsActiveAttemptToken = attemptToken
+                bmsActiveChannelToken = 0L
                 bmsProfile = profile
-                bmsPendingAddress = deviceID?.trim()?.uppercase()?.takeIf { it.isNotEmpty() }
-                bmsPendingNameHint = nameHint.trim().takeIf { it.isNotEmpty() }
+                bmsPendingAddress = cleanId
+                bmsPendingNameHint = cleanHint.takeIf { it.isNotEmpty() }
                 attemptBmsConnectOnWorker()
             }
         }
 
         override fun disconnect() {
             worker.execute {
+                val action = bmsLifecycle.cancelAll()
                 bmsPendingAddress = null
                 bmsPendingNameHint = null
                 bmsProfile = null
-                cleanupBmsGatt(closeGatt = true)
+                bmsDeferredDevicesByKey.clear()
+                if (action is BMSConnectionLifecycleCoordinator.BeginRequestAction.CancelPeripheral) {
+                    cancelActiveBmsGattWithDrainOnWorker(action.peripheralKey)
+                } else {
+                    cleanupBmsGatt(closeGatt = true)
+                }
                 syncUnderlyingScanOnWorker()
             }
         }
@@ -538,10 +581,12 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     stopXiaohaCycleOnWorker()
                     cleanupGatt(closeGatt = true)
                     cleanupControllerGatt(closeGatt = true)
+                    val bmsToken = bmsLifecycle.handleBluetoothUnavailable() ?: bmsActiveAttemptToken
+                    forceClearAllBmsCancelDrainsOnWorker()
                     cleanupBmsGatt(closeGatt = true)
                     onDisconnected?.invoke("系统蓝牙已关闭")
                     controllerChannelAdapter.onDisconnected?.invoke(controllerClientAttemptToken, "系统蓝牙已关闭")
-                    bmsChannelAdapter.onDisconnected?.invoke("系统蓝牙已关闭")
+                    emitBmsDisconnectedOnWorker(bmsToken, "系统蓝牙已关闭")
                 }
             } else {
                 worker.execute {
@@ -1466,24 +1511,34 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                 }
             }
 
-            // Independent Smart BMS scan matching (supports saved MAC replacement & name matching)
-            val bmsTargetName = bmsPendingNameHint
-            val bmsNameMatched = !bmsTargetName.isNullOrEmpty() &&
-                (matchesControllerNameHint(advName, bmsTargetName) || matchesControllerNameHint(devName, bmsTargetName))
-            val bmsMacMatched = !bmsPendingAddress.isNullOrEmpty() &&
-                dev.address.equals(bmsPendingAddress, ignoreCase = true)
+            // Independent Smart BMS scan matching with field-level candidate cache & strict UUID matcher (NAV-17/21/24)
             val notCtrlDevice = controllerGatt?.device?.address != dev.address
-            val bmsCanSwitchFromStaleMac = bmsFallbackScanWhileConnecting && bmsConnectedAddress == null
-            if (notNinebotDevice && notCtrlDevice && (bmsGatt == null || bmsCanSwitchFromStaleMac) && (bmsMacMatched || bmsNameMatched)) {
+            if (notNinebotDevice && notCtrlDevice && !discovered.isNinebotCandidate) {
+                val advNameOrNull = advName.takeIf { it.isNotEmpty() }
+                val devNameOrNull = devName.takeIf { it.isNotEmpty() }
                 worker.execute {
+                    val candidate = bmsCandidateCache.upsert(
+                        peripheralKey = dev.address,
+                        advertisedName = advNameOrNull,
+                        peripheralName = devNameOrNull
+                    )
+                    val bmsCanSwitchFromStaleMac = bmsFallbackScanWhileConnecting && bmsConnectedAddress == null
                     val stillEligible = activeGatt?.device?.address != dev.address &&
                         controllerGatt?.device?.address != dev.address &&
                         bmsProfile != null &&
                         bmsConnectedAddress == null &&
-                        (bmsGatt == null || bmsFallbackScanWhileConnecting)
-                    if (stillEligible) {
-                        bmsChannelAdapter.onLog?.invoke("扫描命中目标 BMS $localName (RSSI=${result.rssi} dBm, ${dev.address})，正在建链…")
-                        initiateBmsGattConnection(dev, isSavedMacAttempt = false)
+                        (bmsGatt == null || bmsCanSwitchFromStaleMac)
+                    if (!stillEligible) return@execute
+                    val targetMatched = BMSDeviceTargetMatcher.matches(
+                        configuredDeviceID = bmsPendingAddress,
+                        nameHint = bmsPendingNameHint,
+                        candidateDeviceID = dev.address,
+                        candidateNames = candidate.candidateNames
+                    )
+                    if (targetMatched) {
+                        val label = candidate.displayName.ifEmpty { dev.address }
+                        bmsChannelAdapter.onLog?.invoke("扫描命中目标 BMS $label (RSSI=${result.rssi} dBm, ${dev.address})，正在建链…")
+                        initiateBmsCandidateOnWorker(dev, candidate, isSavedMacAttempt = false)
                     }
                 }
             }
@@ -2612,6 +2667,145 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
 
     // ==================== Smart BMS Tertiary GATT Channel ====================
 
+    private fun bmsPeripheralKey(address: String?): String =
+        BMSDeviceTargetMatcher.normalizedUUID(address) ?: address.orEmpty()
+
+    private fun emitBmsConnectedOnWorker(attemptToken: Long, devName: String, devAddr: String, svcUuid: String?) {
+        val cb = bmsChannelAdapter.onConnectedAttempt
+        if (cb != null && attemptToken != 0L) {
+            cb.invoke(attemptToken, devName, devAddr, svcUuid)
+        } else {
+            bmsChannelAdapter.onConnected?.invoke(devName, devAddr, svcUuid)
+        }
+    }
+
+    private fun emitBmsDisconnectedOnWorker(attemptToken: Long, reason: String?) {
+        val cb = bmsChannelAdapter.onDisconnectedAttempt
+        if (cb != null && attemptToken != 0L) {
+            cb.invoke(attemptToken, reason)
+        } else {
+            bmsChannelAdapter.onDisconnected?.invoke(reason)
+        }
+    }
+
+    private fun emitBmsNotification(attemptToken: Long, payload: ByteArray) {
+        val cb = bmsChannelAdapter.onNotificationAttempt
+        if (cb != null && attemptToken != 0L) {
+            cb.invoke(attemptToken, payload)
+        } else {
+            bmsChannelAdapter.onNotification?.invoke(payload)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun observeBmsPhysicalStateOnWorker(device: BluetoothDevice?): BMSPhysicalPeripheralState {
+        if (device == null || !hasPermissions(appContext)) return BMSPhysicalPeripheralState.UNKNOWN
+        return when (runCatching { btManager?.getConnectionState(device, BluetoothProfile.GATT) }.getOrNull()) {
+            BluetoothProfile.STATE_CONNECTED -> BMSPhysicalPeripheralState.CONNECTED
+            BluetoothProfile.STATE_CONNECTING -> BMSPhysicalPeripheralState.CONNECTING
+            BluetoothProfile.STATE_DISCONNECTING -> BMSPhysicalPeripheralState.DISCONNECTING
+            BluetoothProfile.STATE_DISCONNECTED -> BMSPhysicalPeripheralState.DISCONNECTED
+            else -> BMSPhysicalPeripheralState.UNKNOWN
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun cancelActiveBmsGattWithDrainOnWorker(peripheralKey: String) {
+        val g = bmsGatt
+        cleanupBmsGatt(closeGatt = false)
+        if (g != null && hasPermissions(appContext)) {
+            bmsCancellingGattsByKey.getOrPut(peripheralKey) { ArrayList() }.add(g)
+            runCatching { g.disconnect() }
+        }
+        scheduleBmsCancelDrainTimeoutOnWorker(peripheralKey)
+    }
+
+    private fun cancelBmsCancelDrainFutureOnWorker(peripheralKey: String) {
+        bmsCancelDrainFuturesByKey.remove(peripheralKey)?.cancel(false)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun forceClearAllBmsCancelDrainsOnWorker() {
+        for ((_, fut) in bmsCancelDrainFuturesByKey) {
+            fut.cancel(false)
+        }
+        bmsCancelDrainFuturesByKey.clear()
+        if (hasPermissions(appContext)) {
+            for ((_, gatts) in bmsCancellingGattsByKey) {
+                for (g in gatts) {
+                    runCatching { g.disconnect() }
+                    runCatching { g.close() }
+                }
+            }
+        }
+        bmsCancellingGattsByKey.clear()
+        bmsDeferredDevicesByKey.clear()
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun scheduleBmsCancelDrainTimeoutOnWorker(peripheralKey: String) {
+        cancelBmsCancelDrainFutureOnWorker(peripheralKey)
+        bmsCancelDrainFuturesByKey[peripheralKey] = worker.schedule({
+            bmsCancelDrainFuturesByKey.remove(peripheralKey)
+            val cancellingGatts = bmsCancellingGattsByKey[peripheralKey].orEmpty()
+            val refDevice = cancellingGatts.firstOrNull()?.device ?: bmsDeferredDevicesByKey[peripheralKey]
+            val observedState = observeBmsPhysicalStateOnWorker(refDevice)
+            when (val action = bmsLifecycle.handleCancelDrainTimeout(peripheralKey, observedState)) {
+                is BMSConnectionLifecycleCoordinator.TerminationAction.RetryCancel -> {
+                    if (hasPermissions(appContext)) {
+                        for (g in cancellingGatts) {
+                            runCatching { g.disconnect() }
+                        }
+                    }
+                    scheduleBmsCancelDrainTimeoutOnWorker(action.peripheralKey)
+                }
+
+                is BMSConnectionLifecycleCoordinator.TerminationAction.AbortDeferredDueToStuckCancel -> {
+                    val removed = bmsCancellingGattsByKey.remove(action.peripheralKey).orEmpty()
+                    if (hasPermissions(appContext)) {
+                        for (g in removed) {
+                            runCatching { g.disconnect() }
+                            runCatching { g.close() }
+                        }
+                    }
+                    bmsDeferredDevicesByKey.remove(action.peripheralKey)
+                    bmsChannelAdapter.onLog?.invoke("旧 BMS 连接在重试断开后仍未释放，中止本次挂起建链并交由重连退避处理")
+                    emitBmsDisconnectedOnWorker(action.attemptToken, "旧 BMS 连接释放超时")
+                }
+
+                is BMSConnectionLifecycleCoordinator.TerminationAction.StartDeferredConnect -> {
+                    val removed = bmsCancellingGattsByKey.remove(action.peripheralKey).orEmpty()
+                    if (hasPermissions(appContext)) {
+                        for (g in removed) {
+                            runCatching { g.close() }
+                        }
+                    }
+                    val deferredDev = bmsDeferredDevicesByKey.remove(action.peripheralKey)
+                    if (deferredDev != null) {
+                        startPhysicalBmsGattConnectionOnWorker(
+                            device = deferredDev,
+                            attemptToken = action.attemptToken,
+                            isSavedMacAttempt = action.isSavedUUIDAttempt
+                        )
+                    } else {
+                        attemptBmsConnectOnWorker()
+                    }
+                }
+
+                else -> {
+                    if (!bmsLifecycle.hasPendingCancel(peripheralKey)) {
+                        val removed = bmsCancellingGattsByKey.remove(peripheralKey).orEmpty()
+                        if (hasPermissions(appContext)) {
+                            for (g in removed) {
+                                runCatching { g.close() }
+                            }
+                        }
+                    }
+                }
+            }
+        }, 1_500L, TimeUnit.MILLISECONDS)
+    }
+
     @SuppressLint("MissingPermission")
     private fun emitConnectedBmsDevicesOnWorker() {
         val adapter = btAdapter ?: return
@@ -2634,6 +2828,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
             )
             if (candidate.isNinebotCandidate) continue
             discoveredDevices[dev.address] = dev
+            bmsCandidateCache.upsert(peripheralKey = dev.address, peripheralName = name.takeIf { it.isNotEmpty() })
             bmsChannelAdapter.onDiscoveredDevice?.invoke(candidate)
         }
     }
@@ -2650,32 +2845,34 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         for (dev in gattConnected) {
             discoveredDevices[dev.address] = dev
         }
-        if (!targetMac.isNullOrEmpty()) {
-            gattConnected.firstOrNull { it.address.equals(targetMac, ignoreCase = true) }?.let { return it }
+        return gattConnected.firstOrNull { dev ->
+            val liveName = runCatching { dev.name }.getOrNull()
+            val cand = bmsCandidateCache.candidate(dev.address, livePeripheralName = liveName)
+            BMSDeviceTargetMatcher.matches(
+                configuredDeviceID = targetMac,
+                nameHint = targetName,
+                candidateDeviceID = dev.address,
+                candidateNames = cand.candidateNames
+            )
         }
-        if (!targetName.isNullOrEmpty()) {
-            return gattConnected.firstOrNull { dev ->
-                matchesControllerNameHint(runCatching { dev.name }.getOrNull(), targetName)
-            }
-        }
-        return null
     }
 
     @SuppressLint("MissingPermission")
     private fun attemptBmsConnectOnWorker() {
+        val token = bmsActiveAttemptToken
         val adapter = btAdapter
         if (adapter == null) {
-            bmsChannelAdapter.onDisconnected?.invoke("当前设备不支持 BLE")
+            emitBmsDisconnectedOnWorker(token, "当前设备不支持 BLE")
             return
         }
         if (!hasPermissions(appContext)) {
             bmsChannelAdapter.onLog?.invoke("未授予蓝牙扫描/连接权限，无法连接 BMS / 计量模块")
-            bmsChannelAdapter.onDisconnected?.invoke("未授予蓝牙权限")
+            emitBmsDisconnectedOnWorker(token, "未授予蓝牙权限")
             return
         }
         if (!adapter.isEnabled) {
             bmsChannelAdapter.onLog?.invoke("系统蓝牙未开启，等待开启后重试…")
-            bmsChannelAdapter.onDisconnected?.invoke("系统蓝牙已关闭")
+            emitBmsDisconnectedOnWorker(token, "系统蓝牙已关闭")
             return
         }
 
@@ -2683,30 +2880,42 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         val ctrlAddr = controllerGatt?.device?.address
         val savedMac = bmsPendingAddress
         if (savedMac != null && savedMac != ninebotAddr && savedMac != ctrlAddr && BluetoothAdapter.checkBluetoothAddress(savedMac)) {
-            val dev = runCatching { adapter.getRemoteDevice(savedMac) }.getOrNull()
+            val dev = discoveredDevices[savedMac] ?: runCatching { adapter.getRemoteDevice(savedMac) }.getOrNull()
             if (dev != null) {
+                val liveName = runCatching { dev.name }.getOrNull()
+                val cand = bmsCandidateCache.candidate(dev.address, livePeripheralName = liveName)
                 bmsChannelAdapter.onLog?.invoke("尝试直连上次记录的 BMS 地址 ($savedMac)…")
-                initiateBmsGattConnection(dev, isSavedMacAttempt = true)
+                initiateBmsCandidateOnWorker(dev, cand, isSavedMacAttempt = true)
                 return
             }
         }
 
         val connectedMatch = findConnectedBmsDeviceOnWorker()
         if (connectedMatch != null) {
-            val label = runCatching { connectedMatch.name }.getOrNull()?.takeIf { it.isNotBlank() } ?: connectedMatch.address
+            val liveName = runCatching { connectedMatch.name }.getOrNull()
+            val cand = bmsCandidateCache.candidate(connectedMatch.address, livePeripheralName = liveName)
+            val label = cand.displayName.ifEmpty { connectedMatch.address }
             bmsChannelAdapter.onLog?.invoke("发现系统已连的 BMS ($label · ${connectedMatch.address})，直接建链…")
-            initiateBmsGattConnection(connectedMatch, isSavedMacAttempt = false)
+            initiateBmsCandidateOnWorker(connectedMatch, cand, isSavedMacAttempt = false)
             return
         }
 
         val targetName = bmsPendingNameHint
-        if (!targetName.isNullOrEmpty()) {
+        if (savedMac == null && !targetName.isNullOrEmpty()) {
             val cached = discoveredDevices.values.firstOrNull { dev ->
-                dev.address != ninebotAddr && dev.address != ctrlAddr &&
-                    matchesControllerNameHint(runCatching { dev.name }.getOrNull(), targetName)
+                if (dev.address == ninebotAddr || dev.address == ctrlAddr) return@firstOrNull false
+                val liveName = runCatching { dev.name }.getOrNull()
+                val cand = bmsCandidateCache.candidate(dev.address, livePeripheralName = liveName)
+                BMSDeviceTargetMatcher.matches(
+                    configuredDeviceID = null,
+                    nameHint = targetName,
+                    candidateDeviceID = dev.address,
+                    candidateNames = cand.candidateNames
+                )
             }
             if (cached != null) {
-                initiateBmsGattConnection(cached, isSavedMacAttempt = false)
+                val cand = bmsCandidateCache.candidate(cached.address, livePeripheralName = runCatching { cached.name }.getOrNull())
+                initiateBmsCandidateOnWorker(cached, cand, isSavedMacAttempt = false)
                 return
             }
             bmsChannelAdapter.onLog?.invoke("正在扫描名称包含 $targetName 的 BMS / 计量模块…")
@@ -2715,16 +2924,53 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
             bmsChannelAdapter.onLog?.invoke("正在扫描目标 BMS / 计量模块 ($savedMac)…")
             syncUnderlyingScanOnWorker()
         } else {
-            bmsChannelAdapter.onDisconnected?.invoke("未指定 BMS / 计量模块设备")
+            emitBmsDisconnectedOnWorker(token, "未指定 BMS / 计量模块设备")
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun initiateBmsGattConnection(device: BluetoothDevice, isSavedMacAttempt: Boolean = false) {
+    private fun initiateBmsCandidateOnWorker(
+        device: BluetoothDevice,
+        candidate: BMSDiscoveredCandidate,
+        isSavedMacAttempt: Boolean
+    ) {
+        val key = bmsPeripheralKey(device.address)
+        val normalizedCandidate = candidate.copy(peripheralKey = key)
+        when (val action = bmsLifecycle.initiateCandidate(normalizedCandidate, isSavedUUIDAttempt = isSavedMacAttempt)) {
+            is BMSConnectionLifecycleCoordinator.InitiateAction.ConnectNow -> {
+                startPhysicalBmsGattConnectionOnWorker(
+                    device = device,
+                    attemptToken = action.attemptToken,
+                    isSavedMacAttempt = isSavedMacAttempt
+                )
+            }
+
+            is BMSConnectionLifecycleCoordinator.InitiateAction.DeferUntilCancelDrains -> {
+                bmsDeferredDevicesByKey[action.peripheralKey] = device
+                bmsChannelAdapter.onLog?.invoke("等待旧 BMS 物理链路释放完成后再发起新连接 (${device.address})…")
+                if (!bmsCancelDrainFuturesByKey.containsKey(action.peripheralKey)) {
+                    scheduleBmsCancelDrainTimeoutOnWorker(action.peripheralKey)
+                }
+            }
+
+            BMSConnectionLifecycleCoordinator.InitiateAction.RejectTargetMismatch,
+            BMSConnectionLifecycleCoordinator.InitiateAction.IgnoreNoActiveRequest -> Unit
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun startPhysicalBmsGattConnectionOnWorker(
+        device: BluetoothDevice,
+        attemptToken: Long,
+        isSavedMacAttempt: Boolean
+    ) {
         cleanupBmsGatt(closeGatt = true)
+        bmsActiveAttemptToken = attemptToken
+        bmsActiveChannelToken = 1L
         bmsWriteChar = null
         bmsNotifyChar = null
         bmsActiveServiceUuid = null
+        bmsActiveNotifyKey = null
         bmsNotifiedReady = false
         bmsServicesDiscoveryStarted = false
         bmsServicesDiscovered = false
@@ -2739,7 +2985,8 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     bmsChannelAdapter.onLog?.invoke("上次记录的 BMS 地址 (${device.address}) 暂未响应，自动切换广播扫描兜底…")
                     val alt = findConnectedBmsDeviceOnWorker(excludingAddress = device.address)
                     if (alt != null) {
-                        initiateBmsGattConnection(alt, isSavedMacAttempt = false)
+                        val altCand = bmsCandidateCache.candidate(alt.address, livePeripheralName = runCatching { alt.name }.getOrNull())
+                        initiateBmsCandidateOnWorker(alt, altCand, isSavedMacAttempt = false)
                     } else {
                         syncUnderlyingScanOnWorker()
                         bmsFallbackScanWindowFuture?.cancel(false)
@@ -2780,9 +3027,12 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     }
                 }, 600L, TimeUnit.MILLISECONDS)
             } else {
+                val token = bmsActiveAttemptToken
                 bmsChannelAdapter.onLog?.invoke("BMS 服务发现连续失败，断开重连…")
+                val key = bmsPeripheralKey(gatt.device?.address)
                 cleanupBmsGatt(closeGatt = true)
-                bmsChannelAdapter.onDisconnected?.invoke("启动 BMS 服务发现失败")
+                bmsLifecycle.handleTermination(key, BMSTerminationEventKind.DID_DISCONNECT, BMSPhysicalPeripheralState.DISCONNECTED)
+                emitBmsDisconnectedOnWorker(token, "启动 BMS 服务发现失败")
             }
             return
         }
@@ -2797,9 +3047,12 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     bmsServicesDiscoveryStarted = false
                     startBmsServiceDiscoveryOnce(gatt, allowRetryIfNotDiscovered = true)
                 } else {
+                    val token = bmsActiveAttemptToken
                     bmsChannelAdapter.onLog?.invoke("BMS 服务发现超时，断开重连…")
+                    val key = bmsPeripheralKey(gatt.device?.address)
                     cleanupBmsGatt(closeGatt = true)
-                    bmsChannelAdapter.onDisconnected?.invoke("发现 BMS 服务超时")
+                    bmsLifecycle.handleTermination(key, BMSTerminationEventKind.DID_DISCONNECT, BMSPhysicalPeripheralState.DISCONNECTED)
+                    emitBmsDisconnectedOnWorker(token, "发现 BMS 服务超时")
                 }
             }
         }, 4_000L, TimeUnit.MILLISECONDS)
@@ -2825,6 +3078,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         bmsWriteChar = null
         bmsNotifyChar = null
         bmsActiveServiceUuid = null
+        bmsActiveNotifyKey = null
         bmsNotifiedReady = false
         bmsActiveNotifyEnabled = false
         bmsServicesDiscoveryStarted = false
@@ -2840,9 +3094,21 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
 
     private fun tryNextBmsReadChannelOnWorker(): Boolean {
         val gatt = bmsGatt ?: return false
-        if (bmsConnectedAddress == null || !bmsNotifiedReady || bmsProfile?.additionalChannels?.isNotEmpty() != true) {
+        val remaining = bmsRemainingChannels.size
+        val canAdvance = BMSConnectionLifecycleCoordinator.canAdvanceToNextReadChannel(
+            isConnected = bmsConnectedAddress != null,
+            isNotifiedReady = bmsNotifiedReady,
+            remainingChannelCount = remaining
+        )
+        if (!canAdvance) {
+            bmsChannelAdapter.onLog?.invoke(
+                "BMS 备选通道已耗尽或链路未就绪（connected=${bmsConnectedAddress != null}, ready=$bmsNotifiedReady, remaining=$remaining），交由上层重连"
+            )
             return false
         }
+        bmsChannelAdapter.onLog?.invoke(
+            "BMS 当前通道无有效回包，切换至下一候选 GATT 通道（剩余 $remaining 个）…"
+        )
         return useNextBmsChannelOnWorker(gatt)
     }
 
@@ -2851,34 +3117,69 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         if (!useNextBmsChannelOnWorker(gatt)) {
             bmsSetupTimeoutFuture?.cancel(false)
             bmsSetupTimeoutFuture = null
+            val token = bmsActiveAttemptToken
+            val key = bmsPeripheralKey(gatt.device?.address)
             bmsChannelAdapter.onLog?.invoke("没有其他可用的 BMS 蓝牙通道，断开重试")
             cleanupBmsGatt(closeGatt = true)
-            bmsChannelAdapter.onDisconnected?.invoke("未找到可用 BMS 蓝牙通道")
+            bmsLifecycle.handleTermination(key, BMSTerminationEventKind.DID_DISCONNECT, BMSPhysicalPeripheralState.DISCONNECTED)
+            emitBmsDisconnectedOnWorker(token, "未找到可用 BMS 蓝牙通道")
         }
     }
 
     @SuppressLint("MissingPermission")
     private fun useNextBmsChannelOnWorker(gatt: BluetoothGatt): Boolean {
         if (gatt != bmsGatt || bmsRemainingChannels.isEmpty()) return false
+        val key = bmsPeripheralKey(gatt.device?.address)
+        val next = bmsRemainingChannels.removeFirst()
+        val sig = BMSConnectionLifecycleCoordinator.channelSignature(
+            serviceUUID = next.serviceUuid,
+            writeUUID = next.writeChar?.uuid?.toString(),
+            notifyUUID = next.notifyChar.uuid.toString()
+        )
+        val nextNotifyKey = BMSConnectionLifecycleCoordinator.notifyCharacteristicKey(
+            serviceUUID = next.serviceUuid,
+            notifyUUID = next.notifyChar.uuid.toString()
+        )
+        val sharesNotify = bmsActiveNotifyKey != null && bmsActiveNotifyKey == nextNotifyKey
+
+        when (val switchAction = bmsLifecycle.beginChannelSwitch(
+            peripheralKey = key,
+            nextNotifyKey = nextNotifyKey,
+            sharesNotifyCharacteristic = sharesNotify
+        )) {
+            is BMSConnectionLifecycleCoordinator.ChannelSwitchAction.ReconnectRequired -> {
+                // Shared or non-adjacent Notify reuse requires physical reconnect isolation (NAV-20/23/26).
+                // Do NOT record `sig` yet so the freshly reconnected link picks this next channel.
+                bmsChannelAdapter.onLog?.invoke("候选 BMS 通道复用已有通知特征 ($nextNotifyKey)，执行物理重连隔离后切换…")
+                gatt.device?.let { bmsDeferredDevicesByKey[switchAction.peripheralKey] = it }
+                cancelActiveBmsGattWithDrainOnWorker(switchAction.peripheralKey)
+                return true
+            }
+
+            is BMSConnectionLifecycleCoordinator.ChannelSwitchAction.Switched -> {
+                bmsLifecycle.recordTriedChannelSignature(sig)
+                bmsActiveAttemptToken = switchAction.attemptToken
+                bmsActiveChannelToken = switchAction.channelToken
+            }
+
+            BMSConnectionLifecycleCoordinator.ChannelSwitchAction.IgnoreStale -> return false
+        }
+
         bmsNotifiedReady = false
         bmsCccdWriteStarted = false
         bmsSetupTimeoutFuture?.cancel(false)
         bmsCccdRetryFuture?.cancel(false)
         bmsCccdRetryFuture = null
+        val channelToken = bmsActiveChannelToken
         bmsSetupTimeoutFuture = worker.schedule({
-            if (bmsGatt == gatt && !bmsNotifiedReady) {
+            if (bmsGatt == gatt && !bmsNotifiedReady && bmsActiveChannelToken == channelToken) {
                 bmsChannelAdapter.onLog?.invoke("BMS 通道初始化超时（8s），尝试下一候选通道…")
                 advanceBmsChannelOrDisconnectOnWorker(gatt)
             }
         }, 8_000L, TimeUnit.MILLISECONDS)
 
         val previous = bmsNotifyChar
-        val next = bmsRemainingChannels.removeFirst()
-        val sameNotifyHandle = previous != null &&
-            previous.uuid == next.notifyChar.uuid &&
-            previous.instanceId == next.notifyChar.instanceId &&
-            bmsActiveNotifyEnabled
-        if (previous != null && !sameNotifyHandle) {
+        if (previous != null) {
             runCatching { gatt.setCharacteristicNotification(previous, false) }
             bmsActiveNotifyEnabled = false
         }
@@ -2886,14 +3187,10 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         bmsNotifyChar = next.notifyChar
         bmsWriteChar = next.writeChar
         bmsActiveServiceUuid = next.serviceUuid
+        bmsActiveNotifyKey = nextNotifyKey
         bmsChannelAdapter.onLog?.invoke(
             "已锁定 BMS 通道：svc=${next.serviceUuid} | notify=${next.notifyChar.uuid.toString().uppercase()} | write=${next.writeChar?.uuid?.toString()?.uppercase() ?: "只读"}"
         )
-
-        if (sameNotifyHandle) {
-            markBmsChannelReadyOnWorker(gatt, next.notifyChar)
-            return true
-        }
 
         gatt.setCharacteristicNotification(next.notifyChar, true)
         val cccd = next.notifyChar.getDescriptor(CCCD_UUID)
@@ -2906,7 +3203,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
             }
             if (!writeControllerDescriptorCompat(gatt, cccd, enableVal)) {
                 bmsCccdRetryFuture = worker.schedule({
-                    if (bmsGatt == gatt && bmsNotifyChar?.instanceId == next.notifyChar.instanceId && !bmsNotifiedReady) {
+                    if (bmsGatt == gatt && bmsNotifyChar?.instanceId == next.notifyChar.instanceId && !bmsNotifiedReady && bmsActiveChannelToken == channelToken) {
                         if (!writeControllerDescriptorCompat(gatt, cccd, enableVal)) {
                             bmsChannelAdapter.onLog?.invoke("开启 BMS 通知 CCCD 请求被系统拒绝，尝试下一候选通道…")
                             advanceBmsChannelOrDisconnectOnWorker(gatt)
@@ -2915,14 +3212,21 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                 }, 150L, TimeUnit.MILLISECONDS)
             }
         } else {
-            markBmsChannelReadyOnWorker(gatt, next.notifyChar)
+            markBmsChannelReadyOnWorker(gatt, next.notifyChar, channelToken)
         }
         return true
     }
 
     @SuppressLint("MissingPermission")
-    private fun markBmsChannelReadyOnWorker(gatt: BluetoothGatt, notify: BluetoothGattCharacteristic) {
+    private fun markBmsChannelReadyOnWorker(
+        gatt: BluetoothGatt,
+        notify: BluetoothGattCharacteristic,
+        channelToken: Long = bmsActiveChannelToken
+    ) {
         if (gatt != bmsGatt || bmsNotifiedReady) return
+        val key = bmsPeripheralKey(gatt.device?.address)
+        val readyAction = bmsLifecycle.handleChannelReady(key, channelToken)
+        if (readyAction !is BMSConnectionLifecycleCoordinator.ChannelReadyAction.EmitConnected) return
         bmsSetupTimeoutFuture?.cancel(false)
         bmsSetupTimeoutFuture = null
         bmsCccdRetryFuture?.cancel(false)
@@ -2935,31 +3239,109 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
         bmsChannelAdapter.onLog?.invoke(
             "BMS 通知通道已开启（写入 ${bmsWriteChar?.uuid?.toString()?.uppercase() ?: "无"}、通知 ${notify.uuid.toString().uppercase()}）"
         )
-        bmsChannelAdapter.onConnected?.invoke(devName, devAddr, svcUuid)
+        emitBmsConnectedOnWorker(readyAction.attemptToken, devName, devAddr, svcUuid)
     }
 
     private val bmsGattCallback = object : BluetoothGattCallback() {
         @SuppressLint("MissingPermission")
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
-            if (gatt != bmsGatt) return
+            val key = bmsPeripheralKey(gatt.device?.address)
             if (status == BluetoothGatt.GATT_SUCCESS && newState == BluetoothProfile.STATE_CONNECTED) {
                 worker.execute {
-                    if (gatt != bmsGatt) return@execute
-                    bmsSavedMacFallbackFuture?.cancel(false)
-                    bmsSavedMacFallbackFuture = null
-                    bmsFallbackScanWindowFuture?.cancel(false)
-                    bmsFallbackScanWindowFuture = null
-                    bmsFallbackScanWhileConnecting = false
-                    syncUnderlyingScanOnWorker()
-                    bmsConnectedAddress = gatt.device?.address
-                    bmsChannelAdapter.onLog?.invoke("BMS 物理建链成功，开始发现 GATT 数据服务…")
-                    startBmsServiceDiscoveryOnce(gatt)
+                    if (gatt != bmsGatt) {
+                        if (hasPermissions(appContext)) {
+                            runCatching { gatt.disconnect() }
+                            runCatching { gatt.close() }
+                        }
+                        return@execute
+                    }
+                    when (val action = bmsLifecycle.handleDidConnect(key)) {
+                        is BMSConnectionLifecycleCoordinator.DidConnectAction.ProceedDiscoverServices -> {
+                            bmsActiveAttemptToken = action.attemptToken
+                            bmsActiveChannelToken = action.channelToken
+                            bmsSavedMacFallbackFuture?.cancel(false)
+                            bmsSavedMacFallbackFuture = null
+                            bmsFallbackScanWindowFuture?.cancel(false)
+                            bmsFallbackScanWindowFuture = null
+                            bmsFallbackScanWhileConnecting = false
+                            syncUnderlyingScanOnWorker()
+                            bmsConnectedAddress = gatt.device?.address
+                            bmsChannelAdapter.onLog?.invoke("BMS 物理建链成功，开始发现 GATT 数据服务…")
+                            startBmsServiceDiscoveryOnce(gatt)
+                        }
+
+                        is BMSConnectionLifecycleCoordinator.DidConnectAction.CancelUnexpectedPeripheral -> {
+                            bmsChannelAdapter.onLog?.invoke("收到非预期 BMS 外设建链回调 (${gatt.device?.address})，主动断开")
+                            cleanupBmsGatt(closeGatt = true)
+                        }
+
+                        BMSConnectionLifecycleCoordinator.DidConnectAction.IgnoreDuplicateOrStale -> Unit
+                    }
                 }
             } else {
                 worker.execute {
-                    cleanupBmsGatt(closeGatt = true)
-                    val reason = if (status == BluetoothGatt.GATT_SUCCESS) "BMS 蓝牙已断开" else "BMS 建链失败 (status=$status)"
-                    bmsChannelAdapter.onDisconnected?.invoke(reason)
+                    val isActive = (gatt == bmsGatt)
+                    val cancellingList = bmsCancellingGattsByKey[key]
+                    val wasCancelling = cancellingList?.remove(gatt) == true
+                    if (cancellingList != null && cancellingList.isEmpty()) {
+                        bmsCancellingGattsByKey.remove(key)
+                    }
+                    if (!isActive && !wasCancelling) {
+                        if (hasPermissions(appContext)) runCatching { gatt.close() }
+                        return@execute
+                    }
+                    val kind = if (isActive && bmsConnectedAddress == null) {
+                        BMSTerminationEventKind.DID_FAIL_TO_CONNECT
+                    } else {
+                        BMSTerminationEventKind.DID_DISCONNECT
+                    }
+                    if (isActive) {
+                        cleanupBmsGatt(closeGatt = true)
+                    } else if (hasPermissions(appContext)) {
+                        runCatching { gatt.close() }
+                    }
+                    val observedState = if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                        BMSPhysicalPeripheralState.DISCONNECTED
+                    } else {
+                        observeBmsPhysicalStateOnWorker(gatt.device)
+                    }
+                    when (val term = bmsLifecycle.handleTermination(key, kind, observedState)) {
+                        is BMSConnectionLifecycleCoordinator.TerminationAction.StartDeferredConnect -> {
+                            cancelBmsCancelDrainFutureOnWorker(term.peripheralKey)
+                            val deferredDev = bmsDeferredDevicesByKey.remove(term.peripheralKey) ?: gatt.device
+                            if (deferredDev != null) {
+                                startPhysicalBmsGattConnectionOnWorker(
+                                    device = deferredDev,
+                                    attemptToken = term.attemptToken,
+                                    isSavedMacAttempt = term.isSavedUUIDAttempt
+                                )
+                            }
+                        }
+
+                        is BMSConnectionLifecycleCoordinator.TerminationAction.ReissueConnectAfterLateCancel -> {
+                            val dev = gatt.device
+                            if (dev != null) {
+                                startPhysicalBmsGattConnectionOnWorker(
+                                    device = dev,
+                                    attemptToken = term.attemptToken,
+                                    isSavedMacAttempt = false
+                                )
+                            }
+                        }
+
+                        is BMSConnectionLifecycleCoordinator.TerminationAction.EmitDisconnected -> {
+                            val reason = if (status == BluetoothGatt.GATT_SUCCESS) "BMS 蓝牙已断开" else "BMS 建链失败 (status=$status)"
+                            emitBmsDisconnectedOnWorker(term.attemptToken, reason)
+                        }
+
+                        is BMSConnectionLifecycleCoordinator.TerminationAction.IgnoredStaleCancel -> {
+                            if (!bmsLifecycle.hasPendingCancel(key)) {
+                                cancelBmsCancelDrainFutureOnWorker(key)
+                            }
+                        }
+
+                        else -> Unit
+                    }
                 }
             }
         }
@@ -2973,9 +3355,12 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                 bmsServiceDiscoveryWatchdogFuture = null
                 bmsServicesDiscovered = true
                 if (status != BluetoothGatt.GATT_SUCCESS) {
+                    val token = bmsActiveAttemptToken
+                    val key = bmsPeripheralKey(gatt.device?.address)
                     bmsChannelAdapter.onLog?.invoke("发现 BMS GATT 服务失败 (status=$status)")
                     cleanupBmsGatt(closeGatt = true)
-                    bmsChannelAdapter.onDisconnected?.invoke("发现 BMS 服务失败")
+                    bmsLifecycle.handleTermination(key, BMSTerminationEventKind.DID_DISCONNECT, BMSPhysicalPeripheralState.DISCONNECTED)
+                    emitBmsDisconnectedOnWorker(token, "发现 BMS 服务失败")
                     return@execute
                 }
 
@@ -2992,6 +3377,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     }
                 }
 
+                val allDiscoveredChannels = ArrayList<BmsResolvedChannel>()
                 if (profile != null) {
                     for (svc in matchedServices) {
                         val chars = svc.characteristics.orEmpty()
@@ -3004,7 +3390,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                         }
                         val svcUuid = svc.uuid.toString().uppercase()
                         for (pair in profile.endpoints(svcUuid, props)) {
-                            bmsRemainingChannels.addLast(
+                            allDiscoveredChannels.add(
                                 BmsResolvedChannel(
                                     serviceUuid = svcUuid,
                                     writeChar = pair.write?.let { chars[it] },
@@ -3018,7 +3404,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                 // Never fall back to standard Bluetooth SIG infrastructure services
                 // (e.g. 0x1800 Generic Access, 0x1801 Generic Attribute / 2A05 Service Changed, 0x180A Device Info),
                 // while preserving support for custom 128-bit UART bridge services when no candidate service matched.
-                if (bmsRemainingChannels.isEmpty() && matchedServices.isEmpty() && (profile?.allowAnyNotifyCharacteristicFallback != false)) {
+                if (allDiscoveredChannels.isEmpty() && matchedServices.isEmpty() && (profile?.allowAnyNotifyCharacteristicFallback != false)) {
                     for (svc in services) {
                         val svcUuid = svc.uuid.toString().uppercase()
                         if (isStandardGattInfrastructureService(svcUuid)) continue
@@ -3035,16 +3421,31 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                                     ((ch.properties and (BluetoothGattCharacteristic.PROPERTY_WRITE_NO_RESPONSE or BluetoothGattCharacteristic.PROPERTY_WRITE)) != 0)
                             }
                         }
-                        bmsRemainingChannels.addLast(BmsResolvedChannel(serviceUuid = svcUuid, writeChar = w, notifyChar = n))
+                        allDiscoveredChannels.add(BmsResolvedChannel(serviceUuid = svcUuid, writeChar = w, notifyChar = n))
                         break
                     }
                 }
 
+                // Filter out channels already tried on an earlier physical link of the same attempt (NAV-20/23/26)
+                for (cand in allDiscoveredChannels) {
+                    val sig = BMSConnectionLifecycleCoordinator.channelSignature(
+                        serviceUUID = cand.serviceUuid,
+                        writeUUID = cand.writeChar?.uuid?.toString(),
+                        notifyUUID = cand.notifyChar.uuid.toString()
+                    )
+                    if (!bmsLifecycle.hasTriedChannelSignature(sig)) {
+                        bmsRemainingChannels.addLast(cand)
+                    }
+                }
+
                 if (bmsRemainingChannels.isEmpty()) {
+                    val token = bmsActiveAttemptToken
+                    val key = bmsPeripheralKey(gatt.device?.address)
                     val foundList = services.joinToString(", ") { it.uuid.toString().uppercase() }.ifEmpty { "无" }
                     bmsChannelAdapter.onLog?.invoke("该蓝牙设备不含可用的 BMS 数据通道（设备服务列表：$foundList），已断开")
                     cleanupBmsGatt(closeGatt = true)
-                    bmsChannelAdapter.onDisconnected?.invoke("未找到 BMS 数据通道")
+                    bmsLifecycle.handleTermination(key, BMSTerminationEventKind.DID_DISCONNECT, BMSPhysicalPeripheralState.DISCONNECTED)
+                    emitBmsDisconnectedOnWorker(token, "未找到 BMS 数据通道")
                     return@execute
                 }
 
@@ -3067,7 +3468,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     advanceBmsChannelOrDisconnectOnWorker(gatt)
                     return@execute
                 }
-                markBmsChannelReadyOnWorker(gatt, activeNotify)
+                markBmsChannelReadyOnWorker(gatt, activeNotify, bmsActiveChannelToken)
             }
         }
 
@@ -3084,7 +3485,15 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
             ) {
                 return
             }
-            bmsChannelAdapter.onNotification?.invoke(value.copyOf())
+            val payload = value.copyOf()
+            val key = bmsPeripheralKey(gatt.device?.address)
+            val channelToken = bmsActiveChannelToken
+            worker.execute {
+                val action = bmsLifecycle.handleNotification(key, channelToken)
+                if (action is BMSConnectionLifecycleCoordinator.NotificationAction.EmitNotification) {
+                    emitBmsNotification(action.attemptToken, payload)
+                }
+            }
         }
 
         @Deprecated("Deprecated in API 33")
@@ -3103,7 +3512,15 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
             }
             val bytes = characteristic.value ?: return
             if (bytes.isEmpty()) return
-            bmsChannelAdapter.onNotification?.invoke(bytes.copyOf())
+            val payload = bytes.copyOf()
+            val key = bmsPeripheralKey(gatt.device?.address)
+            val channelToken = bmsActiveChannelToken
+            worker.execute {
+                val action = bmsLifecycle.handleNotification(key, channelToken)
+                if (action is BMSConnectionLifecycleCoordinator.NotificationAction.EmitNotification) {
+                    emitBmsNotification(action.attemptToken, payload)
+                }
+            }
         }
     }
 

@@ -6,10 +6,17 @@ package com.zyfzsi.ninebotdash.core.custom
 import com.zyfzsi.ninebotdash.core.hottheme.MiniJson
 import java.util.Locale
 import java.util.UUID
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.sqrt
 
 // MARK: - Phase 7: Data Quality Report, Event Timeline & Sidecar Metadata Models (1:1 with RideExtensionModels.swift)
 
@@ -309,7 +316,8 @@ data class RideTripSidecarMetadata(
     val batteryCapacityAh: Double? = null,
     val batteryNominalVoltageV: Double? = null,
     val batteryNominalWh: Double? = null,
-    val modTag: String? = null
+    val modTag: String? = null,
+    val odometerSnapshot: RideTripOdometerSnapshot? = null
 )
 
 /**
@@ -545,6 +553,7 @@ class RideTripSidecarStore(
             if (meta.batteryNominalVoltageV != null) entry["batteryNominalVoltageV"] = meta.batteryNominalVoltageV
             if (meta.batteryNominalWh != null) entry["batteryNominalWh"] = meta.batteryNominalWh
             if (meta.modTag != null) entry["modTag"] = meta.modTag
+            if (meta.odometerSnapshot != null) entry["odometerSnapshot"] = meta.odometerSnapshot.toJsonMap()
             root[tripId] = entry
         }
         storage.putString(storageKey, MiniJson.stringify(root))
@@ -561,6 +570,8 @@ class RideTripSidecarStore(
                     @Suppress("UNCHECKED_CAST")
                     val map = rawVal as? Map<String, Any?> ?: continue
                     val tags = (map["tags"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                    @Suppress("UNCHECKED_CAST")
+                    val odoMap = map["odometerSnapshot"] as? Map<String, Any?>
                     out[tripId] = RideTripSidecarMetadata(
                         tags = tags,
                         vehicleSnapshotName = map["vehicleSnapshotName"] as? String,
@@ -569,7 +580,8 @@ class RideTripSidecarStore(
                         batteryCapacityAh = (map["batteryCapacityAh"] as? Number)?.toDouble(),
                         batteryNominalVoltageV = (map["batteryNominalVoltageV"] as? Number)?.toDouble(),
                         batteryNominalWh = (map["batteryNominalWh"] as? Number)?.toDouble(),
-                        modTag = map["modTag"] as? String
+                        modTag = map["modTag"] as? String,
+                        odometerSnapshot = odoMap?.let { RideTripOdometerSnapshot.fromJsonMap(it) }
                     )
                 }
                 out
@@ -942,27 +954,404 @@ class RideSessionBatterySnapshotCoordinator(
 }
 
 /**
- * Pure helper for V3-02 share poster privacy masking (never falls back to unmasked route when masked).
+ * Pure helper for V3-02 / REPORT-07~12 share poster privacy masking (never falls back to unmasked route when masked).
  */
 object RideSharePrivacyHelper {
+    const val BOUNDARY_SAFETY_EPSILON_METERS: Double = 1e-6
+
+    data class ShareMapSnapshotRegion(
+        val centerLatitude: Double,
+        val centerLongitude: Double,
+        val latitudeDelta: Double,
+        val longitudeDelta: Double
+    )
+
+    data class ProjectedPrivacyCircle(
+        val centerX: Double,
+        val centerY: Double,
+        val radiusPoints: Double
+    )
+
+    fun maskedSegments(
+        points: List<RideAnalyticsTrackPoint>,
+        maskStartEndRegion: Boolean,
+        maskRadiusMeters: Double = 300.0
+    ): List<List<Pair<Double, Double>>> {
+        val valid = points.filter { RideAnalyticsGeoMath.isValidCoordinate(it.latitude, it.longitude) }
+        if (valid.size < 2) return emptyList()
+        if (!maskStartEndRegion || maskRadiusMeters <= 0.0) {
+            return listOf(valid.map { Pair(it.latitude, it.longitude) })
+        }
+        val first = valid.first()
+        val last = valid.last()
+        val startCenter = Pair(first.latitude, first.longitude)
+        val endCenter = Pair(last.latitude, last.longitude)
+
+        fun isInsidePrivacyCircle(pt: Pair<Double, Double>): Boolean {
+            val threshold = maskRadiusMeters + BOUNDARY_SAFETY_EPSILON_METERS
+            val dStart = RideAnalyticsGeoMath.haversineMeters(pt.first, pt.second, startCenter.first, startCenter.second)
+            if (dStart <= threshold) return true
+            val dEnd = RideAnalyticsGeoMath.haversineMeters(pt.first, pt.second, endCenter.first, endCenter.second)
+            return dEnd <= threshold
+        }
+
+        fun segmentCrossesCircle(a: Pair<Double, Double>, b: Pair<Double, Double>, center: Pair<Double, Double>): Boolean {
+            return segmentViolatesPrivacyCircle(segStart = a, segEnd = b, center = center, maskRadiusMeters = maskRadiusMeters)
+        }
+
+        val segments = mutableListOf<List<Pair<Double, Double>>>()
+        val currentSegment = mutableListOf<Pair<Double, Double>>()
+
+        fun flushCurrent() {
+            if (currentSegment.size >= 2) {
+                segments.add(ArrayList(currentSegment))
+            }
+            currentSegment.clear()
+        }
+
+        for (rawPt in valid) {
+            val coord = Pair(rawPt.latitude, rawPt.longitude)
+            if (isInsidePrivacyCircle(coord)) {
+                flushCurrent()
+                continue
+            }
+            val prev = currentSegment.lastOrNull()
+            if (prev != null) {
+                if (segmentCrossesCircle(prev, coord, startCenter) || segmentCrossesCircle(prev, coord, endCenter)) {
+                    flushCurrent()
+                }
+            }
+            currentSegment.add(coord)
+        }
+        flushCurrent()
+        return segments
+    }
+
+    fun pointToSegmentDistanceMeters(
+        point: Pair<Double, Double>,
+        segStart: Pair<Double, Double>,
+        segEnd: Pair<Double, Double>
+    ): Double {
+        val earthRadiusMeters = 6_371_000.0
+
+        fun toUnitVector(coord: Pair<Double, Double>): DoubleArray {
+            val lat = coord.first * PI / 180.0
+            val lon = coord.second * PI / 180.0
+            val cosLat = cos(lat)
+            return doubleArrayOf(cosLat * cos(lon), cosLat * sin(lon), sin(lat))
+        }
+
+        fun dot(u: DoubleArray, v: DoubleArray): Double = u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+
+        fun cross(u: DoubleArray, v: DoubleArray): DoubleArray = doubleArrayOf(
+            u[1] * v[2] - u[2] * v[1],
+            u[2] * v[0] - u[0] * v[2],
+            u[0] * v[1] - u[1] * v[0]
+        )
+
+        fun norm(v: DoubleArray): Double = sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+
+        fun angularDistance(u: DoubleArray, v: DoubleArray): Double = atan2(norm(cross(u, v)), dot(u, v))
+
+        val p = toUnitVector(point)
+        val a = toUnitVector(segStart)
+        val b = toUnitVector(segEnd)
+
+        val nRaw = cross(a, b)
+        val nLen = norm(nRaw)
+        if (nLen <= 1e-12) {
+            return earthRadiusMeters * min(angularDistance(p, a), angularDistance(p, b))
+        }
+        val n = doubleArrayOf(nRaw[0] / nLen, nRaw[1] / nLen, nRaw[2] / nLen)
+
+        val pDotN = dot(p, n)
+        val projRaw = doubleArrayOf(p[0] - pDotN * n[0], p[1] - pDotN * n[1], p[2] - pDotN * n[2])
+        val projLen = norm(projRaw)
+        if (projLen > 1e-12) {
+            val q = doubleArrayOf(projRaw[0] / projLen, projRaw[1] / projLen, projRaw[2] / projLen)
+            val inStart = dot(cross(n, a), q) >= -1e-12
+            val inEnd = dot(cross(b, n), q) >= -1e-12
+            if (inStart && inEnd) {
+                val crossTrackRad = asin(min(1.0, abs(pDotN)))
+                return earthRadiusMeters * crossTrackRad
+            }
+        }
+
+        return earthRadiusMeters * min(angularDistance(p, a), angularDistance(p, b))
+    }
+
+    fun shortestLongitudeDeltaDegrees(lonA: Double, lonB: Double): Double {
+        var delta = (lonB - lonA) % 360.0
+        if (delta > 180.0) delta -= 360.0
+        if (delta < -180.0) delta += 360.0
+        return delta
+    }
+
+    fun unwrapSegmentsForPlanarCanvas(
+        segments: List<List<Pair<Double, Double>>>
+    ): List<List<Pair<Double, Double>>> {
+        val refLon = segments.firstOrNull()?.firstOrNull()?.second ?: return segments
+        return segments.map { seg ->
+            val first = seg.firstOrNull() ?: return@map emptyList()
+            val out = ArrayList<Pair<Double, Double>>(seg.size)
+            var currentLon = refLon + shortestLongitudeDeltaDegrees(refLon, first.second)
+            out.add(Pair(first.first, currentLon))
+            for (i in 1 until seg.size) {
+                val dLon = shortestLongitudeDeltaDegrees(seg[i - 1].second, seg[i].second)
+                currentLon += dLon
+                out.add(Pair(seg[i].first, currentLon))
+            }
+            out
+        }
+    }
+
+    fun projectedLinearLineMinDistanceMeters(
+        point: Pair<Double, Double>,
+        segStart: Pair<Double, Double>,
+        segEnd: Pair<Double, Double>
+    ): Double {
+        val dLat = segEnd.first - segStart.first
+        val dLon = shortestLongitudeDeltaDegrees(segStart.second, segEnd.second)
+
+        fun distAt(t: Double): Double {
+            val lat = segStart.first + t * dLat
+            val lon = segStart.second + t * dLon
+            return RideAnalyticsGeoMath.haversineMeters(point.first, point.second, lat, lon)
+        }
+
+        var lo = 0.0
+        var hi = 1.0
+        val invPhi = 0.6180339887498949
+        var x1 = hi - invPhi * (hi - lo)
+        var x2 = lo + invPhi * (hi - lo)
+        var f1 = distAt(x1)
+        var f2 = distAt(x2)
+        repeat(32) {
+            if (f1 < f2) {
+                hi = x2
+                x2 = x1
+                f2 = f1
+                x1 = hi - invPhi * (hi - lo)
+                f1 = distAt(x1)
+            } else {
+                lo = x1
+                x1 = x2
+                f1 = f2
+                x2 = lo + invPhi * (hi - lo)
+                f2 = distAt(x2)
+            }
+        }
+        return min(distAt(0.0), min(distAt(1.0), min(f1, f2)))
+    }
+
+    fun segmentViolatesPrivacyCircle(
+        segStart: Pair<Double, Double>,
+        segEnd: Pair<Double, Double>,
+        center: Pair<Double, Double>,
+        maskRadiusMeters: Double
+    ): Boolean {
+        val threshold = maskRadiusMeters + BOUNDARY_SAFETY_EPSILON_METERS
+        if (pointToSegmentDistanceMeters(point = center, segStart = segStart, segEnd = segEnd) <= threshold) {
+            return true
+        }
+        if (projectedLinearLineMinDistanceMeters(point = center, segStart = segStart, segEnd = segEnd) <= threshold) {
+            return true
+        }
+        return false
+    }
+
+    fun normalizeLongitudeDegrees(lon: Double): Double {
+        if (!lon.isFinite()) return 0.0
+        var normalized = lon % 360.0
+        if (normalized > 180.0) normalized -= 360.0
+        if (normalized < -180.0) normalized += 360.0
+        if (normalized == -180.0) return 180.0
+        return normalized
+    }
+
+    fun computeMapSnapshotRegion(
+        segments: List<List<Pair<Double, Double>>>
+    ): ShareMapSnapshotRegion? {
+        val validSegments = segments.filter { it.size >= 2 }
+        if (validSegments.isEmpty()) return null
+        val unwrapped = unwrapSegmentsForPlanarCanvas(validSegments)
+        val allCoords = unwrapped.flatten()
+        if (allCoords.isEmpty()) return null
+        val minLat = allCoords.minOf { it.first }
+        val maxLat = allCoords.maxOf { it.first }
+        val minLon = allCoords.minOf { it.second }
+        val maxLon = allCoords.maxOf { it.second }
+        if (!minLat.isFinite() || !maxLat.isFinite() || !minLon.isFinite() || !maxLon.isFinite()) {
+            return null
+        }
+        val centerLat = min(89.9, max(-89.9, (minLat + maxLat) * 0.5))
+        val centerLon = normalizeLongitudeDegrees((minLon + maxLon) * 0.5)
+        val latDelta = min(160.0, max(0.003, (maxLat - minLat) * 1.45))
+        val lonDelta = min(320.0, max(0.003, (maxLon - minLon) * 1.45))
+        return ShareMapSnapshotRegion(
+            centerLatitude = centerLat,
+            centerLongitude = centerLon,
+            latitudeDelta = latDelta,
+            longitudeDelta = lonDelta
+        )
+    }
+
+    fun privacyCenters(points: List<RideAnalyticsTrackPoint>): List<Pair<Double, Double>> {
+        val valid = points.filter { RideAnalyticsGeoMath.isValidCoordinate(it.latitude, it.longitude) }
+        val first = valid.firstOrNull() ?: return emptyList()
+        val last = valid.lastOrNull() ?: return emptyList()
+        if (abs(first.latitude - last.latitude) < 1e-9 && abs(first.longitude - last.longitude) < 1e-9) {
+            return listOf(Pair(first.latitude, first.longitude))
+        }
+        return listOf(Pair(first.latitude, first.longitude), Pair(last.latitude, last.longitude))
+    }
+
+    fun pointToSegment2DDistance(
+        point: Pair<Double, Double>,
+        segStart: Pair<Double, Double>,
+        segEnd: Pair<Double, Double>
+    ): Double {
+        val dx = segEnd.first - segStart.first
+        val dy = segEnd.second - segStart.second
+        val lenSq = dx * dx + dy * dy
+        if (lenSq <= 1e-12) {
+            return hypot(point.first - segStart.first, point.second - segStart.second)
+        }
+        val t = max(0.0, min(1.0, ((point.first - segStart.first) * dx + (point.second - segStart.second) * dy) / lenSq))
+        val projX = segStart.first + t * dx
+        val projY = segStart.second + t * dy
+        return hypot(point.first - projX, point.second - projY)
+    }
+
+    fun segmentIntersectsRect(
+        segStart: Pair<Double, Double>,
+        segEnd: Pair<Double, Double>,
+        minX: Double,
+        maxX: Double,
+        minY: Double,
+        maxY: Double
+    ): Boolean {
+        if (!segStart.first.isFinite() || !segStart.second.isFinite() ||
+            !segEnd.first.isFinite() || !segEnd.second.isFinite() ||
+            !minX.isFinite() || !maxX.isFinite() || !minY.isFinite() || !maxY.isFinite() ||
+            minX > maxX || minY > maxY
+        ) {
+            return false
+        }
+        val dx = segEnd.first - segStart.first
+        val dy = segEnd.second - segStart.second
+        var t0 = 0.0
+        var t1 = 1.0
+
+        fun clip(p: Double, q: Double): Boolean {
+            if (abs(p) <= 1e-12) {
+                return q >= 0.0
+            }
+            val r = q / p
+            if (p < 0.0) {
+                if (r > t1) return false
+                if (r > t0) t0 = r
+            } else {
+                if (r < t0) return false
+                if (r < t1) t1 = r
+            }
+            return true
+        }
+
+        return clip(-dx, segStart.first - minX) &&
+            clip(dx, maxX - segStart.first) &&
+            clip(-dy, segStart.second - minY) &&
+            clip(dy, maxY - segStart.second) &&
+            t0 <= t1
+    }
+
+    fun validateProjectedMapSegments(
+        geoSegments: List<List<Pair<Double, Double>>>,
+        projectedSegments: List<List<Pair<Double, Double>>>,
+        canvasWidth: Double,
+        canvasHeight: Double,
+        projectedPrivacyCircles: List<ProjectedPrivacyCircle>
+    ): Boolean {
+        if (canvasWidth <= 0.0 || canvasHeight <= 0.0 || geoSegments.size != projectedSegments.size) {
+            return false
+        }
+        var validSegmentCount = 0
+        var anySegmentVisibleInCanvas = false
+        val maxPlausibleLocalEdgePts = canvasWidth * 0.75
+        val toleranceX = canvasWidth * 0.25
+        val toleranceY = canvasHeight * 0.25
+        val minAllowedX = -toleranceX
+        val maxAllowedX = canvasWidth + toleranceX
+        val minAllowedY = -toleranceY
+        val maxAllowedY = canvasHeight + toleranceY
+
+        for (segIdx in geoSegments.indices) {
+            val geoSeg = geoSegments[segIdx]
+            val projSeg = projectedSegments[segIdx]
+            if (geoSeg.size != projSeg.size) return false
+            if (geoSeg.size < 2) continue
+            validSegmentCount += 1
+
+            for (pt in projSeg) {
+                if (!pt.first.isFinite() || !pt.second.isFinite() ||
+                    pt.first < minAllowedX || pt.first > maxAllowedX ||
+                    pt.second < minAllowedY || pt.second > maxAllowedY
+                ) {
+                    return false
+                }
+            }
+
+            for (i in 1 until geoSeg.size) {
+                val geoA = geoSeg[i - 1]
+                val geoB = geoSeg[i]
+                val ptA = projSeg[i - 1]
+                val ptB = projSeg[i]
+
+                val geoDLon = abs(shortestLongitudeDeltaDegrees(geoA.second, geoB.second))
+                val projDist = hypot(ptB.first - ptA.first, ptB.second - ptA.second)
+                if (!projDist.isFinite()) return false
+                if (geoDLon < 90.0 && projDist > maxPlausibleLocalEdgePts) {
+                    return false
+                }
+
+                if (!anySegmentVisibleInCanvas && segmentIntersectsRect(
+                        segStart = ptA,
+                        segEnd = ptB,
+                        minX = 0.0,
+                        maxX = canvasWidth,
+                        minY = 0.0,
+                        maxY = canvasHeight
+                    )
+                ) {
+                    anySegmentVisibleInCanvas = true
+                }
+
+                for (circle in projectedPrivacyCircles) {
+                    if (!circle.centerX.isFinite() || !circle.centerY.isFinite() ||
+                        !circle.radiusPoints.isFinite() || circle.radiusPoints <= 0.0
+                    ) {
+                        return false
+                    }
+                    val distPts = pointToSegment2DDistance(
+                        point = Pair(circle.centerX, circle.centerY),
+                        segStart = ptA,
+                        segEnd = ptB
+                    )
+                    if (distPts <= circle.radiusPoints + 1e-3) {
+                        return false
+                    }
+                }
+            }
+        }
+        return validSegmentCount > 0 && anySegmentVisibleInCanvas
+    }
+
     fun maskedCoordinates(
         points: List<RideAnalyticsTrackPoint>,
         maskStartEndRegion: Boolean,
         maskRadiusMeters: Double = 300.0
     ): List<Pair<Double, Double>> {
-        val valid = points.filter { RideAnalyticsGeoMath.isValidCoordinate(it.latitude, it.longitude) }
-        if (valid.size < 2) return emptyList()
-        if (!maskStartEndRegion) {
-            return valid.map { Pair(it.latitude, it.longitude) }
-        }
-        val first = valid.first()
-        val last = valid.last()
-        val filtered = valid.filter { pt ->
-            val dStart = RideAnalyticsGeoMath.haversineMeters(pt.latitude, pt.longitude, first.latitude, first.longitude)
-            val dEnd = RideAnalyticsGeoMath.haversineMeters(pt.latitude, pt.longitude, last.latitude, last.longitude)
-            dStart >= maskRadiusMeters && dEnd >= maskRadiusMeters
-        }
-        return if (filtered.size >= 2) filtered.map { Pair(it.latitude, it.longitude) } else emptyList()
+        return maskedSegments(points, maskStartEndRegion, maskRadiusMeters).flatten()
     }
 }
 
@@ -1163,5 +1552,92 @@ data class RideMaintenanceReminder(
             RideMaintenanceReminder("maint-gear-oil", "减速箱齿轮油更换", 3000.0, notes = "中置电机车型按里程更换"),
             RideMaintenanceReminder("maint-battery", "电池均衡与插头巡检", 1500.0, notes = "关注满电静置压差与大电流插头温升")
         )
+    }
+}
+
+// MARK: - 骑行分享海报底图状态机（纯内存状态协调，不涉及持久化 Schema）
+
+class TripSharePosterBackdropStateMachine {
+    sealed class Phase {
+        data object Disabled : Phase()
+        data object InsufficientTrack : Phase()
+        data class Loading(val requestID: Long) : Phase()
+        data class Ready(val requestID: Long) : Phase()
+        data class Failed(val requestID: Long, val message: String) : Phase()
+    }
+
+    sealed class ExportReadiness {
+        data object ReadyWithMap : ExportReadiness()
+        data object ReadyVectorOnly : ExportReadiness()
+        data object LoadingMap : ExportReadiness()
+        data class MapFailed(val message: String) : ExportReadiness()
+    }
+
+    var activeRequestID: Long = 0L
+        private set
+
+    var phase: Phase = Phase.Disabled
+        private set
+
+    val isLoading: Boolean
+        get() = phase is Phase.Loading
+
+    val failureMessage: String?
+        get() = (phase as? Phase.Failed)?.message
+
+    val canDisplayMapBackdrop: Boolean
+        get() {
+            val p = phase
+            return p is Phase.Ready && p.requestID == activeRequestID
+        }
+
+    val exportReadiness: ExportReadiness
+        get() = when (val p = phase) {
+            is Phase.Disabled, is Phase.InsufficientTrack -> ExportReadiness.ReadyVectorOnly
+            is Phase.Loading -> ExportReadiness.LoadingMap
+            is Phase.Ready -> ExportReadiness.ReadyWithMap
+            is Phase.Failed -> ExportReadiness.MapFailed(p.message)
+        }
+
+    fun beginRequest(showMapBackdrop: Boolean, maskedCoordCount: Int): Long? {
+        activeRequestID += 1L
+        val reqID = activeRequestID
+        if (!showMapBackdrop) {
+            phase = Phase.Disabled
+            return null
+        }
+        if (maskedCoordCount < 2) {
+            phase = Phase.InsufficientTrack
+            return null
+        }
+        phase = Phase.Loading(reqID)
+        return reqID
+    }
+
+    fun completeSuccess(requestID: Long): Boolean {
+        val current = phase
+        if (requestID != activeRequestID || current !is Phase.Loading || current.requestID != requestID) {
+            return false
+        }
+        phase = Phase.Ready(requestID)
+        return true
+    }
+
+    fun completeFailure(requestID: Long, message: String): Boolean {
+        val current = phase
+        if (requestID != activeRequestID || current !is Phase.Loading || current.requestID != requestID) {
+            return false
+        }
+        val clean = message.trim()
+        phase = Phase.Failed(requestID, if (clean.isEmpty()) "地图底图加载失败" else clean)
+        return true
+    }
+
+    fun handleCancellation(requestID: Long) {
+        val current = phase
+        if (requestID != activeRequestID || current !is Phase.Loading || current.requestID != requestID) {
+            return
+        }
+        phase = Phase.Failed(requestID, "底图加载已取消")
     }
 }
