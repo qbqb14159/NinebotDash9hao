@@ -1,6 +1,6 @@
 <div align="center">
   <h1>九号仪表投屏 · NinebotDash9hao</h1>
-  <p><strong>iOS / Android 非官方定制版 · <code>v1.7.2-custom.7</code>（Build 42）· 2026-12-24 更新</strong></p>
+  <p><strong>iOS / Android 非官方定制版 · Android <code>v1.7.2-custom.8</code>（Build 51）· iOS <code>v1.7.2-custom.7</code>（Build 42）· 2026-12-25 更新</strong></p>
   <p>
     <a href="https://github.com/qbqb14159/NinebotDash9hao/releases/latest">
       <img src="https://img.shields.io/github/v/release/qbqb14159/NinebotDash9hao?label=NinebotDash9hao%20Release&color=0ea5e9&style=flat-square" alt="NinebotDash9hao Latest Release" />
@@ -13,33 +13,28 @@
 
 > 基于 [`zyfzsi/NinebotDash`](https://github.com/zyfzsi/NinebotDash) 上游 `v1.7.2` 定制维护的九号 5 寸 / 7 寸仪表无线投屏双端应用。保留上游内置与热加载主题体系，新增骑行黑匣子与周期报告、到达电量估算、独立里程校准、锁屏独立导航、彦阳 BMS 与九号原车蓝牙增强、日间白底模式及实时功率波形浮窗。
 
-## 下载定制版 · Build 42
+## 下载定制版
 
 | 平台 | 安装包 | 安装方式 |
 | --- | --- | --- |
-| **Android** | [Android 正式签名 APK](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.7/NinebotDash9hao-Android-1.7.2-custom.7-build42-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
-| **iOS** | [iOS 未签名 IPA](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.7/NinebotDash9hao-1.7.2-custom.7-build42-unsigned.ipa) | 未签名包，需使用 SideStore / AltStore / Feather / TrollStore 等自行签名安装 |
-| **校验与说明** | [v1.7.2-custom.7 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.2-custom.7) | 含双端安装包 `.sha256` 校验文件与完整更新说明 |
+| **Android** | [Android 正式签名 APK（v1.7.2-custom.8 / Build 51）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.8/NinebotDash9hao-Android-1.7.2-custom.8-build51-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
+| **iOS** | [iOS 未签名 IPA（v1.7.2-custom.7 / Build 42）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.7/NinebotDash9hao-1.7.2-custom.7-build42-unsigned.ipa) | 未签名包，需使用 SideStore / AltStore / Feather / TrollStore 等自行签名安装 |
+| **校验与说明** | [v1.7.2-custom.8 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.2-custom.8) | 含安装包 `.sha256` 校验文件与更新说明 |
 
-## 本版更新（v1.7.2-custom.7 / Build 42）
+## 本版更新（v1.7.2-custom.8 / Build 51 · Android UI 更新）
 
-本版重点修复双端骑行记录在海拔统计、车辆开关机状态判定、定位中断时的遥测完整性以及后台定位恢复上的 4 项问题：
+本版为 **Android 端界面专项更新**，聚焦 App 自身 UI 壳层的液态玻璃视觉与交互体验：
 
-1. **海拔降噪与统一 3.0 m 爬升口径**
-   - 实时记录、历史分析与 GPX 导入统一使用 `RideElevationAccumulator`（迟滞阈值统一为 `3.0 m`），消除实时与复盘口径不一致。
-   - 双端接入气压计相对高度（以首个有效 GPS 海拔锚定）；无气压计或超时自动降级为纯 GPS 过滤（过滤 `verticalAccuracy > 20 m`，5 点滑动中值 + 低通滤波）。
-   - 车速 `< 2.0 km/h` 时冻结高度锚点；停车恢复、高度源切换（气压 ↔ GPS）、定位恢复或出现时间断口时自动重建锚点，避免静止漂移与无效高度（含 `0.0` 哨兵）计入爬升。
-2. **车辆电源三态与行程/投屏彻底解耦**
-   - 引入显式车辆电源状态（`POWERED_ON` / `POWERED_OFF` / `UNKNOWN`）：锁车（`POWERED_OFF`）或未知（`UNKNOWN`）时不再仅凭蓝牙连上就静止误开行程，仅允许真实行驶运动触发。
-   - 任一有效车辆源（九号原车蓝牙 `POWERED_ON`、彦阳/独立 BMS 在线等）建立连接后，骑行记录与投屏生命周期彻底解耦——中途停止投屏不会中断正在记录的行程；全部有效车辆源断连后执行 5 秒防抖自动归档并释放后台定位，低功耗待机仍保留开机探测能力。
-   - 未曾建立有效车辆连接的纯 GPS 投屏行程，在停止投屏后仍按原规则自动归档。
-3. **无 GPS 坐标时的 1 Hz 遥测完整性与全下游分段处理**
-   - 当前采样窗口未落盘有效 GPS 点时，按 1 Hz 补写 `(0,0)` 无坐标遥测（缺失速度写入 `-1.0` 哨兵，不再填 `0.0` 或重复写入过期缓存坐标）。
-   - 同步补齐双端全下游处理：图表降采样跳过缺失速度（不产生虚假掉零或加速度尖峰）、300 m 脱敏海报仅锚定首末有效坐标并在断段处断开、里程校准排除缺失速度静止判定、行程详情与回放按有效坐标段真分段绘制（不跨 `(0,0)` 拉直线）、GPX 导出按有效坐标段拆分多个 `<trkseg>` 且 CSV 速度列留空、GPX 导入按 `<trkseg>` 边界重置距离与海拔锚点。
-4. **后台定位看门狗分级退避与恢复重置**
-   - 保留行驶中定位中断自动恢复能力，补充 `15s → 45s → 90s` 分级退避与有效恢复重置，减少异常环境下重复重启与无效日志，并确保诊断日志不泄露坐标或设备 UUID。
-
-> **验证边界说明**：本版双端核心与 App 单元测试、不变量检查已通过，但**尚未完成双端实车路测**。后台定位断流根因仍属待真机验证项；到达电量仅供骑行参考，请预留安全余量。
+1. **三档界面风格自由切换**
+   - 在「设置 → 界面风格」新增 **液态玻璃（默认） / 纯色悬浮 / 安卓原生** 三档选项并本地持久化；可随时在悬浮玻璃风格与标准 Material 3 实色顶/底栏之间一键切换。
+2. **硬件 AGSL 光学折射液态玻璃与可拖拽透镜底栏**
+   - Android 13+（API 33+）启用原生 AGSL `RuntimeShader` 光学折射与微色散渲染；低版本自动回退为纯色悬浮胶囊，零额外外部依赖。
+   - 4-Tab 悬浮底栏支持轻点直达与手指按住横向拖动跟手切换，拖动时凸起液态透镜气泡带果冻弹性形变与光学放大效果。
+3. **液态玻璃「底栏白底 / 黑底」选项**
+   - 在液态玻璃模式下新增「底栏白底 / 黑底」开关：开启后底栏透明度与纯色悬浮一致（浅色纯白、深色纯黑），拖动时的透镜气泡仅折射放大底栏自身与图标文字，不透视页面底层杂字。
+4. **顶栏护幕与整体浅/深色细节统一**
+   - 顶栏新增状态栏渐变护幕，滚动页面内容自然渐隐、不再与系统状态栏图标重叠；右侧操作按钮改为清澈悬浮玻璃胶囊。
+   - 系统状态栏与导航栏图标随浅色/深色外观自动切换，并统一设置页胶囊按钮的蓝白配色。
 
 ## 功能入口一览
 

@@ -55,6 +55,17 @@ enum class CustomColorSchemePreference(val rawValue: String, val title: String) 
     }
 }
 
+enum class CustomUiStyleMode(val rawValue: String, val title: String) {
+    LIQUID_GLASS("liquid_glass", "液态玻璃"),
+    FROSTED_LITE("frosted_lite", "纯色悬浮"),
+    MATERIAL_ANDROID("material_android", "安卓原生");
+
+    companion object {
+        fun fromRaw(raw: String?): CustomUiStyleMode =
+            entries.firstOrNull { it.rawValue == raw } ?: LIQUID_GLASS
+    }
+}
+
 data class CustomFeatureUiState(
     val hallSpeedMultiplier: Double = 1.0,
     val hallAutoCalibrateEnabled: Boolean = true,
@@ -64,6 +75,8 @@ data class CustomFeatureUiState(
     val odometerCustomMultiplier: Double = OdometerCalibrationConstants.DEFAULT_MULTIPLIER,
     val mapTileProvider: MapTileProviderMode = MapTileProviderMode.AMAP_HD,
     val colorSchemePreference: CustomColorSchemePreference = CustomColorSchemePreference.SYSTEM,
+    val uiStyleMode: CustomUiStyleMode = CustomUiStyleMode.LIQUID_GLASS,
+    val liquidGlassSolidDockEnabled: Boolean = false,
     val dashboardLightModeEnabled: Boolean = false,
     val powerWaveformOverlayEnabled: Boolean = false,
     val navigationEnergyOverlayEnabled: Boolean = true,
@@ -206,6 +219,8 @@ class CustomFeatureStore internal constructor(
         }
         val savedProvider = MapTileProviderMode.fromRaw(prefs.getString(KEY_MAP_TILE_PROVIDER, null))
         val savedScheme = CustomColorSchemePreference.fromRaw(prefs.getString(KEY_COLOR_SCHEME, null))
+        val savedUiStyleMode = CustomUiStyleMode.fromRaw(prefs.getString(KEY_UI_STYLE_MODE, null))
+        val savedSolidDock = prefs.getBoolean(KEY_LIQUID_GLASS_SOLID_DOCK, false)
         val savedLightMode = prefs.getBoolean(KEY_DASHBOARD_LIGHT_MODE, false)
         GlobalDashboardLightMode.isEnabled = savedLightMode
         val savedWaveformOverlay = prefs.getBoolean(KEY_POWER_WAVEFORM_OVERLAY, false)
@@ -265,6 +280,8 @@ class CustomFeatureStore internal constructor(
                 odometerCustomMultiplier = savedOdoCustomMult,
                 mapTileProvider = savedProvider,
                 colorSchemePreference = savedScheme,
+                uiStyleMode = savedUiStyleMode,
+                liquidGlassSolidDockEnabled = savedSolidDock,
                 dashboardLightModeEnabled = savedLightMode,
                 powerWaveformOverlayEnabled = savedWaveformOverlay,
                 navigationEnergyOverlayEnabled = savedNavEnergyOverlay,
@@ -421,6 +438,16 @@ class CustomFeatureStore internal constructor(
     fun setColorSchemePreference(pref: CustomColorSchemePreference) {
         prefs.edit().putString(KEY_COLOR_SCHEME, pref.rawValue).apply()
         _uiState.update { it.copy(colorSchemePreference = pref) }
+    }
+
+    fun setUiStyleMode(mode: CustomUiStyleMode) {
+        prefs.edit().putString(KEY_UI_STYLE_MODE, mode.rawValue).apply()
+        _uiState.update { it.copy(uiStyleMode = mode) }
+    }
+
+    fun setLiquidGlassSolidDockEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_LIQUID_GLASS_SOLID_DOCK, enabled).apply()
+        _uiState.update { it.copy(liquidGlassSolidDockEnabled = enabled) }
     }
 
     fun setDashboardLightModeEnabled(enabled: Boolean) {
@@ -1304,6 +1331,8 @@ class CustomFeatureStore internal constructor(
         private const val KEY_ODOMETER_CUSTOM_MULTIPLIER = "custom.odometerCustomMultiplier"
         private const val KEY_MAP_TILE_PROVIDER = "custom.mapTileProvider"
         private const val KEY_COLOR_SCHEME = "custom.colorSchemePreference"
+        private const val KEY_UI_STYLE_MODE = "custom.uiStyleMode"
+        private const val KEY_LIQUID_GLASS_SOLID_DOCK = "custom.liquidGlassSolidDockEnabled"
         private const val KEY_DASHBOARD_LIGHT_MODE = "custom.dashboardLightModeEnabled"
         private const val KEY_POWER_WAVEFORM_OVERLAY = "custom.powerWaveformOverlayEnabled"
         private const val KEY_NAV_ENERGY_OVERLAY_ENABLED = "custom.navigationEnergyOverlayEnabled"

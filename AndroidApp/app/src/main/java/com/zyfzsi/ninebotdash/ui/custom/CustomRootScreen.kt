@@ -15,6 +15,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -128,6 +132,7 @@ import com.zyfzsi.ninebotdash.custom.CustomBatteryPackProfile
 import com.zyfzsi.ninebotdash.custom.CustomColorSchemePreference
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomFeatureUiState
+import com.zyfzsi.ninebotdash.custom.CustomUiStyleMode
 import com.zyfzsi.ninebotdash.custom.MapTileProviderMode
 import com.zyfzsi.ninebotdash.custom.RecordedTrip
 import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
@@ -252,141 +257,209 @@ fun CustomRootScreen(
     }
 
     CustomAppTheme(preference = customState.colorSchemePreference) {
-        Scaffold(
-            containerColor = MaterialTheme.colorScheme.background,
-            topBar = {
-                if (selectedTab != CustomTab.RIDES) {
-                    TopAppBar(
-                        title = {
-                            Text(
-                                text = selectedTab.label,
-                                fontWeight = FontWeight.Bold,
-                                fontSize = 22.sp
-                            )
-                        },
-                        colors = TopAppBarDefaults.topAppBarColors(
-                            containerColor = MaterialTheme.colorScheme.background,
-                            titleContentColor = MaterialTheme.colorScheme.onBackground
-                        ),
-                        actions = {
-                            if (selectedTab == CustomTab.COCKPIT) {
-                                IconButton(
-                                    onClick = {
-                                        customStore.setDashboardLightModeEnabled(!customState.dashboardLightModeEnabled)
-                                    }
-                                ) {
-                                    Icon(
-                                        imageVector = if (customState.dashboardLightModeEnabled) {
-                                            Icons.Default.LightMode
-                                        } else {
-                                            Icons.Default.DarkMode
-                                        },
-                                        contentDescription = "日间白底模式",
-                                        tint = if (customState.dashboardLightModeEnabled) {
-                                            Color(0xFFFF9500)
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        }
-                                    )
-                                }
-                                IconButton(onClick = { showDeviceConnections = true }) {
-                                    Icon(
-                                        imageVector = Icons.Default.Bluetooth,
-                                        contentDescription = "设备连接",
-                                        tint = if (state.bleState.isConnected || state.bmsState.isConnected) {
-                                            MaterialTheme.colorScheme.tertiary
-                                        } else {
-                                            MaterialTheme.colorScheme.onSurfaceVariant
-                                        }
-                                    )
-                                }
-                                IconButton(onClick = onOpenPhoneFullScreen) {
-                                    Icon(
-                                        imageVector = Icons.Default.Fullscreen,
-                                        contentDescription = "横屏全屏仪表",
-                                        tint = MaterialTheme.colorScheme.onBackground
-                                    )
-                                }
-                            }
-                        }
-                    )
+        val uiStyleMode = customState.uiStyleMode
+        val useLiquidGlass = uiStyleMode != CustomUiStyleMode.MATERIAL_ANDROID
+        val backdropState = rememberLiquidGlassBackdropState()
+        val navItems = remember {
+            CustomTab.entries.map { LiquidGlassNavItem(label = it.label, icon = it.icon) }
+        }
+        val cockpitActions: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
+            IconButton(
+                onClick = {
+                    customStore.setDashboardLightModeEnabled(!customState.dashboardLightModeEnabled)
                 }
-            },
-            bottomBar = {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
-                    CustomTab.entries.forEachIndexed { index, tab ->
-                        NavigationBarItem(
-                            selected = selectedTabIndex == index,
-                            onClick = { selectedTabIndex = index },
-                            icon = { Icon(tab.icon, contentDescription = tab.label) },
-                            label = { Text(tab.label, fontWeight = FontWeight.Medium) }
-                        )
+            ) {
+                Icon(
+                    imageVector = if (customState.dashboardLightModeEnabled) {
+                        Icons.Default.LightMode
+                    } else {
+                        Icons.Default.DarkMode
+                    },
+                    contentDescription = "日间白底模式",
+                    tint = if (customState.dashboardLightModeEnabled) {
+                        Color(0xFFFF9500)
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
                     }
-                }
+                )
             }
-        ) { innerPadding ->
+            IconButton(onClick = { showDeviceConnections = true }) {
+                Icon(
+                    imageVector = Icons.Default.Bluetooth,
+                    contentDescription = "设备连接",
+                    tint = if (state.bleState.isConnected || state.bmsState.isConnected) {
+                        MaterialTheme.colorScheme.tertiary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
+            IconButton(onClick = onOpenPhoneFullScreen) {
+                Icon(
+                    imageVector = Icons.Default.Fullscreen,
+                    contentDescription = "横屏全屏仪表",
+                    tint = MaterialTheme.colorScheme.onBackground
+                )
+            }
+        }
+
+        val renderTabBody: @Composable (PaddingValues, Boolean, androidx.compose.ui.unit.Dp) -> Unit = { tabPadding, applyRideStatusInsets, rideBottomPadding ->
+            when (selectedTab) {
+                CustomTab.COCKPIT -> CockpitTabContent(
+                    runtime = runtime,
+                    state = state,
+                    customState = customState,
+                    customStore = customStore,
+                    isZeeho = isZeeho,
+                    contentPadding = tabPadding,
+                    onOpenFullScreen = onOpenPhoneFullScreen,
+                    onOpenThemeGallery = { showThemeGallery = true },
+                    onOpenDeviceConnections = { showDeviceConnections = true },
+                    onOpenBleSettings = { showBleSettings = true },
+                    onOpenP2pScanner = {
+                        if (!NinebotP2pManager.hasPermissions(context)) {
+                            onRequestP2pPermissions()
+                        } else {
+                            showP2pScanner = true
+                        }
+                    },
+                    onRequestP2pPermissions = onRequestP2pPermissions,
+                    onRequestLocation = onRequestLocationPermissions,
+                    onOpenRidesTab = { selectedTabIndex = CustomTab.RIDES.ordinal },
+                    onConfirmResetTrip = { confirmResetTrip = true }
+                )
+
+                CustomTab.RIDES -> TripHistoryScreen(
+                    customState = customState,
+                    customStore = customStore,
+                    onBack = {},
+                    onSelectTrip = { selectedTrip = it },
+                    showBackButton = false,
+                    applyStatusBarInsets = applyRideStatusInsets,
+                    bottomContentPadding = rideBottomPadding
+                )
+
+                CustomTab.NAVIGATION -> NavigationTabContent(
+                    runtime = runtime,
+                    state = state,
+                    customState = customState,
+                    customStore = customStore,
+                    contentPadding = tabPadding,
+                    onOpenNavigationSheet = { showNavigationSheet = true },
+                    onRequestLocation = onRequestLocationPermissions
+                )
+
+                CustomTab.SETTINGS -> SettingsTabContent(
+                    runtime = runtime,
+                    state = state,
+                    customState = customState,
+                    customStore = customStore,
+                    isZeeho = isZeeho,
+                    contentPadding = tabPadding,
+                    onOpenDeviceConnections = { showDeviceConnections = true },
+                    onOpenBleSettings = { showBleSettings = true },
+                    onRequestBackgroundLocation = onRequestBackgroundLocation,
+                    onOpenBatteryOptimization = onOpenBatteryOptimization,
+                    onCopyText = onCopyText,
+                    onShareLogsFile = onShareLogsFile
+                )
+            }
+        }
+
+        if (useLiquidGlass) {
+            val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+            val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+            val floatingTopClearance = statusBarTop + 68.dp
+            val floatingBottomClearance = navBarBottom + 94.dp
+            val glassTabPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = floatingTopClearance,
+                bottom = floatingBottomClearance
+            )
+
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding)
-                    .consumeWindowInsets(innerPadding)
+                    .background(MaterialTheme.colorScheme.background)
             ) {
-                when (selectedTab) {
-                    CustomTab.COCKPIT -> CockpitTabContent(
-                        runtime = runtime,
-                        state = state,
-                        customState = customState,
-                        customStore = customStore,
-                        isZeeho = isZeeho,
-                        onOpenFullScreen = onOpenPhoneFullScreen,
-                        onOpenThemeGallery = { showThemeGallery = true },
-                        onOpenDeviceConnections = { showDeviceConnections = true },
-                        onOpenBleSettings = { showBleSettings = true },
-                        onOpenP2pScanner = {
-                            if (!NinebotP2pManager.hasPermissions(context)) {
-                                onRequestP2pPermissions()
-                            } else {
-                                showP2pScanner = true
+                LiquidGlassBackdropContainer(
+                    state = backdropState,
+                    enabled = true,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(MaterialTheme.colorScheme.background)
+                ) {
+                    renderTabBody(glassTabPadding, true, floatingBottomClearance)
+                }
+
+                if (selectedTab != CustomTab.RIDES) {
+                    LiquidGlassTopBar(
+                        title = selectedTab.label,
+                        backdropState = backdropState,
+                        mode = uiStyleMode,
+                        modifier = Modifier.align(Alignment.TopCenter),
+                        actions = if (selectedTab == CustomTab.COCKPIT) cockpitActions else null
+                    )
+                }
+
+                LiquidGlassBottomBar(
+                    items = navItems,
+                    selectedIndex = selectedTabIndex,
+                    onSelect = { selectedTabIndex = it },
+                    backdropState = backdropState,
+                    mode = uiStyleMode,
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                    solidDockBackground = customState.liquidGlassSolidDockEnabled
+                )
+            }
+        } else {
+            Scaffold(
+                containerColor = MaterialTheme.colorScheme.background,
+                topBar = {
+                    if (selectedTab != CustomTab.RIDES) {
+                        TopAppBar(
+                            title = {
+                                Text(
+                                    text = selectedTab.label,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 22.sp
+                                )
+                            },
+                            colors = TopAppBarDefaults.topAppBarColors(
+                                containerColor = MaterialTheme.colorScheme.background,
+                                titleContentColor = MaterialTheme.colorScheme.onBackground
+                            ),
+                            actions = {
+                                if (selectedTab == CustomTab.COCKPIT) {
+                                    cockpitActions()
+                                }
                             }
-                        },
-                        onRequestP2pPermissions = onRequestP2pPermissions,
-                        onRequestLocation = onRequestLocationPermissions,
-                        onOpenRidesTab = { selectedTabIndex = CustomTab.RIDES.ordinal },
-                        onConfirmResetTrip = { confirmResetTrip = true }
-                    )
-
-                    CustomTab.RIDES -> TripHistoryScreen(
-                        customState = customState,
-                        customStore = customStore,
-                        onBack = {},
-                        onSelectTrip = { selectedTrip = it },
-                        showBackButton = false
-                    )
-
-                    CustomTab.NAVIGATION -> NavigationTabContent(
-                        runtime = runtime,
-                        state = state,
-                        customState = customState,
-                        customStore = customStore,
-                        onOpenNavigationSheet = { showNavigationSheet = true },
-                        onRequestLocation = onRequestLocationPermissions
-                    )
-
-                    CustomTab.SETTINGS -> SettingsTabContent(
-                        runtime = runtime,
-                        state = state,
-                        customState = customState,
-                        customStore = customStore,
-                        isZeeho = isZeeho,
-                        onOpenDeviceConnections = { showDeviceConnections = true },
-                        onOpenBleSettings = { showBleSettings = true },
-                        onRequestBackgroundLocation = onRequestBackgroundLocation,
-                        onOpenBatteryOptimization = onOpenBatteryOptimization,
-                        onCopyText = onCopyText,
-                        onShareLogsFile = onShareLogsFile
-                    )
+                        )
+                    }
+                },
+                bottomBar = {
+                    NavigationBar(
+                        containerColor = MaterialTheme.colorScheme.surface
+                    ) {
+                        CustomTab.entries.forEachIndexed { index, tab ->
+                            NavigationBarItem(
+                                selected = selectedTabIndex == index,
+                                onClick = { selectedTabIndex = index },
+                                icon = { Icon(tab.icon, contentDescription = tab.label) },
+                                label = { Text(tab.label, fontWeight = FontWeight.Medium) }
+                            )
+                        }
+                    }
+                }
+            ) { innerPadding ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .consumeWindowInsets(innerPadding)
+                ) {
+                    renderTabBody(PaddingValues(horizontal = 16.dp, vertical = 10.dp), false, 0.dp)
                 }
             }
         }
@@ -832,6 +905,7 @@ private fun CockpitTabContent(
     customState: CustomFeatureUiState,
     customStore: CustomFeatureStore,
     isZeeho: Boolean,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
     onOpenFullScreen: () -> Unit,
     onOpenThemeGallery: () -> Unit,
     onOpenDeviceConnections: () -> Unit,
@@ -871,7 +945,7 @@ private fun CockpitTabContent(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 顶部设备连接状态胶囊（原车 BLE + 彦阳 BMS，点一下直达连接/电芯详情 Sheet）
@@ -1493,6 +1567,7 @@ private fun NavigationTabContent(
     state: DashboardUiState,
     customState: CustomFeatureUiState,
     customStore: CustomFeatureStore,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
     onOpenNavigationSheet: () -> Unit,
     onRequestLocation: () -> Unit
 ) {
@@ -1504,7 +1579,7 @@ private fun NavigationTabContent(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 0. 导航到达电量预测卡（零侵入挂载在导航 Tab 顶部，不改动上游 NavigationSheet）
@@ -2021,6 +2096,7 @@ private fun SettingsTabContent(
     customState: CustomFeatureUiState,
     customStore: CustomFeatureStore,
     isZeeho: Boolean,
+    contentPadding: PaddingValues = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
     onOpenDeviceConnections: () -> Unit,
     onOpenBleSettings: () -> Unit,
     onRequestBackgroundLocation: () -> Unit,
@@ -2033,7 +2109,7 @@ private fun SettingsTabContent(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(contentPadding),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 0. 设备连接主入口（原车蓝牙 / 彦阳 BMS）
@@ -2179,6 +2255,49 @@ private fun SettingsTabContent(
                         onClick = { customStore.setColorSchemePreference(pref) },
                         label = { Text(pref.title, fontSize = 12.sp) },
                         modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+            Text("界面风格", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                CustomUiStyleMode.entries.forEach { styleMode ->
+                    FilterChip(
+                        selected = customState.uiStyleMode == styleMode,
+                        onClick = { customStore.setUiStyleMode(styleMode) },
+                        label = { Text(styleMode.title, fontSize = 12.sp, maxLines = 1) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+            Text(
+                text = liquidGlassCapabilityHint(customState.uiStyleMode),
+                fontSize = 11.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (customState.uiStyleMode == CustomUiStyleMode.LIQUID_GLASS) {
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                        Text(
+                            text = "底栏白底 / 黑底",
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        Text(
+                            text = "底栏透明度与纯色悬浮一致（浅色纯白、深色纯黑），其余玻璃折射与拖拽透镜不变",
+                            fontSize = 11.5.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = customState.liquidGlassSolidDockEnabled,
+                        onCheckedChange = { customStore.setLiquidGlassSolidDockEnabled(it) }
                     )
                 }
             }

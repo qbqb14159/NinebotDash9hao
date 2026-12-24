@@ -78,6 +78,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -113,7 +114,9 @@ fun TripHistoryScreen(
     customStore: CustomFeatureStore,
     onBack: () -> Unit,
     onSelectTrip: (RecordedTrip) -> Unit,
-    showBackButton: Boolean = true
+    showBackButton: Boolean = true,
+    applyStatusBarInsets: Boolean = false,
+    bottomContentPadding: Dp = 0.dp
 ) {
     val context = LocalContext.current
     val trips = customState.recordedTrips
@@ -163,7 +166,7 @@ fun TripHistoryScreen(
         contentWindowInsets = if (showBackButton) ScaffoldDefaults.contentWindowInsets else WindowInsets(0, 0, 0, 0),
         topBar = {
             TopAppBar(
-                windowInsets = if (showBackButton) TopAppBarDefaults.windowInsets else WindowInsets(0, 0, 0, 0),
+                windowInsets = if (showBackButton || applyStatusBarInsets) TopAppBarDefaults.windowInsets else WindowInsets(0, 0, 0, 0),
                 title = {
                     Text(
                         text = if (showBackButton) "骑行记录（黑匣子）" else "骑行",
@@ -582,7 +585,7 @@ fun TripHistoryScreen(
             }
 
             item(key = "bottom_spacer") {
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(12.dp + bottomContentPadding))
             }
         }
     }
