@@ -106,7 +106,9 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
                 val prev = valid[i - 1]
                 val dt = p.timestamp - prev.timestamp
                 if (dt > 0.0 && dt <= maxGap) {
-                    acc += max(0.0, 0.5 * (max(0.0, prev.speedKmh) + max(0.0, p.speedKmh)) / 3600.0 * dt)
+                    if (prev.speedKmh.isFinite() && prev.speedKmh >= 0.0 && p.speedKmh.isFinite() && p.speedKmh >= 0.0) {
+                        acc += max(0.0, 0.5 * (prev.speedKmh + p.speedKmh) / 3600.0 * dt)
+                    }
                 } else {
                     if (currentSeg.size >= 2) segments.add(currentSeg)
                     currentSeg = mutableListOf()
@@ -230,13 +232,31 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
             else -> y
         }
 
-        val validCoord = RideAnalyticsGeoMath.isValidCoordinate(a.latitude, a.longitude) &&
-            RideAnalyticsGeoMath.isValidCoordinate(b.latitude, b.longitude)
+        val aCoordValid = RideAnalyticsGeoMath.isValidCoordinate(a.latitude, a.longitude)
+        val bCoordValid = RideAnalyticsGeoMath.isValidCoordinate(b.latitude, b.longitude)
+        val validCoord = aCoordValid && bCoordValid
         val lat = if (validCoord) lerp(a.latitude, b.latitude) else 0.0
         val lon = if (validCoord) lerp(a.longitude, b.longitude) else 0.0
         val lastKnown = if (validCoord) Pair(lat, lon) else lastValidCoordAtOrBefore[lo]
         val dist = lerp(cumulativeDistancesKm[lo], cumulativeDistancesKm[hi])
         val nearestIdx = if (frac < 0.5) lo else hi
+
+        val aSpeedValid = a.speedKmh.isFinite() && a.speedKmh >= 0.0
+        val bSpeedValid = b.speedKmh.isFinite() && b.speedKmh >= 0.0
+        val resolvedSpeed = when {
+            aSpeedValid && bSpeedValid -> max(0.0, lerp(a.speedKmh, b.speedKmh))
+            aSpeedValid -> a.speedKmh
+            bSpeedValid -> b.speedKmh
+            else -> 0.0
+        }
+        val aAltValid = aCoordValid && a.altitudeMeters.isFinite() && abs(a.altitudeMeters) > 0.01
+        val bAltValid = bCoordValid && b.altitudeMeters.isFinite() && abs(b.altitudeMeters) > 0.01
+        val resolvedAlt = when {
+            aAltValid && bAltValid -> lerp(a.altitudeMeters, b.altitudeMeters)
+            aAltValid -> a.altitudeMeters
+            bAltValid -> b.altitudeMeters
+            else -> 0.0
+        }
 
         return RidePlaybackFrame(
             elapsedSec = clampedElapsed,
@@ -251,13 +271,13 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
             lastKnownLongitude = lastKnown?.second,
             isTelemetryGap = false,
             gapDurationSec = null,
-            speedKmh = max(0.0, lerp(a.speedKmh, b.speedKmh)),
+            speedKmh = resolvedSpeed,
             powerWatts = lerpOpt(a.powerWatts, b.powerWatts),
             voltageV = lerpOpt(a.voltageV, b.voltageV),
             currentA = lerpOpt(a.currentA, b.currentA),
             socPercent = if (frac < 0.5) a.socPercent else (b.socPercent ?: a.socPercent),
             cellDeltaMv = if (frac < 0.5) a.cellDeltaMv else (b.cellDeltaMv ?: a.cellDeltaMv),
-            altitudeMeters = lerp(a.altitudeMeters, b.altitudeMeters),
+            altitudeMeters = resolvedAlt,
             gearRaw = if (frac < 0.5) a.gearRaw else (b.gearRaw ?: a.gearRaw),
             nearestTrackIndex = nearestIdx
         )
@@ -320,7 +340,7 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
             lastKnownLongitude = lastKnown?.second,
             isTelemetryGap = false,
             gapDurationSec = null,
-            speedKmh = max(0.0, p.speedKmh),
+            speedKmh = if (p.speedKmh.isFinite() && p.speedKmh >= 0.0) p.speedKmh else 0.0,
             powerWatts = p.powerWatts,
             voltageV = p.voltageV,
             currentA = p.currentA,

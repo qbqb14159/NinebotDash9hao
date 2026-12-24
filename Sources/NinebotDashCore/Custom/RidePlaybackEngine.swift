@@ -98,7 +98,14 @@ public final class RidePlaybackEngine: Sendable {
                 let prev = valid[i - 1]
                 let dt = p.timestamp - prev.timestamp
                 if dt > 0 && dt <= maxGap {
-                    acc += max(0.0, 0.5 * (max(0.0, prev.speedKmh) + max(0.0, p.speedKmh)) / 3600.0 * dt)
+                    if prev.hasValidSpeed && p.hasValidSpeed {
+                        acc += max(0.0, 0.5 * (prev.speedKmh + p.speedKmh) / 3600.0 * dt)
+                    } else if prev.hasValidCoordinate && p.hasValidCoordinate {
+                        let stepM = TripGeoMath.haversineMeters(lat1: prev.latitude, lon1: prev.longitude, lat2: p.latitude, lon2: p.longitude)
+                        if stepM.isFinite && (stepM / dt) * 3.6 <= 160.0 {
+                            acc += stepM / 1000.0
+                        }
+                    }
                 } else {
                     if currentSeg.count >= 2 { segments.append(currentSeg) }
                     currentSeg.removeAll(keepingCapacity: true)
@@ -216,6 +223,13 @@ public final class RidePlaybackEngine: Sendable {
         let dist = lerp(cumulativeDistancesKm[lo], cumulativeDistancesKm[hi])
         let nearestIdx = frac < 0.5 ? lo : hi
 
+        let interpSpeedKmh: Double = {
+            if a.hasValidSpeed && b.hasValidSpeed { return max(0.0, lerp(a.speedKmh, b.speedKmh)) }
+            if a.hasValidSpeed { return a.speedKmh }
+            if b.hasValidSpeed { return b.speedKmh }
+            return 0.0
+        }()
+
         return RidePlaybackFrame(
             elapsedSec: clampedElapsed, totalDurationSec: totalDurationSec,
             timestamp: targetTs, sampleTimestamp: targetTs,
@@ -224,13 +238,13 @@ public final class RidePlaybackEngine: Sendable {
             lastKnownLongitude: lastKnown?.1,
             isTelemetryGap: false,
             gapDurationSec: nil,
-            speedKmh: max(0.0, lerp(a.speedKmh, b.speedKmh)),
+            speedKmh: interpSpeedKmh,
             powerWatts: lerpOpt(a.powerWatts, b.powerWatts),
             voltageV: lerpOpt(a.voltageV, b.voltageV),
             currentA: lerpOpt(a.currentA, b.currentA),
             socPercent: frac < 0.5 ? a.socPercent : (b.socPercent ?? a.socPercent),
             cellDeltaMv: frac < 0.5 ? a.cellDeltaMv : (b.cellDeltaMv ?? a.cellDeltaMv),
-            altitudeMeters: lerp(a.altitudeMeters, b.altitudeMeters),
+            altitudeMeters: (a.hasValidAltitude && b.hasValidAltitude) ? lerp(a.altitudeMeters, b.altitudeMeters) : (a.hasValidAltitude ? a.altitudeMeters : (b.hasValidAltitude ? b.altitudeMeters : 0.0)),
             gearRaw: frac < 0.5 ? a.gearRaw : (b.gearRaw ?? a.gearRaw),
             nearestTrackIndex: nearestIdx
         )

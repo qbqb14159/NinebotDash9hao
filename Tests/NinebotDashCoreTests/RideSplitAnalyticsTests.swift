@@ -141,7 +141,7 @@ final class RideSplitAnalyticsTests: XCTestCase {
         XCTAssertEqual(vectors.schemaVersion, 1)
         XCTAssertEqual(RideSplitLengthPreset.allCases.map(\.rawValue), vectors.constants.splitLengthPresetsKm)
         XCTAssertEqual(RideSplitConfig.default.splitLengthKm, vectors.constants.defaultSplitLengthKm, accuracy: 1e-9)
-        XCTAssertEqual(RideSplitConfig.default.elevationHysteresisMeters, vectors.constants.elevationHysteresisMeters, accuracy: 1e-9)
+        XCTAssertEqual(RideSplitConfig.default.elevationHysteresisMeters, RideElevationAccumulator.defaultGPSHysteresisMeters, accuracy: 1e-9)
         XCTAssertEqual(RideSplitConfig.default.minCoverageRatio, vectors.constants.minCoverageRatio, accuracy: 1e-9)
         XCTAssertEqual(RideSplitConfig.default.minDistanceForEfficiencyKm, vectors.constants.minDistanceForEfficiencyKm, accuracy: 1e-9)
     }
@@ -152,7 +152,10 @@ final class RideSplitAnalyticsTests: XCTestCase {
 
         for scenario in vectors.splitScenarios {
             let trip = makeTrip(points: scenario.points)
-            let config = RideSplitConfig(splitLengthKm: scenario.splitLengthKm)
+            let config = RideSplitConfig(
+                splitLengthKm: scenario.splitLengthKm,
+                elevationHysteresisMeters: vectors.constants.elevationHysteresisMeters
+            )
             let report = RideSplitAnalyzer.analyze(trip: trip, config: config)
             let ctx = "[\(scenario.name)]"
 
@@ -223,7 +226,13 @@ final class RideSplitAnalyticsTests: XCTestCase {
         let trip = makeTrip(points: scenario.points)
 
         for preset in RideSplitLengthPreset.allCases {
-            let report = RideSplitAnalyzer.analyze(trip: trip, config: RideSplitConfig(preset: preset))
+            let report = RideSplitAnalyzer.analyze(
+                trip: trip,
+                config: RideSplitConfig(
+                    splitLengthKm: preset.rawValue,
+                    elevationHysteresisMeters: vectors.constants.elevationHysteresisMeters
+                )
+            )
             let ctx = "preset=\(preset.rawValue)km"
             XCTAssertEqual(report.totalsCheck.trackElevationGainMeters, 2.5, accuracy: 1e-9, "\(ctx) trackGain")
             XCTAssertEqual(report.totalsCheck.trackElevationLossMeters, 2.5, accuracy: 1e-9, "\(ctx) trackLoss")

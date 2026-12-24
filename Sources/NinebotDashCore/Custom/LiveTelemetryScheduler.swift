@@ -269,6 +269,9 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
             )
 
             _lastSampledUptime = now
+            let vehiclePowerState: VehiclePowerState = raw.ninebotConnected
+                ? VehiclePowerState(mainPowerOn: raw.ninebotTelemetry.effectiveVehiclePoweredOn)
+                : .unknown
             let input = LiveRideTelemetryInput(
                 snapshot: finalSnap,
                 monotonicUptimeSec: now,
@@ -287,7 +290,8 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
                 configuredNominalVoltage: raw.configuredNominalVoltage,
                 powerSource: finalArb.powerSource,
                 powerAgeSeconds: finalArb.powerAgeSec,
-                coordinateSample: raw.coordinateSample
+                coordinateSample: raw.coordinateSample,
+                vehiclePowerState: vehiclePowerState
             )
             let metrics = sessionHub.ingestTelemetry(input)
             _totalIngestedSamples += 1

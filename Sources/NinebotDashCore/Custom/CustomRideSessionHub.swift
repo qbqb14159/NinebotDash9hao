@@ -234,6 +234,23 @@ public enum NominalVoltageSource: String, Codable, Equatable, Sendable {
     case defaultFallback = "default_fallback"
 }
 
+/// Tri-state vehicle power state used across trip lifecycle, power-off debounce, and background policy.
+/// Strictly distinguishes `unknown` (BLE connected but lock/power status not yet polled or unavailable)
+/// from `poweredOn` and `poweredOff` so `unknown` NEVER starts a trip or fakes an active vehicle.
+public enum VehiclePowerState: String, Codable, Equatable, Sendable {
+    case poweredOn = "powered_on"
+    case poweredOff = "powered_off"
+    case unknown = "unknown"
+
+    public init(mainPowerOn: Bool?) {
+        switch mainPowerOn {
+        case true: self = .poweredOn
+        case false: self = .poweredOff
+        case nil: self = .unknown
+        }
+    }
+}
+
 /// Structured live telemetry sample fed into `CustomRideSessionHub` from the telemetry pipeline (never from renderers).
 public struct LiveRideTelemetryInput: Sendable {
     public let snapshot: TelemetrySnapshot
@@ -275,6 +292,8 @@ public struct LiveRideTelemetryInput: Sendable {
     /// If a caller ever supplies a display snapshot, `CustomRideSessionHub` strips this delta before
     /// distance, max-speed, average-speed, and track-point recording (SPEED-03 anti-bypass guard).
     public let hallSpeedLeadDeltaKmh: Double
+    /// Explicit tri-state vehicle power status (`poweredOn` / `poweredOff` / `unknown`).
+    public let vehiclePowerState: VehiclePowerState
 
     public init(
         snapshot: TelemetrySnapshot,
@@ -295,7 +314,8 @@ public struct LiveRideTelemetryInput: Sendable {
         powerSource: TelemetryPowerSource? = nil,
         powerAgeSeconds: TimeInterval? = nil,
         coordinateSample: LiveTrackCoordinateSample? = nil,
-        hallSpeedLeadDeltaKmh: Double = 0.0
+        hallSpeedLeadDeltaKmh: Double = 0.0,
+        vehiclePowerState: VehiclePowerState = .unknown
     ) {
         self.snapshot = snapshot
         self.monotonicUptimeSec = monotonicUptimeSec
@@ -316,6 +336,7 @@ public struct LiveRideTelemetryInput: Sendable {
         self.powerAgeSeconds = powerAgeSeconds
         self.coordinateSample = coordinateSample
         self.hallSpeedLeadDeltaKmh = hallSpeedLeadDeltaKmh.isFinite ? hallSpeedLeadDeltaKmh : 0.0
+        self.vehiclePowerState = vehiclePowerState
     }
 }
 
@@ -714,9 +735,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var sessionVoltageSumV: Double = 0.0
     private var sessionVoltageSampleCount: Int = 0
     private var sessionMovingDurationSec: Double = 0.0
-    private var sessionElevationAnchorM: Double?
-    private var sessionElevationGainM: Double = 0.0
-    private var sessionElevationLossM: Double = 0.0
+    private var sessionElevationAccumulator = RideElevationAccumulator()
     private var sessionStartSocPercent: Int?
     private var sessionLatestSocPercent: Int?
     private var sessionStartVoltageV: Double?
@@ -768,6 +787,12 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
     // Session summary & extremes tracking
     private var sessionActive: Bool = false
+    /// Tracks whether the current ride session has ever seen a credible powered-on vehicle, controller, or BMS.
+    /// Pure-GPS streaming sessions (`false`) archive on `stop_streaming`; vehicle-backed sessions (`true`)
+    /// continue recording in background until 5-second power-off / BLE-disconnect debounce.
+    private var sessionHasEverConnectedValidVehicle: Bool = false
+    /// Tracks whether the active session was armed via an unknown-power vehicle BLE link with valid speed.
+    private var sessionArmedByUnknownPowerVehicleBLE: Bool = false
     private var sessionId: String? = nil
     private var sessionStartedAt: TimeInterval?
     private var sessionLastActiveWallTimestamp: TimeInterval?
@@ -1026,6 +1051,16 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
     public var isSessionActive: Bool {
         lock.withLock { sessionActive }
+    }
+
+    public var hasEverConnectedValidVehicleInCurrentSession: Bool {
+        lock.withLock { sessionActive && sessionHasEverConnectedValidVehicle }
+    }
+
+    /// True only when an active session has never connected to a valid vehicle (pure-GPS streaming)
+    /// and should therefore archive immediately when screen casting stops.
+    public var shouldArchiveOnStopStreaming: Bool {
+        lock.withLock { sessionActive && !sessionHasEverConnectedValidVehicle }
     }
 
     /// Exports a consistent read-only draft snapshot of the active session for background disk flushing.
@@ -1732,15 +1767,25 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
             let validSpeedKmh = resolveDistanceSpeedKmhLocked(input: input)
 
-            // Auto-start real session once streaming, connected to dashboard/BLE, or validly moving > 3 km/h.
+            let effectiveNinebotConnectedForGate = input.ninebotBleConnected ?? snapshot.bleConnected
+            let isValidVehiclePoweredOn = effectiveNinebotConnectedForGate && (input.vehiclePowerState == .poweredOn)
+            let isVehicleExplicitlyPoweredOff = effectiveNinebotConnectedForGate && (input.vehiclePowerState == .poweredOff)
+            let hasCredibleMotion = (validSpeedKmh ?? 0.0) > Self.rideStartSpeedThresholdKmh
+
+            // Auto-start real session ONLY when streaming, connected to dashboard, explicitly powered-on vehicle,
+            // or validly moving > 3 km/h.
+            // Tri-state guard across ALL entry points:
+            // - `.unknown` NEVER auto-starts solely from `bleConnected`.
+            // - `.poweredOff` (locked vehicle) blocks stationary auto-start across streaming/dashboard/BLE until poweredOn or credible motion.
             var sessionJustStarted = false
             if !sessionActive {
-                let shouldStart = input.isStreaming
+                let rawShouldStart = input.isStreaming
                     || snapshot.dashboardConnected
-                    || snapshot.bleConnected
-                    || ((validSpeedKmh ?? 0.0) > Self.rideStartSpeedThresholdKmh)
+                    || isValidVehiclePoweredOn
+                    || hasCredibleMotion
+                let shouldStart = isVehicleExplicitlyPoweredOff ? hasCredibleMotion : rawShouldStart
                 guard shouldStart else {
-                    lastBleConnected = snapshot.bleConnected
+                    lastBleConnected = effectiveNinebotConnectedForGate
                     lastMonotonicUptimeSec = nil
                     if !snapshot.hasGPSFix {
                         latestCoordinate = nil
@@ -1754,6 +1799,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     return latestMetrics
                 }
                 sessionActive = true
+                sessionHasEverConnectedValidVehicle = false
+                sessionArmedByUnknownPowerVehicleBLE = false
                 sessionJustStarted = true
                 sessionId = UUID().uuidString
                 sessionStartedAt = wallTs
@@ -1958,13 +2005,41 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             }
 
             if sessionActive {
-                updateSessionV2DimensionsLocked(snapshot: snapshot, atMonotonicUptime: mono)
+                let explicitlyPoweredOff = effectiveNinebotConnected && input.vehiclePowerState == .poweredOff
+                let bmsFreshForSession = isBMSFreshLocked(atMonotonicUptime: mono)
+                let armedByUnknownPowerBLE = effectiveNinebotConnected
+                    && input.vehiclePowerState == .unknown
+                    && snapshot.telemetrySource == .vehicleBLE
+                    && validSpeedKmh != nil
+                let validVehicleNow = !explicitlyPoweredOff && (
+                    isValidVehiclePoweredOn
+                        || snapshot.telemetrySource == .externalController
+                        || armedByUnknownPowerBLE
+                        || (input.bmsConnected == true && bmsFreshForSession)
+                )
+                if validVehicleNow {
+                    sessionHasEverConnectedValidVehicle = true
+                    if armedByUnknownPowerBLE {
+                        sessionArmedByUnknownPowerVehicleBLE = true
+                    }
+                    hasSeenActiveVehicle = true
+                    hasTriggeredForCurrentOff = false
+                }
+                updateSessionV2DimensionsLocked(snapshot: snapshot, atMonotonicUptime: mono, validSpeedKmh: validSpeedKmh)
                 let effectiveCoord: LiveTrackCoordinateSample?
                 if let sampleCoord = input.coordinateSample {
                     effectiveCoord = sampleCoord
                 } else {
                     effectiveCoord = latestCoordinate
                 }
+                let cellDelta = bmsFreshForSession ? _bmsTelemetry?.deltaCellMillivolts : nil
+                let tpVoltage = (bmsFreshForSession ? _bmsTelemetry?.packVoltageVolts : nil) ?? snapshot.vehicleBatteryVoltage
+                let tpCurrent = bmsFreshForSession ? _bmsTelemetry?.currentAmps : nil
+                let tpSoc = (bmsFreshForSession ? _bmsTelemetry?.socPercent : nil) ?? snapshot.vehicleBatteryPercent
+                let tpGear = snapshot.vehicleGear.isSamplePreview ? nil : snapshot.vehicleGear.rawValue
+                let trackSpeedKmh = validSpeedKmh ?? TripTrackPoint.missingSpeedSentinel
+
+                var didPersistValidGPSPoint = false
                 if let coord = effectiveCoord,
                    coord.isValidFix,
                    snapshot.hasGPSFix,
@@ -1972,46 +2047,75 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     let coordAge = mono - coord.fixUptimeSec
                     let maxCoordAge = max(0.5, _config.maxGPSAgeForDistanceSec)
                     let isFreshCoord = coordAge.isFinite && coordAge >= -1.0 && coordAge <= maxCoordAge
-                    let isDuplicateSample: Bool = {
-                        if let sampleTs = coord.sampleTimestampSec, let prevTs = lastRecordedCoordSampleTimestamp {
-                            return abs(sampleTs - prevTs) < 1e-4
-                        }
-                        if let prevFix = lastRecordedCoordFixUptime {
-                            return abs(coord.fixUptimeSec - prevFix) < 1e-4
-                        }
-                        return false
-                    }()
-                    if isFreshCoord && !isDuplicateSample {
-                        let alt = snapshot.altitudeMeters.isFinite && abs(snapshot.altitudeMeters) > 0.01
-                            ? snapshot.altitudeMeters
-                            : coord.altitudeMeters
-                        let bmsFresh = isBMSFreshLocked(atMonotonicUptime: mono)
-                        let cellDelta = bmsFresh ? _bmsTelemetry?.deltaCellMillivolts : nil
-                        let tpVoltage = (bmsFresh ? _bmsTelemetry?.packVoltageVolts : nil) ?? snapshot.vehicleBatteryVoltage
-                        let tpCurrent = bmsFresh ? _bmsTelemetry?.currentAmps : nil
-                        let tpSoc = (bmsFresh ? _bmsTelemetry?.socPercent : nil) ?? snapshot.vehicleBatteryPercent
-                        let tpGear = snapshot.vehicleGear.isSamplePreview ? nil : snapshot.vehicleGear.rawValue
-                        let didAppend = appendTrackPointIfNeededLocked(
-                            timestamp: wallTs,
-                            latitude: coord.latitude,
-                            longitude: coord.longitude,
-                            altitudeMeters: alt,
-                            speedKmh: validSpeedKmh ?? 0.0,
-                            powerWatts: effectivePower,
-                            cellDeltaMv: cellDelta,
-                            voltageV: tpVoltage,
-                            currentA: tpCurrent,
-                            socPercent: tpSoc,
-                            gearRaw: tpGear
-                        )
-                        if didAppend {
-                            lastRecordedCoordFixUptime = coord.fixUptimeSec
-                            lastRecordedCoordSampleTimestamp = coord.sampleTimestampSec
+                    if isFreshCoord {
+                        let isDuplicateSample: Bool = {
+                            if let sampleTs = coord.sampleTimestampSec, let prevTs = lastRecordedCoordSampleTimestamp {
+                                return abs(sampleTs - prevTs) < 1e-4
+                            }
+                            if let prevFix = lastRecordedCoordFixUptime {
+                                return abs(coord.fixUptimeSec - prevFix) < 1e-4
+                            }
+                            return false
+                        }()
+                        if !isDuplicateSample {
+                            let altValid = snapshot.hasValidAltitude ?? true
+                            let alt: Double = {
+                                guard altValid else { return 0.0 }
+                                if snapshot.altitudeMeters.isFinite && abs(snapshot.altitudeMeters) > 0.01 {
+                                    return snapshot.altitudeMeters
+                                }
+                                return coord.altitudeMeters.isFinite ? coord.altitudeMeters : 0.0
+                            }()
+                            let didAppend = appendTrackPointIfNeededLocked(
+                                timestamp: wallTs,
+                                latitude: coord.latitude,
+                                longitude: coord.longitude,
+                                altitudeMeters: alt,
+                                speedKmh: trackSpeedKmh,
+                                powerWatts: effectivePower,
+                                cellDeltaMv: cellDelta,
+                                voltageV: tpVoltage,
+                                currentA: tpCurrent,
+                                socPercent: tpSoc,
+                                gearRaw: tpGear,
+                                allowCoordinateLess: false
+                            )
+                            if didAppend {
+                                didPersistValidGPSPoint = true
+                                lastRecordedCoordFixUptime = coord.fixUptimeSec
+                                lastRecordedCoordSampleTimestamp = coord.sampleTimestampSec
+                            }
                         }
                     }
                 } else if !snapshot.hasGPSFix {
                     // GPS fix lost: clear cached coordinate immediately to prevent replaying stale coordinates.
                     latestCoordinate = nil
+                }
+
+                // Whenever no valid GPS point was persisted on this tick (GPS absent, stale, or repeating a cached
+                // coordinate within the freshness window), preserve 1 Hz BLE/controller/BMS telemetry as Schema v2
+                // `(0, 0)` coordinate-less points (altitude = 0.0, missing speed = -1.0). `appendTrackPointIfNeededLocked`
+                // enforces strict 1 Hz throttling (`dt >= trackSampleIntervalSec`) so normal high-rate GPS never duplicates.
+                if !didPersistValidGPSPoint {
+                    let hasFreshNonGPSTelemetry = (validSpeedKmh != nil && snapshot.telemetrySource.isDirectBLE)
+                        || (effectivePower != nil)
+                        || (bmsFreshForSession && (_bmsTelemetry?.packVoltageVolts != nil || _bmsTelemetry?.currentAmps != nil))
+                    if hasFreshNonGPSTelemetry {
+                        _ = appendTrackPointIfNeededLocked(
+                            timestamp: wallTs,
+                            latitude: 0.0,
+                            longitude: 0.0,
+                            altitudeMeters: 0.0,
+                            speedKmh: trackSpeedKmh,
+                            powerWatts: effectivePower,
+                            cellDeltaMv: cellDelta,
+                            voltageV: tpVoltage,
+                            currentA: tpCurrent,
+                            socPercent: tpSoc,
+                            gearRaw: tpGear,
+                            allowCoordinateLess: true
+                        )
+                    }
                 }
 
                 if let sid = sessionId, let cb = _onSessionDirty {
@@ -2070,7 +2174,36 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         bleConnected: Bool,
         vehicleMainPowerOn: Bool?,
         isSimulated: Bool,
-        at now: TimeInterval
+        at now: TimeInterval,
+        externalControllerConnected: Bool = false,
+        bmsConnected: Bool = false,
+        hasValidVehicleSpeed: Bool = false
+    ) -> PowerOffAutoStopAction? {
+        evaluatePowerOffAutoStop(
+            isStreaming: isStreaming,
+            bleConnected: bleConnected,
+            vehiclePowerState: VehiclePowerState(mainPowerOn: vehicleMainPowerOn),
+            isSimulated: isSimulated,
+            at: now,
+            externalControllerConnected: externalControllerConnected,
+            bmsConnected: bmsConnected,
+            hasValidVehicleSpeed: hasValidVehicleSpeed
+        )
+    }
+
+    /// Unified power-off / disconnect 5-second debounced auto-stop state machine.
+    /// Any credible vehicle source that can set `sessionHasEverConnectedValidVehicle = true`
+    /// (vehicle BLE `.poweredOn`, vehicle BLE `.unknown` with valid speed, external controller, or smart BMS)
+    /// is equally eligible to arm and trigger 5-second debounced auto-archive upon disconnect or explicit power-off.
+    public func evaluatePowerOffAutoStop(
+        isStreaming: Bool,
+        bleConnected: Bool,
+        vehiclePowerState: VehiclePowerState,
+        isSimulated: Bool,
+        at now: TimeInterval,
+        externalControllerConnected: Bool = false,
+        bmsConnected: Bool = false,
+        hasValidVehicleSpeed: Bool = false
     ) -> PowerOffAutoStopAction? {
         var archivedCallback: ((CustomTripArchiveSummary) -> Void)?
         var archivedToNotify: CustomTripArchiveSummary?
@@ -2086,12 +2219,31 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 return nil
             }
 
-            let vehicleOnline = bleConnected && (vehicleMainPowerOn != false)
-            if vehicleOnline {
+            // 1. Explicit vehicle lock / power-off takes precedence over auxiliary BLE links.
+            let explicitlyPoweredOff = bleConnected && vehiclePowerState == .poweredOff
+
+            // 2. Any credible valid vehicle source online arms auto-stop and cancels any pending countdown.
+            let vehicleBLEOnline = bleConnected && (
+                vehiclePowerState == .poweredOn
+                    || (vehiclePowerState == .unknown && (hasValidVehicleSpeed || sessionArmedByUnknownPowerVehicleBLE))
+            )
+            let anyValidVehicleOnline = !explicitlyPoweredOff && (
+                vehicleBLEOnline || externalControllerConnected || bmsConnected
+            )
+            if anyValidVehicleOnline {
+                if bleConnected && vehiclePowerState == .unknown && hasValidVehicleSpeed {
+                    sessionArmedByUnknownPowerVehicleBLE = true
+                }
                 hasSeenActiveVehicle = true
                 pendingPowerOffSince = nil
                 pendingPowerOffReason = nil
                 hasTriggeredForCurrentOff = false
+                return nil
+            }
+
+            // 3. Vehicle BLE connected with `.unknown` power state (not yet armed by speed, no ext/BMS online):
+            // neutral — never arm `hasSeenActiveVehicle` and never start a false countdown.
+            if bleConnected && vehiclePowerState == .unknown {
                 return nil
             }
 
@@ -2105,7 +2257,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 return nil
             }
 
-            let reason: PowerOffAutoStopReason = !bleConnected ? .bleDisconnected : .vehiclePoweredOff
+            let reason: PowerOffAutoStopReason = explicitlyPoweredOff ? .vehiclePoweredOff : .bleDisconnected
 
             if let since = pendingPowerOffSince {
                 if now < since {
@@ -2335,9 +2487,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         sessionVoltageSumV = 0.0
         sessionVoltageSampleCount = 0
         sessionMovingDurationSec = 0.0
-        sessionElevationAnchorM = nil
-        sessionElevationGainM = 0.0
-        sessionElevationLossM = 0.0
+        sessionElevationAccumulator.reset()
         sessionStartSocPercent = nil
         sessionLatestSocPercent = nil
         sessionStartVoltageV = nil
@@ -2377,6 +2527,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         energyWindow = [EnergyWindowSample(cumKm: 0, cumConsumedWh: 0, cumRegenWh: 0)]
         latestMetrics = CustomEnergyMetrics()
         sessionActive = false
+        sessionHasEverConnectedValidVehicle = false
+        sessionArmedByUnknownPowerVehicleBLE = false
         sessionId = nil
         sessionStartedAt = nil
         sessionLastActiveWallTimestamp = nil
@@ -2970,32 +3122,51 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         voltageV: Double? = nil,
         currentA: Double? = nil,
         socPercent: Int? = nil,
-        gearRaw: Int? = nil
+        gearRaw: Int? = nil,
+        allowCoordinateLess: Bool = false
     ) -> Bool {
-        guard TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude) else { return false }
+        let hasValidCoord = TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude)
+        if !allowCoordinateLess {
+            guard hasValidCoord else { return false }
+        }
+        let storedLat = allowCoordinateLess ? 0.0 : latitude
+        let storedLon = allowCoordinateLess ? 0.0 : longitude
+        let storedAlt = allowCoordinateLess ? 0.0 : (altitudeMeters.isFinite ? altitudeMeters : 0.0)
 
         if let last = lastAppendedTrackPoint {
             let dt = timestamp - last.timestamp
             if dt < 0 { return false }
-            let distMeters = TripGeoMath.haversineMeters(
-                lat1: last.latitude,
-                lon1: last.longitude,
-                lat2: latitude,
-                lon2: longitude
-            )
-            // Keep sample if >= 1 Hz OR moved >= 5 m
-            guard dt >= Self.trackSampleIntervalSec || distMeters >= Self.trackSampleMinDisplacementMeters else {
-                return false
+            if allowCoordinateLess {
+                // Coordinate-less BLE/BMS telemetry points are throttled strictly at 1 Hz.
+                guard dt >= Self.trackSampleIntervalSec else { return false }
+            } else if last.hasValidCoordinate {
+                let distMeters = TripGeoMath.haversineMeters(
+                    lat1: last.latitude,
+                    lon1: last.longitude,
+                    lat2: storedLat,
+                    lon2: storedLon
+                )
+                // Keep sample if >= 1 Hz OR moved >= 5 m
+                guard dt >= Self.trackSampleIntervalSec || distMeters >= Self.trackSampleMinDisplacementMeters else {
+                    return false
+                }
             }
+            // First valid GPS fix recovering after a `(0, 0)` gap is recorded immediately without haversine check.
         }
 
         let cleanPower = powerWatts.flatMap { $0.isFinite ? $0 : nil }
+        let storedSpeed: Double
+        if speedKmh.isFinite {
+            storedSpeed = speedKmh < 0 ? TripTrackPoint.missingSpeedSentinel : speedKmh
+        } else {
+            storedSpeed = TripTrackPoint.missingSpeedSentinel
+        }
         let point = TripTrackPoint(
             timestamp: timestamp,
-            latitude: latitude,
-            longitude: longitude,
-            altitudeMeters: altitudeMeters.isFinite ? altitudeMeters : 0,
-            speedKmh: speedKmh.isFinite ? max(0.0, speedKmh) : 0,
+            latitude: storedLat,
+            longitude: storedLon,
+            altitudeMeters: storedAlt,
+            speedKmh: storedSpeed,
             powerWatts: cleanPower,
             cellDeltaMv: cellDeltaMv,
             voltageV: voltageV.flatMap { $0.isFinite ? $0 : nil },
@@ -3324,8 +3495,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
         let movingDuration: Double? = sessionMovingDurationSec > 0.0 ? sessionMovingDurationSec : nil
         let movingAvgSpeed: Double? = movingDuration.map { (sessionDistanceKm / $0) * 3600.0 }
-        let elevGain: Double? = sessionElevationAnchorM != nil ? sessionElevationGainM : nil
-        let elevLoss: Double? = sessionElevationAnchorM != nil ? sessionElevationLossM : nil
+        let elevGain: Double? = sessionElevationAccumulator.validSampleCount > 0 ? sessionElevationAccumulator.gainMeters : nil
+        let elevLoss: Double? = sessionElevationAccumulator.validSampleCount > 0 ? sessionElevationAccumulator.lossMeters : nil
         let peakDisA: Double? = sessionPeakDischargeCurrentA > 0.0 ? sessionPeakDischargeCurrentA : nil
         let peakChgA: Double? = sessionPeakChargeCurrentA > 0.0 ? sessionPeakChargeCurrentA : nil
         let ahDelta: Double? = {
@@ -3372,23 +3543,27 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         )
     }
 
-    private func updateSessionV2DimensionsLocked(snapshot: TelemetrySnapshot, atMonotonicUptime mono: TimeInterval) {
-        // 1. Elevation gain/loss with 1.5m hysteresis deadband
-        if snapshot.hasGPSFix, snapshot.altitudeMeters.isFinite {
-            let alt = snapshot.altitudeMeters
-            if let anchor = sessionElevationAnchorM {
-                let delta = alt - anchor
-                if delta >= 1.5 {
-                    sessionElevationGainM += delta
-                    sessionElevationAnchorM = alt
-                } else if delta <= -1.5 {
-                    sessionElevationLossM += abs(delta)
-                    sessionElevationAnchorM = alt
-                }
-            } else if abs(alt) > 0.01 {
-                sessionElevationAnchorM = alt
-            }
-        }
+    private func updateSessionV2DimensionsLocked(
+        snapshot: TelemetrySnapshot,
+        atMonotonicUptime mono: TimeInterval,
+        validSpeedKmh: Double?
+    ) {
+        // 1. Unified elevation gain/loss via RideElevationAccumulator (3.0m unified hysteresis,
+        //    low-speed freeze < 2.0 km/h, stop-recovery / source-switch / fix-recovery anchor rebuild).
+        let explicitValidity = snapshot.hasValidAltitude
+        let altAvailable: Bool = {
+            if let explicit = explicitValidity { return explicit }
+            return snapshot.hasGPSFix
+        }()
+        let altSource: RideAltitudeSource = snapshot.altitudeSource != .unknown ? snapshot.altitudeSource : .gps
+        let altValue: Double? = (altAvailable && snapshot.altitudeMeters.isFinite) ? snapshot.altitudeMeters : nil
+        _ = sessionElevationAccumulator.ingest(
+            altitudeMeters: altValue,
+            source: altSource,
+            speedKmh: validSpeedKmh,
+            timestamp: mono,
+            treatZeroAsInvalid: explicitValidity != true
+        )
 
         // 2. SOC & pack voltage start/end tracking (prefer fresh BMS, fallback to vehicle BLE)
         let bmsFresh = isBMSFreshLocked(atMonotonicUptime: mono)

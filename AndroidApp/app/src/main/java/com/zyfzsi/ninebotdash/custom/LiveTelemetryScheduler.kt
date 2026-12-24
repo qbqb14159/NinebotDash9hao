@@ -238,6 +238,7 @@ class LiveTelemetryScheduler(
             onlineBMSDeviceUUID = if (raw.bmsConnected) raw.onlineBmsDeviceId else null,
             ninebotBleConnected = raw.ninebotConnected,
             onlineNinebotDeviceUUID = if (raw.ninebotConnected) raw.onlineNinebotDeviceId else null,
+            vehiclePowerState = VehiclePowerState.fromMainPowerOn(raw.ninebotTelemetry.effectiveVehiclePoweredOn),
             rawNinebotTripDistanceKm = if (raw.ninebotConnected) freshNinebotForCustom.tripDistanceKm else null,
             rawNinebotTripDistanceUpdatedUptime = if (raw.ninebotConnected && freshNinebotForCustom.tripDistanceKm != null) {
                 raw.ninebotTelemetry.lastTripDistanceUpdatedUptimeSec

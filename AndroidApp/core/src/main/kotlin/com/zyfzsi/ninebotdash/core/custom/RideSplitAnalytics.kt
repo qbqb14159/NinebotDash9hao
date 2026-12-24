@@ -29,7 +29,7 @@ data class RideSplitConfig(
             splitLengthKm: Double = RideSplitLengthPreset.KM1.km,
             thresholds: RideAnalyticsThresholds = RideAnalyticsThresholds.DEFAULT,
             powerEnergyConfig: RidePowerEnergyConfig = RidePowerEnergyConfig.DEFAULT,
-            elevationHysteresisMeters: Double = 1.5,
+            elevationHysteresisMeters: Double = RideElevationAccumulator.DEFAULT_ELEVATION_HYSTERESIS_METERS,
             minCoverageRatio: Double = 0.85,
             minDistanceForEfficiencyKm: Double = 0.10
         ): RideSplitConfig {
@@ -37,7 +37,10 @@ data class RideSplitConfig(
                 splitLengthKm = max(0.05, if (splitLengthKm.isFinite()) splitLengthKm else 1.0),
                 thresholds = thresholds,
                 powerEnergyConfig = powerEnergyConfig,
-                elevationHysteresisMeters = max(0.0, if (elevationHysteresisMeters.isFinite()) elevationHysteresisMeters else 1.5),
+                elevationHysteresisMeters = max(
+                    0.0,
+                    if (elevationHysteresisMeters.isFinite()) elevationHysteresisMeters else RideElevationAccumulator.DEFAULT_ELEVATION_HYSTERESIS_METERS
+                ),
                 minCoverageRatio = min(1.0, max(0.0, minCoverageRatio)),
                 minDistanceForEfficiencyKm = max(0.0, minDistanceForEfficiencyKm)
             )
@@ -193,7 +196,11 @@ object RideSplitAnalyzer {
         var trackElevGain = 0.0
         var trackElevLoss = 0.0
         var prevEndIdx: Int? = null
-        var elevAnchor: Double? = null
+        val elevAccumulator = RideElevationAccumulator(
+            hysteresisOverrideMeters = config.elevationHysteresisMeters,
+            minMovingSpeedKmh = RideElevationAccumulator.DEFAULT_MIN_MOVING_SPEED_KMH,
+            maxContinuousGapSec = config.thresholds.maxContinuousGapSec
+        )
 
         fun advanceSegmentIfFull() {
             if (active.distanceKm + 1e-12 >= splitLen) {
@@ -209,7 +216,7 @@ object RideSplitAnalyzer {
 
         for (iv in intervals) {
             if (prevEndIdx != null && iv.startIndex != prevEndIdx) {
-                elevAnchor = null
+                elevAccumulator.breakContinuity()
             }
             prevEndIdx = iv.endIndex
 
@@ -235,25 +242,35 @@ object RideSplitAnalyzer {
                 trackRegenWh += fullStep.regenWh
             }
 
-            // R1C1-01: Evaluate 1.5m elevation hysteresis strictly once per raw interval (invariant across split presets).
-            val elevValid = p0.altitudeMeters.isFinite() && p1.altitudeMeters.isFinite() &&
-                !(abs(p0.altitudeMeters) <= 0.01 && abs(p1.altitudeMeters) <= 0.01)
+            // Unified 3.0m elevation hysteresis & low-speed freeze evaluated strictly once per raw interval
+            // (invariant across split presets and identical to live CustomRideSessionHub accumulation).
+            val elevValid = RideElevationAccumulator.isValidAltitude(p0.altitudeMeters, treatZeroAsInvalid = true) &&
+                RideElevationAccumulator.isValidAltitude(p1.altitudeMeters, treatZeroAsInvalid = true)
             var ivElevGain = 0.0
             var ivElevLoss = 0.0
             if (elevValid) {
-                if (elevAnchor == null) elevAnchor = p0.altitudeMeters
-                val delta = p1.altitudeMeters - elevAnchor!!
-                if (delta >= config.elevationHysteresisMeters) {
-                    ivElevGain = delta
-                    trackElevGain += delta
-                    elevAnchor = p1.altitudeMeters
-                } else if (delta <= -config.elevationHysteresisMeters) {
-                    ivElevLoss = abs(delta)
-                    trackElevLoss += ivElevLoss
-                    elevAnchor = p1.altitudeMeters
+                if (elevAccumulator.anchorAltitudeMeters == null) {
+                    elevAccumulator.ingest(
+                        altitudeMeters = p0.altitudeMeters,
+                        source = RideAltitudeSource.GPS,
+                        speedKmh = iv.avgSpeedKmh,
+                        timestamp = iv.startTimestamp,
+                        treatZeroAsInvalid = true
+                    )
                 }
+                val stepElev = elevAccumulator.ingest(
+                    altitudeMeters = p1.altitudeMeters,
+                    source = RideAltitudeSource.GPS,
+                    speedKmh = iv.avgSpeedKmh,
+                    timestamp = iv.endTimestamp,
+                    treatZeroAsInvalid = true
+                )
+                ivElevGain = stepElev.gainDelta
+                ivElevLoss = stepElev.lossDelta
+                trackElevGain += ivElevGain
+                trackElevLoss += ivElevLoss
             } else {
-                elevAnchor = null
+                elevAccumulator.breakContinuity()
             }
 
             fun accumulate(

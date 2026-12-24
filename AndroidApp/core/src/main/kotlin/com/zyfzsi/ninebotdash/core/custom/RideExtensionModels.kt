@@ -979,15 +979,15 @@ object RideSharePrivacyHelper {
     ): List<List<Pair<Double, Double>>> {
         val valid = points.filter { RideAnalyticsGeoMath.isValidCoordinate(it.latitude, it.longitude) }
         if (valid.size < 2) return emptyList()
-        if (!maskStartEndRegion || maskRadiusMeters <= 0.0) {
-            return listOf(valid.map { Pair(it.latitude, it.longitude) })
-        }
+
+        val applyPrivacy = maskStartEndRegion && maskRadiusMeters > 0.0
         val first = valid.first()
         val last = valid.last()
         val startCenter = Pair(first.latitude, first.longitude)
         val endCenter = Pair(last.latitude, last.longitude)
 
         fun isInsidePrivacyCircle(pt: Pair<Double, Double>): Boolean {
+            if (!applyPrivacy) return false
             val threshold = maskRadiusMeters + BOUNDARY_SAFETY_EPSILON_METERS
             val dStart = RideAnalyticsGeoMath.haversineMeters(pt.first, pt.second, startCenter.first, startCenter.second)
             if (dStart <= threshold) return true
@@ -996,6 +996,7 @@ object RideSharePrivacyHelper {
         }
 
         fun segmentCrossesCircle(a: Pair<Double, Double>, b: Pair<Double, Double>, center: Pair<Double, Double>): Boolean {
+            if (!applyPrivacy) return false
             return segmentViolatesPrivacyCircle(segStart = a, segEnd = b, center = center, maskRadiusMeters = maskRadiusMeters)
         }
 
@@ -1009,7 +1010,11 @@ object RideSharePrivacyHelper {
             currentSegment.clear()
         }
 
-        for (rawPt in valid) {
+        for (rawPt in points) {
+            if (!RideAnalyticsGeoMath.isValidCoordinate(rawPt.latitude, rawPt.longitude)) {
+                flushCurrent()
+                continue
+            }
             val coord = Pair(rawPt.latitude, rawPt.longitude)
             if (isInsidePrivacyCircle(coord)) {
                 flushCurrent()
@@ -1400,17 +1405,27 @@ object RideChartDownsampler {
             var accel: Double? = null
             var gradePct: Double? = null
 
+            val curSpeedValid = p.speedKmh.isFinite() && p.speedKmh >= 0.0
+            val curAltValid = RideAnalyticsGeoMath.isValidCoordinate(p.latitude, p.longitude) &&
+                p.altitudeMeters.isFinite() && abs(p.altitudeMeters) > 0.01
+
             if (i > 0) {
                 val prev = pts[i - 1]
                 val dt = p.timestamp - prev.timestamp
                 if (dt > RideAnalyticsThresholds.DEFAULT.maxContinuousGapSec) {
                     isGap = true
                 } else if (dt > 0.0) {
-                    val dKm = max(0.0, 0.5 * (max(0.0, prev.speedKmh) + max(0.0, p.speedKmh)) / 3600.0 * dt)
-                    accDistKm += dKm
-                    val a = ((p.speedKmh - prev.speedKmh) / 3.6) / dt
-                    if (abs(a) <= 12.0) accel = a
-                    if (dKm * 1000.0 >= 5.0 && prev.altitudeMeters != 0.0 && p.altitudeMeters != 0.0) {
+                    val prevSpeedValid = prev.speedKmh.isFinite() && prev.speedKmh >= 0.0
+                    var dKm = 0.0
+                    if (prevSpeedValid && curSpeedValid) {
+                        dKm = max(0.0, 0.5 * (prev.speedKmh + p.speedKmh) / 3600.0 * dt)
+                        accDistKm += dKm
+                        val a = ((p.speedKmh - prev.speedKmh) / 3.6) / dt
+                        if (abs(a) <= 12.0) accel = a
+                    }
+                    val prevAltValid = RideAnalyticsGeoMath.isValidCoordinate(prev.latitude, prev.longitude) &&
+                        prev.altitudeMeters.isFinite() && abs(prev.altitudeMeters) > 0.01
+                    if (dKm * 1000.0 >= 5.0 && prevAltValid && curAltValid) {
                         val g = ((p.altitudeMeters - prev.altitudeMeters) / (dKm * 1000.0)) * 100.0
                         if (abs(g) <= 35.0) gradePct = g
                     }
@@ -1425,7 +1440,7 @@ object RideChartDownsampler {
             }
 
             val vals = HashMap<RideChartMetricKind, Double>()
-            vals[RideChartMetricKind.SPEED] = max(0.0, p.speedKmh)
+            if (curSpeedValid) vals[RideChartMetricKind.SPEED] = p.speedKmh
             if (accel != null) vals[RideChartMetricKind.ACCELERATION] = accel
             val w = p.powerWatts
             if (w != null && w.isFinite()) {
@@ -1438,7 +1453,7 @@ object RideChartDownsampler {
             if (v != null && v.isFinite() && v >= 10.0) vals[RideChartMetricKind.VOLTAGE] = v
             p.socPercent?.let { vals[RideChartMetricKind.SOC] = it.toDouble() }
             p.cellDeltaMv?.takeIf { it >= 0 }?.let { vals[RideChartMetricKind.CELL_DELTA] = it.toDouble() }
-            if (p.altitudeMeters != 0.0) vals[RideChartMetricKind.ALTITUDE] = p.altitudeMeters
+            if (curAltValid) vals[RideChartMetricKind.ALTITUDE] = p.altitudeMeters
             if (gradePct != null) vals[RideChartMetricKind.GRADE] = gradePct
             p.gearRaw?.let { vals[RideChartMetricKind.GEAR] = it.toDouble() }
 

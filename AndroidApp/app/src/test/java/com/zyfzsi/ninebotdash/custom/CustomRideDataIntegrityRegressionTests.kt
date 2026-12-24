@@ -1003,7 +1003,13 @@ class CustomRideDataIntegrityRegressionTests {
                 )
             )
         }
-        assertEquals(countAfterValidPhase, hub.currentSessionTrackPointCount)
+        // During GPS loss with live BLE telemetry, stale GPS coordinates MUST NEVER be replayed;
+        // instead, only 1 Hz `(0, 0)` coordinate-less telemetry points may be appended.
+        val draftAfterLoss = hub.captureActiveDraftSnapshot()
+        val validCoordCountAfterLoss = draftAfterLoss?.unflushedTrackPoints?.count { it.point.hasValidCoordinate } ?: -1
+        val zeroCoordCountAfterLoss = draftAfterLoss?.unflushedTrackPoints?.count { !it.point.hasValidCoordinate } ?: -1
+        assertEquals(countAfterValidPhase, validCoordCountAfterLoss)
+        assertEquals(16, zeroCoordCountAfterLoss)
 
         val recoveredSnap = TelemetrySnapshot(
             telemetrySource = TelemetrySource.VEHICLE_BLE,
@@ -1027,7 +1033,9 @@ class CustomRideDataIntegrityRegressionTests {
                 )
             )
         )
-        assertEquals(countAfterValidPhase + 1, hub.currentSessionTrackPointCount)
+        val draftAfterRecovery = hub.captureActiveDraftSnapshot()
+        val validCoordCountAfterRecovery = draftAfterRecovery?.unflushedTrackPoints?.count { it.point.hasValidCoordinate } ?: -1
+        assertEquals(countAfterValidPhase + 1, validCoordCountAfterRecovery)
     }
 
     // MARK: - 14. Integration (Real Yanyang Protocol): Partial register freeze must NOT keep expired power fresh

@@ -69,6 +69,7 @@
 		C7C027D0B77AFF42A97C7EF0 /* RidePowerEnergyAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 703F1A95BB181B424271324C /* RidePowerEnergyAnalytics.swift */; };
 		0F579298943CE8D44ADCEC0F /* RideProAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22B89EEBA51944D8D169034 /* RideProAnalytics.swift */; };
 		59D1F40D2313D6DA4971FEB2 /* RideSplitAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE2D49F6FE68D9C944321494 /* RideSplitAnalytics.swift */; };
+		A7E1C40D2313D6DA4971FEB2 /* RideElevationAccumulator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C4F6FE68D9C944321494 /* RideElevationAccumulator.swift */; };
 		649A155AF941910F712B1139 /* SafetyGuardianOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */; };
 		493A04DF2563C2E237502B9A /* TripArchiveTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D93543CA405780072B5E2B98 /* TripArchiveTransfer.swift */; };
 		7152E05F4D60F701F3E0734F /* TripDraftCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62EC3C7B3042787C21A3112E /* TripDraftCoordinator.swift */; };
@@ -374,6 +375,7 @@
 		703F1A95BB181B424271324C /* RidePowerEnergyAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RidePowerEnergyAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RidePowerEnergyAnalytics.swift"; sourceTree = "<group>"; };
 		A22B89EEBA51944D8D169034 /* RideProAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideProAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RideProAnalytics.swift"; sourceTree = "<group>"; };
 		FE2D49F6FE68D9C944321494 /* RideSplitAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideSplitAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RideSplitAnalytics.swift"; sourceTree = "<group>"; };
+		A7E1C4F6FE68D9C944321494 /* RideElevationAccumulator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideElevationAccumulator.swift"; path = "Sources/NinebotDashCore/Custom/RideElevationAccumulator.swift"; sourceTree = "<group>"; };
 		9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SafetyGuardianOverlay.swift"; path = "Sources/NinebotDashCore/Custom/SafetyGuardianOverlay.swift"; sourceTree = "<group>"; };
 		D93543CA405780072B5E2B98 /* TripArchiveTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TripArchiveTransfer.swift"; path = "Sources/NinebotDashCore/Custom/TripArchiveTransfer.swift"; sourceTree = "<group>"; };
 		62EC3C7B3042787C21A3112E /* TripDraftCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TripDraftCoordinator.swift"; path = "Sources/NinebotDashCore/Custom/TripDraftCoordinator.swift"; sourceTree = "<group>"; };
@@ -700,6 +702,7 @@
 				703F1A95BB181B424271324C /* RidePowerEnergyAnalytics.swift */,
 				A22B89EEBA51944D8D169034 /* RideProAnalytics.swift */,
 				FE2D49F6FE68D9C944321494 /* RideSplitAnalytics.swift */,
+				A7E1C4F6FE68D9C944321494 /* RideElevationAccumulator.swift */,
 				9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */,
 				D93543CA405780072B5E2B98 /* TripArchiveTransfer.swift */,
 				62EC3C7B3042787C21A3112E /* TripDraftCoordinator.swift */,
@@ -1203,6 +1206,7 @@
 				C7C027D0B77AFF42A97C7EF0 /* RidePowerEnergyAnalytics.swift in Sources */,
 				0F579298943CE8D44ADCEC0F /* RideProAnalytics.swift in Sources */,
 				59D1F40D2313D6DA4971FEB2 /* RideSplitAnalytics.swift in Sources */,
+				A7E1C40D2313D6DA4971FEB2 /* RideElevationAccumulator.swift in Sources */,
 				649A155AF941910F712B1139 /* SafetyGuardianOverlay.swift in Sources */,
 				493A04DF2563C2E237502B9A /* TripArchiveTransfer.swift in Sources */,
 				7152E05F4D60F701F3E0734F /* TripDraftCoordinator.swift in Sources */,

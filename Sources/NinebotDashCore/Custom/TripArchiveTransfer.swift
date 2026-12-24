@@ -563,6 +563,7 @@ private final class GPXTripParser: NSObject, XMLParserDelegate {
     private struct RawPoint {
         var lat: Double
         var lon: Double
+        var segmentIndex: Int = 0
         var ele: Double = 0
         var hasEle: Bool = false
         var time: TimeInterval?
@@ -577,6 +578,8 @@ private final class GPXTripParser: NSObject, XMLParserDelegate {
 
     private var rawPoints: [RawPoint] = []
     private var currentPoint: RawPoint?
+    private var currentSegmentIndex: Int = 0
+    private var seenTrksegCount: Int = 0
     private var currentText: String = ""
     private var inMetadata: Bool = false
     private var metadataNote: String?
@@ -607,13 +610,16 @@ private final class GPXTripParser: NSObject, XMLParserDelegate {
         let local = Self.stripNamespace(elementName)
         if local == "metadata" {
             inMetadata = true
+        } else if local == "trkseg" {
+            seenTrksegCount += 1
+            currentSegmentIndex = seenTrksegCount
         } else if local == "trkpt" {
             if let latStr = attributeDict["lat"],
                let lonStr = attributeDict["lon"],
                let lat = Double(latStr),
                let lon = Double(lonStr),
                TripGeoMath.isValidCoordinate(latitude: lat, longitude: lon) {
-                currentPoint = RawPoint(lat: lat, lon: lon)
+                currentPoint = RawPoint(lat: lat, lon: lon, segmentIndex: currentSegmentIndex)
             } else {
                 currentPoint = nil
             }
@@ -696,13 +702,20 @@ private final class GPXTripParser: NSObject, XMLParserDelegate {
         var peakPowerW = 0.0
         var peakRegenW = 0.0
         var maxCellDeltaMv: Int?
-        var elevationGain = 0.0
-        var elevationLoss = 0.0
-        var hasElevation = false
-        var lastAnchorAlt: Double?
+        var elevAccumulator = RideElevationAccumulator(
+            hysteresisOverrideMeters: RideElevationAccumulator.defaultElevationHysteresisMeters,
+            maxContinuousGapSec: 120.0
+        )
 
         var prevPoint: (lat: Double, lon: Double, ts: TimeInterval)?
+        var prevSegmentIndex: Int?
         for (idx, raw) in rawPoints.enumerated() {
+            if let prevSeg = prevSegmentIndex, raw.segmentIndex != prevSeg {
+                prevPoint = nil
+                elevAccumulator.breakContinuity()
+            }
+            prevSegmentIndex = raw.segmentIndex
+
             let ts = raw.time ?? (baseStart + Double(idx))
             var speedKmh = raw.speedKmh ?? 0.0
 
@@ -727,19 +740,16 @@ private final class GPXTripParser: NSObject, XMLParserDelegate {
             }
 
             if raw.hasEle {
-                hasElevation = true
-                if let anchor = lastAnchorAlt {
-                    let delta = raw.ele - anchor
-                    if delta >= 1.5 {
-                        elevationGain += delta
-                        lastAnchorAlt = raw.ele
-                    } else if delta <= -1.5 {
-                        elevationLoss += (-delta)
-                        lastAnchorAlt = raw.ele
-                    }
-                } else {
-                    lastAnchorAlt = raw.ele
-                }
+                let elevSpeedKmh: Double? = (prevPoint == nil && raw.speedKmh == nil) ? nil : speedKmh
+                _ = elevAccumulator.ingest(
+                    altitudeMeters: raw.ele,
+                    source: .gps,
+                    speedKmh: elevSpeedKmh,
+                    timestamp: ts,
+                    treatZeroAsInvalid: true
+                )
+            } else {
+                elevAccumulator.breakContinuity()
             }
 
             if speedKmh > maxSpeedKmh { maxSpeedKmh = speedKmh }
@@ -813,8 +823,8 @@ private final class GPXTripParser: NSObject, XMLParserDelegate {
             archiveReason: "gpx_import",
             movingDurationSec: movingDurationSec > 0 ? movingDurationSec : nil,
             movingAvgSpeedKmh: movingAvg,
-            elevationGainMeters: hasElevation ? elevationGain : nil,
-            elevationLossMeters: hasElevation ? elevationLoss : nil,
+            elevationGainMeters: elevAccumulator.validSampleCount > 0 ? elevAccumulator.gainMeters : nil,
+            elevationLossMeters: elevAccumulator.validSampleCount > 0 ? elevAccumulator.lossMeters : nil,
             startSocPercent: startSoc,
             endSocPercent: endSoc,
             startVoltageV: startVoltage,

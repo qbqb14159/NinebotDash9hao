@@ -13,6 +13,9 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import javax.xml.parsers.DocumentBuilderFactory
+import com.zyfzsi.ninebotdash.core.custom.RideAltitudeSource
+import com.zyfzsi.ninebotdash.core.custom.RideElevationAccumulator
+import kotlin.math.abs
 import kotlin.math.max
 
 /**
@@ -454,7 +457,8 @@ private object GpxTripParser {
         val voltageV: Double? = null,
         val currentA: Double? = null,
         val socPercent: Int? = null,
-        val gearRaw: Int? = null
+        val gearRaw: Int? = null,
+        val segmentIndex: Int = 0
     )
 
     fun parse(data: ByteArray, fileName: String?): Result<RecordedTrip> {
@@ -489,70 +493,22 @@ private object GpxTripParser {
         }
 
         val rawPoints = ArrayList<RawPoint>()
-        val trkptNodes = doc.getElementsByTagName("trkpt")
-        for (i in 0 until trkptNodes.length) {
-            val el = trkptNodes.item(i) as? Element ?: continue
-            val lat = el.getAttribute("lat").toDoubleOrNull() ?: continue
-            val lon = el.getAttribute("lon").toDoubleOrNull() ?: continue
-            if (!TripGeoMath.isValidCoordinate(lat, lon)) continue
-
-            var ele = 0.0
-            var hasEle = false
-            var time: Double? = null
-            var speedKmh: Double? = null
-            var powerWatts: Double? = null
-            var cellDeltaMv: Int? = null
-            var voltageV: Double? = null
-            var currentA: Double? = null
-            var socPercent: Int? = null
-            var gearRaw: Int? = null
-
-            walkElements(el) { child ->
-                val local = stripNamespace(child.tagName)
-                val text = child.textContent?.trim().orEmpty()
-                if (text.isEmpty()) return@walkElements
-                when (local) {
-                    "ele" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
-                        ele = it
-                        hasEle = true
-                    }
-                    "time" -> parseIso8601(text)?.let { time = it }
-                    "speed_kmh" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
-                        speedKmh = max(0.0, it)
-                    }
-                    "power_w" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
-                        powerWatts = it
-                    }
-                    "cell_delta_mv" -> text.toIntOrNull()?.takeIf { it >= 0 }?.let {
-                        cellDeltaMv = it
-                    }
-                    "voltage_v" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
-                        voltageV = it
-                    }
-                    "current_a" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
-                        currentA = it
-                    }
-                    "soc_pct" -> text.toIntOrNull()?.let { socPercent = it }
-                    "gear_raw" -> text.toIntOrNull()?.let { gearRaw = it }
+        val trksegNodes = doc.getElementsByTagName("trkseg")
+        if (trksegNodes.length > 0) {
+            for (segIdx in 0 until trksegNodes.length) {
+                val segEl = trksegNodes.item(segIdx) as? Element ?: continue
+                val segTrkpts = segEl.getElementsByTagName("trkpt")
+                for (i in 0 until segTrkpts.length) {
+                    val el = segTrkpts.item(i) as? Element ?: continue
+                    parseTrkptElement(el, segmentIndex = segIdx)?.let { rawPoints.add(it) }
                 }
             }
-
-            rawPoints.add(
-                RawPoint(
-                    lat = lat,
-                    lon = lon,
-                    ele = ele,
-                    hasEle = hasEle,
-                    time = time,
-                    speedKmh = speedKmh,
-                    powerWatts = powerWatts,
-                    cellDeltaMv = cellDeltaMv,
-                    voltageV = voltageV,
-                    currentA = currentA,
-                    socPercent = socPercent,
-                    gearRaw = gearRaw
-                )
-            )
+        } else {
+            val trkptNodes = doc.getElementsByTagName("trkpt")
+            for (i in 0 until trkptNodes.length) {
+                val el = trkptNodes.item(i) as? Element ?: continue
+                parseTrkptElement(el, segmentIndex = 0)?.let { rawPoints.add(it) }
+            }
         }
 
         if (rawPoints.isEmpty()) {
@@ -560,6 +516,69 @@ private object GpxTripParser {
         }
 
         return Result.success(buildRecordedTrip(rawPoints, metadataNote, metadataTitle, fileName))
+    }
+
+    private fun parseTrkptElement(el: Element, segmentIndex: Int): RawPoint? {
+        val lat = el.getAttribute("lat").toDoubleOrNull() ?: return null
+        val lon = el.getAttribute("lon").toDoubleOrNull() ?: return null
+        if (!TripGeoMath.isValidCoordinate(lat, lon)) return null
+
+        var ele = 0.0
+        var hasEle = false
+        var time: Double? = null
+        var speedKmh: Double? = null
+        var powerWatts: Double? = null
+        var cellDeltaMv: Int? = null
+        var voltageV: Double? = null
+        var currentA: Double? = null
+        var socPercent: Int? = null
+        var gearRaw: Int? = null
+
+        walkElements(el) { child ->
+            val local = stripNamespace(child.tagName)
+            val text = child.textContent?.trim().orEmpty()
+            if (text.isEmpty()) return@walkElements
+            when (local) {
+                "ele" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
+                    ele = it
+                    hasEle = true
+                }
+                "time" -> parseIso8601(text)?.let { time = it }
+                "speed_kmh" -> text.toDoubleOrNull()?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+                    speedKmh = it
+                }
+                "power_w" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
+                    powerWatts = it
+                }
+                "cell_delta_mv" -> text.toIntOrNull()?.takeIf { it >= 0 }?.let {
+                    cellDeltaMv = it
+                }
+                "voltage_v" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
+                    voltageV = it
+                }
+                "current_a" -> text.toDoubleOrNull()?.takeIf { it.isFinite() }?.let {
+                    currentA = it
+                }
+                "soc_pct" -> text.toIntOrNull()?.let { socPercent = it }
+                "gear_raw" -> text.toIntOrNull()?.let { gearRaw = it }
+            }
+        }
+
+        return RawPoint(
+            lat = lat,
+            lon = lon,
+            ele = ele,
+            hasEle = hasEle,
+            time = time,
+            speedKmh = speedKmh,
+            powerWatts = powerWatts,
+            cellDeltaMv = cellDeltaMv,
+            voltageV = voltageV,
+            currentA = currentA,
+            socPercent = socPercent,
+            gearRaw = gearRaw,
+            segmentIndex = segmentIndex
+        )
     }
 
     private fun buildRecordedTrip(
@@ -578,18 +597,24 @@ private object GpxTripParser {
         var peakPowerW = 0.0
         var peakRegenW = 0.0
         var maxCellDeltaMv: Int? = null
-        var elevationGain = 0.0
-        var elevationLoss = 0.0
-        var hasElevation = false
-        var lastAnchorAlt: Double? = null
+        val elevAccumulator = RideElevationAccumulator(
+            hysteresisOverrideMeters = RideElevationAccumulator.DEFAULT_ELEVATION_HYSTERESIS_METERS,
+            maxContinuousGapSec = 120.0
+        )
 
         var prevLat = 0.0
         var prevLon = 0.0
         var prevTs = 0.0
+        var prevSegmentIndex: Int? = null
         var hasPrev = false
 
         rawPoints.forEachIndexed { idx, raw ->
             val ts = raw.time ?: (baseStart + idx.toDouble())
+            if (prevSegmentIndex != null && prevSegmentIndex != raw.segmentIndex) {
+                hasPrev = false
+                elevAccumulator.breakContinuity()
+            }
+            prevSegmentIndex = raw.segmentIndex
             var speedKmh = raw.speedKmh ?: 0.0
 
             if (hasPrev) {
@@ -609,22 +634,14 @@ private object GpxTripParser {
                 }
             }
 
-            if (raw.hasEle) {
-                hasElevation = true
-                val anchor = lastAnchorAlt
-                if (anchor != null) {
-                    val delta = raw.ele - anchor
-                    if (delta >= 1.5) {
-                        elevationGain += delta
-                        lastAnchorAlt = raw.ele
-                    } else if (delta <= -1.5) {
-                        elevationLoss += (-delta)
-                        lastAnchorAlt = raw.ele
-                    }
-                } else {
-                    lastAnchorAlt = raw.ele
-                }
-            }
+            val eleValid = raw.hasEle && raw.ele.isFinite() && abs(raw.ele) > 0.01
+            elevAccumulator.ingest(
+                altitudeMeters = if (eleValid) raw.ele else null,
+                source = if (eleValid) RideAltitudeSource.GPS else RideAltitudeSource.UNKNOWN,
+                speedKmh = speedKmh,
+                timestamp = ts,
+                treatZeroAsInvalid = true
+            )
 
             if (speedKmh > maxSpeedKmh) maxSpeedKmh = speedKmh
             raw.powerWatts?.let { p ->
@@ -655,6 +672,9 @@ private object GpxTripParser {
             prevTs = ts
             hasPrev = true
         }
+        val hasElevation = elevAccumulator.validSampleCount > 0
+        val elevationGain = elevAccumulator.gainMeters
+        val elevationLoss = elevAccumulator.lossMeters
 
         val startedAt = trackPoints.first().timestamp
         val endedAt = max(startedAt, trackPoints.last().timestamp)

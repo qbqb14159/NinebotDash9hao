@@ -705,19 +705,21 @@ private struct MultiTripFootprintMapView: UIViewRepresentable {
 
         var unionRect = MKMapRect.null
         for trip in trips {
-            let valid = trip.trackPoints.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
-            guard valid.count >= 2 else { continue }
-            let strideStep = max(1, valid.count / 120)
-            var coords: [CLLocationCoordinate2D] = []
-            for idx in Swift.stride(from: 0, to: valid.count, by: strideStep) {
-                coords.append(CLLocationCoordinate2D(latitude: valid[idx].latitude, longitude: valid[idx].longitude))
+            // Split across mid-track (0,0) telemetry gaps so map overview never draws straight-line bridges.
+            for seg in TripGeoMath.splitIntoValidCoordinateSegments(trip.trackPoints) {
+                guard seg.count >= 2 else { continue }
+                let strideStep = max(1, seg.count / 120)
+                var coords: [CLLocationCoordinate2D] = []
+                for idx in Swift.stride(from: 0, to: seg.count, by: strideStep) {
+                    coords.append(CLLocationCoordinate2D(latitude: seg[idx].latitude, longitude: seg[idx].longitude))
+                }
+                if let last = seg.last {
+                    coords.append(CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude))
+                }
+                let poly = MKPolyline(coordinates: coords, count: coords.count)
+                mapView.addOverlay(poly)
+                unionRect = unionRect.isNull ? poly.boundingMapRect : unionRect.union(poly.boundingMapRect)
             }
-            if let last = valid.last {
-                coords.append(CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude))
-            }
-            let poly = MKPolyline(coordinates: coords, count: coords.count)
-            mapView.addOverlay(poly)
-            unionRect = unionRect.isNull ? poly.boundingMapRect : unionRect.union(poly.boundingMapRect)
         }
         if !unionRect.isNull && !unionRect.isEmpty {
             mapView.setVisibleMapRect(unionRect, edgePadding: UIEdgeInsets(top: 24, left: 24, bottom: 24, right: 24), animated: false)

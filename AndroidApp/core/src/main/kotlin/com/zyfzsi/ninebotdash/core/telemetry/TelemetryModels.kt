@@ -5,6 +5,7 @@
 package com.zyfzsi.ninebotdash.core.telemetry
 
 import com.zyfzsi.ninebotdash.core.battery.BatterySourceKind
+import com.zyfzsi.ninebotdash.core.custom.RideAltitudeSource
 import com.zyfzsi.ninebotdash.core.navigation.CyclingNavigationEngine
 import com.zyfzsi.ninebotdash.core.navigation.NavigationHUDState
 import java.util.Locale
@@ -390,6 +391,8 @@ data class TelemetrySnapshot(
     val tripDistanceKm: Double = 0.0,
     val tripDurationSec: Double = 0.0,
     val altitudeMeters: Double = 0.0,
+    val hasValidAltitude: Boolean? = null,
+    val altitudeSource: RideAltitudeSource = RideAltitudeSource.UNKNOWN,
     val headingDegrees: Double = 0.0,
     val gpsAccuracyMeters: Double = -1.0,
     val hasGPSFix: Boolean = false,

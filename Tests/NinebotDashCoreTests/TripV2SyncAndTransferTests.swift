@@ -291,7 +291,8 @@ final class TripV2SyncAndTransferTests: XCTestCase {
         XCTAssertEqual(s.movingDurationSec ?? -1, 20.0, accuracy: 0.5)
         XCTAssertNotNil(s.movingAvgSpeedKmh)
         XCTAssertEqual(s.elevationGainMeters ?? -1, 15.0, accuracy: 0.1)
-        XCTAssertEqual(s.elevationLossMeters ?? -1, 5.0, accuracy: 0.1)
+        // Stationary phase (0 km/h) freezes elevation anchor so stationary baro/GPS drift never inflates climb/loss.
+        XCTAssertEqual(s.elevationLossMeters ?? -1, 0.0, accuracy: 0.1)
         XCTAssertEqual(s.startSocPercent, 90)
         XCTAssertEqual(s.endSocPercent, 88)
         XCTAssertEqual(s.startVoltageV ?? 0, 78.0, accuracy: 0.05)

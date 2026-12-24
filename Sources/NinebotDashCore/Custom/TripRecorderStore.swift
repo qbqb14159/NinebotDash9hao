@@ -6,6 +6,10 @@ import Foundation
 /// A single downsampled GPS + telemetry point stored in a recorded ride track.
 /// Sampled at >= 1 Hz or >= 5 m displacement by `CustomRideSessionHub`.
 public struct TripTrackPoint: Codable, Equatable, Sendable {
+    /// Schema v2 backward-compatible negative sentinel indicating speed was unavailable
+    /// (never disguised as `0.0 km/h`). Downstream analyzers treat `< 0` as missing.
+    public static let missingSpeedSentinel: Double = -1.0
+
     public let timestamp: TimeInterval
     public let latitude: Double
     public let longitude: Double
@@ -17,6 +21,22 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
     public let currentA: Double?
     public let socPercent: Int?
     public let gearRaw: Int?
+
+    public var hasValidCoordinate: Bool {
+        TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude)
+    }
+
+    public var hasValidSpeed: Bool {
+        speedKmh.isFinite && speedKmh >= 0.0
+    }
+
+    public var validSpeedKmh: Double? {
+        hasValidSpeed ? speedKmh : nil
+    }
+
+    public var hasValidAltitude: Bool {
+        altitudeMeters.isFinite && abs(altitudeMeters) > 0.01
+    }
 
     public init(
         timestamp: TimeInterval,
@@ -110,6 +130,26 @@ public enum TripGeoMath {
         let c = 2.0 * atan2(sqrt(max(0.0, a)), sqrt(max(0.0, 1.0 - a)))
         return earthRadiusMeters * c
     }
+
+    /// Splits a track into contiguous valid-coordinate segments, breaking cleanly across
+    /// `(0, 0)` coordinate-less telemetry points so maps, GPX `<trkseg>`, and privacy masking
+    /// never draw straight lines across GPS dropout gaps.
+    public static func splitIntoValidCoordinateSegments(_ points: [TripTrackPoint]) -> [[TripTrackPoint]] {
+        var segments: [[TripTrackPoint]] = []
+        var current: [TripTrackPoint] = []
+        for pt in points {
+            if pt.hasValidCoordinate {
+                current.append(pt)
+            } else if !current.isEmpty {
+                segments.append(current)
+                current = []
+            }
+        }
+        if !current.isEmpty {
+            segments.append(current)
+        }
+        return segments
+    }
 }
 
 /// Pure GPX 1.1 & CSV exporter for Insta360 / GoPro / Jianying / Telemetry Overlay workflows.
@@ -191,39 +231,48 @@ public enum TripExportFormatter {
         lines.append("  </metadata>")
         lines.append("  <trk>")
         lines.append("    <name>\(name)</name>")
-        lines.append("    <trkseg>")
-
-        for pt in trip.trackPoints where TripGeoMath.isValidCoordinate(latitude: pt.latitude, longitude: pt.longitude) {
-            lines.append("      <trkpt lat=\"\(fmt(pt.latitude, digits: 6))\" lon=\"\(fmt(pt.longitude, digits: 6))\">")
-            if pt.altitudeMeters.isFinite {
-                lines.append("        <ele>\(fmt(pt.altitudeMeters, digits: 1))</ele>")
+        let segments = TripGeoMath.splitIntoValidCoordinateSegments(trip.trackPoints)
+        if segments.isEmpty {
+            lines.append("    <trkseg>")
+            lines.append("    </trkseg>")
+        } else {
+            for segment in segments {
+                lines.append("    <trkseg>")
+                for pt in segment {
+                    lines.append("      <trkpt lat=\"\(fmt(pt.latitude, digits: 6))\" lon=\"\(fmt(pt.longitude, digits: 6))\">")
+                    if pt.altitudeMeters.isFinite {
+                        lines.append("        <ele>\(fmt(pt.altitudeMeters, digits: 1))</ele>")
+                    }
+                    lines.append("        <time>\(iso8601UTC(pt.timestamp))</time>")
+                    lines.append("        <extensions>")
+                    if pt.hasValidSpeed {
+                        lines.append("          <nd:speed_kmh>\(fmt(pt.speedKmh, digits: 2))</nd:speed_kmh>")
+                    }
+                    if let power = pt.powerWatts, power.isFinite {
+                        lines.append("          <nd:power_w>\(fmt(power, digits: 1))</nd:power_w>")
+                    }
+                    if let delta = pt.cellDeltaMv, delta >= 0 {
+                        lines.append("          <nd:cell_delta_mv>\(delta)</nd:cell_delta_mv>")
+                    }
+                    if let v = pt.voltageV, v.isFinite {
+                        lines.append("          <nd:voltage_v>\(fmt(v, digits: 2))</nd:voltage_v>")
+                    }
+                    if let a = pt.currentA, a.isFinite {
+                        lines.append("          <nd:current_a>\(fmt(a, digits: 2))</nd:current_a>")
+                    }
+                    if let soc = pt.socPercent {
+                        lines.append("          <nd:soc_pct>\(soc)</nd:soc_pct>")
+                    }
+                    if let gear = pt.gearRaw {
+                        lines.append("          <nd:gear_raw>\(gear)</nd:gear_raw>")
+                    }
+                    lines.append("        </extensions>")
+                    lines.append("      </trkpt>")
+                }
+                lines.append("    </trkseg>")
             }
-            lines.append("        <time>\(iso8601UTC(pt.timestamp))</time>")
-            lines.append("        <extensions>")
-            lines.append("          <nd:speed_kmh>\(fmt(max(0.0, pt.speedKmh), digits: 2))</nd:speed_kmh>")
-            if let power = pt.powerWatts, power.isFinite {
-                lines.append("          <nd:power_w>\(fmt(power, digits: 1))</nd:power_w>")
-            }
-            if let delta = pt.cellDeltaMv, delta >= 0 {
-                lines.append("          <nd:cell_delta_mv>\(delta)</nd:cell_delta_mv>")
-            }
-            if let v = pt.voltageV, v.isFinite {
-                lines.append("          <nd:voltage_v>\(fmt(v, digits: 2))</nd:voltage_v>")
-            }
-            if let a = pt.currentA, a.isFinite {
-                lines.append("          <nd:current_a>\(fmt(a, digits: 2))</nd:current_a>")
-            }
-            if let soc = pt.socPercent {
-                lines.append("          <nd:soc_pct>\(soc)</nd:soc_pct>")
-            }
-            if let gear = pt.gearRaw {
-                lines.append("          <nd:gear_raw>\(gear)</nd:gear_raw>")
-            }
-            lines.append("        </extensions>")
-            lines.append("      </trkpt>")
         }
 
-        lines.append("    </trkseg>")
         lines.append("  </trk>")
         lines.append("</gpx>")
         return lines.joined(separator: "\n") + "\n"
@@ -244,7 +293,7 @@ public enum TripExportFormatter {
             let lat = fmt(pt.latitude, digits: 6)
             let lon = fmt(pt.longitude, digits: 6)
             let alt = pt.altitudeMeters.isFinite ? fmt(pt.altitudeMeters, digits: 1) : ""
-            let spd = pt.speedKmh.isFinite ? fmt(max(0.0, pt.speedKmh), digits: 2) : "0.00"
+            let spd = pt.hasValidSpeed ? fmt(pt.speedKmh, digits: 2) : ""
             let pwr = pt.powerWatts.flatMap { $0.isFinite ? fmt($0, digits: 1) : nil } ?? ""
             let dmv = pt.cellDeltaMv.map { String(max(0, $0)) } ?? ""
             if includeExtendedV2Columns {

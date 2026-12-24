@@ -453,8 +453,9 @@ struct TripDetailView: View {
             .pickerStyle(.segmented)
 
             if validTrackPoints.count >= 2 {
+                // Pass full trackPoints so TripHeatmapOverlay preserves (0,0) GPS dropout boundaries without straight-line bridging.
                 TripHeatmapMapView(
-                    points: validTrackPoints,
+                    points: currentTrip.trackPoints,
                     mode: heatmapMode,
                     maxSpeedKmh: max(20.0, summary.maxSpeedKmh),
                     peakPowerWatts: max(1200.0, summary.peakPowerWatts),
@@ -1112,7 +1113,8 @@ private struct TripHeatmapMapView: UIViewRepresentable {
             let nonCursor = mapView.annotations.filter { !($0 is TripCursorAnnotation) }
             mapView.removeAnnotations(nonCursor)
 
-            guard points.count >= 2 else { return }
+            let validPts = points.filter(\.hasValidCoordinate)
+            guard validPts.count >= 2 else { return }
 
             let overlay = TripHeatmapOverlay(
                 points: points, mode: mode, maxSpeedKmh: maxSpeedKmh,
@@ -1120,13 +1122,13 @@ private struct TripHeatmapMapView: UIViewRepresentable {
             )
             mapView.addOverlay(overlay, level: .aboveRoads)
 
-            if let first = points.first {
+            if let first = validPts.first {
                 mapView.addAnnotation(TripEndpointAnnotation(
                     coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude),
                     title: "起点", kind: .start
                 ))
             }
-            if let last = points.last {
+            if let last = validPts.last {
                 mapView.addAnnotation(TripEndpointAnnotation(
                     coordinate: CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude),
                     title: "终点", kind: .end
@@ -1230,7 +1232,8 @@ private final class TripEndpointAnnotation: NSObject, MKAnnotation {
 }
 
 private final class TripHeatmapOverlay: NSObject, MKOverlay {
-    let points: [TripTrackPoint]
+    let segments: [[TripTrackPoint]]
+    let segmentMapPoints: [[MKMapPoint]]
     let mode: TripHeatmapMode
     let maxSpeedKmh: Double
     let peakPowerWatts: Double
@@ -1238,7 +1241,6 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
     let minVoltage: Double, maxVoltage: Double
     let maxCellDelta: Double
     let minAltitude: Double, maxAltitude: Double
-    let mapPoints: [MKMapPoint]
     let boundingMapRect: MKMapRect
     let coordinate: CLLocationCoordinate2D
 
@@ -1246,7 +1248,9 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
         points: [TripTrackPoint], mode: TripHeatmapMode, maxSpeedKmh: Double,
         peakPowerWatts: Double, highlightRange: ClosedRange<TimeInterval>?
     ) {
-        self.points = points
+        // Split across mid-track (0,0) telemetry gaps so GPS dropouts never draw straight-line bridges.
+        let splitSegs = TripGeoMath.splitIntoValidCoordinateSegments(points)
+        self.segments = splitSegs
         self.mode = mode
         self.maxSpeedKmh = max(10.0, maxSpeedKmh)
         self.peakPowerWatts = max(500.0, peakPowerWatts)
@@ -1260,17 +1264,26 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
         self.minAltitude = alts.min() ?? 0.0
         self.maxAltitude = max(self.minAltitude + 1.0, alts.max() ?? 50.0)
 
-        let mps = points.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
-        self.mapPoints = mps
+        let segMPs = splitSegs.map { seg in
+            seg.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+        }
+        self.segmentMapPoints = segMPs
 
         var minX = Double.greatestFiniteMagnitude, minY = Double.greatestFiniteMagnitude
         var maxX = -Double.greatestFiniteMagnitude, maxY = -Double.greatestFiniteMagnitude
-        for mp in mps {
-            minX = min(minX, mp.x); minY = min(minY, mp.y)
-            maxX = max(maxX, mp.x); maxY = max(maxY, mp.y)
+        for mps in segMPs {
+            for mp in mps {
+                minX = min(minX, mp.x); minY = min(minY, mp.y)
+                maxX = max(maxX, mp.x); maxY = max(maxY, mp.y)
+            }
         }
-        self.boundingMapRect = MKMapRect(x: minX, y: minY, width: max(400.0, maxX - minX), height: max(400.0, maxY - minY))
-        self.coordinate = MKMapPoint(x: (minX + maxX) / 2.0, y: (minY + maxY) / 2.0).coordinate
+        if minX.isFinite && minY.isFinite && maxX.isFinite && maxY.isFinite {
+            self.boundingMapRect = MKMapRect(x: minX, y: minY, width: max(400.0, maxX - minX), height: max(400.0, maxY - minY))
+            self.coordinate = MKMapPoint(x: (minX + maxX) / 2.0, y: (minY + maxY) / 2.0).coordinate
+        } else {
+            self.boundingMapRect = .null
+            self.coordinate = CLLocationCoordinate2D(latitude: 0, longitude: 0)
+        }
     }
 }
 
@@ -1282,38 +1295,45 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
     }
 
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
-        let mps = heatmapOverlay.mapPoints
-        let pts = heatmapOverlay.points
-        guard mps.count >= 2 else { return }
+        let segMPs = heatmapOverlay.segmentMapPoints
+        let segPts = heatmapOverlay.segments
+        guard !segMPs.isEmpty else { return }
 
         let baseLineWidth = max(4.5, 6.0 / max(zoomScale, 0.0001))
         context.saveGState()
         context.setLineCap(.round)
         context.setLineJoin(.round)
 
-        // Subtle dark casing underneath
+        // Subtle dark casing underneath — drawn per contiguous valid GPS segment (no cross-gap bridges).
         context.setLineWidth(baseLineWidth * 1.45)
         context.setStrokeColor(UIColor.black.withAlphaComponent(0.30).cgColor)
         context.beginPath()
-        for (idx, mp) in mps.enumerated() {
-            let p = point(for: mp)
-            if idx == 0 { context.move(to: p) } else { context.addLine(to: p) }
+        for mps in segMPs where mps.count >= 2 {
+            for (idx, mp) in mps.enumerated() {
+                let p = point(for: mp)
+                if idx == 0 { context.move(to: p) } else { context.addLine(to: p) }
+            }
         }
         context.strokePath()
 
-        for i in 0..<(mps.count - 1) {
-            let a = pts[i], b = pts[i + 1]
-            let inHighlight: Bool = {
-                guard let hr = heatmapOverlay.highlightRange else { return true }
-                return b.timestamp >= hr.lowerBound && a.timestamp <= hr.upperBound
-            }()
-            let color = segmentColor(for: a, next: b).withAlphaComponent(inHighlight ? 1.0 : 0.22)
-            context.setLineWidth(inHighlight ? baseLineWidth : baseLineWidth * 0.75)
-            context.setStrokeColor(color.cgColor)
-            context.beginPath()
-            context.move(to: point(for: mps[i]))
-            context.addLine(to: point(for: mps[i + 1]))
-            context.strokePath()
+        for segIdx in 0..<min(segMPs.count, segPts.count) {
+            let mps = segMPs[segIdx]
+            let pts = segPts[segIdx]
+            guard mps.count >= 2 else { continue }
+            for i in 0..<(mps.count - 1) {
+                let a = pts[i], b = pts[i + 1]
+                let inHighlight: Bool = {
+                    guard let hr = heatmapOverlay.highlightRange else { return true }
+                    return b.timestamp >= hr.lowerBound && a.timestamp <= hr.upperBound
+                }()
+                let color = segmentColor(for: a, next: b).withAlphaComponent(inHighlight ? 1.0 : 0.22)
+                context.setLineWidth(inHighlight ? baseLineWidth : baseLineWidth * 0.75)
+                context.setStrokeColor(color.cgColor)
+                context.beginPath()
+                context.move(to: point(for: mps[i]))
+                context.addLine(to: point(for: mps[i + 1]))
+                context.strokePath()
+            }
         }
         context.restoreGState()
     }
@@ -1321,7 +1341,9 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
     private func segmentColor(for a: TripTrackPoint, next b: TripTrackPoint) -> UIColor {
         switch heatmapOverlay.mode {
         case .speed:
-            let t = min(1.0, max(0.0, ((a.speedKmh + b.speedKmh) * 0.5) / heatmapOverlay.maxSpeedKmh))
+            let sa = a.validSpeedKmh ?? b.validSpeedKmh ?? 0.0
+            let sb = b.validSpeedKmh ?? a.validSpeedKmh ?? 0.0
+            let t = min(1.0, max(0.0, ((sa + sb) * 0.5) / heatmapOverlay.maxSpeedKmh))
             return interpolateStops(t: t, stops: [
                 (0.00, 0.15, 0.45, 0.98), (0.30, 0.08, 0.78, 0.88),
                 (0.55, 0.16, 0.82, 0.38), (0.80, 0.98, 0.68, 0.10), (1.00, 0.95, 0.22, 0.22)

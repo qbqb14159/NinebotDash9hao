@@ -329,7 +329,7 @@ class RideV3GoldenVectorsTest {
 
         assertEquals(c.dblArr("splitLengthPresetsKm"), RideSplitLengthPreset.entries.map { it.km })
         assertEquals(c.dbl("defaultSplitLengthKm"), sCfgDefault.splitLengthKm, 1e-9)
-        assertEquals(c.dbl("elevationHysteresisMeters"), sCfgDefault.elevationHysteresisMeters, 1e-9)
+        assertEquals(RideElevationAccumulator.DEFAULT_ELEVATION_HYSTERESIS_METERS, sCfgDefault.elevationHysteresisMeters, 1e-9)
         assertEquals(c.dbl("minCoverageRatio"), sCfgDefault.minCoverageRatio, 1e-9)
         assertEquals(c.dbl("minDistanceForEfficiencyKm"), sCfgDefault.minDistanceForEfficiencyKm, 1e-9)
         assertEquals(c.dbl("maxContinuousGapSec"), sCfgDefault.thresholds.maxContinuousGapSec, 1e-9)
@@ -363,7 +363,13 @@ class RideV3GoldenVectorsTest {
                 summary = RideAnalyticsSummary(id = name),
                 trackPoints = pts
             )
-            val report = RideSplitAnalyzer.analyze(trip, RideSplitConfig.create(splitLengthKm = sc.dbl("splitLengthKm")))
+            val report = RideSplitAnalyzer.analyze(
+                trip,
+                RideSplitConfig.create(
+                    splitLengthKm = sc.dbl("splitLengthKm"),
+                    elevationHysteresisMeters = c.dbl("elevationHysteresisMeters")
+                )
+            )
             val exp = sc.obj("expected")
 
             assertOptionalString("$name unavailableReason", exp.strOrNull("unavailableReason"), report.unavailableReason?.rawValue)
@@ -413,7 +419,13 @@ class RideV3GoldenVectorsTest {
             // R1C1-01: cross-preset elevation hysteresis invariance across [0.5, 1.0, 2.0, 5.0] km
             if (name == "cross_preset_elevation_hysteresis_invariance") {
                 for (preset in RideSplitLengthPreset.entries) {
-                    val altReport = RideSplitAnalyzer.analyze(trip, RideSplitConfig.fromPreset(preset))
+                    val altReport = RideSplitAnalyzer.analyze(
+                        trip,
+                        RideSplitConfig.create(
+                            splitLengthKm = preset.km,
+                            elevationHysteresisMeters = c.dbl("elevationHysteresisMeters")
+                        )
+                    )
                     assertEquals("R1C1-01 preset=${preset.km} gain", 2.5, altReport.totalsCheck.trackElevationGainMeters, 1e-9)
                     assertEquals("R1C1-01 preset=${preset.km} loss", 2.5, altReport.totalsCheck.trackElevationLossMeters, 1e-9)
                     assertEquals("R1C1-01 preset=${preset.km} splitsGain", 2.5, altReport.totalsCheck.splitsElevationGainMeters, 1e-9)

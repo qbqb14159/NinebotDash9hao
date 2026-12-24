@@ -971,10 +971,15 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
                 )
             )
         }
-        // Track count MUST NOT grow during GPS loss or stale coordinate replay!
-        XCTAssertEqual(hub.currentSessionTrackPointCount, countAfterValidPhase)
+        // During GPS loss with live BLE telemetry, stale GPS coordinates MUST NEVER be replayed;
+        // instead, only 1 Hz `(0, 0)` coordinate-less telemetry points may be appended.
+        let draftAfterLoss = hub.captureActiveDraftSnapshot()
+        let validCoordCountAfterLoss = draftAfterLoss?.unflushedTrackPoints.filter { $0.point.hasValidCoordinate }.count ?? -1
+        let zeroCoordCountAfterLoss = draftAfterLoss?.unflushedTrackPoints.filter { !$0.point.hasValidCoordinate }.count ?? -1
+        XCTAssertEqual(validCoordCountAfterLoss, countAfterValidPhase)
+        XCTAssertEqual(zeroCoordCountAfterLoss, 16)
 
-        // Phase 3 (t=126): Fresh GPS fix recovers -> resumes recording new track points
+        // Phase 3 (t=126): Fresh GPS fix recovers -> resumes recording valid GPS track points
         var recoveredSnap = TelemetrySnapshot()
         recoveredSnap.telemetrySource = .vehicleBLE
         recoveredSnap.bleConnected = true
@@ -996,7 +1001,9 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
                 )
             )
         )
-        XCTAssertEqual(hub.currentSessionTrackPointCount, countAfterValidPhase + 1)
+        let draftAfterRecovery = hub.captureActiveDraftSnapshot()
+        let validCoordCountAfterRecovery = draftAfterRecovery?.unflushedTrackPoints.filter { $0.point.hasValidCoordinate }.count ?? -1
+        XCTAssertEqual(validCoordCountAfterRecovery, countAfterValidPhase + 1)
     }
 
     // MARK: - 14. Integration (Real Yanyang Protocol): Partial register freeze must NOT keep expired power fresh

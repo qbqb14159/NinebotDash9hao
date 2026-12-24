@@ -821,25 +821,41 @@ public enum BackgroundPowerPolicy {
 
     /// Returns true when vehicle BLE should throttle down to low-power background standby
     /// (0.5 Hz power/lock register polling, suppressing background active BLE connect scans).
+    /// Keeps normal BLE/BMS polling active during background navigation or an active vehicle ride
+    /// (`isVehicleRideActive == true`) even when screen casting is stopped.
     public static func shouldUseBLEBackgroundStandby(
         appForeground: Bool,
         isStreaming: Bool,
         hasHTTPStreamClients: Bool,
-        powerSavingEnabled: Bool
+        powerSavingEnabled: Bool,
+        isNavigationActive: Bool = false,
+        isVehicleRideActive: Bool = false
     ) -> Bool {
-        powerSavingEnabled && !appForeground && !isStreaming && !hasHTTPStreamClients
+        powerSavingEnabled
+            && !appForeground
+            && !isStreaming
+            && !hasHTTPStreamClients
+            && !isNavigationActive
+            && !isVehicleRideActive
     }
 
     /// Returns true when GPS + 50 Hz IMU sensors should pause in background.
     /// Pauses only when Power Saving Mode is enabled, app is backgrounded, not streaming to a
-    /// dashboard, and no LAN HTTP `/stream` viewer is actively consuming live telemetry.
+    /// dashboard, not navigating, no active vehicle ride is in progress, and no LAN HTTP `/stream` viewer is active.
     public static func shouldPauseSensorsInBackground(
         appForeground: Bool,
         isStreaming: Bool,
         hasHTTPStreamClients: Bool = false,
-        powerSavingEnabled: Bool = true
+        powerSavingEnabled: Bool = true,
+        isNavigationActive: Bool = false,
+        isVehicleRideActive: Bool = false
     ) -> Bool {
-        powerSavingEnabled && !appForeground && !isStreaming && !hasHTTPStreamClients
+        powerSavingEnabled
+            && !appForeground
+            && !isStreaming
+            && !hasHTTPStreamClients
+            && !isNavigationActive
+            && !isVehicleRideActive
     }
 
     /// Unified production input for home `192.168.1.x` ambiguous-subnet background quiet policy (WIFI-01).
@@ -858,6 +874,8 @@ public enum BackgroundPowerPolicy {
         public var hasAutoCastDelayTarget: Bool
         public var stoppedByDashboardExit: Bool
         public var idle5013ConsecutiveMisses: Int
+        public var isNavigationActive: Bool
+        public var isVehicleRideActive: Bool
 
         public init(
             appForeground: Bool,
@@ -873,7 +891,9 @@ public enum BackgroundPowerPolicy {
             hasActivePendingAutoCastWindow: Bool,
             hasAutoCastDelayTarget: Bool,
             stoppedByDashboardExit: Bool,
-            idle5013ConsecutiveMisses: Int
+            idle5013ConsecutiveMisses: Int,
+            isNavigationActive: Bool = false,
+            isVehicleRideActive: Bool = false
         ) {
             self.appForeground = appForeground
             self.powerSavingEnabled = powerSavingEnabled
@@ -889,6 +909,8 @@ public enum BackgroundPowerPolicy {
             self.hasAutoCastDelayTarget = hasAutoCastDelayTarget
             self.stoppedByDashboardExit = stoppedByDashboardExit
             self.idle5013ConsecutiveMisses = max(0, idle5013ConsecutiveMisses)
+            self.isNavigationActive = isNavigationActive
+            self.isVehicleRideActive = isVehicleRideActive
         }
     }
 
@@ -913,7 +935,9 @@ public enum BackgroundPowerPolicy {
             appForeground: input.appForeground,
             isStreaming: input.isStreaming,
             hasHTTPStreamClients: input.hasHTTPStreamClients,
-            powerSavingEnabled: input.powerSavingEnabled
+            powerSavingEnabled: input.powerSavingEnabled,
+            isNavigationActive: input.isNavigationActive,
+            isVehicleRideActive: input.isVehicleRideActive
         )
         let isAmbiguousHomeQuiet = input.hasDetectedDashboardWiFi
             && !input.isUnambiguousDashboardSubnet
@@ -989,7 +1013,9 @@ public enum BackgroundPowerPolicy {
                 appForeground: input.appForeground,
                 isStreaming: input.isStreaming,
                 hasHTTPStreamClients: input.hasHTTPStreamClients,
-                powerSavingEnabled: input.powerSavingEnabled
+                powerSavingEnabled: input.powerSavingEnabled,
+                isNavigationActive: input.isNavigationActive,
+                isVehicleRideActive: input.isVehicleRideActive
             )
             let next = AppliedSnapshot(
                 inBackground: !input.appForeground,

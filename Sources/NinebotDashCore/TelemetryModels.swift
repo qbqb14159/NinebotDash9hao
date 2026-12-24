@@ -596,6 +596,8 @@ public struct TelemetrySnapshot: Sendable {
     public var tripDistanceKm: Double
     public var tripDurationSec: TimeInterval
     public var altitudeMeters: Double
+    public var hasValidAltitude: Bool?
+    public var altitudeSource: RideAltitudeSource
     public var headingDegrees: Double
     public var gpsAccuracyMeters: Double
     public var hasGPSFix: Bool
@@ -670,6 +672,8 @@ public struct TelemetrySnapshot: Sendable {
         tripDistanceKm: Double = 0,
         tripDurationSec: TimeInterval = 0,
         altitudeMeters: Double = 0,
+        hasValidAltitude: Bool? = nil,
+        altitudeSource: RideAltitudeSource = .unknown,
         headingDegrees: Double = 0,
         gpsAccuracyMeters: Double = -1,
         hasGPSFix: Bool = false,
@@ -711,6 +715,8 @@ public struct TelemetrySnapshot: Sendable {
         self.tripDistanceKm = tripDistanceKm
         self.tripDurationSec = tripDurationSec
         self.altitudeMeters = altitudeMeters
+        self.hasValidAltitude = hasValidAltitude
+        self.altitudeSource = altitudeSource
         self.headingDegrees = headingDegrees
         self.gpsAccuracyMeters = gpsAccuracyMeters
         self.hasGPSFix = hasGPSFix

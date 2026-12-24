@@ -300,7 +300,11 @@ enum class BackgroundGPSStallReason(
 data class BackgroundGPSWatchdogDecision(
     val shouldRestartLocation: Boolean = false,
     val diagnosticLog: String? = null,
-    val stallReason: BackgroundGPSStallReason? = null
+    val stallReason: BackgroundGPSStallReason? = null,
+    val backoffTier: Int = 0,
+    val nextRestartCooldownSec: Double = 0.0,
+    val stallDurationSec: Double = 0.0,
+    val didRecover: Boolean = false
 )
 
 /**
@@ -309,18 +313,32 @@ data class BackgroundGPSWatchdogDecision(
  * 2. Valid speed/general fix (`0 <= acc <= 65m`)
  * 3. Navigation-usable fix (`0 <= acc <= 35m` and `-1s <= fixAge <= 5s`)
  *
+ * Unverified hypothesis note:
+ * Background GPS dropout root cause (OS background throttling/suspension vs. temporary sky-view
+ * occlusion / baseband re-acquisition) is treated as an unverified hypothesis. This watchdog
+ * mitigates prolonged stalls via tiered backoff (`15s` initial threshold -> `45s` -> `90s` restart
+ * cooldowns) and resets cleanly upon valid-fix recovery.
+ *
  * Exact 1:1 Kotlin port of iOS `BackgroundGPSWatchdogState`.
  */
 class BackgroundGPSWatchdogState(
     var stallThresholdSec: Double = 15.0,
     var movingSustainSec: Double = 10.0,
-    var restartCooldownSec: Double = 30.0,
+    var restartCooldownSec: Double = 45.0,
+    restartBackoffCooldownsSec: List<Double> = DEFAULT_BACKOFF_COOLDOWNS_SEC,
     var diagnosticLogCooldownSec: Double = 15.0
 ) {
     companion object {
         const val VALID_FIX_MAX_ACCURACY_METERS: Double = 65.0
         const val NAV_USABLE_MAX_ACCURACY_METERS: Double = 35.0
         const val NAV_USABLE_MAX_FIX_AGE_SEC: Double = 5.0
+        val DEFAULT_BACKOFF_COOLDOWNS_SEC: List<Double> = listOf(45.0, 90.0)
+    }
+
+    var restartBackoffCooldownsSec: List<Double> = if (restartBackoffCooldownsSec.isEmpty()) {
+        listOf(maxOf(15.0, restartCooldownSec))
+    } else {
+        restartBackoffCooldownsSec
     }
 
     var lastSystemCallbackUptime: Double = 0.0
@@ -340,21 +358,44 @@ class BackgroundGPSWatchdogState(
     var movingWithoutNavFixSinceUptime: Double? = null
         private set
 
+    var consecutiveRestartCount: Int = 0
+        private set
+    var backoffTier: Int = 0
+        private set
+
+    private var activeStallStartUptime: Double? = null
+    private var activeStallWasNavigationMode: Boolean = false
+    private var pendingRecoveryDiagnosticLog: String? = null
+
+    val currentRestartCooldownSec: Double
+        get() {
+            if (consecutiveRestartCount <= 0) return 0.0
+            val idx = minOf(consecutiveRestartCount - 1, restartBackoffCooldownsSec.size - 1)
+            return maxOf(restartCooldownSec, restartBackoffCooldownsSec[idx])
+        }
+
     fun reset(atNow: Double) {
         lastSystemCallbackUptime = atNow
         lastValidFixUptime = atNow
         lastNavUsableFixUptime = atNow
         lastObservedAccuracyMeters = null
         lastObservedFixAgeSec = null
+        lastRestartUptime = Double.NEGATIVE_INFINITY
         movingWithoutNavFixSinceUptime = null
+        consecutiveRestartCount = 0
+        backoffTier = 0
+        activeStallStartUptime = null
+        activeStallWasNavigationMode = false
+        pendingRecoveryDiagnosticLog = null
     }
 
     fun recordLocationCallback(
         receivedAtUptime: Double,
         accuracyMeters: Double,
-        fixAgeSeconds: Double
-    ) {
-        if (!receivedAtUptime.isFinite()) return
+        fixAgeSeconds: Double,
+        consumeRecoveryLog: Boolean = false
+    ): String? {
+        if (!receivedAtUptime.isFinite()) return null
         lastSystemCallbackUptime = maxOf(lastSystemCallbackUptime, receivedAtUptime)
         lastObservedAccuracyMeters = if (accuracyMeters.isFinite()) accuracyMeters else null
         lastObservedFixAgeSec = if (fixAgeSeconds.isFinite()) fixAgeSeconds else null
@@ -376,6 +417,34 @@ class BackgroundGPSWatchdogState(
             lastNavUsableFixUptime = maxOf(lastNavUsableFixUptime, receivedAtUptime)
             movingWithoutNavFixSinceUptime = null
         }
+
+        val recovered = if (consecutiveRestartCount > 0 || activeStallStartUptime != null) {
+            if (activeStallWasNavigationMode) isNavUsableFix else isValidFix
+        } else {
+            false
+        }
+
+        if (recovered) {
+            val priorTier = backoffTier
+            val priorRestarts = consecutiveRestartCount
+            val stallDur = activeStallStartUptime?.let { maxOf(0.0, receivedAtUptime - it) } ?: 0.0
+            consecutiveRestartCount = 0
+            backoffTier = 0
+            lastRestartUptime = Double.NEGATIVE_INFINITY
+            activeStallStartUptime = null
+            activeStallWasNavigationMode = false
+            val recoveryMsg = String.format(
+                Locale.US,
+                "定位Watchdog已恢复有效回调（恢复状态=已恢复 | 断流时长=%.1fs | 原退避档位=T%d | 累计重启=%d次 | 注：根因属待验证假设）",
+                stallDur,
+                priorTier,
+                priorRestarts
+            )
+            pendingRecoveryDiagnosticLog = if (consumeRecoveryLog) null else recoveryMsg
+            return recoveryMsg
+        }
+
+        return null
     }
 
     fun evaluate(
@@ -387,17 +456,31 @@ class BackgroundGPSWatchdogState(
     ): BackgroundGPSWatchdogDecision {
         if (!atNow.isFinite() || !isLocationUpdating) {
             movingWithoutNavFixSinceUptime = null
-            return BackgroundGPSWatchdogDecision()
+            return BackgroundGPSWatchdogDecision(backoffTier = backoffTier)
         }
 
         if (lastSystemCallbackUptime <= 0.0) lastSystemCallbackUptime = atNow
         if (lastValidFixUptime <= 0.0) lastValidFixUptime = atNow
         if (lastNavUsableFixUptime <= 0.0) lastNavUsableFixUptime = atNow
 
+        pendingRecoveryDiagnosticLog?.let { pending ->
+            pendingRecoveryDiagnosticLog = null
+            lastDiagnosticLogUptime = atNow
+            return BackgroundGPSWatchdogDecision(
+                shouldRestartLocation = false,
+                diagnosticLog = pending,
+                stallReason = null,
+                backoffTier = 0,
+                nextRestartCooldownSec = 0.0,
+                stallDurationSec = 0.0,
+                didRecover = true
+            )
+        }
+
         // Never restart repeatedly during normal stationary stops.
         if (!isVehicleMoving) {
             movingWithoutNavFixSinceUptime = null
-            return BackgroundGPSWatchdogDecision()
+            return BackgroundGPSWatchdogDecision(backoffTier = backoffTier)
         }
 
         val callbackAge = maxOf(0.0, atNow - lastSystemCallbackUptime)
@@ -408,7 +491,7 @@ class BackgroundGPSWatchdogState(
         if (isNavigationActive) {
             if (navFixAge <= stallThresholdSec) {
                 movingWithoutNavFixSinceUptime = null
-                return BackgroundGPSWatchdogDecision()
+                return BackgroundGPSWatchdogDecision(backoffTier = backoffTier)
             }
 
             if (movingWithoutNavFixSinceUptime == null) {
@@ -416,17 +499,27 @@ class BackgroundGPSWatchdogState(
             }
             val movingStalledDur = atNow - (movingWithoutNavFixSinceUptime ?: atNow)
             if (movingStalledDur < movingSustainSec) {
-                return BackgroundGPSWatchdogDecision()
+                return BackgroundGPSWatchdogDecision(backoffTier = backoffTier, stallDurationSec = navFixAge)
             }
 
+            if (activeStallStartUptime == null) {
+                activeStallStartUptime = maxOf(0.0, atNow - navFixAge)
+                activeStallWasNavigationMode = true
+            }
             val reason = classifyNavStallReason(
                 callbackAge = callbackAge,
                 validFixAge = validFixAge
             )
-            val canRestart = !lastRestartUptime.isFinite() || (atNow - lastRestartUptime) >= restartCooldownSec
+            val requiredCooldown = currentRestartCooldownSec
+            val canRestart = consecutiveRestartCount == 0 ||
+                !lastRestartUptime.isFinite() ||
+                (atNow - lastRestartUptime) >= requiredCooldown
             val canLog = !lastDiagnosticLogUptime.isFinite() || (atNow - lastDiagnosticLogUptime) >= diagnosticLogCooldownSec
 
             if (canRestart) {
+                consecutiveRestartCount += 1
+                backoffTier = minOf(consecutiveRestartCount, restartBackoffCooldownsSec.size)
+                val nextCooldown = currentRestartCooldownSec
                 lastRestartUptime = atNow
                 lastDiagnosticLogUptime = atNow
                 movingWithoutNavFixSinceUptime = atNow
@@ -435,12 +528,17 @@ class BackgroundGPSWatchdogState(
                     reason = reason,
                     callbackAge = callbackAge,
                     validFixAge = validFixAge,
-                    navFixAge = navFixAge
+                    navFixAge = navFixAge,
+                    backoffTier = backoffTier,
+                    nextCooldownSec = nextCooldown
                 )
                 return BackgroundGPSWatchdogDecision(
                     shouldRestartLocation = true,
                     diagnosticLog = msg,
-                    stallReason = reason
+                    stallReason = reason,
+                    backoffTier = backoffTier,
+                    nextRestartCooldownSec = nextCooldown,
+                    stallDurationSec = navFixAge
                 )
             }
 
@@ -451,49 +549,87 @@ class BackgroundGPSWatchdogState(
                     reason = reason,
                     callbackAge = callbackAge,
                     validFixAge = validFixAge,
-                    navFixAge = navFixAge
+                    navFixAge = navFixAge,
+                    backoffTier = backoffTier,
+                    nextCooldownSec = requiredCooldown
                 )
                 return BackgroundGPSWatchdogDecision(
                     shouldRestartLocation = false,
                     diagnosticLog = msg,
-                    stallReason = reason
+                    stallReason = reason,
+                    backoffTier = backoffTier,
+                    nextRestartCooldownSec = requiredCooldown,
+                    stallDurationSec = navFixAge
                 )
             }
 
             return BackgroundGPSWatchdogDecision(
                 shouldRestartLocation = false,
                 diagnosticLog = null,
-                stallReason = reason
+                stallReason = reason,
+                backoffTier = backoffTier,
+                nextRestartCooldownSec = requiredCooldown,
+                stallDurationSec = navFixAge
             )
         }
 
-        // Mode 2: Non-navigation background projection while moving — monitor complete system callback stall.
+        // Mode 2: Non-navigation background projection/ride while moving — monitor complete system callback stall.
         movingWithoutNavFixSinceUptime = null
         if (!backgroundLocationEnabled || callbackAge <= stallThresholdSec) {
-            return BackgroundGPSWatchdogDecision()
+            return BackgroundGPSWatchdogDecision(backoffTier = backoffTier)
         }
 
-        val canRestart = !lastRestartUptime.isFinite() || (atNow - lastRestartUptime) >= restartCooldownSec
+        if (activeStallStartUptime == null) {
+            activeStallStartUptime = maxOf(0.0, atNow - callbackAge)
+            activeStallWasNavigationMode = false
+        }
+        val requiredCooldown = currentRestartCooldownSec
+        val canRestart = consecutiveRestartCount == 0 ||
+            !lastRestartUptime.isFinite() ||
+            (atNow - lastRestartUptime) >= requiredCooldown
+        val canLog = !lastDiagnosticLogUptime.isFinite() || (atNow - lastDiagnosticLogUptime) >= diagnosticLogCooldownSec
+
         if (!canRestart) {
+            var cooldownMsg: String? = null
+            if (canLog) {
+                lastDiagnosticLogUptime = atNow
+                cooldownMsg = String.format(
+                    Locale.US,
+                    "后台定位持续无回调（断流=%.1fs | 退避档位=T%d 冷却%.0fs中暂不重启 | 状态=断流中 | 注：根因属待验证假设）",
+                    callbackAge,
+                    backoffTier,
+                    requiredCooldown
+                )
+            }
             return BackgroundGPSWatchdogDecision(
                 shouldRestartLocation = false,
-                diagnosticLog = null,
-                stallReason = BackgroundGPSStallReason.NO_SYSTEM_CALLBACK
+                diagnosticLog = cooldownMsg,
+                stallReason = BackgroundGPSStallReason.NO_SYSTEM_CALLBACK,
+                backoffTier = backoffTier,
+                nextRestartCooldownSec = requiredCooldown,
+                stallDurationSec = callbackAge
             )
         }
 
+        consecutiveRestartCount += 1
+        backoffTier = minOf(consecutiveRestartCount, restartBackoffCooldownsSec.size)
+        val nextCooldown = currentRestartCooldownSec
         lastRestartUptime = atNow
         lastDiagnosticLogUptime = atNow
-        lastSystemCallbackUptime = atNow
         val msg = String.format(
             Locale.US,
-            "后台定位疑似断流（%.1fs 无回调），自动重启位置更新",
-            callbackAge
+            "后台定位疑似断流（断流=%.1fs 无回调 | 退避档位=T%d 下次冷却=%.0fs | 状态=触发重启 | 注：根因属待验证假设），自动重启位置更新",
+            callbackAge,
+            backoffTier,
+            nextCooldown
         )
         return BackgroundGPSWatchdogDecision(
             shouldRestartLocation = true,
             diagnosticLog = msg,
-            stallReason = BackgroundGPSStallReason.NO_SYSTEM_CALLBACK
+            stallReason = BackgroundGPSStallReason.NO_SYSTEM_CALLBACK,
+            backoffTier = backoffTier,
+            nextRestartCooldownSec = nextCooldown,
+            stallDurationSec = callbackAge
         )
     }
 
@@ -523,18 +659,22 @@ class BackgroundGPSWatchdogState(
         reason: BackgroundGPSStallReason,
         callbackAge: Double,
         validFixAge: Double,
-        navFixAge: Double
+        navFixAge: Double,
+        backoffTier: Int,
+        nextCooldownSec: Double
     ): String {
         val accStr = lastObservedAccuracyMeters?.let { String.format(Locale.US, "%.1fm", it) } ?: "--"
         val fixAgeStr = lastObservedFixAgeSec?.let { String.format(Locale.US, "%.1fs", it) } ?: "--"
         return String.format(
             Locale.US,
-            "%s：原因=%s | 回调=%.1fs前 有效=%.1fs前 导航可用=%.1fs前 | 最近acc=%s fixAge=%s",
+            "%s：原因=%s | 回调=%.1fs前 有效=%.1fs前 导航可用=%.1fs前 | 退避=T%d(%.0fs) | 最近acc=%s fixAge=%s | 注：根因属待验证假设",
             prefix,
             reason.chineseDescription,
             callbackAge,
             validFixAge,
             navFixAge,
+            backoffTier,
+            nextCooldownSec,
             accStr,
             fixAgeStr
         )

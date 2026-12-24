@@ -92,7 +92,8 @@ class CustomStage2TripAndHealthTests {
         )
         hub.updateBMSTelemetry(bms, connected = true, atTimestampSec = 1000.0, monotonicUptimeSec = 1000.0)
 
-        // Null-island (0, 0) must be ignored
+        // Null-island (0, 0) GPS is not treated as a valid coordinate, while fresh BLE/BMS telemetry
+        // is preserved as a 1 Hz Schema v2 `(0, 0)` coordinate-less telemetry point.
         hub.updateLiveCoordinate(latitude = 0.0, longitude = 0.0, altitudeMeters = 10.0, fixUptimeSec = 1000.0)
         val s0 = TelemetrySnapshot(
             timestampMs = 1_000_000L,
@@ -104,34 +105,35 @@ class CustomStage2TripAndHealthTests {
             isSimulated = false
         )
         hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s0, monotonicUptimeSec = 1000.0, isStreaming = true))
-        assertEquals(0, hub.currentSessionTrackPointCount)
+        assertEquals(0, hub.captureActiveDraftSnapshot()?.unflushedTrackPoints?.count { it.point.hasValidCoordinate })
+        assertEquals(1, hub.currentSessionTrackPointCount)
 
-        // Valid start point (Beijing) -> recorded (#1)
+        // Valid start point (Beijing) -> recorded immediately (#1 valid GPS)
         hub.updateLiveCoordinate(latitude = 39.904200, longitude = 116.407400, altitudeMeters = 43.0, fixUptimeSec = 1000.2, sampleTimestampSec = 1000.2)
         val s1 = s0.copy(timestampMs = 1_000_200L)
         hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s1, monotonicUptimeSec = 1000.2, isStreaming = true))
-        assertEquals(1, hub.currentSessionTrackPointCount)
+        assertEquals(1, hub.captureActiveDraftSnapshot()?.unflushedTrackPoints?.count { it.point.hasValidCoordinate })
 
         // 0.3s later and only ~1m away -> skipped
         hub.updateLiveCoordinate(latitude = 39.904209, longitude = 116.407400, altitudeMeters = 43.0, fixUptimeSec = 1000.5, sampleTimestampSec = 1000.5)
         val s2 = s1.copy(timestampMs = 1_000_500L)
         hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s2, monotonicUptimeSec = 1000.5, isStreaming = true))
-        assertEquals(1, hub.currentSessionTrackPointCount)
+        assertEquals(1, hub.captureActiveDraftSnapshot()?.unflushedTrackPoints?.count { it.point.hasValidCoordinate })
 
-        // 0.6s later but moved ~11m (>= 5m) -> recorded (#2)
+        // 0.6s later but moved ~11m (>= 5m) -> recorded (#2 valid GPS)
         hub.updateLiveCoordinate(latitude = 39.904300, longitude = 116.407400, altitudeMeters = 44.0, fixUptimeSec = 1000.8, sampleTimestampSec = 1000.8)
         val s3 = s2.copy(timestampMs = 1_000_800L)
         hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s3, monotonicUptimeSec = 1000.8, isStreaming = true))
-        assertEquals(2, hub.currentSessionTrackPointCount)
+        assertEquals(2, hub.captureActiveDraftSnapshot()?.unflushedTrackPoints?.count { it.point.hasValidCoordinate })
 
-        // 1.1s later with fresh GPS fix at same spot (>= 1 Hz) -> recorded (#3)
+        // 1.1s later with fresh GPS fix at same spot (>= 1 Hz) -> recorded (#3 valid GPS)
         hub.updateLiveCoordinate(latitude = 39.904300, longitude = 116.407400, altitudeMeters = 44.0, fixUptimeSec = 1001.9, sampleTimestampSec = 1001.9)
         val s4 = s3.copy(timestampMs = 1_001_900L)
         hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s4, monotonicUptimeSec = 1001.9, isStreaming = true))
-        assertEquals(3, hub.currentSessionTrackPointCount)
+        assertEquals(3, hub.captureActiveDraftSnapshot()?.unflushedTrackPoints?.count { it.point.hasValidCoordinate })
 
-        // Continue riding at 36 km/h for 12s (without GPS coordinate updates, so no extra track points)
-        // to legitimately accumulate > 0.10 km via calibrated speed integration (never via fake tripDistanceKm jump)
+        // Continue riding at 36 km/h for 12s without GPS coordinates -> 1 Hz `(0, 0)` BLE/BMS telemetry points recorded,
+        // while valid GPS coordinate count stays strictly 3.
         hub.updateLiveCoordinate(latitude = null, longitude = null)
         for (sec in 2..14) {
             val t = 1000.0 + sec.toDouble()
@@ -141,17 +143,19 @@ class CustomStage2TripAndHealthTests {
             hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = s, monotonicUptimeSec = t, isStreaming = true))
         }
 
+        val countBeforeSim = hub.currentSessionTrackPointCount
         // Simulated frame must NOT append track points or pollute distance
         hub.updateLiveCoordinate(latitude = 39.905000, longitude = 116.407400, altitudeMeters = 44.0, fixUptimeSec = 1015.0, sampleTimestampSec = 1015.0)
         val sim = s4.copy(timestampMs = 1_015_000L, isSimulated = true)
         hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = sim, monotonicUptimeSec = 1015.0, isStreaming = true))
-        assertEquals(3, hub.currentSessionTrackPointCount)
+        assertEquals(countBeforeSim, hub.currentSessionTrackPointCount)
 
         // Archive full recorded trip
         val recorded = hub.finalizeAndArchiveRecordedTrip(atTimestampSec = 1015.0, reason = "manual")
         assertNotNull(recorded)
-        assertEquals(3, recorded?.trackPoints?.size)
-        assertEquals(35, recorded?.trackPoints?.firstOrNull()?.cellDeltaMv)
+        assertEquals(3, recorded?.trackPoints?.count { it.hasValidCoordinate })
+        assertEquals(countBeforeSim - 3, recorded?.trackPoints?.count { !it.hasValidCoordinate })
+        assertEquals(35, recorded?.trackPoints?.firstOrNull { it.hasValidCoordinate }?.cellDeltaMv)
         assertTrue((recorded?.summary?.distanceKm ?: 0.0) >= 0.12)
         assertEquals(0, hub.currentSessionTrackPointCount)
     }

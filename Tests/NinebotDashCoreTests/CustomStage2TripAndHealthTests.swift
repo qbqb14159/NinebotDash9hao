@@ -69,7 +69,8 @@ final class CustomStage2TripAndHealthTests: XCTestCase {
         bms.lastUpdatedUptime = 1000.0
         hub.updateBMSTelemetry(bms, connected: true, at: 1000.0, monotonicUptime: 1000.0)
 
-        // Null-island (0, 0) must be ignored
+        // Null-island (0, 0) GPS is not treated as a valid coordinate, while fresh BLE/BMS telemetry
+        // is preserved as a 1 Hz Schema v2 `(0, 0)` coordinate-less telemetry point.
         hub.updateLiveCoordinate(latitude: 0.0, longitude: 0.0, altitudeMeters: 10.0, fixUptimeSec: 1000.0)
         var s0 = TelemetrySnapshot()
         s0.timestamp = Date(timeIntervalSince1970: 1000.0)
@@ -80,38 +81,39 @@ final class CustomStage2TripAndHealthTests: XCTestCase {
         s0.tripDistanceKm = 0.0
         s0.isSimulated = false
         _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s0, monotonicUptimeSec: 1000.0, isStreaming: true))
-        XCTAssertEqual(hub.currentSessionTrackPointCount, 0)
+        XCTAssertEqual(hub.captureActiveDraftSnapshot()?.unflushedTrackPoints.filter { $0.point.hasValidCoordinate }.count, 0)
+        XCTAssertEqual(hub.currentSessionTrackPointCount, 1)
 
-        // Valid start point (Beijing) -> recorded (#1)
+        // Valid start point (Beijing) -> recorded immediately (#1 valid GPS)
         hub.updateLiveCoordinate(latitude: 39.904200, longitude: 116.407400, altitudeMeters: 43.0, fixUptimeSec: 1000.2, sampleTimestampSec: 1000.2)
         var s1 = s0
         s1.timestamp = Date(timeIntervalSince1970: 1000.2)
         _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s1, monotonicUptimeSec: 1000.2, isStreaming: true))
-        XCTAssertEqual(hub.currentSessionTrackPointCount, 1)
+        XCTAssertEqual(hub.captureActiveDraftSnapshot()?.unflushedTrackPoints.filter { $0.point.hasValidCoordinate }.count, 1)
 
         // 0.3s later and only ~1m away -> skipped
         hub.updateLiveCoordinate(latitude: 39.904209, longitude: 116.407400, altitudeMeters: 43.0, fixUptimeSec: 1000.5, sampleTimestampSec: 1000.5)
         var s2 = s1
         s2.timestamp = Date(timeIntervalSince1970: 1000.5)
         _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s2, monotonicUptimeSec: 1000.5, isStreaming: true))
-        XCTAssertEqual(hub.currentSessionTrackPointCount, 1)
+        XCTAssertEqual(hub.captureActiveDraftSnapshot()?.unflushedTrackPoints.filter { $0.point.hasValidCoordinate }.count, 1)
 
-        // 0.6s later but moved ~11m (>= 5m) -> recorded (#2)
+        // 0.6s later but moved ~11m (>= 5m) -> recorded (#2 valid GPS)
         hub.updateLiveCoordinate(latitude: 39.904300, longitude: 116.407400, altitudeMeters: 44.0, fixUptimeSec: 1000.8, sampleTimestampSec: 1000.8)
         var s3 = s2
         s3.timestamp = Date(timeIntervalSince1970: 1000.8)
         _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s3, monotonicUptimeSec: 1000.8, isStreaming: true))
-        XCTAssertEqual(hub.currentSessionTrackPointCount, 2)
+        XCTAssertEqual(hub.captureActiveDraftSnapshot()?.unflushedTrackPoints.filter { $0.point.hasValidCoordinate }.count, 2)
 
-        // 1.1s later with fresh GPS fix at same spot (>= 1 Hz) -> recorded (#3)
+        // 1.1s later with fresh GPS fix at same spot (>= 1 Hz) -> recorded (#3 valid GPS)
         hub.updateLiveCoordinate(latitude: 39.904300, longitude: 116.407400, altitudeMeters: 44.0, fixUptimeSec: 1001.9, sampleTimestampSec: 1001.9)
         var s4 = s3
         s4.timestamp = Date(timeIntervalSince1970: 1001.9)
         _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s4, monotonicUptimeSec: 1001.9, isStreaming: true))
-        XCTAssertEqual(hub.currentSessionTrackPointCount, 3)
+        XCTAssertEqual(hub.captureActiveDraftSnapshot()?.unflushedTrackPoints.filter { $0.point.hasValidCoordinate }.count, 3)
 
-        // Continue riding at 36 km/h for 12s (without GPS coordinate updates, so no extra track points)
-        // to legitimately accumulate > 0.10 km via calibrated speed integration (never via fake tripDistanceKm jump)
+        // Continue riding at 36 km/h for 12s without GPS coordinates -> 1 Hz `(0, 0)` BLE/BMS telemetry points recorded,
+        // while valid GPS coordinate count stays strictly 3.
         hub.updateLiveCoordinate(latitude: nil, longitude: nil)
         for sec in 2...14 {
             let t = 1000.0 + Double(sec)
@@ -122,19 +124,21 @@ final class CustomStage2TripAndHealthTests: XCTestCase {
             _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: s, monotonicUptimeSec: t, isStreaming: true))
         }
 
+        let countBeforeSim = hub.currentSessionTrackPointCount
         // Simulated frame must NOT append track points or pollute distance
         hub.updateLiveCoordinate(latitude: 39.905000, longitude: 116.407400, altitudeMeters: 44.0, fixUptimeSec: 1015.0, sampleTimestampSec: 1015.0)
         var sim = s4
         sim.timestamp = Date(timeIntervalSince1970: 1015.0)
         sim.isSimulated = true
         _ = hub.ingestTelemetry(LiveRideTelemetryInput(snapshot: sim, monotonicUptimeSec: 1015.0, isStreaming: true))
-        XCTAssertEqual(hub.currentSessionTrackPointCount, 3)
+        XCTAssertEqual(hub.currentSessionTrackPointCount, countBeforeSim)
 
         // Archive full recorded trip
         let recorded = hub.finalizeAndArchiveRecordedTrip(at: 1015.0, reason: "manual")
         XCTAssertNotNil(recorded)
-        XCTAssertEqual(recorded?.trackPoints.count, 3)
-        XCTAssertEqual(recorded?.trackPoints.first?.cellDeltaMv, 35)
+        XCTAssertEqual(recorded?.trackPoints.filter(\.hasValidCoordinate).count, 3)
+        XCTAssertEqual(recorded?.trackPoints.filter { !$0.hasValidCoordinate }.count, countBeforeSim - 3)
+        XCTAssertEqual(recorded?.trackPoints.first(where: { $0.hasValidCoordinate })?.cellDeltaMv, 35)
         XCTAssertGreaterThanOrEqual(recorded?.summary.distanceKm ?? 0, 0.12)
         XCTAssertEqual(hub.currentSessionTrackPointCount, 0)
     }

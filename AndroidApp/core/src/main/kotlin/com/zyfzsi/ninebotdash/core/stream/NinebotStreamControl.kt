@@ -772,20 +772,25 @@ object BackgroundPowerPolicy {
         appForeground: Boolean,
         isStreaming: Boolean,
         hasHttpStreamClients: Boolean,
-        powerSavingEnabled: Boolean
-    ): Boolean = powerSavingEnabled && !appForeground && !isStreaming && !hasHttpStreamClients
+        powerSavingEnabled: Boolean,
+        isNavigationActive: Boolean = false,
+        isVehicleRideActive: Boolean = false
+    ): Boolean = powerSavingEnabled && !appForeground && !isStreaming && !hasHttpStreamClients && !isNavigationActive && !isVehicleRideActive
 
     /**
      * Returns true when GPS + 50 Hz IMU sensors should pause in background.
      * Pauses only when Power Saving Mode is enabled, app is backgrounded, not streaming to a
-     * dashboard, and no LAN HTTP `/stream` viewer is actively consuming live telemetry.
+     * dashboard, no LAN HTTP `/stream` viewer is actively consuming live telemetry, and neither navigation
+     * nor an active vehicle ride session is running.
      */
     fun shouldPauseSensorsInBackground(
         appForeground: Boolean,
         isStreaming: Boolean,
         hasHttpStreamClients: Boolean = false,
-        powerSavingEnabled: Boolean = true
-    ): Boolean = powerSavingEnabled && !appForeground && !isStreaming && !hasHttpStreamClients
+        powerSavingEnabled: Boolean = true,
+        isNavigationActive: Boolean = false,
+        isVehicleRideActive: Boolean = false
+    ): Boolean = powerSavingEnabled && !appForeground && !isStreaming && !hasHttpStreamClients && !isNavigationActive && !isVehicleRideActive
 
     /**
      * Unified input snapshot for evaluating background dashboard Wi-Fi, BLE scan, and idle 5013 probe policy
@@ -805,7 +810,9 @@ object BackgroundPowerPolicy {
         val hasActivePendingAutoCastWindow: Boolean,
         val hasAutoCastDelayTarget: Boolean,
         val stoppedByDashboardExit: Boolean,
-        val idle5013ConsecutiveMisses: Int
+        val idle5013ConsecutiveMisses: Int,
+        val isNavigationActive: Boolean = false,
+        val isVehicleRideActive: Boolean = false
     ) {
         val clampedIdle5013ConsecutiveMisses: Int
             get() = max(0, idle5013ConsecutiveMisses)
@@ -835,7 +842,9 @@ object BackgroundPowerPolicy {
             appForeground = input.appForeground,
             isStreaming = input.isStreaming,
             hasHttpStreamClients = input.hasHTTPStreamClients,
-            powerSavingEnabled = input.powerSavingEnabled
+            powerSavingEnabled = input.powerSavingEnabled,
+            isNavigationActive = input.isNavigationActive,
+            isVehicleRideActive = input.isVehicleRideActive
         )
         val isAmbiguousHomeQuiet = input.hasDetectedDashboardWiFi &&
             !input.isUnambiguousDashboardSubnet &&
@@ -916,7 +925,9 @@ class DashboardWiFiBackgroundApplier {
             appForeground = input.appForeground,
             isStreaming = input.isStreaming,
             hasHttpStreamClients = input.hasHTTPStreamClients,
-            powerSavingEnabled = input.powerSavingEnabled
+            powerSavingEnabled = input.powerSavingEnabled,
+            isNavigationActive = input.isNavigationActive,
+            isVehicleRideActive = input.isVehicleRideActive
         )
         val decision = BackgroundPowerPolicy.evaluateDashboardWiFiBackground(input)
         val next = AppliedSnapshot(

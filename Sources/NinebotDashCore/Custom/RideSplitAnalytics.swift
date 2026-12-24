@@ -23,14 +23,17 @@ public struct RideSplitConfig: Equatable, Sendable {
         splitLengthKm: Double = RideSplitLengthPreset.km1.rawValue,
         thresholds: RideAnalyticsThresholds = .default,
         powerEnergyConfig: RidePowerEnergyConfig = .default,
-        elevationHysteresisMeters: Double = 1.5,
+        elevationHysteresisMeters: Double = RideElevationAccumulator.defaultElevationHysteresisMeters,
         minCoverageRatio: Double = 0.85,
         minDistanceForEfficiencyKm: Double = 0.10
     ) {
         self.splitLengthKm = max(0.05, splitLengthKm.isFinite ? splitLengthKm : 1.0)
         self.thresholds = thresholds
         self.powerEnergyConfig = powerEnergyConfig
-        self.elevationHysteresisMeters = max(0.0, elevationHysteresisMeters.isFinite ? elevationHysteresisMeters : 1.5)
+        self.elevationHysteresisMeters = max(
+            0.0,
+            elevationHysteresisMeters.isFinite ? elevationHysteresisMeters : RideElevationAccumulator.defaultElevationHysteresisMeters
+        )
         self.minCoverageRatio = min(1.0, max(0.0, minCoverageRatio))
         self.minDistanceForEfficiencyKm = max(0.0, minDistanceForEfficiencyKm)
     }
@@ -154,7 +157,12 @@ public enum RideSplitAnalyzer {
 
         var trackDistanceKm = 0.0, trackValidDur = 0.0, trackMovingDur = 0.0, trackStoppedDur = 0.0
         var trackConsumedWh = 0.0, trackRegenWh = 0.0, trackElevGain = 0.0, trackElevLoss = 0.0
-        var prevEndIdx: Int?, elevAnchor: Double?
+        var prevEndIdx: Int?
+        var elevAccumulator = RideElevationAccumulator(
+            hysteresisOverrideMeters: config.elevationHysteresisMeters,
+            minMovingSpeedKmh: RideElevationAccumulator.defaultMinMovingSpeedKmh,
+            maxContinuousGapSec: config.thresholds.maxContinuousGapSec
+        )
 
         func advanceSegmentIfFull() {
             if active.distanceKm + 1e-12 >= splitLen {
@@ -165,7 +173,9 @@ public enum RideSplitAnalyzer {
         }
 
         for iv in intervals {
-            if let lastEnd = prevEndIdx, iv.startIndex != lastEnd { elevAnchor = nil }
+            if let lastEnd = prevEndIdx, iv.startIndex != lastEnd {
+                elevAccumulator.breakContinuity()
+            }
             prevEndIdx = iv.endIndex
 
             let p0 = points[iv.startIndex], p1 = points[iv.endIndex]
@@ -185,20 +195,34 @@ public enum RideSplitAnalyzer {
                 trackRegenWh += fullStep.regenWh
             }
 
-            // Evaluate 1.5m elevation hysteresis strictly once per raw interval (invariant across split presets).
-            let elevValid = p0.altitudeMeters.isFinite && p1.altitudeMeters.isFinite
-                && !(abs(p0.altitudeMeters) <= 0.01 && abs(p1.altitudeMeters) <= 0.01)
+            // Unified elevation hysteresis & low-speed freeze evaluated strictly once per raw interval
+            // (invariant across split presets and identical to live CustomRideSessionHub accumulation).
+            let elevValid = RideElevationAccumulator.isValidAltitude(p0.altitudeMeters, treatZeroAsInvalid: true)
+                && RideElevationAccumulator.isValidAltitude(p1.altitudeMeters, treatZeroAsInvalid: true)
             var ivElevGain = 0.0, ivElevLoss = 0.0
             if elevValid {
-                if elevAnchor == nil { elevAnchor = p0.altitudeMeters }
-                let delta = p1.altitudeMeters - elevAnchor!
-                if delta >= config.elevationHysteresisMeters {
-                    ivElevGain = delta; trackElevGain += delta; elevAnchor = p1.altitudeMeters
-                } else if delta <= -config.elevationHysteresisMeters {
-                    ivElevLoss = abs(delta); trackElevLoss += ivElevLoss; elevAnchor = p1.altitudeMeters
+                if elevAccumulator.anchorAltitudeMeters == nil {
+                    _ = elevAccumulator.ingest(
+                        altitudeMeters: p0.altitudeMeters,
+                        source: .gps,
+                        speedKmh: iv.avgSpeedKmh,
+                        timestamp: iv.startTimestamp,
+                        treatZeroAsInvalid: true
+                    )
                 }
+                let stepElev = elevAccumulator.ingest(
+                    altitudeMeters: p1.altitudeMeters,
+                    source: .gps,
+                    speedKmh: iv.avgSpeedKmh,
+                    timestamp: iv.endTimestamp,
+                    treatZeroAsInvalid: true
+                )
+                ivElevGain = stepElev.gainDelta
+                ivElevLoss = stepElev.lossDelta
+                trackElevGain += ivElevGain
+                trackElevLoss += ivElevLoss
             } else {
-                elevAnchor = nil
+                elevAccumulator.breakContinuity()
             }
 
             func accumulate(

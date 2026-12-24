@@ -36,6 +36,25 @@ import com.zyfzsi.ninebotdash.ui.MainActivity
  */
 class DashboardForegroundService : Service() {
 
+    /**
+     * Unified foreground keep-alive demand reasons.
+     * Foreground service lifecycle is bound to `isStreaming || navigationActive || vehicleRideActive`.
+     */
+    data class KeepAliveReasons(
+        val isStreaming: Boolean = false,
+        val navigationActive: Boolean = false,
+        val vehicleRideActive: Boolean = false
+    ) {
+        val anyActive: Boolean
+            get() = isStreaming || navigationActive || vehicleRideActive
+    }
+
+    /** Split lock policy so non-streaming riding/navigation keeps CPU WakeLock without wasting WifiLock. */
+    data class PowerLockDecision(
+        val holdWakeLock: Boolean,
+        val holdWifiLock: Boolean
+    )
+
     companion object {
         private const val CHANNEL_ID = "ninebotdash_streaming"
         private const val NOTIFICATION_ID = 5012
@@ -45,6 +64,54 @@ class DashboardForegroundService : Service() {
         const val EXTRA_STATUS_TEXT = "status_text"
         const val EXTRA_TITLE = "title_text"
         private const val EXTRA_START_TOKEN = "start_token"
+        private const val EXTRA_SHOW_STOP_STREAMING = "show_stop_streaming"
+
+        /**
+         * Pure lifecycle gate: returns true iff keep-alive is enabled and at least one of
+         * streaming, navigation, or active vehicle ride recording requires foreground protection.
+         */
+        fun shouldKeepForegroundService(
+            keepAliveEnabled: Boolean,
+            isStreaming: Boolean,
+            navigationActive: Boolean,
+            vehicleRideActive: Boolean
+        ): Boolean = keepAliveEnabled && (isStreaming || navigationActive || vehicleRideActive)
+
+        /**
+         * Evaluates WakeLock and WifiLock retention independently:
+         * - `WakeLock` stays held whenever navigation or vehicle ride recording is active (never
+         *   released for missing 5013 streaming heartbeats), or while streaming with heartbeat / <60s grace.
+         * - `WifiLock` is only held while streaming with heartbeat / <60s grace.
+         */
+        fun evaluatePowerLocks(
+            reasons: KeepAliveReasons,
+            hasStreamHeartbeat: Boolean,
+            noHeartbeatElapsedMs: Long
+        ): PowerLockDecision {
+            val streamingLocksAllowed = reasons.isStreaming && (
+                hasStreamHeartbeat || !ReconnectBackoffPolicy.shouldReleasePowerLocks(noHeartbeatElapsedMs)
+            )
+            val holdWakeLock = reasons.navigationActive || reasons.vehicleRideActive || streamingLocksAllowed
+            val holdWifiLock = streamingLocksAllowed
+            return PowerLockDecision(holdWakeLock = holdWakeLock, holdWifiLock = holdWifiLock)
+        }
+
+        /** Resolves user-facing notification (title, statusText) for the active keep-alive reason set. */
+        fun notificationContent(
+            reasons: KeepAliveReasons,
+            dashboardModelTitle: String = "九号仪表"
+        ): Pair<String, String> = when {
+            reasons.isStreaming ->
+                "NinebotDash 正在投屏到$dashboardModelTitle" to "后台锁屏运行中，正在向仪表投屏"
+            reasons.navigationActive && reasons.vehicleRideActive ->
+                "NinebotDash 正在后台骑行导航与记录" to "后台锁屏运行中，正在持续记录骑行并导航"
+            reasons.navigationActive ->
+                "NinebotDash 正在后台骑行导航" to "后台导航定位保持运行中"
+            reasons.vehicleRideActive ->
+                "NinebotDash 正在后台记录骑行" to "后台锁屏运行中，正在持续记录骑行数据"
+            else ->
+                "NinebotDash 后台保活运行中" to "后台运行中"
+        }
 
         private val fgsStateLock = Any()
         private var nextStartToken: Long = 1L
@@ -58,10 +125,15 @@ class DashboardForegroundService : Service() {
         var lastStartedWithLocation: Boolean = false
             internal set
 
+        fun isActiveOrPending(): Boolean = synchronized(fgsStateLock) {
+            activeInstance != null || pendingStartTokens.isNotEmpty()
+        }
+
         /**
          * 由 `DashboardRuntime` 在收到 5013 心跳状态更新时调用：
-         * - 连续 >= 60s 无心跳自动释放 WakeLock / WifiLock；
-         * - 心跳恢复时立即重新获取。
+         * - 仅在纯投屏（无导航/无骑行记录）且连续 >= 60s 无心跳时释放 WakeLock；
+         * - 连续 >= 60s 无心跳或非投屏时释放 WifiLock；
+         * - 心跳恢复时按需重新获取。
          */
         fun onStreamHeartbeatState(hasHeartbeat: Boolean) {
             activeInstance?.handleHeartbeatState(hasHeartbeat)
@@ -70,6 +142,14 @@ class DashboardForegroundService : Service() {
         /** 由 `DashboardRuntime` 在主动启动或重启推流时调用，立即恢复电源锁并重置无心跳计时。 */
         fun onStreamRestarted() {
             activeInstance?.handleStreamRestarted()
+        }
+
+        /**
+         * 由 `DashboardRuntime` 在投屏/导航/车辆骑行状态变化时调用，实时同步保活锁策略
+         * （例如途中停止投屏但骑行仍在记录：释放 WifiLock 但继续持有 WakeLock）。
+         */
+        fun onKeepAliveReasonsChanged(reasons: KeepAliveReasons) {
+            activeInstance?.handleKeepAliveReasonsChanged(reasons)
         }
 
         /**
@@ -105,13 +185,22 @@ class DashboardForegroundService : Service() {
             return candidates.distinct()
         }
 
-        fun start(context: Context, title: String = "NinebotDash 正在投屏到九号 5 寸仪表"): Boolean {
+        fun start(
+            context: Context,
+            title: String = "NinebotDash 正在投屏到九号 5 寸仪表",
+            statusText: String? = null,
+            showStopStreamingAction: Boolean = true
+        ): Boolean {
             var failure: Throwable? = null
             val started = synchronized(fgsStateLock) {
                 val token = nextStartToken++
                 val intent = Intent(context, DashboardForegroundService::class.java).apply {
                     action = ACTION_START
                     putExtra(EXTRA_TITLE, title)
+                    if (statusText != null) {
+                        putExtra(EXTRA_STATUS_TEXT, statusText)
+                    }
+                    putExtra(EXTRA_SHOW_STOP_STREAMING, showStopStreamingAction)
                     putExtra(EXTRA_START_TOKEN, token)
                 }
                 stopRequestedWhilePending = false
@@ -141,14 +230,18 @@ class DashboardForegroundService : Service() {
         fun updateNotification(
             context: Context,
             statusText: String,
-            title: String = "NinebotDash 正在投屏到九号仪表"
+            title: String = "NinebotDash 正在投屏到九号仪表",
+            showStopStreamingAction: Boolean = true
         ) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
             val active = runCatching {
                 nm.activeNotifications.any { it.id == NOTIFICATION_ID }
             }.getOrDefault(false)
             if (active) {
-                nm.notify(NOTIFICATION_ID, buildNotification(context, statusText, title))
+                nm.notify(
+                    NOTIFICATION_ID,
+                    buildNotification(context, statusText, title, showStopStreamingAction)
+                )
             }
         }
 
@@ -171,7 +264,8 @@ class DashboardForegroundService : Service() {
         private fun buildNotification(
             context: Context,
             text: String,
-            title: String = "NinebotDash 正在投屏到九号仪表"
+            title: String = "NinebotDash 正在投屏到九号仪表",
+            showStopStreamingAction: Boolean = true
         ): Notification {
             val openIntent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
@@ -181,24 +275,27 @@ class DashboardForegroundService : Service() {
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
 
-            val stopIntent = Intent(context, DashboardForegroundService::class.java).apply {
-                action = ACTION_STOP
-            }
-            val stopPending = PendingIntent.getService(
-                context, 1, stopIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-            )
-
-            return NotificationCompat.Builder(context, CHANNEL_ID)
+            val builder = NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
                 .setContentTitle(title)
                 .setContentText(text)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(openPending)
-                .addAction(android.R.drawable.ic_media_pause, "停止投屏", stopPending)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
-                .build()
+
+            if (showStopStreamingAction) {
+                val stopIntent = Intent(context, DashboardForegroundService::class.java).apply {
+                    action = ACTION_STOP
+                }
+                val stopPending = PendingIntent.getService(
+                    context, 1, stopIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                )
+                builder.addAction(android.R.drawable.ic_media_pause, "停止投屏", stopPending)
+            }
+
+            return builder.build()
         }
     }
 
@@ -206,9 +303,11 @@ class DashboardForegroundService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var currentReasons: KeepAliveReasons = KeepAliveReasons()
     private var hasActiveHeartbeat: Boolean = false
     private var lastHeartbeatActiveElapsedMs: Long = 0L
-    private var powerLocksReleasedForNoHeartbeat: Boolean = false
+    private var wakeLockReleasedForNoHeartbeat: Boolean = false
+    private var wifiLockReleasedForNoHeartbeat: Boolean = false
 
     private val heartbeatPowerCheckRunnable = object : Runnable {
         override fun run() {
@@ -227,8 +326,14 @@ class DashboardForegroundService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
-                DashboardRuntime.get(this).stopNinebotStreaming()
-                stopSelf()
+                val runtime = DashboardRuntime.get(this)
+                runtime.stopNinebotStreaming()
+                if (!runtime.shouldKeepForegroundServiceAlive()) {
+                    stopHeartbeatPowerWatchdog()
+                    releaseLocks()
+                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                    stopSelf(startId)
+                }
                 return START_NOT_STICKY
             }
 
@@ -237,10 +342,17 @@ class DashboardForegroundService : Service() {
                     stopSelf(startId)
                     return START_NOT_STICKY
                 }
-                val title = intent.getStringExtra(EXTRA_TITLE) ?: "NinebotDash 正在投屏到九号仪表"
-                val statusText = intent.getStringExtra(EXTRA_STATUS_TEXT) ?: "后台锁屏运行中，正在向仪表投屏"
+                val runtime = DashboardRuntime.get(this)
+                val reasons = runtime.currentKeepAliveReasons()
+                val defaultContent = notificationContent(
+                    reasons = reasons,
+                    dashboardModelTitle = runtime.uiState.value.dashboardModel.shortActionTitle
+                )
+                val title = intent.getStringExtra(EXTRA_TITLE) ?: defaultContent.first
+                val statusText = intent.getStringExtra(EXTRA_STATUS_TEXT) ?: defaultContent.second
+                val showStopAction = intent.getBooleanExtra(EXTRA_SHOW_STOP_STREAMING, reasons.isStreaming)
                 val startToken = intent.getLongExtra(EXTRA_START_TOKEN, 0L)
-                startForegroundSafe(buildNotification(this, statusText, title))
+                startForegroundSafe(buildNotification(this, statusText, title, showStopAction))
                 val shouldStopNow = synchronized(fgsStateLock) {
                     if (startToken != 0L) {
                         pendingStartTokens.remove(startToken)
@@ -249,8 +361,7 @@ class DashboardForegroundService : Service() {
                     if (pendingStartTokens.isEmpty()) {
                         stopRequestedWhilePending = false
                     }
-                    val runtime = DashboardRuntime.get(this)
-                    deferredStop || (!runtime.uiState.value.isStreamingToNinebot && !runtime.isNavigationActiveForKeepAlive())
+                    deferredStop || !runtime.shouldKeepForegroundServiceAlive()
                 }
                 if (shouldStopNow) {
                     // Always stop only after startForegroundSafe() has satisfied Android O+ FGS contract,
@@ -263,10 +374,18 @@ class DashboardForegroundService : Service() {
                 }
                 activeInstance = this
                 synchronized(powerLockGuard) {
+                    currentReasons = reasons
                     hasActiveHeartbeat = false
                     lastHeartbeatActiveElapsedMs = SystemClock.elapsedRealtime()
-                    powerLocksReleasedForNoHeartbeat = false
-                    acquireLocksLocked()
+                    wakeLockReleasedForNoHeartbeat = false
+                    wifiLockReleasedForNoHeartbeat = false
+                    applyPowerLocksLocked(
+                        evaluatePowerLocks(
+                            reasons = currentReasons,
+                            hasStreamHeartbeat = hasActiveHeartbeat,
+                            noHeartbeatElapsedMs = 0L
+                        )
+                    )
                 }
                 startHeartbeatPowerWatchdog()
                 return START_NOT_STICKY
@@ -379,50 +498,65 @@ class DashboardForegroundService : Service() {
     }
 
     private fun handleHeartbeatState(hasHeartbeat: Boolean) {
-        var reacquired = false
-        var released = false
+        var reacquiredLog: String? = null
+        var releasedLog: String? = null
         val nowMs = SystemClock.elapsedRealtime()
         synchronized(powerLockGuard) {
             if (hasHeartbeat) {
                 hasActiveHeartbeat = true
                 lastHeartbeatActiveElapsedMs = nowMs
-                if (powerLocksReleasedForNoHeartbeat) {
-                    acquireLocksLocked()
-                    powerLocksReleasedForNoHeartbeat = false
-                    reacquired = true
+                val decision = evaluatePowerLocks(currentReasons, hasStreamHeartbeat = true, noHeartbeatElapsedMs = 0L)
+                val hadReleasedAny = wakeLockReleasedForNoHeartbeat || wifiLockReleasedForNoHeartbeat
+                applyPowerLocksLocked(decision)
+                wakeLockReleasedForNoHeartbeat = false
+                wifiLockReleasedForNoHeartbeat = false
+                if (hadReleasedAny && (decision.holdWakeLock || decision.holdWifiLock)) {
+                    reacquiredLog = "5013 心跳已恢复，已重新获取投屏电源锁"
                 }
             } else {
                 hasActiveHeartbeat = false
                 val elapsedMs = (nowMs - lastHeartbeatActiveElapsedMs).coerceAtLeast(0L)
-                if (!powerLocksReleasedForNoHeartbeat && ReconnectBackoffPolicy.shouldReleasePowerLocks(elapsedMs)) {
-                    releaseLocksLocked()
-                    powerLocksReleasedForNoHeartbeat = true
-                    released = true
+                val decision = evaluatePowerLocks(currentReasons, hasStreamHeartbeat = false, noHeartbeatElapsedMs = elapsedMs)
+                val prevWakeHeld = wakeLock != null
+                val prevWifiHeld = wifiLock != null
+                applyPowerLocksLocked(decision)
+                val releasedWake = prevWakeHeld && !decision.holdWakeLock
+                val releasedWifi = prevWifiHeld && !decision.holdWifiLock
+                if (releasedWake) wakeLockReleasedForNoHeartbeat = true
+                if (releasedWifi) wifiLockReleasedForNoHeartbeat = true
+                if (currentReasons.isStreaming && (releasedWake || releasedWifi)) {
+                    val sec = ReconnectBackoffPolicy.WAKE_LOCK_RELEASE_NO_HEARTBEAT_MS / 1_000L
+                    releasedLog = when {
+                        releasedWake && releasedWifi ->
+                            "连续 ${sec}s 未收到 5013 心跳，已自动释放 WakeLock / WifiLock 以降低功耗"
+                        releasedWifi ->
+                            "连续 ${sec}s 未收到 5013 心跳，已自动释放 WifiLock（骑行/导航仍保持 WakeLock）"
+                        else ->
+                            "连续 ${sec}s 未收到 5013 心跳，已自动释放 WakeLock"
+                    }
                 }
             }
         }
-        if (reacquired) {
-            runCatching {
-                DashboardRuntime.get(this).appendLog("5013 心跳已恢复，已重新获取 WakeLock / WifiLock", "SYS")
-            }
-        } else if (released) {
-            runCatching {
-                val sec = ReconnectBackoffPolicy.WAKE_LOCK_RELEASE_NO_HEARTBEAT_MS / 1_000L
-                DashboardRuntime.get(this).appendLog("连续 ${sec}s 未收到 5013 心跳，已自动释放 WakeLock / WifiLock 以降低功耗", "SYS")
-            }
+        reacquiredLog?.let { msg ->
+            runCatching { DashboardRuntime.get(this).appendLog(msg, "SYS") }
+        }
+        releasedLog?.let { msg ->
+            runCatching { DashboardRuntime.get(this).appendLog(msg, "SYS") }
         }
     }
 
     private fun handleStreamRestarted() {
         var reacquired = false
         synchronized(powerLockGuard) {
+            currentReasons = currentReasons.copy(isStreaming = true)
             hasActiveHeartbeat = false
             lastHeartbeatActiveElapsedMs = SystemClock.elapsedRealtime()
-            if (powerLocksReleasedForNoHeartbeat || wakeLock == null || wifiLock == null) {
-                acquireLocksLocked()
-                reacquired = powerLocksReleasedForNoHeartbeat
-                powerLocksReleasedForNoHeartbeat = false
-            }
+            val hadReleased = wakeLockReleasedForNoHeartbeat || wifiLockReleasedForNoHeartbeat
+            val decision = evaluatePowerLocks(currentReasons, hasStreamHeartbeat = false, noHeartbeatElapsedMs = 0L)
+            applyPowerLocksLocked(decision)
+            reacquired = hadReleased
+            wakeLockReleasedForNoHeartbeat = false
+            wifiLockReleasedForNoHeartbeat = false
         }
         if (reacquired) {
             runCatching {
@@ -431,28 +565,69 @@ class DashboardForegroundService : Service() {
         }
     }
 
-    private fun evaluateNoHeartbeatPowerLocks() {
-        var released = false
+    private fun handleKeepAliveReasonsChanged(reasons: KeepAliveReasons) {
         val nowMs = SystemClock.elapsedRealtime()
         synchronized(powerLockGuard) {
-            if (!hasActiveHeartbeat && !powerLocksReleasedForNoHeartbeat) {
-                val elapsedMs = (nowMs - lastHeartbeatActiveElapsedMs).coerceAtLeast(0L)
-                if (ReconnectBackoffPolicy.shouldReleasePowerLocks(elapsedMs)) {
-                    releaseLocksLocked()
-                    powerLocksReleasedForNoHeartbeat = true
-                    released = true
-                }
+            val wasStreaming = currentReasons.isStreaming
+            currentReasons = reasons
+            if (reasons.isStreaming && !wasStreaming) {
+                hasActiveHeartbeat = false
+                lastHeartbeatActiveElapsedMs = nowMs
+                wakeLockReleasedForNoHeartbeat = false
+                wifiLockReleasedForNoHeartbeat = false
             }
-        }
-        if (released) {
-            runCatching {
-                val sec = ReconnectBackoffPolicy.WAKE_LOCK_RELEASE_NO_HEARTBEAT_MS / 1_000L
-                DashboardRuntime.get(this).appendLog("连续 ${sec}s 未收到 5013 心跳，已自动释放 WakeLock / WifiLock 以降低功耗", "SYS")
-            }
+            val elapsedMs = if (hasActiveHeartbeat) 0L else (nowMs - lastHeartbeatActiveElapsedMs).coerceAtLeast(0L)
+            val decision = evaluatePowerLocks(currentReasons, hasActiveHeartbeat, elapsedMs)
+            applyPowerLocksLocked(decision)
+            if (decision.holdWakeLock) wakeLockReleasedForNoHeartbeat = false
+            if (decision.holdWifiLock) wifiLockReleasedForNoHeartbeat = false
         }
     }
 
-    private fun acquireLocksLocked() {
+    private fun evaluateNoHeartbeatPowerLocks() {
+        var releasedLog: String? = null
+        val nowMs = SystemClock.elapsedRealtime()
+        synchronized(powerLockGuard) {
+            val elapsedMs = if (hasActiveHeartbeat) 0L else (nowMs - lastHeartbeatActiveElapsedMs).coerceAtLeast(0L)
+            val decision = evaluatePowerLocks(currentReasons, hasActiveHeartbeat, elapsedMs)
+            val prevWakeHeld = wakeLock != null
+            val prevWifiHeld = wifiLock != null
+            applyPowerLocksLocked(decision)
+            val releasedWake = prevWakeHeld && !decision.holdWakeLock && !wakeLockReleasedForNoHeartbeat
+            val releasedWifi = prevWifiHeld && !decision.holdWifiLock && !wifiLockReleasedForNoHeartbeat
+            if (releasedWake) wakeLockReleasedForNoHeartbeat = true
+            if (releasedWifi) wifiLockReleasedForNoHeartbeat = true
+            if (currentReasons.isStreaming && (releasedWake || releasedWifi)) {
+                val sec = ReconnectBackoffPolicy.WAKE_LOCK_RELEASE_NO_HEARTBEAT_MS / 1_000L
+                releasedLog = when {
+                    releasedWake && releasedWifi ->
+                        "连续 ${sec}s 未收到 5013 心跳，已自动释放 WakeLock / WifiLock 以降低功耗"
+                    releasedWifi ->
+                        "连续 ${sec}s 未收到 5013 心跳，已自动释放 WifiLock（骑行/导航仍保持 WakeLock）"
+                    else ->
+                        "连续 ${sec}s 未收到 5013 心跳，已自动释放 WakeLock"
+                }
+            }
+        }
+        releasedLog?.let { msg ->
+            runCatching { DashboardRuntime.get(this).appendLog(msg, "SYS") }
+        }
+    }
+
+    private fun applyPowerLocksLocked(decision: PowerLockDecision) {
+        if (decision.holdWakeLock) {
+            acquireWakeLockLocked()
+        } else {
+            releaseWakeLockLocked()
+        }
+        if (decision.holdWifiLock) {
+            acquireWifiLockLocked()
+        } else {
+            releaseWifiLockLocked()
+        }
+    }
+
+    private fun acquireWakeLockLocked() {
         if (wakeLock == null) {
             val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
             wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "NinebotDash::StreamWakeLock")?.apply {
@@ -460,6 +635,9 @@ class DashboardForegroundService : Service() {
                 runCatching { acquire(6 * 60 * 60 * 1000L) } // 6h safety cap
             }
         }
+    }
+
+    private fun acquireWifiLockLocked() {
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -475,18 +653,27 @@ class DashboardForegroundService : Service() {
         }
     }
 
+    private fun releaseWakeLockLocked() {
+        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
+        wakeLock = null
+    }
+
+    private fun releaseWifiLockLocked() {
+        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
+        wifiLock = null
+    }
+
     private fun releaseLocks() {
         synchronized(powerLockGuard) {
             releaseLocksLocked()
-            powerLocksReleasedForNoHeartbeat = false
+            wakeLockReleasedForNoHeartbeat = false
+            wifiLockReleasedForNoHeartbeat = false
         }
     }
 
     private fun releaseLocksLocked() {
-        runCatching { wakeLock?.takeIf { it.isHeld }?.release() }
-        wakeLock = null
-        runCatching { wifiLock?.takeIf { it.isHeld }?.release() }
-        wifiLock = null
+        releaseWakeLockLocked()
+        releaseWifiLockLocked()
     }
 
     private fun ensureChannel() {

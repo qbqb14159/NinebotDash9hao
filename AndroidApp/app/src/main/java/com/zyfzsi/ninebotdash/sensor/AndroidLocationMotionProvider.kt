@@ -22,6 +22,8 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
 import androidx.core.content.ContextCompat
+import com.zyfzsi.ninebotdash.core.custom.AltitudeFusionFilter
+import com.zyfzsi.ninebotdash.core.custom.RideAltitudeSource
 import com.zyfzsi.ninebotdash.core.navigation.BackgroundGPSWatchdogDecision
 import com.zyfzsi.ninebotdash.core.navigation.BackgroundGPSWatchdogState
 import com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath
@@ -161,7 +163,11 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
     private var lastCourseAnchorLocation: Location? = null
     private var latestValidCoordinate: LiveGpsCoordinate? = null
     private var latestGpsSample: LatestGpsSampleMetadata? = null
+    private val altitudeFilter = AltitudeFusionFilter()
+    private var baroBaseAltitudeMeters: Double? = null
     private var altitudeMeters = 0.0
+    private var hasValidAltitude = false
+    private var altitudeSource: RideAltitudeSource = RideAltitudeSource.UNKNOWN
     private var headingDegrees = 0.0
     private var gpsAccuracyMeters = -1.0
     private var hasGpsFix = false
@@ -421,6 +427,11 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             lastCourseAnchorLocation = null
             latestValidCoordinate = null
             latestGpsSample = null
+            altitudeFilter.reset()
+            baroBaseAltitudeMeters = null
+            altitudeMeters = 0.0
+            hasValidAltitude = false
+            altitudeSource = RideAltitudeSource.UNKNOWN
             hasGpsFix = false
             gpsAccuracyMeters = -1.0
             hasRotationMatrix = false
@@ -483,6 +494,13 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             sensorThread?.quitSafely()
             sensorThread = null
         }
+        synchronized(lock) {
+            altitudeFilter.reset()
+            baroBaseAltitudeMeters = null
+            altitudeMeters = 0.0
+            hasValidAltitude = false
+            altitudeSource = RideAltitudeSource.UNKNOWN
+        }
     }
 
     fun zeroLeanAngle() {
@@ -500,6 +518,11 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             tripStartedMs = System.currentTimeMillis()
             lastValidLocation = null
             lastCourseAnchorLocation = null
+            altitudeFilter.reset()
+            baroBaseAltitudeMeters = null
+            altitudeMeters = 0.0
+            hasValidAltitude = false
+            altitudeSource = RideAltitudeSource.UNKNOWN
             maxLeftLeanDeg = 0.0
             maxRightLeanDeg = 0.0
             speedHistory.clear()
@@ -529,11 +552,15 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
         isCharging: Boolean
     ): TelemetrySnapshot = synchronized(lock) {
         val nowMs = System.currentTimeMillis()
+        val nowUptimeSec = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
         val durationSec = tripStartedMs?.let { max(0.0, (nowMs - it) / 1000.0) } ?: 0.0
         val tripKm = tripDistanceMeters / 1000.0
         val avgKmh = if (durationSec >= 5.0) (tripKm / (durationSec / 3600.0)) else 0.0
         val currentSpeed = fusion.speedKmh
         if (currentSpeed > maxSpeedKmh) maxSpeedKmh = currentSpeed
+        val gpsFresh = hasGpsFix && (latestGpsSample?.ageSeconds(nowUptimeSec)?.let { it <= 5.0 } ?: false)
+        val effectiveAltValid = hasValidAltitude && (gpsFresh || altitudeSource == RideAltitudeSource.BAROMETRIC)
+        val effectiveAltSource = if (effectiveAltValid) altitudeSource else RideAltitudeSource.UNKNOWN
 
         TelemetrySnapshot(
             speedKmh = currentSpeed,
@@ -541,10 +568,12 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             avgSpeedKmh = avgKmh,
             tripDistanceKm = tripKm,
             tripDurationSec = durationSec,
-            altitudeMeters = altitudeMeters,
+            altitudeMeters = if (effectiveAltValid) altitudeMeters else 0.0,
+            hasValidAltitude = effectiveAltValid,
+            altitudeSource = effectiveAltSource,
             headingDegrees = headingDegrees,
             gpsAccuracyMeters = gpsAccuracyMeters,
-            hasGPSFix = hasGpsFix,
+            hasGPSFix = gpsFresh,
             leanAngleDeg = smoothedLeanDeg,
             maxLeftLeanDeg = maxLeftLeanDeg,
             maxRightLeanDeg = maxRightLeanDeg,
@@ -583,6 +612,12 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             ?: sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
         val linAcc = sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
         val gyro = sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)
+        val pressureSensor = sm.getDefaultSensor(Sensor.TYPE_PRESSURE)
+
+        if (pressureSensor != null) {
+            sm.registerListener(this, pressureSensor, 200_000, handler)
+            imuListening = true
+        }
 
         if (rotSensor == null || linAcc == null) {
             onLog?.invoke("设备缺少 6 轴惯导传感器，将退化为纯 GPS 测速")
@@ -673,6 +708,27 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 }
                 firstLog?.let { onLog?.invoke(it) }
             }
+
+            Sensor.TYPE_PRESSURE -> {
+                val pressureHpa = event.values.firstOrNull() ?: return
+                if (!pressureHpa.isFinite() || pressureHpa !in 300f..1100f) return
+                val uptimeSec = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
+                val absBaroAlt = SensorManager.getAltitude(SensorManager.PRESSURE_STANDARD_ATMOSPHERE, pressureHpa).toDouble()
+                if (!absBaroAlt.isFinite()) return
+                synchronized(lock) {
+                    if (pausedForBackground) return
+                    val base = baroBaseAltitudeMeters ?: absBaroAlt.also { baroBaseAltitudeMeters = it }
+                    val out = altitudeFilter.ingestBarometer(
+                        relativeAltitudeMeters = absBaroAlt - base,
+                        timestamp = uptimeSec
+                    )
+                    if (out.isValid && out.altitudeMeters.isFinite()) {
+                        altitudeMeters = out.altitudeMeters
+                        hasValidAltitude = true
+                        altitudeSource = out.source
+                    }
+                }
+            }
         }
     }
 
@@ -687,19 +743,30 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
 
         var diagLog: String? = null
         var dropLog: String? = null
+        var recoveryLog: String? = null
         var dropped = false
         synchronized(lock) {
             if (pausedForBackground) return
-            watchdogState.recordLocationCallback(
+            recoveryLog = watchdogState.recordLocationCallback(
                 receivedAtUptime = uptimeSec,
                 accuracyMeters = acc,
-                fixAgeSeconds = fixAgeSec
+                fixAgeSeconds = fixAgeSec,
+                consumeRecoveryLog = true
             )
             gpsAccuracyMeters = acc
             hasGpsFix = validFix
             if (!validFix) {
                 latestValidCoordinate = null
                 latestGpsSample = null
+                val invalidAlt = altitudeFilter.markGPSInvalid(uptimeSec)
+                if (invalidAlt.isValid && invalidAlt.altitudeMeters.isFinite()) {
+                    altitudeMeters = invalidAlt.altitudeMeters
+                    hasValidAltitude = true
+                    altitudeSource = invalidAlt.source
+                } else {
+                    hasValidAltitude = false
+                    altitudeSource = RideAltitudeSource.UNKNOWN
+                }
                 dropped = true
                 if (!lastAccuracyDropLogUptime.isFinite() || (uptimeSec - lastAccuracyDropLogUptime) >= 10.0) {
                     lastAccuracyDropLogUptime = uptimeSec
@@ -707,6 +774,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 }
             }
         }
+        recoveryLog?.let { onLog?.invoke(it) }
         if (dropped) {
             dropLog?.let { onLog?.invoke(it) }
             return
@@ -762,7 +830,27 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
 
             val fusedKmh = fusion.speedKmh
             maxSpeedKmh = max(maxSpeedKmh, fusedKmh)
-            if (loc.hasAltitude()) altitudeMeters = loc.altitude
+            val rawAlt = if (loc.hasAltitude()) loc.altitude else Double.NaN
+            val vAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy()) {
+                loc.verticalAccuracyMeters.toDouble()
+            } else if (loc.hasAltitude()) {
+                acc * 1.5
+            } else {
+                -1.0
+            }
+            val altOut = altitudeFilter.ingestGPS(
+                altitudeMeters = rawAlt,
+                verticalAccuracyMeters = vAcc,
+                timestamp = uptimeSec
+            )
+            if (altOut.isValid && altOut.altitudeMeters.isFinite()) {
+                altitudeMeters = altOut.altitudeMeters
+                hasValidAltitude = true
+                altitudeSource = altOut.source
+            } else {
+                hasValidAltitude = false
+                altitudeSource = RideAltitudeSource.UNKNOWN
+            }
 
             // Only emit a movement bearing when GNSS reports a valid, accurate bearing while actually moving,
             // falling back to verified displacement bearing (>= 4.5 m) so stale standstill 0° bearings never skew the map.

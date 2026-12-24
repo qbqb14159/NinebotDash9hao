@@ -47,7 +47,24 @@ data class TripTrackPoint(
     val currentA: Double? = null,
     val socPercent: Int? = null,
     val gearRaw: Int? = null
-)
+) {
+    val hasValidCoordinate: Boolean
+        get() = TripGeoMath.isValidCoordinate(latitude, longitude)
+
+    val hasValidSpeed: Boolean
+        get() = speedKmh.isFinite() && speedKmh >= 0.0
+
+    val validSpeedKmh: Double?
+        get() = if (hasValidSpeed) speedKmh else null
+
+    val hasValidAltitude: Boolean
+        get() = hasValidCoordinate && altitudeMeters.isFinite() && abs(altitudeMeters) > 0.01
+
+    companion object {
+        /** Sentinel stored in `speedKmh` when no credible speed reading was available (distinct from real 0 km/h stop). */
+        const val MISSING_SPEED_SENTINEL: Double = -1.0
+    }
+}
 
 /**
  * Complete persisted ride record (summary + downsampled trajectory).
@@ -116,6 +133,28 @@ object TripGeoMath {
             cos(rLat1) * cos(rLat2) * sin(dLon / 2.0) * sin(dLon / 2.0)
         val c = 2.0 * atan2(sqrt(max(0.0, a)), sqrt(max(0.0, 1.0 - a)))
         return EARTH_RADIUS_METERS * c
+    }
+
+    /**
+     * Splits track points into contiguous valid-coordinate segments, breaking on any `(0, 0)`
+     * coordinate-less telemetry point so maps, GPX `<trkseg>`, and privacy masks never draw
+     * straight lines across GPS blind spots.
+     */
+    fun splitIntoValidCoordinateSegments(points: List<TripTrackPoint>): List<List<TripTrackPoint>> {
+        val segments = ArrayList<List<TripTrackPoint>>()
+        var current = ArrayList<TripTrackPoint>()
+        for (pt in points) {
+            if (pt.hasValidCoordinate) {
+                current.add(pt)
+            } else if (current.isNotEmpty()) {
+                segments.add(current)
+                current = ArrayList()
+            }
+        }
+        if (current.isNotEmpty()) {
+            segments.add(current)
+        }
+        return segments
     }
 }
 
@@ -198,46 +237,52 @@ object TripExportFormatter {
         sb.append("  </metadata>\n")
         sb.append("  <trk>\n")
         sb.append("    <name>").append(name).append("</name>\n")
-        sb.append("    <trkseg>\n")
-
-        for (pt in trip.trackPoints) {
-            if (!TripGeoMath.isValidCoordinate(pt.latitude, pt.longitude)) continue
-            sb.append("      <trkpt lat=\"").append(fmt(pt.latitude, 6))
-                .append("\" lon=\"").append(fmt(pt.longitude, 6)).append("\">\n")
-            if (pt.altitudeMeters.isFinite()) {
-                sb.append("        <ele>").append(fmt(pt.altitudeMeters, 1)).append("</ele>\n")
+        val segments = TripGeoMath.splitIntoValidCoordinateSegments(trip.trackPoints)
+        if (segments.isEmpty()) {
+            sb.append("    <trkseg>\n")
+            sb.append("    </trkseg>\n")
+        } else {
+            for (segment in segments) {
+                sb.append("    <trkseg>\n")
+                for (pt in segment) {
+                    sb.append("      <trkpt lat=\"").append(fmt(pt.latitude, 6))
+                        .append("\" lon=\"").append(fmt(pt.longitude, 6)).append("\">\n")
+                    if (pt.altitudeMeters.isFinite()) {
+                        sb.append("        <ele>").append(fmt(pt.altitudeMeters, 1)).append("</ele>\n")
+                    }
+                    sb.append("        <time>").append(iso8601UTC(pt.timestamp)).append("</time>\n")
+                    val extLines = ArrayList<String>(7)
+                    pt.validSpeedKmh?.let {
+                        extLines.add("          <nd:speed_kmh>${fmt(it, 2)}</nd:speed_kmh>")
+                    }
+                    pt.powerWatts?.takeIf { it.isFinite() }?.let {
+                        extLines.add("          <nd:power_w>${fmt(it, 1)}</nd:power_w>")
+                    }
+                    pt.cellDeltaMv?.takeIf { it >= 0 }?.let {
+                        extLines.add("          <nd:cell_delta_mv>$it</nd:cell_delta_mv>")
+                    }
+                    pt.voltageV?.takeIf { it.isFinite() }?.let {
+                        extLines.add("          <nd:voltage_v>${fmt(it, 2)}</nd:voltage_v>")
+                    }
+                    pt.currentA?.takeIf { it.isFinite() }?.let {
+                        extLines.add("          <nd:current_a>${fmt(it, 2)}</nd:current_a>")
+                    }
+                    pt.socPercent?.let {
+                        extLines.add("          <nd:soc_pct>$it</nd:soc_pct>")
+                    }
+                    pt.gearRaw?.let {
+                        extLines.add("          <nd:gear_raw>$it</nd:gear_raw>")
+                    }
+                    if (extLines.isNotEmpty()) {
+                        sb.append("        <extensions>\n")
+                        for (line in extLines) sb.append(line).append('\n')
+                        sb.append("        </extensions>\n")
+                    }
+                    sb.append("      </trkpt>\n")
+                }
+                sb.append("    </trkseg>\n")
             }
-            sb.append("        <time>").append(iso8601UTC(pt.timestamp)).append("</time>\n")
-            sb.append("        <extensions>\n")
-            val safeSpeed = if (pt.speedKmh.isFinite()) max(0.0, pt.speedKmh) else 0.0
-            sb.append("          <nd:speed_kmh>").append(fmt(safeSpeed, 2)).append("</nd:speed_kmh>\n")
-            val power = pt.powerWatts
-            if (power != null && power.isFinite()) {
-                sb.append("          <nd:power_w>").append(fmt(power, 1)).append("</nd:power_w>\n")
-            }
-            val delta = pt.cellDeltaMv
-            if (delta != null && delta >= 0) {
-                sb.append("          <nd:cell_delta_mv>").append(delta).append("</nd:cell_delta_mv>\n")
-            }
-            val volt = pt.voltageV
-            if (volt != null && volt.isFinite()) {
-                sb.append("          <nd:voltage_v>").append(fmt(volt, 2)).append("</nd:voltage_v>\n")
-            }
-            val curr = pt.currentA
-            if (curr != null && curr.isFinite()) {
-                sb.append("          <nd:current_a>").append(fmt(curr, 2)).append("</nd:current_a>\n")
-            }
-            pt.socPercent?.let {
-                sb.append("          <nd:soc_pct>").append(it).append("</nd:soc_pct>\n")
-            }
-            pt.gearRaw?.let {
-                sb.append("          <nd:gear_raw>").append(it).append("</nd:gear_raw>\n")
-            }
-            sb.append("        </extensions>\n")
-            sb.append("      </trkpt>\n")
         }
-
-        sb.append("    </trkseg>\n")
         sb.append("  </trk>\n")
         sb.append("</gpx>\n")
         return sb.toString()
@@ -258,7 +303,7 @@ object TripExportFormatter {
             val lat = fmt(pt.latitude, 6)
             val lon = fmt(pt.longitude, 6)
             val alt = if (pt.altitudeMeters.isFinite()) fmt(pt.altitudeMeters, 1) else ""
-            val spd = if (pt.speedKmh.isFinite()) fmt(max(0.0, pt.speedKmh), 2) else "0.00"
+            val spd = pt.validSpeedKmh?.let { fmt(it, 2) } ?: ""
             val pwr = pt.powerWatts?.takeIf { it.isFinite() }?.let { fmt(it, 1) } ?: ""
             val dmv = pt.cellDeltaMv?.let { max(0, it).toString() } ?: ""
             sb.append(iso).append(',')

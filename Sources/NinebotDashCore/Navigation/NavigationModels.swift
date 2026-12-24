@@ -591,15 +591,31 @@ public struct BackgroundGPSWatchdogDecision: Equatable, Sendable {
     public let shouldRestartLocation: Bool
     public let diagnosticLog: String?
     public let stallReason: BackgroundGPSStallReason?
+    /// Active backoff tier after this evaluation (`0` = normal/recovered, `1` = 45s cooldown, `2+` = 90s cooldown).
+    public let backoffTier: Int
+    /// Effective cooldown (seconds) before the next automatic restart may fire.
+    public let nextRestartCooldownSec: TimeInterval
+    /// Continuous stall duration (seconds) observed for the active tier.
+    public let stallDurationSec: TimeInterval
+    /// True when this decision reports a valid-fix recovery after a prior stall/restart.
+    public let didRecover: Bool
 
     public init(
         shouldRestartLocation: Bool = false,
         diagnosticLog: String? = nil,
-        stallReason: BackgroundGPSStallReason? = nil
+        stallReason: BackgroundGPSStallReason? = nil,
+        backoffTier: Int = 0,
+        nextRestartCooldownSec: TimeInterval = 0,
+        stallDurationSec: TimeInterval = 0,
+        didRecover: Bool = false
     ) {
         self.shouldRestartLocation = shouldRestartLocation
         self.diagnosticLog = diagnosticLog
         self.stallReason = stallReason
+        self.backoffTier = backoffTier
+        self.nextRestartCooldownSec = nextRestartCooldownSec
+        self.stallDurationSec = stallDurationSec
+        self.didRecover = didRecover
     }
 }
 
@@ -608,16 +624,24 @@ public struct BackgroundGPSWatchdogDecision: Equatable, Sendable {
 /// 2. Valid speed/general fix (`0 <= acc <= 65m`)
 /// 3. Navigation-usable fix (`0 <= acc <= 35m` and `-1s <= fixAge <= 5s`)
 ///
-/// Prevents blind spots when iOS keeps emitting 50m or stale fixes during active moving navigation,
-/// while never restarting repeatedly during normal stationary stops.
+/// Unverified hypothesis note:
+/// Background GPS dropout root cause (iOS background scheduling/suspension vs. temporary sky-view
+/// occlusion / baseband re-acquisition) is treated as an **unverified hypothesis**. This watchdog
+/// mitigates prolonged stalls via tiered backoff (`15s` initial threshold -> `45s` -> `90s` restart
+/// cooldowns) so brief tunnel/occlusion re-acquisition windows are not disrupted by rapid restarts,
+/// and resets cleanly upon valid-fix recovery.
 public struct BackgroundGPSWatchdogState: Equatable, Sendable {
     public static let validFixMaxAccuracyMeters: Double = 65.0
     public static let navUsableMaxAccuracyMeters: Double = 35.0
     public static let navUsableMaxFixAgeSec: TimeInterval = 5.0
+    /// Tiered backoff schedule (seconds): initial stall threshold `15s`, cooldown after 1st restart `45s`,
+    /// cooldown after 2nd+ restart `90s`.
+    public static let defaultBackoffCooldownsSec: [TimeInterval] = [45.0, 90.0]
 
     public var stallThresholdSec: TimeInterval
     public var movingSustainSec: TimeInterval
     public var restartCooldownSec: TimeInterval
+    public var restartBackoffCooldownsSec: [TimeInterval]
     public var diagnosticLogCooldownSec: TimeInterval
 
     public private(set) var lastSystemCallbackUptime: TimeInterval = 0
@@ -629,16 +653,38 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
     public private(set) var lastDiagnosticLogUptime: TimeInterval = -.infinity
     public private(set) var movingWithoutNavFixSinceUptime: TimeInterval? = nil
 
+    /// Number of consecutive automatic location restarts since the last valid-fix recovery.
+    public private(set) var consecutiveRestartCount: Int = 0
+    /// Current backoff tier (`0` = initial 15s stall threshold, `1` = 45s cooldown, `2+` = 90s cooldown).
+    public private(set) var backoffTier: Int = 0
+    private var activeStallStartUptime: TimeInterval? = nil
+    private var activeStallWasNavigationMode: Bool = false
+    private var pendingRecoveryDiagnosticLog: String? = nil
+
     public init(
         stallThresholdSec: TimeInterval = 15.0,
         movingSustainSec: TimeInterval = 10.0,
-        restartCooldownSec: TimeInterval = 30.0,
+        restartCooldownSec: TimeInterval = 45.0,
+        restartBackoffCooldownsSec: [TimeInterval] = BackgroundGPSWatchdogState.defaultBackoffCooldownsSec,
         diagnosticLogCooldownSec: TimeInterval = 15.0
     ) {
         self.stallThresholdSec = stallThresholdSec
         self.movingSustainSec = movingSustainSec
         self.restartCooldownSec = restartCooldownSec
+        self.restartBackoffCooldownsSec = restartBackoffCooldownsSec.isEmpty
+            ? [max(15.0, restartCooldownSec)]
+            : restartBackoffCooldownsSec
         self.diagnosticLogCooldownSec = diagnosticLogCooldownSec
+    }
+
+    /// Effective cooldown before the next restart based on `consecutiveRestartCount`:
+    /// - 0 restarts yet: 0s (governed by `stallThresholdSec` = 15s)
+    /// - 1st restart fired (tier 1): 45s
+    /// - 2nd+ restart fired (tier 2+): 90s
+    public var currentRestartCooldownSec: TimeInterval {
+        guard consecutiveRestartCount > 0 else { return 0.0 }
+        let idx = min(consecutiveRestartCount - 1, restartBackoffCooldownsSec.count - 1)
+        return max(restartCooldownSec, restartBackoffCooldownsSec[idx])
     }
 
     public mutating func reset(at now: TimeInterval) {
@@ -647,15 +693,27 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
         lastNavUsableFixUptime = now
         lastObservedAccuracyMeters = nil
         lastObservedFixAgeSec = nil
+        lastRestartUptime = -.infinity
         movingWithoutNavFixSinceUptime = nil
+        consecutiveRestartCount = 0
+        backoffTier = 0
+        activeStallStartUptime = nil
+        activeStallWasNavigationMode = false
+        pendingRecoveryDiagnosticLog = nil
     }
 
+    /// Records a system location callback across all 3 freshness tiers and performs valid-recovery reset
+    /// when valid/nav-usable fixes resume after a stall/restart cycle.
+    /// Returns a privacy-safe structured recovery diagnostic log (never contains coordinates or device UUIDs)
+    /// when a prior stall recovers.
+    @discardableResult
     public mutating func recordLocationCallback(
         receivedAt uptime: TimeInterval,
         accuracyMeters: Double,
-        fixAgeSeconds: TimeInterval
-    ) {
-        guard uptime.isFinite else { return }
+        fixAgeSeconds: TimeInterval,
+        consumeRecoveryLog: Bool = false
+    ) -> String? {
+        guard uptime.isFinite else { return nil }
         lastSystemCallbackUptime = max(lastSystemCallbackUptime, uptime)
         lastObservedAccuracyMeters = accuracyMeters.isFinite ? accuracyMeters : nil
         lastObservedFixAgeSec = fixAgeSeconds.isFinite ? fixAgeSeconds : nil
@@ -677,6 +735,37 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
             lastNavUsableFixUptime = max(lastNavUsableFixUptime, uptime)
             movingWithoutNavFixSinceUptime = nil
         }
+
+        // Valid-recovery reset: clear backoff tier and consecutive restart count once fresh valid fix returns.
+        let recovered: Bool = {
+            guard consecutiveRestartCount > 0 || activeStallStartUptime != nil else { return false }
+            if activeStallWasNavigationMode {
+                return isNavUsableFix
+            } else {
+                return isValidFix
+            }
+        }()
+
+        if recovered {
+            let priorTier = backoffTier
+            let priorRestarts = consecutiveRestartCount
+            let stallDur = activeStallStartUptime.map { max(0.0, uptime - $0) } ?? 0.0
+            consecutiveRestartCount = 0
+            backoffTier = 0
+            lastRestartUptime = -.infinity
+            activeStallStartUptime = nil
+            activeStallWasNavigationMode = false
+            let recoveryMsg = String(
+                format: "定位Watchdog已恢复有效回调（恢复状态=已恢复 | 断流时长=%.1fs | 原退避档位=T%d | 累计重启=%d次 | 注：根因属待验证假设）",
+                stallDur,
+                priorTier,
+                priorRestarts
+            )
+            pendingRecoveryDiagnosticLog = consumeRecoveryLog ? nil : recoveryMsg
+            return recoveryMsg
+        }
+
+        return nil
     }
 
     public mutating func evaluate(
@@ -688,17 +777,31 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
     ) -> BackgroundGPSWatchdogDecision {
         guard now.isFinite, isLocationUpdating else {
             movingWithoutNavFixSinceUptime = nil
-            return BackgroundGPSWatchdogDecision()
+            return BackgroundGPSWatchdogDecision(backoffTier: backoffTier)
         }
 
         if lastSystemCallbackUptime <= 0 { lastSystemCallbackUptime = now }
         if lastValidFixUptime <= 0 { lastValidFixUptime = now }
         if lastNavUsableFixUptime <= 0 { lastNavUsableFixUptime = now }
 
+        if let pendingRecovery = pendingRecoveryDiagnosticLog {
+            pendingRecoveryDiagnosticLog = nil
+            lastDiagnosticLogUptime = now
+            return BackgroundGPSWatchdogDecision(
+                shouldRestartLocation: false,
+                diagnosticLog: pendingRecovery,
+                stallReason: nil,
+                backoffTier: 0,
+                nextRestartCooldownSec: 0,
+                stallDurationSec: 0,
+                didRecover: true
+            )
+        }
+
         // Never restart repeatedly during normal stationary stops.
         guard isVehicleMoving else {
             movingWithoutNavFixSinceUptime = nil
-            return BackgroundGPSWatchdogDecision()
+            return BackgroundGPSWatchdogDecision(backoffTier: backoffTier)
         }
 
         let callbackAge = max(0.0, now - lastSystemCallbackUptime)
@@ -709,7 +812,7 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
         if isNavigationActive {
             guard navFixAge > stallThresholdSec else {
                 movingWithoutNavFixSinceUptime = nil
-                return BackgroundGPSWatchdogDecision()
+                return BackgroundGPSWatchdogDecision(backoffTier: backoffTier)
             }
 
             if movingWithoutNavFixSinceUptime == nil {
@@ -717,17 +820,27 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
             }
             let movingStalledDur = now - (movingWithoutNavFixSinceUptime ?? now)
             guard movingStalledDur >= movingSustainSec else {
-                return BackgroundGPSWatchdogDecision()
+                return BackgroundGPSWatchdogDecision(backoffTier: backoffTier, stallDurationSec: navFixAge)
             }
 
+            if activeStallStartUptime == nil {
+                activeStallStartUptime = max(0.0, now - navFixAge)
+                activeStallWasNavigationMode = true
+            }
             let reason = classifyNavStallReason(
                 callbackAge: callbackAge,
                 validFixAge: validFixAge
             )
-            let canRestart = !lastRestartUptime.isFinite || (now - lastRestartUptime) >= restartCooldownSec
+            let requiredCooldown = currentRestartCooldownSec
+            let canRestart = consecutiveRestartCount == 0
+                || !lastRestartUptime.isFinite
+                || (now - lastRestartUptime) >= requiredCooldown
             let canLog = !lastDiagnosticLogUptime.isFinite || (now - lastDiagnosticLogUptime) >= diagnosticLogCooldownSec
 
             if canRestart {
+                consecutiveRestartCount += 1
+                backoffTier = min(consecutiveRestartCount, restartBackoffCooldownsSec.count)
+                let nextCooldown = currentRestartCooldownSec
                 lastRestartUptime = now
                 lastDiagnosticLogUptime = now
                 movingWithoutNavFixSinceUptime = now
@@ -736,12 +849,17 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
                     reason: reason,
                     callbackAge: callbackAge,
                     validFixAge: validFixAge,
-                    navFixAge: navFixAge
+                    navFixAge: navFixAge,
+                    backoffTier: backoffTier,
+                    nextCooldownSec: nextCooldown
                 )
                 return BackgroundGPSWatchdogDecision(
                     shouldRestartLocation: true,
                     diagnosticLog: msg,
-                    stallReason: reason
+                    stallReason: reason,
+                    backoffTier: backoffTier,
+                    nextRestartCooldownSec: nextCooldown,
+                    stallDurationSec: navFixAge
                 )
             }
 
@@ -752,48 +870,85 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
                     reason: reason,
                     callbackAge: callbackAge,
                     validFixAge: validFixAge,
-                    navFixAge: navFixAge
+                    navFixAge: navFixAge,
+                    backoffTier: backoffTier,
+                    nextCooldownSec: requiredCooldown
                 )
                 return BackgroundGPSWatchdogDecision(
                     shouldRestartLocation: false,
                     diagnosticLog: msg,
-                    stallReason: reason
+                    stallReason: reason,
+                    backoffTier: backoffTier,
+                    nextRestartCooldownSec: requiredCooldown,
+                    stallDurationSec: navFixAge
                 )
             }
 
             return BackgroundGPSWatchdogDecision(
                 shouldRestartLocation: false,
                 diagnosticLog: nil,
-                stallReason: reason
+                stallReason: reason,
+                backoffTier: backoffTier,
+                nextRestartCooldownSec: requiredCooldown,
+                stallDurationSec: navFixAge
             )
         }
 
-        // Mode 2: Non-navigation background projection while moving — monitor complete system callback stall.
+        // Mode 2: Non-navigation background projection/ride while moving — monitor complete system callback stall.
         movingWithoutNavFixSinceUptime = nil
         guard backgroundLocationEnabled, callbackAge > stallThresholdSec else {
-            return BackgroundGPSWatchdogDecision()
+            return BackgroundGPSWatchdogDecision(backoffTier: backoffTier)
         }
 
-        let canRestart = !lastRestartUptime.isFinite || (now - lastRestartUptime) >= restartCooldownSec
+        if activeStallStartUptime == nil {
+            activeStallStartUptime = max(0.0, now - callbackAge)
+            activeStallWasNavigationMode = false
+        }
+        let requiredCooldown = currentRestartCooldownSec
+        let canRestart = consecutiveRestartCount == 0
+            || !lastRestartUptime.isFinite
+            || (now - lastRestartUptime) >= requiredCooldown
+        let canLog = !lastDiagnosticLogUptime.isFinite || (now - lastDiagnosticLogUptime) >= diagnosticLogCooldownSec
+
         guard canRestart else {
+            var cooldownMsg: String? = nil
+            if canLog {
+                lastDiagnosticLogUptime = now
+                cooldownMsg = String(
+                    format: "后台定位持续无回调（断流=%.1fs | 退避档位=T%d 冷却%.0fs中暂不重启 | 状态=断流中 | 注：根因属待验证假设）",
+                    callbackAge,
+                    backoffTier,
+                    requiredCooldown
+                )
+            }
             return BackgroundGPSWatchdogDecision(
                 shouldRestartLocation: false,
-                diagnosticLog: nil,
-                stallReason: .noSystemCallback
+                diagnosticLog: cooldownMsg,
+                stallReason: .noSystemCallback,
+                backoffTier: backoffTier,
+                nextRestartCooldownSec: requiredCooldown,
+                stallDurationSec: callbackAge
             )
         }
 
+        consecutiveRestartCount += 1
+        backoffTier = min(consecutiveRestartCount, restartBackoffCooldownsSec.count)
+        let nextCooldown = currentRestartCooldownSec
         lastRestartUptime = now
         lastDiagnosticLogUptime = now
-        lastSystemCallbackUptime = now
         let msg = String(
-            format: "后台定位疑似断流（%.1fs 无回调），自动重启位置更新",
-            callbackAge
+            format: "后台定位疑似断流（断流=%.1fs 无回调 | 退避档位=T%d 下次冷却=%.0fs | 状态=触发重启 | 注：根因属待验证假设），自动重启位置更新",
+            callbackAge,
+            backoffTier,
+            nextCooldown
         )
         return BackgroundGPSWatchdogDecision(
             shouldRestartLocation: true,
             diagnosticLog: msg,
-            stallReason: .noSystemCallback
+            stallReason: .noSystemCallback,
+            backoffTier: backoffTier,
+            nextRestartCooldownSec: nextCooldown,
+            stallDurationSec: callbackAge
         )
     }
 
@@ -821,17 +976,21 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
         reason: BackgroundGPSStallReason,
         callbackAge: TimeInterval,
         validFixAge: TimeInterval,
-        navFixAge: TimeInterval
+        navFixAge: TimeInterval,
+        backoffTier: Int,
+        nextCooldownSec: TimeInterval
     ) -> String {
         let accStr = lastObservedAccuracyMeters.map { String(format: "%.1fm", $0) } ?? "--"
         let fixAgeStr = lastObservedFixAgeSec.map { String(format: "%.1fs", $0) } ?? "--"
         return String(
-            format: "%@：原因=%@ | 回调=%.1fs前 有效=%.1fs前 导航可用=%.1fs前 | 最近acc=%@ fixAge=%@",
+            format: "%@：原因=%@ | 回调=%.1fs前 有效=%.1fs前 导航可用=%.1fs前 | 退避=T%d(%.0fs) | 最近acc=%@ fixAge=%@ | 注：根因属待验证假设",
             prefix,
             reason.chineseDescription,
             callbackAge,
             validFixAge,
             navFixAge,
+            backoffTier,
+            nextCooldownSec,
             accStr,
             fixAgeStr
         )

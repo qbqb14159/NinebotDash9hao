@@ -12,7 +12,9 @@ import com.zyfzsi.ninebotdash.core.custom.EnergyCredibilityPolicy
 import com.zyfzsi.ninebotdash.core.custom.GlobalNavigationEnergyOverlay
 import com.zyfzsi.ninebotdash.core.custom.LiveBatteryEnergyInput
 import com.zyfzsi.ninebotdash.core.custom.OdometerCalibrationConstants
+import com.zyfzsi.ninebotdash.core.custom.RideAltitudeSource
 import com.zyfzsi.ninebotdash.core.custom.RideBatteryProfileTarget
+import com.zyfzsi.ninebotdash.core.custom.RideElevationAccumulator
 import com.zyfzsi.ninebotdash.core.custom.RideSessionBatterySnapshotCoordinator
 import com.zyfzsi.ninebotdash.core.custom.RideSessionOdometerAccumulator
 import com.zyfzsi.ninebotdash.core.custom.RideTripOdometerSnapshot
@@ -188,6 +190,21 @@ enum class NominalVoltageSource(val rawValue: String) {
     DEFAULT_FALLBACK("default_fallback")
 }
 
+/** Tri-state vehicle power state used to decouple standby BLE connections from active riding. */
+enum class VehiclePowerState(val rawValue: String) {
+    POWERED_ON("powered_on"),
+    POWERED_OFF("powered_off"),
+    UNKNOWN("unknown");
+
+    companion object {
+        fun fromMainPowerOn(mainPowerOn: Boolean?): VehiclePowerState = when (mainPowerOn) {
+            true -> POWERED_ON
+            false -> POWERED_OFF
+            null -> UNKNOWN
+        }
+    }
+}
+
 /** Structured live telemetry sample fed into [CustomRideSessionHub] from the telemetry pipeline (never from renderers). */
 data class LiveRideTelemetryInput(
     val snapshot: TelemetrySnapshot,
@@ -202,6 +219,7 @@ data class LiveRideTelemetryInput(
     val onlineBMSDeviceUUID: String? = null,
     val ninebotBleConnected: Boolean? = null,
     val onlineNinebotDeviceUUID: String? = null,
+    val vehiclePowerState: VehiclePowerState = VehiclePowerState.UNKNOWN,
     val rawNinebotTripDistanceKm: Double? = null,
     val rawNinebotTripDistanceUpdatedUptime: Double? = null,
     val configuredNominalVoltage: Double? = null,
@@ -505,9 +523,9 @@ class CustomRideSessionHub(
     private var sessionMaxMosTempC: Double? = null
     // Schema v2 extended session dimensions
     private var sessionMovingDurationSec: Double = 0.0
-    private var sessionElevationAnchorM: Double? = null
-    private var sessionElevationGainM: Double = 0.0
-    private var sessionElevationLossM: Double = 0.0
+    private val sessionElevationAccumulator = RideElevationAccumulator()
+    private var sessionHasEverConnectedValidVehicle: Boolean = false
+    private var sessionArmedByUnknownPowerVehicleBLE: Boolean = false
     private var sessionStartSocPercent: Int? = null
     private var sessionLatestSocPercent: Int? = null
     private var sessionStartVoltageV: Double? = null
@@ -712,6 +730,21 @@ class CustomRideSessionHub(
 
     val isSessionActive: Boolean
         get() = synchronized(lock) { sessionActive }
+
+    /**
+     * Whether the current session has ever observed a valid vehicle telemetry source
+     * (powered-on Ninebot BLE, external controller, standalone BMS, or UNKNOWN-power Ninebot BLE with valid speed).
+     */
+    val hasEverConnectedValidVehicleInCurrentSession: Boolean
+        get() = synchronized(lock) { sessionHasEverConnectedValidVehicle }
+
+    /**
+     * Whether stopping dashboard projection (`stop_streaming`) should archive the active ride.
+     * Pure-GPS streaming sessions archive on `stop_streaming`; vehicle-linked sessions keep recording
+     * until power-off / BLE-disconnect auto-archive or manual finish.
+     */
+    val shouldArchiveOnStopStreaming: Boolean
+        get() = synchronized(lock) { sessionActive && !sessionHasEverConnectedValidVehicle }
 
     val currentSessionMaxSpeedKmh: Double
         get() = synchronized(lock) { sessionMaxSpeedKmh }
@@ -1369,14 +1402,19 @@ class CustomRideSessionHub(
             }
 
             val validSpeedKmh = resolveDistanceSpeedKmhLocked(input)
+            val effectiveNinebotConnected = input.ninebotBleConnected ?: snapshot.bleConnected
+            val isValidVehiclePoweredOn = effectiveNinebotConnected && input.vehiclePowerState == VehiclePowerState.POWERED_ON
+            val isVehicleExplicitlyPoweredOff = effectiveNinebotConnected && input.vehiclePowerState == VehiclePowerState.POWERED_OFF
+            val hasCredibleMotion = (validSpeedKmh ?: 0.0) > RIDE_START_SPEED_THRESHOLD_KMH
 
-            // Auto-start real session once streaming, connected to dashboard/BLE, or validly moving > 3 km/h.
+            // Tri-state auto-start gate: UNKNOWN never auto-starts from BLE alone; POWERED_OFF blocks all stationary starts.
             var sessionJustStarted = false
             if (!sessionActive) {
-                val shouldStart = input.isStreaming ||
+                val rawShouldStart = input.isStreaming ||
                     snapshot.dashboardConnected ||
-                    snapshot.bleConnected ||
-                    ((validSpeedKmh ?: 0.0) > RIDE_START_SPEED_THRESHOLD_KMH)
+                    isValidVehiclePoweredOn ||
+                    hasCredibleMotion
+                val shouldStart = if (isVehicleExplicitlyPoweredOff) hasCredibleMotion else rawShouldStart
                 if (!shouldStart) {
                     lastBleConnected = snapshot.bleConnected
                     lastMonotonicUptimeSec = null
@@ -1569,7 +1607,40 @@ class CustomRideSessionHub(
             }
 
             if (sessionActive) {
-                updateSessionV2DimensionsLocked(snapshot = snapshot, atMonotonicUptime = mono)
+                val bmsFreshForSession = isBMSFreshLocked(mono)
+                val armedByUnknownPowerBLE = effectiveNinebotConnected &&
+                    input.vehiclePowerState == VehiclePowerState.UNKNOWN &&
+                    snapshot.telemetrySource == TelemetrySource.VEHICLE_BLE &&
+                    validSpeedKmh != null
+                val validVehicleNow = !isVehicleExplicitlyPoweredOff && (
+                    isValidVehiclePoweredOn ||
+                        snapshot.telemetrySource == TelemetrySource.EXTERNAL_CONTROLLER ||
+                        armedByUnknownPowerBLE ||
+                        (input.bmsConnected == true && bmsFreshForSession)
+                    )
+                if (validVehicleNow) {
+                    sessionHasEverConnectedValidVehicle = true
+                    hasSeenActiveVehicle = true
+                    hasTriggeredForCurrentOff = false
+                    if (armedByUnknownPowerBLE) {
+                        sessionArmedByUnknownPowerVehicleBLE = true
+                    }
+                }
+
+                updateSessionV2DimensionsLocked(
+                    snapshot = snapshot,
+                    atMonotonicUptime = mono,
+                    validSpeedKmh = validSpeedKmh
+                )
+                val trackSpeedKmh = validSpeedKmh ?: TripTrackPoint.MISSING_SPEED_SENTINEL
+                val bmsFresh = bmsFreshForSession
+                val cellDelta = if (bmsFresh) _bmsTelemetry?.deltaCellMillivolts else null
+                val tpVoltage = (if (bmsFresh) _bmsTelemetry?.packVoltageVolts else null) ?: snapshot.vehicleBatteryVoltage
+                val tpCurrent = if (bmsFresh) _bmsTelemetry?.currentAmps else null
+                val tpSoc = (if (bmsFresh) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
+                val tpGear = if (snapshot.vehicleGear.isSamplePreview) null else snapshot.vehicleGear.rawValue
+
+                var didPersistValidGPSPoint = false
                 val effectiveCoord = input.coordinateSample ?: latestCoordinate
                 if (effectiveCoord != null &&
                     effectiveCoord.isValidFix &&
@@ -1592,37 +1663,57 @@ class CustomRideSessionHub(
                         false
                     }
                     if (isFreshCoord && !isDuplicateSample) {
-                        val alt = if (snapshot.altitudeMeters.isFinite() && abs(snapshot.altitudeMeters) > 0.01) {
-                            snapshot.altitudeMeters
-                        } else {
-                            effectiveCoord.altitudeMeters
+                        val explicitValidAlt = snapshot.hasValidAltitude
+                        val alt = when {
+                            explicitValidAlt == false -> 0.0
+                            snapshot.altitudeMeters.isFinite() && abs(snapshot.altitudeMeters) > 0.01 -> snapshot.altitudeMeters
+                            effectiveCoord.altitudeMeters.isFinite() && abs(effectiveCoord.altitudeMeters) > 0.01 -> effectiveCoord.altitudeMeters
+                            else -> 0.0
                         }
-                        val bmsFresh = isBMSFreshLocked(mono)
-                        val cellDelta = if (bmsFresh) _bmsTelemetry?.deltaCellMillivolts else null
-                        val tpVoltage = (if (bmsFresh) _bmsTelemetry?.packVoltageVolts else null) ?: snapshot.vehicleBatteryVoltage
-                        val tpCurrent = if (bmsFresh) _bmsTelemetry?.currentAmps else null
-                        val tpSoc = (if (bmsFresh) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
-                        val tpGear = if (snapshot.vehicleGear.isSamplePreview) null else snapshot.vehicleGear.rawValue
                         val didAppend = appendTrackPointIfNeededLocked(
                             timestamp = wallTs,
                             latitude = effectiveCoord.latitude,
                             longitude = effectiveCoord.longitude,
                             altitudeMeters = alt,
-                            speedKmh = validSpeedKmh ?: 0.0,
+                            speedKmh = trackSpeedKmh,
                             powerWatts = effectivePower,
                             cellDeltaMv = cellDelta,
                             voltageV = tpVoltage,
                             currentA = tpCurrent,
                             socPercent = tpSoc,
-                            gearRaw = tpGear
+                            gearRaw = tpGear,
+                            allowCoordinateLess = false
                         )
                         if (didAppend) {
+                            didPersistValidGPSPoint = true
                             lastRecordedCoordFixUptime = effectiveCoord.fixUptimeSec
                             lastRecordedCoordSampleTimestamp = effectiveCoord.sampleTimestampSec
                         }
                     }
                 } else if (!snapshot.hasGPSFix) {
                     latestCoordinate = null
+                }
+
+                if (!didPersistValidGPSPoint) {
+                    val hasFreshNonGPSTelemetry = (validSpeedKmh != null && snapshot.telemetrySource.isDirectBLE) ||
+                        effectivePower != null ||
+                        (bmsFresh && (_bmsTelemetry?.packVoltageVolts != null || _bmsTelemetry?.currentAmps != null))
+                    if (hasFreshNonGPSTelemetry) {
+                        appendTrackPointIfNeededLocked(
+                            timestamp = wallTs,
+                            latitude = 0.0,
+                            longitude = 0.0,
+                            altitudeMeters = 0.0,
+                            speedKmh = trackSpeedKmh,
+                            powerWatts = effectivePower,
+                            cellDeltaMv = cellDelta,
+                            voltageV = tpVoltage,
+                            currentA = tpCurrent,
+                            socPercent = tpSoc,
+                            gearRaw = tpGear,
+                            allowCoordinateLess = true
+                        )
+                    }
                 }
 
                 val sid = sessionId
@@ -1682,7 +1773,10 @@ class CustomRideSessionHub(
         bleConnected: Boolean,
         vehicleMainPowerOn: Boolean?,
         isSimulated: Boolean,
-        atTimestampSec: Double
+        atTimestampSec: Double,
+        externalControllerConnected: Boolean = false,
+        bmsConnected: Boolean = false,
+        hasValidVehicleSpeed: Boolean = false
     ): PowerOffAutoStopAction? {
         var archivedCallback: ((CustomTripArchiveSummary) -> Unit)? = null
         var archivedToNotify: CustomTripArchiveSummary? = null
@@ -1698,12 +1792,29 @@ class CustomRideSessionHub(
                 return@synchronized null
             }
 
-            val vehicleOnline = bleConnected && (vehicleMainPowerOn != false)
+            val explicitlyPoweredOff = bleConnected && vehicleMainPowerOn == false
+            val vehicleOnline = if (explicitlyPoweredOff) {
+                false
+            } else {
+                (bleConnected && vehicleMainPowerOn == true) ||
+                    externalControllerConnected ||
+                    bmsConnected ||
+                    (bleConnected && vehicleMainPowerOn == null && (hasValidVehicleSpeed || sessionArmedByUnknownPowerVehicleBLE))
+            }
             if (vehicleOnline) {
                 hasSeenActiveVehicle = true
                 pendingPowerOffSince = null
                 pendingPowerOffReason = null
                 hasTriggeredForCurrentOff = false
+                return@synchronized null
+            }
+
+            if (bleConnected &&
+                vehicleMainPowerOn == null &&
+                !externalControllerConnected &&
+                !bmsConnected &&
+                !sessionArmedByUnknownPowerVehicleBLE
+            ) {
                 return@synchronized null
             }
 
@@ -1717,7 +1828,7 @@ class CustomRideSessionHub(
                 return@synchronized null
             }
 
-            val reason = if (!bleConnected) {
+            val reason = if (!bleConnected && !externalControllerConnected && !bmsConnected) {
                 PowerOffAutoStopReason.BLE_DISCONNECTED
             } else {
                 PowerOffAutoStopReason.VEHICLE_POWERED_OFF
@@ -1924,9 +2035,9 @@ class CustomRideSessionHub(
         sessionMaxCellTempC = null
         sessionMaxMosTempC = null
         sessionMovingDurationSec = 0.0
-        sessionElevationAnchorM = null
-        sessionElevationGainM = 0.0
-        sessionElevationLossM = 0.0
+        sessionElevationAccumulator.reset()
+        sessionHasEverConnectedValidVehicle = false
+        sessionArmedByUnknownPowerVehicleBLE = false
         sessionStartSocPercent = null
         sessionLatestSocPercent = null
         sessionStartVoltageV = null
@@ -2216,32 +2327,42 @@ class CustomRideSessionHub(
         voltageV: Double? = null,
         currentA: Double? = null,
         socPercent: Int? = null,
-        gearRaw: Int? = null
+        gearRaw: Int? = null,
+        allowCoordinateLess: Boolean = false
     ): Boolean {
-        if (!TripGeoMath.isValidCoordinate(latitude, longitude)) return false
+        val isCoordValid = TripGeoMath.isValidCoordinate(latitude, longitude)
+        if (!isCoordValid && !allowCoordinateLess) return false
 
         val last = lastAppendedTrackPoint
         if (last != null) {
             val dt = timestamp - last.timestamp
             if (dt < 0.0) return false
-            val distMeters = TripGeoMath.haversineMeters(
-                lat1 = last.latitude,
-                lon1 = last.longitude,
-                lat2 = latitude,
-                lon2 = longitude
-            )
-            if (dt < TRACK_SAMPLE_INTERVAL_SEC && distMeters < TRACK_SAMPLE_MIN_DISPLACEMENT_METERS) {
-                return false
+            if (isCoordValid && last.hasValidCoordinate) {
+                val distMeters = TripGeoMath.haversineMeters(
+                    lat1 = last.latitude,
+                    lon1 = last.longitude,
+                    lat2 = latitude,
+                    lon2 = longitude
+                )
+                if (dt < EFFECTIVE_TRACK_SAMPLE_INTERVAL_SEC && distMeters < TRACK_SAMPLE_MIN_DISPLACEMENT_METERS) {
+                    return false
+                }
+            } else if (!isCoordValid) {
+                if (dt < EFFECTIVE_TRACK_SAMPLE_INTERVAL_SEC) {
+                    return false
+                }
             }
+            // First valid GPS after a (0,0) coordinate-less point skips haversine displacement gating.
         }
 
         val cleanPower = powerWatts?.takeIf { it.isFinite() }
+        val safeSpeed = if (speedKmh.isFinite() && speedKmh >= 0.0) speedKmh else TripTrackPoint.MISSING_SPEED_SENTINEL
         val point = TripTrackPoint(
             timestamp = timestamp,
-            latitude = latitude,
-            longitude = longitude,
-            altitudeMeters = if (altitudeMeters.isFinite()) altitudeMeters else 0.0,
-            speedKmh = if (speedKmh.isFinite()) max(0.0, speedKmh) else 0.0,
+            latitude = if (isCoordValid) latitude else 0.0,
+            longitude = if (isCoordValid) longitude else 0.0,
+            altitudeMeters = if (isCoordValid && altitudeMeters.isFinite()) altitudeMeters else 0.0,
+            speedKmh = safeSpeed,
             powerWatts = cleanPower,
             cellDeltaMv = cellDeltaMv,
             voltageV = voltageV?.takeIf { it.isFinite() },
@@ -2574,8 +2695,8 @@ class CustomRideSessionHub(
         } else {
             null
         }
-        val elevGain: Double? = if (sessionElevationAnchorM != null) sessionElevationGainM else null
-        val elevLoss: Double? = if (sessionElevationAnchorM != null) sessionElevationLossM else null
+        val elevGain: Double? = if (sessionElevationAccumulator.validSampleCount > 0) sessionElevationAccumulator.gainMeters else null
+        val elevLoss: Double? = if (sessionElevationAccumulator.validSampleCount > 0) sessionElevationAccumulator.lossMeters else null
         val bmsAhDelta: Double? = run {
             val s = sessionStartRemainingAh
             val e = sessionLatestRemainingAh
@@ -2619,24 +2740,30 @@ class CustomRideSessionHub(
         )
     }
 
-    private fun updateSessionV2DimensionsLocked(snapshot: TelemetrySnapshot, atMonotonicUptime: Double) {
-        // 1. Elevation gain/loss with 1.5m hysteresis deadband
-        if (snapshot.hasGPSFix && snapshot.altitudeMeters.isFinite()) {
-            val alt = snapshot.altitudeMeters
-            val anchor = sessionElevationAnchorM
-            if (anchor != null) {
-                val delta = alt - anchor
-                if (delta >= 1.5) {
-                    sessionElevationGainM += delta
-                    sessionElevationAnchorM = alt
-                } else if (delta <= -1.5) {
-                    sessionElevationLossM += abs(delta)
-                    sessionElevationAnchorM = alt
-                }
-            } else if (abs(alt) > 0.01) {
-                sessionElevationAnchorM = alt
-            }
+    private fun updateSessionV2DimensionsLocked(
+        snapshot: TelemetrySnapshot,
+        atMonotonicUptime: Double,
+        validSpeedKmh: Double?
+    ) {
+        // 1. Unified 3.0m hysteresis elevation accumulator (freezes < 2.0 km/h, rebuilds anchor on stop/source/fix recovery)
+        val explicitValidAlt = snapshot.hasValidAltitude
+        val altValid = if (explicitValidAlt != null) {
+            explicitValidAlt && snapshot.altitudeMeters.isFinite()
+        } else {
+            snapshot.hasGPSFix && snapshot.altitudeMeters.isFinite() && abs(snapshot.altitudeMeters) > 0.01
         }
+        val altSource = when {
+            snapshot.altitudeSource != RideAltitudeSource.UNKNOWN -> snapshot.altitudeSource
+            altValid -> RideAltitudeSource.GPS
+            else -> RideAltitudeSource.UNKNOWN
+        }
+        sessionElevationAccumulator.ingest(
+            altitudeMeters = if (altValid) snapshot.altitudeMeters else null,
+            source = altSource,
+            speedKmh = validSpeedKmh,
+            timestamp = atMonotonicUptime,
+            treatZeroAsInvalid = explicitValidAlt == null
+        )
 
         // 2. SOC & pack voltage start/end tracking (prefer fresh BMS, fallback to vehicle BLE)
         val bmsFresh = isBMSFreshLocked(atMonotonicUptime)
@@ -2689,6 +2816,14 @@ class CustomRideSessionHub(
         const val MIN_ARCHIVE_DISTANCE_KM: Double = 0.10
         const val RIDE_START_SPEED_THRESHOLD_KMH: Double = 3.0
         const val TRACK_SAMPLE_INTERVAL_SEC: Double = 1.0
+        /**
+         * 50 ms jitter tolerance for 1 Hz track/telemetry sampling so background 1 Hz schedulers
+         * and GPS fixes arriving slightly early (e.g. dt = 0.96–0.995s) do not drop to 0.5 Hz,
+         * while 10 Hz foreground ticks (dt = 0.1–0.9s) remain throttled.
+         */
+        const val TRACK_SAMPLE_JITTER_TOLERANCE_SEC: Double = 0.05
+        internal const val EFFECTIVE_TRACK_SAMPLE_INTERVAL_SEC: Double =
+            TRACK_SAMPLE_INTERVAL_SEC - TRACK_SAMPLE_JITTER_TOLERANCE_SEC
         const val TRACK_SAMPLE_MIN_DISPLACEMENT_METERS: Double = 5.0
         const val VEHICLE_BLE_SOC_MAX_AGE_SEC: Double = 45.0
 

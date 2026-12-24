@@ -358,7 +358,10 @@ object OdometerCalibrationAnalyzer {
             validSegs += 1
 
             // Filter stationary GPS jitter without dropping low-speed continuous riding (>= 2 km/h)
-            val bothStationary = a.speedKmh < OdometerCalibrationConstants.STATIONARY_SPEED_THRESHOLD_KMH &&
+            // Guard against -1.0 missing-speed sentinel so missing speed is never misclassified as stationary.
+            val bothStationary = a.speedKmh >= 0.0 &&
+                b.speedKmh >= 0.0 &&
+                a.speedKmh < OdometerCalibrationConstants.STATIONARY_SPEED_THRESHOLD_KMH &&
                 b.speedKmh < OdometerCalibrationConstants.STATIONARY_SPEED_THRESHOLD_KMH
             if (bothStationary && stepMeters < OdometerCalibrationConstants.STATIONARY_JITTER_MAX_METERS) {
                 stationarySegs += 1
@@ -787,7 +790,9 @@ class RideSessionOdometerAccumulator(
             pairedSegmentCount += 1
         }
         pendingPairedDurationSec += dtGps
-        val bothStationary = prevGps.speedKmh < OdometerCalibrationConstants.STATIONARY_SPEED_THRESHOLD_KMH &&
+        val bothStationary = prevGps.speedKmh >= 0.0 &&
+            g.speedKmh >= 0.0 &&
+            prevGps.speedKmh < OdometerCalibrationConstants.STATIONARY_SPEED_THRESHOLD_KMH &&
             g.speedKmh < OdometerCalibrationConstants.STATIONARY_SPEED_THRESHOLD_KMH
         if (!(bothStationary && stepMeters < OdometerCalibrationConstants.STATIONARY_JITTER_MAX_METERS) &&
             stepMeters >= OdometerCalibrationConstants.MIN_MOVING_STEP_METERS

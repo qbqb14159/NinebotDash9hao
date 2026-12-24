@@ -113,8 +113,11 @@ fun TripDetailScreen(
     val context = LocalContext.current
     var currentTrip by remember(trip.id) { mutableStateOf(trip) }
     val summary = currentTrip.summary
-    val validPoints = remember(currentTrip.trackPoints) {
-        currentTrip.trackPoints.filter { TripGeoMath.isValidCoordinate(it.latitude, it.longitude) }
+    val validSegments = remember(currentTrip.trackPoints) {
+        TripGeoMath.splitIntoValidCoordinateSegments(currentTrip.trackPoints)
+    }
+    val validPoints = remember(validSegments) {
+        validSegments.flatten()
     }
 
     var heatmapMode by remember { mutableStateOf(TripHeatmapMode.SPEED) }
@@ -222,7 +225,7 @@ fun TripDetailScreen(
 
                 if (validPoints.size >= 2) {
                     TripHeatmapCanvas(
-                        points = validPoints,
+                        segments = validSegments,
                         mode = heatmapMode,
                         maxSpeedKmh = max(20.0, summary.maxSpeedKmh),
                         peakPowerWatts = max(1200.0, summary.peakPowerWatts),
@@ -725,22 +728,27 @@ private fun buildExtendedV2Cells(s: CustomTripArchiveSummary): List<Pair<String,
 
 @Composable
 private fun TripHeatmapCanvas(
-    points: List<TripTrackPoint>,
+    segments: List<List<TripTrackPoint>>,
     mode: TripHeatmapMode,
     maxSpeedKmh: Double,
     peakPowerWatts: Double,
     modifier: Modifier = Modifier
 ) {
-    val projection = remember(points) {
-        val avgLatRad = (points.sumOf { it.latitude } / points.size) * PI / 180.0
+    val allPoints = remember(segments) { segments.flatten() }
+    val projection = remember(allPoints) {
+        val avgLatRad = (allPoints.sumOf { it.latitude } / max(1, allPoints.size)) * PI / 180.0
         val cosLat = cos(avgLatRad).coerceAtLeast(0.1)
-        val xs = points.map { it.longitude * cosLat }
-        val ys = points.map { it.latitude }
+        val xs = allPoints.map { it.longitude * cosLat }
+        val ys = allPoints.map { it.latitude }
         val minX = xs.minOrNull() ?: 0.0
         val maxX = xs.maxOrNull() ?: 0.0
         val minY = ys.minOrNull() ?: 0.0
         val maxY = ys.maxOrNull() ?: 0.0
-        val spanMeters = TripGeoMath.haversineMeters(minY, points.minOf { it.longitude }, maxY, points.maxOf { it.longitude })
+        val spanMeters = if (allPoints.isNotEmpty()) {
+            TripGeoMath.haversineMeters(minY, allPoints.minOf { it.longitude }, maxY, allPoints.maxOf { it.longitude })
+        } else {
+            0.0
+        }
         Triple(
             Pair(minX to maxX, minY to maxY),
             cosLat,
@@ -781,31 +789,35 @@ private fun TripHeatmapCanvas(
             }
 
             val strokePx = 4.dp.toPx()
-            for (i in 0 until points.lastIndex) {
-                val p0 = points[i]
-                val p1 = points[i + 1]
-                val c = segmentHeatColor(
-                    p0 = p0,
-                    p1 = p1,
-                    mode = mode,
-                    maxSpeedKmh = maxSpeedKmh,
-                    peakPowerWatts = peakPowerWatts
-                )
-                drawLine(
-                    color = c,
-                    start = toOffset(p0),
-                    end = toOffset(p1),
-                    strokeWidth = strokePx,
-                    cap = StrokeCap.Round
-                )
+            for (seg in segments) {
+                for (i in 0 until seg.lastIndex) {
+                    val p0 = seg[i]
+                    val p1 = seg[i + 1]
+                    val c = segmentHeatColor(
+                        p0 = p0,
+                        p1 = p1,
+                        mode = mode,
+                        maxSpeedKmh = maxSpeedKmh,
+                        peakPowerWatts = peakPowerWatts
+                    )
+                    drawLine(
+                        color = c,
+                        start = toOffset(p0),
+                        end = toOffset(p1),
+                        strokeWidth = strokePx,
+                        cap = StrokeCap.Round
+                    )
+                }
             }
 
-            val startOff = toOffset(points.first())
-            val endOff = toOffset(points.last())
-            drawCircle(Color.White, radius = 7.dp.toPx(), center = startOff)
-            drawCircle(Color(0xFF34C759), radius = 5.dp.toPx(), center = startOff)
-            drawCircle(Color.White, radius = 7.dp.toPx(), center = endOff)
-            drawCircle(Color(0xFFFF3B30), radius = 5.dp.toPx(), center = endOff)
+            if (allPoints.isNotEmpty()) {
+                val startOff = toOffset(allPoints.first())
+                val endOff = toOffset(allPoints.last())
+                drawCircle(Color.White, radius = 7.dp.toPx(), center = startOff)
+                drawCircle(Color(0xFF34C759), radius = 5.dp.toPx(), center = startOff)
+                drawCircle(Color.White, radius = 7.dp.toPx(), center = endOff)
+                drawCircle(Color(0xFFFF3B30), radius = 5.dp.toPx(), center = endOff)
+            }
         }
 
         Row(
@@ -857,7 +869,14 @@ private fun segmentHeatColor(
 ): Color {
     return when (mode) {
         TripHeatmapMode.SPEED -> {
-            val avgSpeed = (p0.speedKmh + p1.speedKmh) * 0.5
+            val s0 = p0.validSpeedKmh
+            val s1 = p1.validSpeedKmh
+            val avgSpeed = when {
+                s0 != null && s1 != null -> (s0 + s1) * 0.5
+                s0 != null -> s0
+                s1 != null -> s1
+                else -> 0.0
+            }
             val t = (avgSpeed / max(10.0, maxSpeedKmh)).coerceIn(0.0, 1.0).toFloat()
             interpolateGradient(
                 t = t,

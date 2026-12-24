@@ -547,7 +547,14 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 guard let self, let controller else { return }
                 Task { @MainActor in
                     if self.wasStreamingToNinebot && !isStreaming && !isDemo {
-                        self.archiveCurrentRideNow(reason: "stop_streaming")
+                        if CustomRideSessionHub.shared.shouldArchiveOnStopStreaming {
+                            self.archiveCurrentRideNow(reason: "stop_streaming")
+                        } else if CustomRideSessionHub.shared.isSessionActive {
+                            controller.appendLog(
+                                "投屏已停止，但检测到本趟行程已连接有效车辆，后台继续记录直至熄火或断连 5 秒后自动归档",
+                                category: "CUSTOM"
+                            )
+                        }
                     }
                     self.wasStreamingToNinebot = isStreaming
                     self.evaluatePowerOffAutoStop(
@@ -555,7 +562,29 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                         isStreaming: isStreaming,
                         bleConnected: bleState.isConnected,
                         vehicleMainPowerOn: bleTel.effectiveVehiclePoweredOn,
-                        isSimulated: isDemo
+                        isSimulated: isDemo,
+                        externalControllerConnected: controller.controllerState.isConnected,
+                        bmsConnected: controller.bmsState.isConnected,
+                        hasValidVehicleSpeed: bleState.isConnected && bleTel.effectiveVehiclePoweredOn == nil && (bleTel.speedKmh ?? -1.0) >= 0.0
+                    )
+                }
+            }
+            .store(in: &controllerCancellables)
+
+        controller.$controllerState
+            .combineLatest(controller.$bmsState)
+            .sink { [weak self, weak controller] ctrlState, bmsState in
+                guard let self, let controller else { return }
+                Task { @MainActor in
+                    self.evaluatePowerOffAutoStop(
+                        controller: controller,
+                        isStreaming: controller.isStreamingToNinebot,
+                        bleConnected: controller.bleState.isConnected,
+                        vehicleMainPowerOn: controller.bleTelemetry.effectiveVehiclePoweredOn,
+                        isSimulated: controller.isDemoMode,
+                        externalControllerConnected: ctrlState.isConnected,
+                        bmsConnected: bmsState.isConnected,
+                        hasValidVehicleSpeed: controller.bleState.isConnected && controller.bleTelemetry.effectiveVehiclePoweredOn == nil && (controller.bleTelemetry.speedKmh ?? -1.0) >= 0.0
                     )
                 }
             }
@@ -573,7 +602,10 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                         isStreaming: controller.isStreamingToNinebot,
                         bleConnected: controller.bleState.isConnected,
                         vehicleMainPowerOn: controller.bleTelemetry.effectiveVehiclePoweredOn,
-                        isSimulated: controller.isDemoMode
+                        isSimulated: controller.isDemoMode,
+                        externalControllerConnected: controller.controllerState.isConnected,
+                        bmsConnected: controller.bmsState.isConnected,
+                        hasValidVehicleSpeed: controller.bleState.isConnected && controller.bleTelemetry.effectiveVehiclePoweredOn == nil && (controller.bleTelemetry.speedKmh ?? -1.0) >= 0.0
                     )
                 }
             }
@@ -585,7 +617,10 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         isStreaming: Bool,
         bleConnected: Bool,
         vehicleMainPowerOn: Bool?,
-        isSimulated: Bool
+        isSimulated: Bool,
+        externalControllerConnected: Bool = false,
+        bmsConnected: Bool = false,
+        hasValidVehicleSpeed: Bool = false
     ) {
         let now = Date().timeIntervalSince1970
         guard let action = CustomRideSessionHub.shared.evaluatePowerOffAutoStop(
@@ -593,7 +628,10 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             bleConnected: bleConnected,
             vehicleMainPowerOn: vehicleMainPowerOn,
             isSimulated: isSimulated,
-            at: now
+            at: now,
+            externalControllerConnected: externalControllerConnected,
+            bmsConnected: bmsConnected,
+            hasValidVehicleSpeed: hasValidVehicleSpeed
         ) else {
             return
         }
@@ -614,6 +652,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 category: "CUSTOM"
             )
         }
+        controller.refreshBackgroundRidePolicy()
 
         if let frozen = action.frozenPacket {
             lastAutoArchivedTrip = frozen.summary

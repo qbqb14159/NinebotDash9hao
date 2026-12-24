@@ -397,6 +397,14 @@ data class DashboardUiState(
  */
 class DashboardRuntime private constructor(private val appContext: Context) {
 
+    internal enum class ForegroundServiceAction {
+        NONE,
+        START,
+        UPGRADE_LOCATION,
+        UPDATE_NOTIFICATION,
+        STOP
+    }
+
     companion object {
         @Volatile
         private var instance: DashboardRuntime? = null
@@ -432,6 +440,53 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             }
             val speed = arbitratedSnapshot.speedKmh
             return if (speed.isFinite() && speed >= 0.0) speed else null
+        }
+
+        /**
+         * Pure foreground-service lifecycle state machine bound strictly to
+         * `keepAliveEnabled && (isStreaming || navigationActive || vehicleRideActive)`.
+         * Respects Android 12+ background-start limits (does not spam retries in background once denied;
+         * automatically retries on foreground resume) and Android 14+ foreground location-type promotion.
+         */
+        internal fun resolveForegroundServiceAction(
+            keepAliveEnabled: Boolean,
+            reasons: DashboardForegroundService.KeepAliveReasons,
+            serviceActiveOrPending: Boolean,
+            appForeground: Boolean,
+            hasLocationPermission: Boolean,
+            lastStartedWithLocation: Boolean,
+            previousReasons: DashboardForegroundService.KeepAliveReasons?,
+            backgroundStartDenied: Boolean,
+            forceLocationUpgradeCheck: Boolean = false
+        ): ForegroundServiceAction {
+            val shouldKeep = DashboardForegroundService.shouldKeepForegroundService(
+                keepAliveEnabled = keepAliveEnabled,
+                isStreaming = reasons.isStreaming,
+                navigationActive = reasons.navigationActive,
+                vehicleRideActive = reasons.vehicleRideActive
+            )
+            if (!shouldKeep) {
+                return if (serviceActiveOrPending || previousReasons != null) {
+                    ForegroundServiceAction.STOP
+                } else {
+                    ForegroundServiceAction.NONE
+                }
+            }
+            if (!serviceActiveOrPending) {
+                if (appForeground) return ForegroundServiceAction.START
+                return if (!backgroundStartDenied) ForegroundServiceAction.START else ForegroundServiceAction.NONE
+            }
+            if (appForeground &&
+                hasLocationPermission &&
+                !lastStartedWithLocation &&
+                (forceLocationUpgradeCheck || previousReasons != reasons)
+            ) {
+                return ForegroundServiceAction.UPGRADE_LOCATION
+            }
+            if (previousReasons != reasons) {
+                return ForegroundServiceAction.UPDATE_NOTIFICATION
+            }
+            return ForegroundServiceAction.NONE
         }
     }
 
@@ -585,6 +640,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     @Volatile
     private var uiLogsDirtyInBackground = false
     private val powerStateLock = Any()
+    private val fgsLifecycleLock = Any()
+    private var lastFgsReasons: DashboardForegroundService.KeepAliveReasons? = null
+    private var fgsBackgroundStartDenied: Boolean = false
+    @Volatile
+    private var lastObservedVehicleRideActive: Boolean = false
     private val wifiBackgroundApplier = DashboardWiFiBackgroundApplier()
     @Volatile
     private var idle5013ConsecutiveMisses: Int = 0
@@ -1166,6 +1226,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         val p2p = state.p2pState
         val hasDetectedDashboardWiFi = p2p.isGroupFormed && !p2p.groupOwnerAddress.isNullOrBlank()
         val hasAutoCastDelayTarget = synchronized(autoWakeDelayLock) { autoCastDelayTargetKey != null }
+        val navActive = isNavigationActiveForKeepAlive(state)
+        val vehicleRideActive = isVehicleRideActiveForKeepAlive(state)
         return BackgroundPowerPolicy.DashboardWiFiBackgroundInput(
             appForeground = appForeground,
             powerSavingEnabled = state.powerSavingEnabled,
@@ -1180,7 +1242,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             hasActivePendingAutoCastWindow = pendingStreamStartAfterP2pReconnect,
             hasAutoCastDelayTarget = hasAutoCastDelayTarget,
             stoppedByDashboardExit = stoppedByDashboardExitP2pKey != null,
-            idle5013ConsecutiveMisses = idle5013ConsecutiveMisses
+            idle5013ConsecutiveMisses = idle5013ConsecutiveMisses,
+            isNavigationActive = navActive,
+            isVehicleRideActive = vehicleRideActive
         )
     }
 
@@ -1197,13 +1261,52 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             engStatus == NavigationStatus.PLANNING
     }
 
-    private fun syncBackgroundPowerState(force: Boolean = false) {
+    internal fun isVehicleRideActiveForKeepAlive(state: DashboardUiState = _uiState.value): Boolean =
+        !state.isDemoMode && CustomRideSessionHub.shared.isSessionActive
+
+    internal fun currentKeepAliveReasons(
+        state: DashboardUiState = _uiState.value
+    ): DashboardForegroundService.KeepAliveReasons = DashboardForegroundService.KeepAliveReasons(
+        isStreaming = state.isStreamingToNinebot,
+        navigationActive = isNavigationActiveForKeepAlive(state),
+        vehicleRideActive = isVehicleRideActiveForKeepAlive(state)
+    )
+
+    internal fun shouldKeepForegroundServiceAlive(state: DashboardUiState = _uiState.value): Boolean {
+        val reasons = currentKeepAliveReasons(state)
+        return DashboardForegroundService.shouldKeepForegroundService(
+            keepAliveEnabled = state.keepAliveEnabled,
+            isStreaming = reasons.isStreaming,
+            navigationActive = reasons.navigationActive,
+            vehicleRideActive = reasons.vehicleRideActive
+        )
+    }
+
+    fun refreshBackgroundRidePolicy() {
+        syncBackgroundPowerState()
+    }
+
+    private fun syncBackgroundPowerState(
+        force: Boolean = false,
+        upgradeLocationIfNeeded: Boolean = false
+    ) {
+        val snapshotState: DashboardUiState
+        val isFg: Boolean
+        val reasons: DashboardForegroundService.KeepAliveReasons
         synchronized(powerStateLock) {
             val state = _uiState.value
-            val isFg = appForeground
+            snapshotState = state
+            isFg = appForeground
             val isStreaming = state.isStreamingToNinebot
             val navActive = isNavigationActiveForKeepAlive(state)
-            val keepLocationAlive = isStreaming || navActive
+            val vehicleRideActive = isVehicleRideActiveForKeepAlive(state)
+            lastObservedVehicleRideActive = vehicleRideActive
+            reasons = DashboardForegroundService.KeepAliveReasons(
+                isStreaming = isStreaming,
+                navigationActive = navActive,
+                vehicleRideActive = vehicleRideActive
+            )
+            val keepLocationAlive = reasons.anyActive
             val hasHttpClients = previewServer.hasActiveStreamClients
             val streamerReady = isStreaming && streamer.acceptsVideoFrames
 
@@ -1220,9 +1323,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
             if (BackgroundPowerPolicy.shouldPauseSensorsInBackground(
                     appForeground = isFg,
-                    isStreaming = keepLocationAlive,
+                    isStreaming = isStreaming,
                     hasHttpStreamClients = hasHttpClients,
-                    powerSavingEnabled = state.powerSavingEnabled
+                    powerSavingEnabled = state.powerSavingEnabled,
+                    isNavigationActive = navActive,
+                    isVehicleRideActive = vehicleRideActive
                 )
             ) {
                 sensorProvider.pauseForBackground()
@@ -1250,6 +1355,99 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     allowBackgroundConnectScan = applied.decision.allowBackgroundConnectScan,
                     lowPowerConnectionPriority = applied.bleStandby
                 )
+            }
+        }
+        syncForegroundServiceLifecycle(
+            state = snapshotState,
+            isForeground = isFg,
+            reasons = reasons,
+            forceLocationUpgradeCheck = upgradeLocationIfNeeded
+        )
+    }
+
+    private fun syncForegroundServiceLifecycle(
+        state: DashboardUiState,
+        isForeground: Boolean,
+        reasons: DashboardForegroundService.KeepAliveReasons,
+        forceLocationUpgradeCheck: Boolean = false
+    ) {
+        val hasLocPerm = sensorProvider.hasLocationPermission()
+        val serviceActive = DashboardForegroundService.isActiveOrPending()
+        val action: ForegroundServiceAction
+        synchronized(fgsLifecycleLock) {
+            action = resolveForegroundServiceAction(
+                keepAliveEnabled = state.keepAliveEnabled,
+                reasons = reasons,
+                serviceActiveOrPending = serviceActive,
+                appForeground = isForeground,
+                hasLocationPermission = hasLocPerm,
+                lastStartedWithLocation = DashboardForegroundService.lastStartedWithLocation,
+                previousReasons = lastFgsReasons,
+                backgroundStartDenied = fgsBackgroundStartDenied,
+                forceLocationUpgradeCheck = forceLocationUpgradeCheck
+            )
+            if (action == ForegroundServiceAction.STOP) {
+                lastFgsReasons = null
+                fgsBackgroundStartDenied = false
+            }
+        }
+        when (action) {
+            ForegroundServiceAction.NONE -> {
+                if (serviceActive && DashboardForegroundService.shouldKeepForegroundService(
+                        keepAliveEnabled = state.keepAliveEnabled,
+                        isStreaming = reasons.isStreaming,
+                        navigationActive = reasons.navigationActive,
+                        vehicleRideActive = reasons.vehicleRideActive
+                    )
+                ) {
+                    DashboardForegroundService.onKeepAliveReasonsChanged(reasons)
+                }
+            }
+
+            ForegroundServiceAction.STOP -> {
+                DashboardForegroundService.stop(appContext)
+            }
+
+            ForegroundServiceAction.START,
+            ForegroundServiceAction.UPGRADE_LOCATION -> {
+                val (title, statusText) = DashboardForegroundService.notificationContent(
+                    reasons = reasons,
+                    dashboardModelTitle = state.dashboardModel.shortActionTitle
+                )
+                val started = DashboardForegroundService.start(
+                    context = appContext,
+                    title = title,
+                    statusText = statusText,
+                    showStopStreamingAction = reasons.isStreaming
+                )
+                synchronized(fgsLifecycleLock) {
+                    if (started) {
+                        lastFgsReasons = reasons
+                        fgsBackgroundStartDenied = false
+                    } else if (!isForeground) {
+                        fgsBackgroundStartDenied = true
+                    }
+                }
+                if (started) {
+                    DashboardForegroundService.onKeepAliveReasonsChanged(reasons)
+                }
+            }
+
+            ForegroundServiceAction.UPDATE_NOTIFICATION -> {
+                DashboardForegroundService.onKeepAliveReasonsChanged(reasons)
+                val (title, statusText) = DashboardForegroundService.notificationContent(
+                    reasons = reasons,
+                    dashboardModelTitle = state.dashboardModel.shortActionTitle
+                )
+                DashboardForegroundService.updateNotification(
+                    context = appContext,
+                    statusText = statusText,
+                    title = title,
+                    showStopStreamingAction = reasons.isStreaming
+                )
+                synchronized(fgsLifecycleLock) {
+                    lastFgsReasons = reasons
+                }
             }
         }
     }
@@ -1282,19 +1480,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         if (hasFine) {
             sensorProvider.onPermissionGranted()
         }
-        // If location permission was granted/upgraded after streaming already started (or a
-        // background-started FGS had to drop LOCATION), re-issue startForeground in the foreground
-        // so Android 14+ promotes the running FGS to include FOREGROUND_SERVICE_TYPE_LOCATION.
-        if (upgradeRunningServiceIfNeeded &&
-            hasFine &&
-            appForeground &&
-            prev.isStreamingToNinebot &&
-            prev.keepAliveEnabled &&
-            (changed || !DashboardForegroundService.lastStartedWithLocation)
-        ) {
-            DashboardForegroundService.start(
-                appContext,
-                "NinebotDash 正在投屏到${prev.dashboardModel.shortActionTitle}"
+        // If location permission was granted/upgraded while any keep-alive workload (streaming,
+        // navigation, or active vehicle ride recording) is running, or a background-started FGS
+        // dropped LOCATION, re-issue startForeground in the foreground to promote to LOCATION.
+        if (upgradeRunningServiceIfNeeded || changed) {
+            syncBackgroundPowerState(
+                upgradeLocationIfNeeded = upgradeRunningServiceIfNeeded || changed
             )
         }
     }
@@ -1857,6 +2048,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         if (enabled && (_uiState.value.isNavigationActive || activeDestinationPoi != null)) {
             stopNavigation()
         }
+        syncBackgroundPowerState()
         if (!enabled) maybeAutoConnectAndCastZeeho("已关闭模拟骑行")
     }
 
@@ -2303,6 +2495,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     fun setKeepAliveEnabled(enabled: Boolean) {
         prefs.edit().putBoolean("nd_keep_alive", enabled).apply()
         _uiState.update { it.copy(keepAliveEnabled = enabled) }
+        syncBackgroundPowerState()
     }
 
     fun setPowerSavingEnabled(enabled: Boolean) {
@@ -2623,7 +2816,25 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 )
             }
             if (_uiState.value.keepAliveEnabled) {
-                val fgsStarted = DashboardForegroundService.start(appContext, "NinebotDash 正在投屏到${model.shortActionTitle}")
+                val reasons = currentKeepAliveReasons(_uiState.value)
+                val (title, statusText) = DashboardForegroundService.notificationContent(
+                    reasons = reasons,
+                    dashboardModelTitle = model.shortActionTitle
+                )
+                val fgsStarted = DashboardForegroundService.start(
+                    context = appContext,
+                    title = title,
+                    statusText = statusText,
+                    showStopStreamingAction = true
+                )
+                synchronized(fgsLifecycleLock) {
+                    if (fgsStarted) {
+                        lastFgsReasons = reasons
+                        fgsBackgroundStartDenied = false
+                    } else if (!appForeground) {
+                        fgsBackgroundStartDenied = true
+                    }
+                }
                 fgsRejectedInBg = !fgsStarted && !appForeground
                 DashboardForegroundService.onStreamRestarted()
             }
@@ -2703,15 +2914,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             _uiState.update { it.copy(isStreamingToNinebot = false, activeStreamTargetIP = null) }
             startRenderTimer(effectiveRenderFps())
             streamer.stop()
-            if (!isNavigationActiveForKeepAlive()) {
-                DashboardForegroundService.stop(appContext)
-            } else {
-                DashboardForegroundService.updateNotification(
-                    appContext,
-                    "后台导航定位保持运行中",
-                    "NinebotDash 正在后台骑行导航"
-                )
-            }
+            // Foreground service retention/release is unified in syncBackgroundPowerState() below
+            // using `isStreaming || navigationActive || vehicleRideActive`.
             // Decision #1: Cancel any queued 0x23:0x71 start (even while tftProjectionState is still Idle)
             // and enqueue graceful [0x00] exit inside streamLifecycleLock so it is strictly FIFO-ordered
             // before any subsequent session's requestTFTProjectionStart().
@@ -3920,6 +4124,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             arbitratedSnapshot = sampled.arbitrated.snapshot
         )?.let { watchdogSpeedKmh ->
             sensorProvider.updateExternalVehicleSpeedKmh(watchdogSpeedKmh, now)
+        }
+        val rideActiveNow = isVehicleRideActiveForKeepAlive(state)
+        if (rideActiveNow != lastObservedVehicleRideActive) {
+            syncBackgroundPowerState()
         }
         val liveSpeedKmh = when {
             state.externalControllerConfig.enabled && state.externalControllerConfig.useControllerSpeed && ctrlConnected && ctrl.speedKmh != null -> ctrl.speedKmh!!
@@ -6937,9 +7145,6 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             )
         }
         syncBackgroundPowerState()
-        if (_uiState.value.keepAliveEnabled && !_uiState.value.isStreamingToNinebot && appForeground) {
-            DashboardForegroundService.start(appContext, "NinebotDash 正在后台骑行导航")
-        }
         appendLog(
             String.format(
                 Locale.US,
@@ -7066,9 +7271,6 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     )
                 }
                 syncBackgroundPowerState()
-                if (_uiState.value.keepAliveEnabled && !_uiState.value.isStreamingToNinebot && appForeground) {
-                    DashboardForegroundService.start(appContext, "NinebotDash 正在后台骑行导航")
-                }
                 appendLog(
                     String.format(
                         Locale.US,
@@ -7144,9 +7346,6 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             )
         }
         syncBackgroundPowerState()
-        if (!_uiState.value.isStreamingToNinebot) {
-            DashboardForegroundService.stop(appContext)
-        }
         appendLog("已结束高德骑行导航", "NAV")
     }
 
@@ -7190,9 +7389,6 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             )
         }
         syncBackgroundPowerState()
-        if (!_uiState.value.isStreamingToNinebot) {
-            DashboardForegroundService.stop(appContext)
-        }
     }
 
     fun clearRecentNavDestinations() {

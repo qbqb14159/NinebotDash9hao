@@ -295,7 +295,9 @@ public enum OdometerCalibrationAnalyzer {
             validSegs += 1
 
             // Filter stationary GPS jitter without dropping low-speed continuous riding (>= 2 km/h)
-            let bothStationary = a.speedKmh < OdometerCalibrationConstants.stationarySpeedThresholdKmh
+            // Guard against missing-speed sentinel (-1.0) so missing speed is never misclassified as stationary.
+            let bothStationary = a.hasValidSpeed && b.hasValidSpeed
+                && a.speedKmh < OdometerCalibrationConstants.stationarySpeedThresholdKmh
                 && b.speedKmh < OdometerCalibrationConstants.stationarySpeedThresholdKmh
             if bothStationary && stepMeters < OdometerCalibrationConstants.stationaryJitterMaxMeters {
                 stationarySegs += 1

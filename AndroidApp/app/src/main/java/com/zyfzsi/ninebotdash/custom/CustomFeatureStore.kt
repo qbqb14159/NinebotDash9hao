@@ -820,7 +820,9 @@ class CustomFeatureStore internal constructor(
                         preferredBmsDeviceId = ui.bmsConfig.preferredDeviceID
                     )
                     if (wasStreaming && !ui.isStreamingToNinebot && !ui.isDemoMode) {
-                        archiveCurrentRideNow(reason = "stop_streaming")
+                        if (CustomRideSessionHub.shared.shouldArchiveOnStopStreaming) {
+                            archiveCurrentRideNow(reason = "stop_streaming")
+                        }
                     }
                     wasStreaming = ui.isStreamingToNinebot
                     evaluatePowerOffAutoStop(
@@ -828,6 +830,9 @@ class CustomFeatureStore internal constructor(
                         isStreaming = ui.isStreamingToNinebot,
                         bleConnected = ui.bleState.isConnected,
                         vehicleMainPowerOn = ui.bleTelemetry.effectiveVehiclePoweredOn,
+                        externalControllerConnected = ui.controllerState.isConnected,
+                        bmsConnected = ui.bmsState.isConnected,
+                        hasValidVehicleSpeed = ui.bleState.isConnected && ui.bleTelemetry.speedKmh != null,
                         isSimulated = ui.isDemoMode
                     )
                 }
@@ -844,6 +849,9 @@ class CustomFeatureStore internal constructor(
                         isStreaming = ui.isStreamingToNinebot,
                         bleConnected = ui.bleState.isConnected,
                         vehicleMainPowerOn = ui.bleTelemetry.effectiveVehiclePoweredOn,
+                        externalControllerConnected = ui.controllerState.isConnected,
+                        bmsConnected = ui.bmsState.isConnected,
+                        hasValidVehicleSpeed = ui.bleState.isConnected && ui.bleTelemetry.speedKmh != null,
                         isSimulated = ui.isDemoMode
                     )
                 }
@@ -856,6 +864,9 @@ class CustomFeatureStore internal constructor(
         isStreaming: Boolean,
         bleConnected: Boolean,
         vehicleMainPowerOn: Boolean?,
+        externalControllerConnected: Boolean = false,
+        bmsConnected: Boolean = false,
+        hasValidVehicleSpeed: Boolean = false,
         isSimulated: Boolean
     ) {
         val now = System.currentTimeMillis() / 1000.0
@@ -863,6 +874,9 @@ class CustomFeatureStore internal constructor(
             isStreaming = isStreaming,
             bleConnected = bleConnected,
             vehicleMainPowerOn = vehicleMainPowerOn,
+            externalControllerConnected = externalControllerConnected,
+            bmsConnected = bmsConnected,
+            hasValidVehicleSpeed = hasValidVehicleSpeed,
             isSimulated = isSimulated,
             atTimestampSec = now
         ) ?: return
@@ -883,6 +897,7 @@ class CustomFeatureStore internal constructor(
                 "CUSTOM"
             )
         }
+        runtime.refreshBackgroundRidePolicy()
 
         val frozenPacket = action.frozenPacket
         val recorded = action.recordedTrip
@@ -924,7 +939,8 @@ class CustomFeatureStore internal constructor(
     /** Manually archives the active ride session (if >= 0.10 km) via [tripDraftCoordinator]. */
     fun archiveCurrentRideNow(reason: String = "manual"): FrozenTripArchivePacket? {
         val packet = CustomRideSessionHub.shared.freezeAndDetachActiveSessionForArchive(reason = reason)
-            ?: return null
+        boundRuntimeRef?.get()?.refreshBackgroundRidePolicy()
+        if (packet == null) return null
         _uiState.update { it.copy(lastAutoArchivedTrip = packet.summary) }
         tripDraftCoordinator.archiveFrozenPacketAsync(packet)
         return packet

@@ -19,7 +19,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private let lock = NSLock()
     private let locationManager = CLLocationManager()
     private let motionManager = CMMotionManager()
+    private let altimeter = CMAltimeter()
     private let fusion = SpeedFusionEngine()
+    private var altitudeFilter = AltitudeFusionFilter()
     private let motionQueue: OperationQueue = {
         let q = OperationQueue()
         q.name = "NinebotDash.motion"
@@ -58,6 +60,8 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var latestValidCoordinate: LiveGPSCoordinate?
     private var latestGPSSample: LatestGPSSampleMetadata?
     private var altitudeMeters: Double = 0
+    private var hasValidAltitude: Bool = false
+    private var altitudeSource: RideAltitudeSource = .unknown
     private var headingDegrees: Double = 0
     private var gpsAccuracyMeters: Double = -1
     private var hasGPSFix: Bool = false
@@ -88,9 +92,14 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var isNavigationActiveForWatchdog: Bool = false
     private var isLocationUpdating: Bool = false
     private var isMotionUpdating: Bool = false
+    private var isAltimeterUpdating: Bool = false
     private var hasLoggedAuthReady: Bool = false
     private var hasLoggedMotionStart: Bool = false
     private var backgroundStallWatchdogTimer: DispatchSourceTimer?
+    /// Strongly held `CLBackgroundActivitySession` on iOS 17+ while background location is enabled.
+    /// Unverified hypothesis note: held as a mitigation against potential iOS background location
+    /// suspension; does NOT guarantee cold-start background launch or uninterrupted GPS reception.
+    private var backgroundActivitySession: AnyObject?
 
     var onLog: ((String) -> Void)?
 
@@ -167,6 +176,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
 
             if enabled {
                 self.isPausedForBackground = false
+                self.updateBackgroundActivitySessionOnMain(active: true)
                 let status = self.locationManager.authorizationStatus
                 if status == .notDetermined {
                     self.locationManager.requestWhenInUseAuthorization()
@@ -178,11 +188,13 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 }
                 if self.isStarted {
                     self.startMotionTrackingIfNeeded()
+                    self.startAltimeterIfNeeded()
                 }
                 if changed {
-                    self.onLog?("已开启后台定位（投屏/导航期间生效）")
+                    self.onLog?("已开启后台定位（投屏/导航/连车骑行期间生效）")
                 }
             } else {
+                self.updateBackgroundActivitySessionOnMain(active: false)
                 if !self.isNavigationActiveForWatchdog {
                     self.stopBackgroundStallWatchdog()
                 }
@@ -247,6 +259,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 self.applyLocationTrackingState()
             }
             self.startMotionTrackingIfNeeded()
+            self.startAltimeterIfNeeded()
             self.onLog?("回到前台，已恢复 GPS 与惯导采集")
         }
     }
@@ -256,7 +269,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             self.isStarted = false
             self.backgroundLocationEnabled = false
             self.isPausedForBackground = false
+            self.updateBackgroundActivitySessionOnMain(active: false)
             self.stopBackgroundStallWatchdog()
+            self.stopAltimeterOnMain()
             self.locationManager.allowsBackgroundLocationUpdates = false
             self.locationManager.showsBackgroundLocationIndicator = false
             self.locationManager.stopUpdatingLocation()
@@ -266,6 +281,12 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             self.isLocationUpdating = false
             self.motionManager.stopDeviceMotionUpdates()
             self.isMotionUpdating = false
+            self.lock.withLock {
+                self.altitudeFilter.reset()
+                self.altitudeMeters = 0
+                self.hasValidAltitude = false
+                self.altitudeSource = .unknown
+            }
         }
     }
 
@@ -287,6 +308,10 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             maxLeftLeanDeg = 0
             maxRightLeanDeg = 0
             speedHistory.removeAll()
+            altitudeFilter.reset()
+            altitudeMeters = 0
+            hasValidAltitude = false
+            altitudeSource = .unknown
         }
         onLog?("本次骑行里程与极速记录已清零")
     }
@@ -325,7 +350,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 avgSpeedKmh: avgKmh,
                 tripDistanceKm: tripKm,
                 tripDurationSec: duration,
-                altitudeMeters: altitudeMeters,
+                altitudeMeters: hasValidAltitude ? altitudeMeters : 0,
+                hasValidAltitude: hasValidAltitude,
+                altitudeSource: altitudeSource,
                 headingDegrees: headingDegrees,
                 gpsAccuracyMeters: gpsAccuracyMeters,
                 hasGPSFix: hasGPSFix,
@@ -372,18 +399,24 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         let fixAge = max(0, Date().timeIntervalSince(loc.timestamp))
 
         var diagLog: String?
+        var recoveryLog: String?
 
         lock.withLock {
-            watchdogState.recordLocationCallback(
+            recoveryLog = watchdogState.recordLocationCallback(
                 receivedAt: uptime,
                 accuracyMeters: acc,
-                fixAgeSeconds: fixAge
+                fixAgeSeconds: fixAge,
+                consumeRecoveryLog: true
             )
             gpsAccuracyMeters = acc
             hasGPSFix = validFix
             guard validFix else {
                 latestValidCoordinate = nil
                 latestGPSSample = nil
+                let altOut = altitudeFilter.markGPSInvalid(at: uptime)
+                altitudeMeters = altOut.isValid ? altOut.altitudeMeters : 0
+                hasValidAltitude = altOut.isValid
+                altitudeSource = altOut.source
                 if uptime - lastAccuracyDropLogUptime >= 10.0 {
                     lastAccuracyDropLogUptime = uptime
                     diagLog = String(
@@ -444,9 +477,14 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             let fusedKmh = fusion.speedKmh
             maxSpeedKmh = max(maxSpeedKmh, fusedKmh)
 
-            if loc.verticalAccuracy >= 0 {
-                altitudeMeters = loc.altitude
-            }
+            let altOut = altitudeFilter.ingestGPS(
+                altitudeMeters: loc.altitude,
+                verticalAccuracyMeters: loc.verticalAccuracy,
+                timestamp: uptime
+            )
+            altitudeMeters = altOut.isValid ? altOut.altitudeMeters : 0
+            hasValidAltitude = altOut.isValid
+            altitudeSource = altOut.source
 
             // Only emit a movement course when GNSS reports a valid, accurate heading while actually moving,
             // falling back to verified displacement bearing (>= 4.5 m) so stale standstill courses never skew the map.
@@ -529,6 +567,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             }
         }
 
+        if let recoveryLog {
+            onLog?(recoveryLog)
+        }
         if let diagLog {
             onLog?(diagLog)
         }
@@ -561,9 +602,11 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
 
     private func pauseForBackgroundOnMain() {
         guard !backgroundLocationEnabled else { return }
-        let wasActive = isLocationUpdating || isMotionUpdating || !isPausedForBackground
+        let wasActive = isLocationUpdating || isMotionUpdating || isAltimeterUpdating || !isPausedForBackground
         isPausedForBackground = true
+        updateBackgroundActivitySessionOnMain(active: false)
         stopBackgroundStallWatchdog()
+        stopAltimeterOnMain()
         locationManager.allowsBackgroundLocationUpdates = false
         locationManager.showsBackgroundLocationIndicator = false
         if isLocationUpdating {
@@ -587,15 +630,77 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             imuRateWindowCount = 0
             measuredIMUHZ = 0
             fusion.reset()
+            altitudeFilter.reset()
+            altitudeMeters = 0
+            hasValidAltitude = false
+            altitudeSource = .unknown
         }
         if wasActive {
-            onLog?("未开启投屏/导航，退入后台已暂停 GPS 与惯导采集")
+            onLog?("未开启投屏/导航/连车骑行，退入后台已暂停 GPS、气压计与惯导采集")
+        }
+    }
+
+    private func updateBackgroundActivitySessionOnMain(active: Bool) {
+        if #available(iOS 17.0, *) {
+            if active {
+                if backgroundActivitySession == nil {
+                    backgroundActivitySession = CLBackgroundActivitySession()
+                    onLog?("已持有 CLBackgroundActivitySession（iOS 17+ 后台定位保活缓解措施；注：后台断流根因属待验证假设，不保证冷启动或绝对不断流）")
+                }
+            } else if let session = backgroundActivitySession as? CLBackgroundActivitySession {
+                session.invalidate()
+                backgroundActivitySession = nil
+                onLog?("已释放 CLBackgroundActivitySession")
+            }
+        }
+    }
+
+    private func startAltimeterIfNeeded() {
+        guard !isAltimeterUpdating else { return }
+        guard CMAltimeter.isRelativeAltitudeAvailable() else { return }
+        isAltimeterUpdating = true
+        altimeter.startRelativeAltitudeUpdates(to: motionQueue) { [weak self] data, error in
+            guard let self else { return }
+            let uptime = ProcessInfo.processInfo.systemUptime
+            if error != nil {
+                self.lock.withLock {
+                    let altOut = self.altitudeFilter.markBarometerUnavailable(at: uptime)
+                    self.altitudeMeters = altOut.isValid ? altOut.altitudeMeters : 0
+                    self.hasValidAltitude = altOut.isValid
+                    self.altitudeSource = altOut.source
+                }
+                return
+            }
+            guard let rel = data?.relativeAltitude.doubleValue, rel.isFinite else { return }
+            self.lock.withLock {
+                let altOut = self.altitudeFilter.ingestBarometer(
+                    relativeAltitudeMeters: rel,
+                    timestamp: uptime
+                )
+                self.altitudeMeters = altOut.isValid ? altOut.altitudeMeters : 0
+                self.hasValidAltitude = altOut.isValid
+                self.altitudeSource = altOut.source
+            }
+        }
+    }
+
+    private func stopAltimeterOnMain() {
+        guard isAltimeterUpdating else { return }
+        altimeter.stopRelativeAltitudeUpdates()
+        isAltimeterUpdating = false
+        let uptime = ProcessInfo.processInfo.systemUptime
+        lock.withLock {
+            let altOut = altitudeFilter.markBarometerUnavailable(at: uptime)
+            altitudeMeters = altOut.isValid ? altOut.altitudeMeters : 0
+            hasValidAltitude = altOut.isValid
+            altitudeSource = altOut.source
         }
     }
 
     private func applyLocationTrackingState() {
         locationManager.allowsBackgroundLocationUpdates = backgroundLocationEnabled
         locationManager.showsBackgroundLocationIndicator = backgroundLocationEnabled
+        updateBackgroundActivitySessionOnMain(active: backgroundLocationEnabled)
         if !isLocationUpdating {
             locationManager.startUpdatingLocation()
             if CLLocationManager.headingAvailable() {
@@ -607,6 +712,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 watchdogState.reset(at: now)
             }
         }
+        startAltimeterIfNeeded()
         if (backgroundLocationEnabled || isNavigationActiveForWatchdog) && isLocationUpdating {
             startBackgroundStallWatchdogIfNeeded()
         } else {

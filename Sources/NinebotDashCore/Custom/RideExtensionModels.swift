@@ -926,12 +926,19 @@ public enum RideSharePrivacyHelper {
         maskStartEndRegion: Bool,
         maskRadiusMeters: Double = 300.0
     ) -> [[(Double, Double)]] {
-        let valid = points.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
-        guard valid.count >= 2 else { return [] }
-        guard maskStartEndRegion, maskRadiusMeters > 0, let first = valid.first, let last = valid.last else {
-            return [valid.map { ($0.latitude, $0.longitude) }]
+        // Split across mid-track (0,0) coordinate-less telemetry gaps first so we never bridge across GPS dropouts.
+        let validSegments = TripGeoMath.splitIntoValidCoordinateSegments(points)
+        guard let first = validSegments.first?.first, let last = validSegments.last?.last else { return [] }
+        let totalValidCount = validSegments.reduce(0) { $0 + $1.count }
+        guard totalValidCount >= 2 else { return [] }
+        guard maskStartEndRegion, maskRadiusMeters > 0 else {
+            return validSegments.compactMap { seg in
+                guard seg.count >= 2 else { return nil }
+                return seg.map { ($0.latitude, $0.longitude) }
+            }
         }
 
+        // Anchor privacy circles to the first and last valid GPS coordinates (immune to leading/trailing (0,0) points).
         let startCenter = (first.latitude, first.longitude)
         let endCenter = (last.latitude, last.longitude)
 
@@ -957,22 +964,25 @@ public enum RideSharePrivacyHelper {
             currentSegment.removeAll(keepingCapacity: true)
         }
 
-        for rawPt in valid {
-            let coord = (rawPt.latitude, rawPt.longitude)
-            if isInsidePrivacyCircle(coord) {
-                flushCurrent()
-                continue
-            }
-            if let prev = currentSegment.last {
-                if segmentCrossesCircle(a: prev, b: coord, center: startCenter)
-                    || segmentCrossesCircle(a: prev, b: coord, center: endCenter) {
-                    // Direct segment between two outside points cuts across the privacy circle -> break segment!
+        for validSeg in validSegments {
+            for rawPt in validSeg {
+                let coord = (rawPt.latitude, rawPt.longitude)
+                if isInsidePrivacyCircle(coord) {
                     flushCurrent()
+                    continue
                 }
+                if let prev = currentSegment.last {
+                    if segmentCrossesCircle(a: prev, b: coord, center: startCenter)
+                        || segmentCrossesCircle(a: prev, b: coord, center: endCenter) {
+                        // Direct segment between two outside points cuts across the privacy circle -> break segment!
+                        flushCurrent()
+                    }
+                }
+                currentSegment.append(coord)
             }
-            currentSegment.append(coord)
+            // Break across every (0,0) GPS dropout segment boundary.
+            flushCurrent()
         }
-        flushCurrent()
         return segments
     }
 
@@ -1479,11 +1489,19 @@ public enum RideChartDownsampler {
                 if dt > RideAnalyticsThresholds.default.maxContinuousGapSec {
                     isGap = true
                 } else if dt > 0 {
-                    let dKm = max(0.0, 0.5 * (max(0.0, prev.speedKmh) + max(0.0, p.speedKmh)) / 3600.0 * dt)
+                    let dKm: Double
+                    if prev.hasValidSpeed && p.hasValidSpeed {
+                        dKm = max(0.0, 0.5 * (prev.speedKmh + p.speedKmh) / 3600.0 * dt)
+                        let a = ((p.speedKmh - prev.speedKmh) / 3.6) / dt
+                        if abs(a) <= 12.0 { accel = a }
+                    } else if prev.hasValidCoordinate && p.hasValidCoordinate {
+                        let stepM = TripGeoMath.haversineMeters(lat1: prev.latitude, lon1: prev.longitude, lat2: p.latitude, lon2: p.longitude)
+                        dKm = (stepM.isFinite && (stepM / dt) * 3.6 <= 160.0) ? (stepM / 1000.0) : 0.0
+                    } else {
+                        dKm = 0.0
+                    }
                     accDistKm += dKm
-                    let a = ((p.speedKmh - prev.speedKmh) / 3.6) / dt
-                    if abs(a) <= 12.0 { accel = a }
-                    if dKm * 1000.0 >= 5.0 && prev.altitudeMeters != 0 && p.altitudeMeters != 0 {
+                    if dKm * 1000.0 >= 5.0 && prev.hasValidAltitude && p.hasValidAltitude {
                         let g = ((p.altitudeMeters - prev.altitudeMeters) / (dKm * 1000.0)) * 100.0
                         if abs(g) <= 35.0 { gradePct = g }
                     }
@@ -1494,7 +1512,8 @@ public enum RideChartDownsampler {
                 }
             }
 
-            var vals: [RideChartMetricKind: Double] = [.speed: max(0.0, p.speedKmh)]
+            var vals: [RideChartMetricKind: Double] = [:]
+            if p.hasValidSpeed { vals[.speed] = p.speedKmh }
             if let accel { vals[.acceleration] = accel }
             if let w = p.powerWatts, w.isFinite { vals[.power] = w; vals[.cumulativeWh] = accWh }
             if let c = p.currentA, c.isFinite { vals[.current] = c }

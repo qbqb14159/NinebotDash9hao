@@ -349,9 +349,10 @@ private final class RenderPipeline {
         let navSessionActive = navStatusNow == .planning
             || navStatusNow == .navigating
             || navStatusNow == .rerouting
-        // When rendering is paused, continue sampling if a live vehicle/controller/BMS link OR an active
-        // navigation session needs 1 Hz background compute & watchdog speed arbitration.
-        if renderPaused && !bleConnected && !ctrlConnected && !bmsConnected && !navSessionActive {
+        // When rendering is paused, continue sampling if a live vehicle/controller/BMS link, an active
+        // ride session, OR an active navigation session needs 1 Hz background compute & watchdog speed arbitration.
+        let rideSessionActive = CustomRideSessionHub.shared.isSessionActive
+        if renderPaused && !bleConnected && !ctrlConnected && !bmsConnected && !navSessionActive && !rideSessionActive {
             return
         }
 
@@ -4124,8 +4125,28 @@ final class DashboardController: ObservableObject {
             hasActivePendingAutoCastWindow: hasActivePending,
             hasAutoCastDelayTarget: autoCastDelayTargetKey != nil,
             stoppedByDashboardExit: stoppedByDashboardExitForWiFiKey != nil,
-            idle5013ConsecutiveMisses: idle5013ConsecutiveMisses
+            idle5013ConsecutiveMisses: idle5013ConsecutiveMisses,
+            isNavigationActive: isNavigationActive,
+            isVehicleRideActive: isVehicleRideActive
         )
+    }
+
+    /// True when a real vehicle ride is active (BLE connected with explicit powered-on state, or an active
+    /// ride session is recording) so background location & normal BLE/BMS polling remain active even when
+    /// screen casting is stopped. Enters standby once the vehicle locks/powers off or the ride archives.
+    var isVehicleRideActive: Bool {
+        guard !isDemoMode else { return false }
+        let vehicleExplicitlyPoweredOn = bleState.isConnected && (bleTelemetry.effectiveVehiclePoweredOn == true)
+        return vehicleExplicitlyPoweredOn || CustomRideSessionHub.shared.isSessionActive
+    }
+
+    /// Re-evaluates background location and BLE standby policy immediately (e.g. after a ride archives).
+    func refreshBackgroundRidePolicy() {
+        syncBackgroundLocationState()
+        syncBackgroundPowerState()
+        if isInBackgroundState && !isStreamingToNinebot && !isNavigationActive && !isVehicleRideActive {
+            sensorProvider.pauseForBackground()
+        }
     }
 
     private func currentDashboardWiFiBackgroundDecision(
@@ -4390,14 +4411,15 @@ final class DashboardController: ObservableObject {
 
     private func syncBackgroundLocationState() {
         sensorProvider.setNavigationActive(isNavigationActive)
-        sensorProvider.setBackgroundLocationEnabled(isStreamingToNinebot || isNavigationActive)
+        sensorProvider.setBackgroundLocationEnabled(isStreamingToNinebot || isNavigationActive || isVehicleRideActive)
     }
 
     private func handleEnterBackground() {
         let changed = !isInBackgroundState
         isInBackgroundState = true
         pipeline.update(appForeground: false)
-        if isStreamingToNinebot || isNavigationActive {
+        let keepBgRideAlive = isStreamingToNinebot || isNavigationActive || isVehicleRideActive
+        if keepBgRideAlive {
             syncBackgroundLocationState()
             if changed {
                 let modeDesc: String
@@ -4405,8 +4427,10 @@ final class DashboardController: ObservableObject {
                     modeDesc = "投屏+导航保持运行"
                 } else if isStreamingToNinebot {
                     modeDesc = "投屏保持运行"
-                } else {
+                } else if isNavigationActive {
                     modeDesc = "导航保持后台定位"
+                } else {
+                    modeDesc = "后台骑行记录保持运行"
                 }
                 appendLog("应用切入后台/锁屏（\(modeDesc)，后台保活=\(keepAlive.isRunning ? "开" : "关")，省电模式=\(powerSavingEnabled ? "开" : "关")）", category: "SYS")
             }
@@ -4634,9 +4658,9 @@ final class DashboardController: ObservableObject {
                 let wasConnected = self.bleState.isConnected
                 self.bleState = newState
                 if wasConnected != newState.isConnected {
-                    // WIFI-02: Re-evaluate and push updated Transport background scan permission & Wi-Fi timer
-                    // immediately whenever vehicle BLE transitions between online and offline.
-                    self.syncBackgroundPowerState()
+                    // WIFI-02 & Background Ride Policy: Re-evaluate background location, BLE standby,
+                    // Transport scan permission, and Wi-Fi timer whenever vehicle BLE changes connection state.
+                    self.refreshBackgroundRidePolicy()
                 }
                 if newState.isConnected && !wasConnected {
                     let connectedSN: String = {
@@ -6111,6 +6135,9 @@ final class DashboardController: ObservableObject {
         let prevOn = lastObservedVehiclePoweredOn
         lastObservedVehiclePoweredOn = isOn
         vehicleBootGuard.observeVehiclePowerState(isOn: isOn, now: now)
+        if prevOn != isOn {
+            refreshBackgroundRidePolicy()
+        }
         if !isOn {
             cancelPendingAutoCastDelay()
             if stoppedByDashboardExitForWiFiKey != nil {

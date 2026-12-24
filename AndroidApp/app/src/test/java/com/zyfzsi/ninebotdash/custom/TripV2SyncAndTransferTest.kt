@@ -208,11 +208,11 @@ class TripV2SyncAndTransferTest {
         )
         hub.ingestTelemetry(LiveRideTelemetryInput(snapshot = snap1, monotonicUptimeSec = 100.0, wallTimestampSec = 1710000100.0, isStreaming = true))
 
-        // Ride for 12s climbing to 14.0m (+4.0m >= 1.5m) with lower tire pressure 2.30 / 2.50
+        // Ride for 12s climbing to 16.0m (+6.0m >= 3.0m) then descending to 11.2m (-4.8m >= 3.0m) with lower tire pressure 2.30 / 2.50
         for (sec in 1..12) {
             val u = 100.0 + sec
             val w = 1710000100.0 + sec
-            val alt = if (sec <= 6) 10.0 + sec * 0.7 else 14.2 - (sec - 6) * 0.5
+            val alt = if (sec <= 6) 10.0 + sec * 1.0 else 16.0 - (sec - 6) * 0.8
             val bmsStep = bmsStart.copy(
                 packVoltageVolts = 78.2,
                 currentAmps = if (sec == 10) 11.5 else -32.0,
