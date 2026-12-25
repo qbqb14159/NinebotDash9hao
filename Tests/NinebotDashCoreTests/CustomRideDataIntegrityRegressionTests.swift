@@ -1182,8 +1182,8 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
             "Inactive session must NEVER produce an archived trip"
         )
 
-        // Phase 2: Rider starts riding at 36 km/h (> 3 km/h) for 20 seconds (t = 301..321)
-        for sec in 0...20 {
+        // Phase 1b: Indoor GPS drift at 36 km/h WITHOUT dashboard/streaming/vehicle BLE/Yanyang BMS must NEVER activate session
+        for sec in 0...10 {
             let mono = 301.0 + Double(sec)
             let wall = 1_700_000_000.0 + mono
             var gps = TelemetrySnapshot()
@@ -1197,6 +1197,31 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
                     wallTimestampSec: wall,
                     isStreaming: false,
                     ninebotConnected: false,
+                    bmsConnected: false,
+                    gpsSpeedValid: true,
+                    gpsAgeSeconds: 0.2
+                )
+            )
+        }
+        XCTAssertFalse(hub.isSessionActive, "GPS drift without dashboard/vehicle BLE/BMS link must never activate session")
+        XCTAssertEqual(hub.latestEnergyMetrics.sessionDistanceKm, 0.0, accuracy: 1e-9)
+
+        // Phase 2: Connected to Yanyang BMS and riding at 36 km/h (> 3 km/h) for 20 seconds (t = 320..340)
+        for sec in 0...20 {
+            let mono = 320.0 + Double(sec)
+            let wall = 1_700_000_000.0 + mono
+            var gps = TelemetrySnapshot()
+            gps.telemetrySource = .gpsIMU
+            gps.hasGPSFix = true
+            gps.speedKmh = 36.0
+            _ = scheduler.sampleAndIngest(
+                LiveTelemetryScheduler.RawSampleInput(
+                    baseGpsSnapshot: gps,
+                    monotonicUptimeSec: mono,
+                    wallTimestampSec: wall,
+                    isStreaming: false,
+                    ninebotConnected: false,
+                    bmsConnected: true,
                     gpsSpeedValid: true,
                     gpsAgeSeconds: 0.2
                 )
@@ -1204,9 +1229,9 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
         }
 
         XCTAssertTrue(hub.isSessionActive)
-        // 20s @ 36 km/h = 0.20 km (anchor re-established at t=301, so t=300..301 is NOT integrated)
+        // 20s @ 36 km/h = 0.20 km (anchor re-established at t=320, so prior drift is NOT integrated)
         XCTAssertEqual(hub.latestEnergyMetrics.sessionDistanceKm, 0.20, accuracy: 0.005)
-        let archived = hub.finalizeAndArchiveRecordedTrip(at: 1_700_000_321.0, reason: "manual")
+        let archived = hub.finalizeAndArchiveRecordedTrip(at: 1_700_000_340.0, reason: "manual")
         XCTAssertNotNil(archived)
         XCTAssertEqual(archived?.summary.distanceKm ?? 0, 0.20, accuracy: 0.005)
         XCTAssertEqual(archived?.summary.durationSec ?? 0, 20.0, accuracy: 0.1)

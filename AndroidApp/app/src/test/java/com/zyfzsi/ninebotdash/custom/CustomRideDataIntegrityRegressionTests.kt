@@ -1213,7 +1213,8 @@ class CustomRideDataIntegrityRegressionTests {
         assertEquals(0.0, hub.currentSessionMaxSpeedKmh, 1e-9)
         assertNull(hub.finalizeAndArchiveRecordedTrip(atTimestampSec = 1_700_000_300.0, reason = "manual"))
 
-        for (sec in 0..20) {
+        // Phase 1b: Indoor GPS drift at 36 km/h WITHOUT dashboard/streaming/vehicle BLE/Yanyang BMS must NEVER activate session
+        for (sec in 0..10) {
             val mono = 301.0 + sec.toDouble()
             val wall = 1_700_000_000.0 + mono
             val gps = TelemetrySnapshot(
@@ -1228,6 +1229,32 @@ class CustomRideDataIntegrityRegressionTests {
                     wallTimestampSec = wall,
                     isStreaming = false,
                     ninebotConnected = false,
+                    bmsConnected = false,
+                    gpsSpeedValid = true,
+                    gpsAgeSeconds = 0.2
+                )
+            )
+        }
+        assertFalse("GPS drift without dashboard/vehicle BLE/BMS link must never activate session", hub.isSessionActive)
+        assertEquals(0.0, hub.latestEnergyMetrics.sessionDistanceKm, 1e-9)
+
+        // Phase 2: Connected to Yanyang BMS and riding at 36 km/h (> 3 km/h) for 20 seconds -> activates & re-anchors
+        for (sec in 0..20) {
+            val mono = 320.0 + sec.toDouble()
+            val wall = 1_700_000_000.0 + mono
+            val gps = TelemetrySnapshot(
+                telemetrySource = TelemetrySource.GPS_IMU,
+                hasGPSFix = true,
+                speedKmh = 36.0
+            )
+            scheduler.sampleAndIngest(
+                LiveTelemetryScheduler.RawSampleInput(
+                    baseGpsSnapshot = gps,
+                    monotonicUptimeSec = mono,
+                    wallTimestampSec = wall,
+                    isStreaming = false,
+                    ninebotConnected = false,
+                    bmsConnected = true,
                     gpsSpeedValid = true,
                     gpsAgeSeconds = 0.2
                 )
@@ -1236,7 +1263,7 @@ class CustomRideDataIntegrityRegressionTests {
 
         assertTrue(hub.isSessionActive)
         assertEquals(0.20, hub.latestEnergyMetrics.sessionDistanceKm, 0.005)
-        val archived = hub.finalizeAndArchiveRecordedTrip(atTimestampSec = 1_700_000_321.0, reason = "manual")
+        val archived = hub.finalizeAndArchiveRecordedTrip(atTimestampSec = 1_700_000_340.0, reason = "manual")
         assertNotNull(archived)
         assertEquals(0.20, archived?.summary?.distanceKm ?: 0.0, 0.005)
         assertEquals(20.0, archived?.summary?.durationSec ?: 0.0, 0.1)

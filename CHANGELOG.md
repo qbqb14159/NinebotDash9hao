@@ -2,6 +2,7 @@
 
 ## [v1.7.2-custom.9] - 2026-12-25 (iOS & Android 双端正式版 · Build 52)
 
+- **防室内 GPS 漂移误开骑行记录（双端）**：`CustomRideSessionHub` 新增硬件连接前置门槛——未连接仪表投屏、仪表 Wi-Fi、原车蓝牙或彦阳 BMS 时，禁止仅凭手机 GPS 漂移速度自动开启骑行会话，避免居家长时间误记行程。
 - **双端「定制模块专属诊断日志系统」（1:1 对齐）**：新增独立 5×512 KB 滚动 JSONL 存储与 500 条内存热环，覆盖 `SCHED` / `RIDE_HUB` / `TRIP_IO` / `CLOUD_SYNC` / `BLE_KEY` / `YYBMS` / `GUARD_HUD` / `CAST_BOOT` / `NAV_TILE` / `THEME_EXT` 10 大定制模块；256 有界队列满载优先丢弃 `DEBUG`，支持 `DEBUG` 24h 自动回落 `INFO` 与应用退后台/退出 `flushSync(200ms)` 刷盘。
 - **排障盲区闭环与零死锁并发加固**：消除 BLE 密钥会话重建空 `catch` 静默吞错、研阳 BMS 丢包盲区（30s 窗口聚合）及 `<100 m` 短程丢弃详情盲区；采用叶锁 `setActiveSessionId` 推送缓存消除跨锁 AB-BA 死锁，并在 iOS 侧将诊断刷新/ZIP 打包/清空全部移至后台线程。
 - **双重隐私脱敏与三件套 ZIP 导出**：在复用上游脱敏规则基础上，补充本机路径、iCloud 书签、SAF `content://` URI、`dev#<6hex>` 设备指纹及敏感键名（`bookmark`/`folder_path`/`saf_uri`/`sn`/`lat`/`api_key` 等）全出口脱敏；设置页「诊断与反馈」支持「定制诊断 / 原版日志」分段切换、模块胶囊筛选、一键导出三件套 ZIP（`manifest.json` + `custom-diag.jsonl` + `upstream-recent.txt`）及一键复制可读摘要。

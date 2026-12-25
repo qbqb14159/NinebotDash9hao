@@ -1796,12 +1796,17 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             }
 
             let effectiveNinebotConnectedForGate = input.ninebotBleConnected ?? snapshot.bleConnected
+            let effectiveBmsConnectedForGate = input.bmsConnected ?? _bmsConnected
+            let hasVehicleOrDashboardOrBmsLink = input.isStreaming
+                || snapshot.dashboardConnected
+                || effectiveNinebotConnectedForGate
+                || effectiveBmsConnectedForGate
             let isValidVehiclePoweredOn = effectiveNinebotConnectedForGate && (input.vehiclePowerState == .poweredOn)
             let isVehicleExplicitlyPoweredOff = effectiveNinebotConnectedForGate && (input.vehiclePowerState == .poweredOff)
             let hasCredibleMotion = (validSpeedKmh ?? 0.0) > Self.rideStartSpeedThresholdKmh
 
-            // Auto-start real session ONLY when streaming, connected to dashboard, explicitly powered-on vehicle,
-            // or validly moving > 3 km/h.
+            // Auto-start real session ONLY when connected to dashboard/streaming, vehicle BLE, or Yanyang BMS.
+            // Never auto-start solely from phone GPS motion when no dashboard/vehicle/BMS is connected (prevents indoor GPS drift false trips).
             // Tri-state guard across ALL entry points:
             // - `.unknown` NEVER auto-starts solely from `bleConnected`.
             // - `.poweredOff` (locked vehicle) blocks stationary auto-start across streaming/dashboard/BLE until poweredOn or credible motion.
@@ -1810,8 +1815,10 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 let rawShouldStart = input.isStreaming
                     || snapshot.dashboardConnected
                     || isValidVehiclePoweredOn
-                    || hasCredibleMotion
-                let shouldStart = isVehicleExplicitlyPoweredOff ? hasCredibleMotion : rawShouldStart
+                    || (hasVehicleOrDashboardOrBmsLink && hasCredibleMotion)
+                let shouldStart = isVehicleExplicitlyPoweredOff
+                    ? (hasVehicleOrDashboardOrBmsLink && hasCredibleMotion)
+                    : rawShouldStart
                 guard shouldStart else {
                     lastBleConnected = effectiveNinebotConnectedForGate
                     lastMonotonicUptimeSec = nil

@@ -1409,18 +1409,29 @@ class CustomRideSessionHub(
 
             val validSpeedKmh = resolveDistanceSpeedKmhLocked(input)
             val effectiveNinebotConnected = input.ninebotBleConnected ?: snapshot.bleConnected
+            val effectiveBmsConnected = input.bmsConnected ?: _bmsConnected
+            val hasVehicleOrDashboardOrBmsLink = input.isStreaming ||
+                snapshot.dashboardConnected ||
+                effectiveNinebotConnected ||
+                effectiveBmsConnected
             val isValidVehiclePoweredOn = effectiveNinebotConnected && input.vehiclePowerState == VehiclePowerState.POWERED_ON
             val isVehicleExplicitlyPoweredOff = effectiveNinebotConnected && input.vehiclePowerState == VehiclePowerState.POWERED_OFF
             val hasCredibleMotion = (validSpeedKmh ?: 0.0) > RIDE_START_SPEED_THRESHOLD_KMH
 
-            // Tri-state auto-start gate: UNKNOWN never auto-starts from BLE alone; POWERED_OFF blocks all stationary starts.
+            // Tri-state + hardware-link auto-start gate:
+            // Never auto-start solely from phone GPS motion without dashboard/streaming/vehicle BLE/BMS link (prevents indoor GPS drift false trips).
+            // UNKNOWN never auto-starts from BLE alone; POWERED_OFF blocks all stationary starts.
             var sessionJustStarted = false
             if (!sessionActive) {
                 val rawShouldStart = input.isStreaming ||
                     snapshot.dashboardConnected ||
                     isValidVehiclePoweredOn ||
-                    hasCredibleMotion
-                val shouldStart = if (isVehicleExplicitlyPoweredOff) hasCredibleMotion else rawShouldStart
+                    (hasVehicleOrDashboardOrBmsLink && hasCredibleMotion)
+                val shouldStart = if (isVehicleExplicitlyPoweredOff) {
+                    hasVehicleOrDashboardOrBmsLink && hasCredibleMotion
+                } else {
+                    rawShouldStart
+                }
                 if (!shouldStart) {
                     lastBleConnected = snapshot.bleConnected
                     lastMonotonicUptimeSec = null
