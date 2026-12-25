@@ -40,7 +40,7 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: xcode-27
+    runs-on: macos-26
     outputs:
       version: ${{ steps.resolve_version.outputs.upstream_version }}
       build: ${{ steps.resolve_version.outputs.effective_build }}
