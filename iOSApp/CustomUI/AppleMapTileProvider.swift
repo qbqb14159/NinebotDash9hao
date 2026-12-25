@@ -26,19 +26,19 @@ final class AppleMapTileProvider: @unchecked Sendable {
         styleMode: MapTileStyleMode
     ) async -> CGImage? {
         let centerGcj = cell.center
-        let centerWgs = Self.gcj02ToWgs84(centerGcj)
-        guard abs(centerWgs.latitude) <= 85.0, abs(centerWgs.longitude) <= 180.0 else {
+        guard abs(centerGcj.latitude) <= 85.0, abs(centerGcj.longitude) <= 180.0 else {
             return nil
         }
 
         // 计算 cell 在该 zoom 下对应的实际米跨度（Web Mercator: m/px = 156543.03392 * cos(lat) / 2^zoom）
-        let latRad = centerWgs.latitude * .pi / 180.0
+        // 国内 Apple MapKit 底层使用高德 GCJ-02 坐标系，直接传入 centerGcj 与路线折线对齐（与复盘 MapKit 口径一致）。
+        let latRad = centerGcj.latitude * .pi / 180.0
         let metersPerWorldPx = 156_543.03392804097 * cos(latRad) / pow(2.0, Double(cell.zoom))
         let spanMeters = max(120.0, metersPerWorldPx * Double(sizePx))
 
         let options = MKMapSnapshotter.Options()
         options.region = MKCoordinateRegion(
-            center: CLLocationCoordinate2D(latitude: centerWgs.latitude, longitude: centerWgs.longitude),
+            center: CLLocationCoordinate2D(latitude: centerGcj.latitude, longitude: centerGcj.longitude),
             latitudinalMeters: spanMeters,
             longitudinalMeters: spanMeters
         )
@@ -74,24 +74,6 @@ final class AppleMapTileProvider: @unchecked Sendable {
             }
         }
         return snapshot?.image.cgImage
-    }
-
-    /// 迭代法 GCJ-02 -> WGS-84 高精度反算（误差 < 0.01m），供 MapKit 国内底图坐标对齐
-    private static func gcj02ToWgs84(_ gcj: NavigationGeoPoint) -> NavigationGeoPoint {
-        if GeoCoordMath.isOutOfChina(lat: gcj.latitude, lng: gcj.longitude) {
-            return gcj
-        }
-        var wgs = gcj
-        for _ in 0..<4 {
-            let mapped = GeoCoordMath.wgs84ToGcj02(wgs)
-            let dLat = mapped.latitude - gcj.latitude
-            let dLng = mapped.longitude - gcj.longitude
-            wgs = NavigationGeoPoint(latitude: wgs.latitude - dLat, longitude: wgs.longitude - dLng)
-            if abs(dLat) < 1e-7 && abs(dLng) < 1e-7 {
-                break
-            }
-        }
-        return wgs
     }
 }
 #endif

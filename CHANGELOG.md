@@ -1,5 +1,11 @@
 # 版本更新日志（Changelog）
 
+## [v1.7.2-custom.10] - 2026-12-25 (iOS & Android 双端正式版 · Build 53)
+
+- **中国大陆骑行轨迹地图展示 GCJ-02 纠偏（双端对齐）**：在双端 `TripGeoMath` 新增统一展示转换纯函数 `toDisplayCoordinate`（中国大陆自动转 GCJ-02，海外原样保留 WGS-84）；原始落盘 `trackPoints`、归档 JSONL、里程统计与 GPX/CSV 导出永保纯 WGS-84，历史行程无需迁移自动对齐道路。
+- **iOS 全量 MapKit 骑行与底图坐标统一**：接入 `TripDetailView`（热力轨迹/起终点/停车点/游标）、`TripPlaybackView`（离线回放与游标）、`TripHistoryStatsView`（多行程足迹）、`TripSharePosterView`（分享海报底图/轨迹/300m 隐私圈）以及 `AppleMapTileProvider`（移除多余的 `gcj02ToWgs84` 反向转换，消除导航切换 Apple 地图底图时的偏移隐患）。
+- **导航核心引擎零改动**：双端导航定位与高德瓦片链路继续保持既有的纯 GCJ-02 精准贴路逻辑。
+
 ## [v1.7.2-custom.9] - 2026-12-25 (iOS & Android 双端正式版 · Build 52)
 
 - **防室内 GPS 漂移误开骑行记录（双端）**：`CustomRideSessionHub` 新增硬件连接前置门槛——未连接仪表投屏、仪表 Wi-Fi、原车蓝牙或彦阳 BMS 时，禁止仅凭手机 GPS 漂移速度自动开启骑行会话，避免居家长时间误记行程。

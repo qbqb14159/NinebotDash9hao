@@ -2427,6 +2427,23 @@ class CustomRideDataIntegrityRegressionTests {
             assertEquals(60.0, syncedHv.batteryCapacityAh, 1e-6)
         }
     }
+
+    @Test
+    fun tripDisplayCoordinateAppliesGcj02InMainlandChinaAndPreservesOverseas() {
+        // Shanghai (mainland China): WGS-84 -> GCJ-02 must shift by ~300-600m
+        val shLat = 31.2304
+        val shLon = 121.4737
+        val (shDispLat, shDispLon) = TripGeoMath.toDisplayCoordinate(shLat, shLon)
+        val shiftMeters = TripGeoMath.haversineMeters(shLat, shLon, shDispLat, shDispLon)
+        assertTrue("Mainland China coordinate must apply GCJ-02 shift (got ${shiftMeters}m)", shiftMeters in 200.0..800.0)
+
+        // San Francisco (overseas): must remain untouched
+        val sfLat = 37.7749
+        val sfLon = -122.4194
+        val (sfDispLat, sfDispLon) = TripGeoMath.toDisplayCoordinate(sfLat, sfLon)
+        assertEquals(sfLat, sfDispLat, 1e-9)
+        assertEquals(sfLon, sfDispLon, 1e-9)
+    }
 }
 
 private class NullMockDashCanvas(

@@ -1987,6 +1987,23 @@ final class CustomRideDataIntegrityRegressionTests: XCTestCase {
         XCTAssertEqual(trip?.summary.maxSpeedKmh ?? 0, 36.0, accuracy: 0.01)
         XCTAssertFalse(trip?.trackPoints.contains(where: { $0.speedKmh > 36.5 }) ?? true)
     }
+
+    func testTripDisplayCoordinateAppliesGcj02InMainlandChinaAndPreservesOverseas() {
+        // Shanghai (mainland China): WGS-84 -> GCJ-02 must shift by ~300-600m
+        let shLat = 31.2304
+        let shLon = 121.4737
+        let shDisp = TripGeoMath.toDisplayCoordinate(latitude: shLat, longitude: shLon)
+        let shiftMeters = TripGeoMath.haversineMeters(lat1: shLat, lon1: shLon, lat2: shDisp.latitude, lon2: shDisp.longitude)
+        XCTAssertGreaterThan(shiftMeters, 200.0)
+        XCTAssertLessThan(shiftMeters, 800.0)
+
+        // San Francisco (overseas): must remain untouched
+        let sfLat = 37.7749
+        let sfLon = -122.4194
+        let sfDisp = TripGeoMath.toDisplayCoordinate(latitude: sfLat, longitude: sfLon)
+        XCTAssertEqual(sfDisp.latitude, sfLat, accuracy: 1e-9)
+        XCTAssertEqual(sfDisp.longitude, sfLon, accuracy: 1e-9)
+    }
 }
 
 private final class NullMockDashCanvas: DashCanvas {

@@ -317,7 +317,13 @@ struct TripSharePosterView: View {
         ) else {
             return
         }
-        guard let computedRegion = RideSharePrivacyHelper.computeMapSnapshotRegion(for: segments) else {
+        let displaySegments: [[(Double, Double)]] = segments.map { seg in
+            seg.map { pt in
+                let d = TripGeoMath.toDisplayCoordinate(latitude: pt.0, longitude: pt.1)
+                return (d.latitude, d.longitude)
+            }
+        }
+        guard let computedRegion = RideSharePrivacyHelper.computeMapSnapshotRegion(for: displaySegments) else {
             _ = backdropState.completeFailure(requestID: requestID, message: "轨迹坐标无效")
             return
         }
@@ -352,7 +358,7 @@ struct TripSharePosterView: View {
                 backdropState.handleCancellation(requestID: requestID)
                 return
             }
-            let projectedSegments: [[CGPoint]] = segments.map { seg in
+            let projectedSegments: [[CGPoint]] = displaySegments.map { seg in
                 seg.map {
                     snapshot.point(for: CLLocationCoordinate2D(latitude: $0.0, longitude: $0.1))
                 }
@@ -364,7 +370,9 @@ struct TripSharePosterView: View {
             if maskStartEndRegion {
                 let maskRadiusMeters = 300.0
                 let latOffsetDeg = (maskRadiusMeters / 6_371_000.0) * (180.0 / .pi)
-                projectedPrivacyCircles = RideSharePrivacyHelper.privacyCenters(from: trip.trackPoints).map { centerCoord in
+                projectedPrivacyCircles = RideSharePrivacyHelper.privacyCenters(from: trip.trackPoints).map { rawCenterCoord in
+                    let d = TripGeoMath.toDisplayCoordinate(latitude: rawCenterCoord.0, longitude: rawCenterCoord.1)
+                    let centerCoord = (d.latitude, d.longitude)
                     let pCenter = snapshot.point(for: CLLocationCoordinate2D(latitude: centerCoord.0, longitude: centerCoord.1))
                     let northLat = min(89.999, centerCoord.0 + latOffsetDeg)
                     let southLat = max(-89.999, centerCoord.0 - latOffsetDeg)
@@ -381,7 +389,7 @@ struct TripSharePosterView: View {
                 projectedPrivacyCircles = []
             }
             guard RideSharePrivacyHelper.validateProjectedMapSegments(
-                geoSegments: segments,
+                geoSegments: displaySegments,
                 projectedSegments: projectedTuples,
                 canvasWidth: Double(snapshotSize.width),
                 canvasHeight: Double(snapshotSize.height),

@@ -711,10 +711,12 @@ private struct MultiTripFootprintMapView: UIViewRepresentable {
                 let strideStep = max(1, seg.count / 120)
                 var coords: [CLLocationCoordinate2D] = []
                 for idx in Swift.stride(from: 0, to: seg.count, by: strideStep) {
-                    coords.append(CLLocationCoordinate2D(latitude: seg[idx].latitude, longitude: seg[idx].longitude))
+                    let d = TripGeoMath.toDisplayCoordinate(latitude: seg[idx].latitude, longitude: seg[idx].longitude)
+                    coords.append(CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude))
                 }
                 if let last = seg.last {
-                    coords.append(CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude))
+                    let d = TripGeoMath.toDisplayCoordinate(latitude: last.latitude, longitude: last.longitude)
+                    coords.append(CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude))
                 }
                 let poly = MKPolyline(coordinates: coords, count: coords.count)
                 mapView.addOverlay(poly)

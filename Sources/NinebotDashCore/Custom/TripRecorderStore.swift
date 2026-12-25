@@ -150,6 +150,16 @@ public enum TripGeoMath {
         }
         return segments
     }
+
+    /// Converts a persisted WGS-84 track coordinate into GCJ-02 for mainland China map rendering
+    /// (Apple MapKit / Amap tiles). Coordinates outside mainland China are returned unchanged.
+    /// Never mutates stored track points or GPX/CSV exports.
+    public static func toDisplayCoordinate(latitude: Double, longitude: Double) -> (latitude: Double, longitude: Double) {
+        let converted = GeoCoordMath.wgs84ToGcj02(
+            NavigationGeoPoint(latitude: latitude, longitude: longitude)
+        )
+        return (converted.latitude, converted.longitude)
+    }
 }
 
 /// Pure GPX 1.1 & CSV exporter for Insta360 / GoPro / Jianying / Telemetry Overlay workflows.

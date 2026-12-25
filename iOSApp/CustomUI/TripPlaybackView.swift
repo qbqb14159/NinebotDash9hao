@@ -33,7 +33,10 @@ struct TripPlaybackView: View {
         let eng = RidePlaybackEngine(trip: trip)
         self.engine = eng
         self.routeSegments = eng.routeCoordinateSegments.map { seg in
-            seg.map { CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude) }
+            seg.map { pt in
+                let d = TripGeoMath.toDisplayCoordinate(latitude: pt.latitude, longitude: pt.longitude)
+                return CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
+            }
         }
     }
 
@@ -51,10 +54,12 @@ struct TripPlaybackView: View {
                 if !routeSegments.isEmpty {
                     let pinCoord: CLLocationCoordinate2D? = {
                         if currentFrame.hasValidCoordinate {
-                            return CLLocationCoordinate2D(latitude: currentFrame.latitude, longitude: currentFrame.longitude)
+                            let d = TripGeoMath.toDisplayCoordinate(latitude: currentFrame.latitude, longitude: currentFrame.longitude)
+                            return CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
                         }
                         if let lat = currentFrame.lastKnownLatitude, let lon = currentFrame.lastKnownLongitude {
-                            return CLLocationCoordinate2D(latitude: lat, longitude: lon)
+                            let d = TripGeoMath.toDisplayCoordinate(latitude: lat, longitude: lon)
+                            return CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
                         }
                         return nil
                     }()

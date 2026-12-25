@@ -119,6 +119,18 @@ object TripGeoMath {
         return true
     }
 
+    /**
+     * Converts a persisted WGS-84 track coordinate into GCJ-02 for mainland China map rendering
+     * (Amap tiles). Coordinates outside mainland China are returned unchanged.
+     * Never mutates stored track points or GPX/CSV exports.
+     */
+    fun toDisplayCoordinate(latitude: Double, longitude: Double): Pair<Double, Double> {
+        val converted = com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath.wgs84ToGcj02(
+            com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint(latitude, longitude)
+        )
+        return converted.latitude to converted.longitude
+    }
+
     fun haversineMeters(
         lat1: Double,
         lon1: Double,

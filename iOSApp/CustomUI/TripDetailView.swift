@@ -1123,21 +1123,24 @@ private struct TripHeatmapMapView: UIViewRepresentable {
             mapView.addOverlay(overlay, level: .aboveRoads)
 
             if let first = validPts.first {
+                let d = TripGeoMath.toDisplayCoordinate(latitude: first.latitude, longitude: first.longitude)
                 mapView.addAnnotation(TripEndpointAnnotation(
-                    coordinate: CLLocationCoordinate2D(latitude: first.latitude, longitude: first.longitude),
+                    coordinate: CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude),
                     title: "起点", kind: .start
                 ))
             }
             if let last = validPts.last {
+                let d = TripGeoMath.toDisplayCoordinate(latitude: last.latitude, longitude: last.longitude)
                 mapView.addAnnotation(TripEndpointAnnotation(
-                    coordinate: CLLocationCoordinate2D(latitude: last.latitude, longitude: last.longitude),
+                    coordinate: CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude),
                     title: "终点", kind: .end
                 ))
             }
             for (idx, stop) in stopEvents.prefix(12).enumerated() {
                 if let lat = stop.latitude, let lon = stop.longitude {
+                    let d = TripGeoMath.toDisplayCoordinate(latitude: lat, longitude: lon)
                     mapView.addAnnotation(TripEndpointAnnotation(
-                        coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon),
+                        coordinate: CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude),
                         title: "停车 #\(idx + 1) (\(Int(stop.durationSec.rounded()))s)", kind: .stop
                     ))
                 }
@@ -1154,10 +1157,12 @@ private struct TripHeatmapMapView: UIViewRepresentable {
 
         // Update interactive cursor annotation without redrawing full polyline
         if let cursorCoordinate {
+            let d = TripGeoMath.toDisplayCoordinate(latitude: cursorCoordinate.latitude, longitude: cursorCoordinate.longitude)
+            let displayCursor = CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
             if let existing = context.coordinator.cursorAnnotation {
-                existing.coordinate = cursorCoordinate
+                existing.coordinate = displayCursor
             } else {
-                let pin = TripCursorAnnotation(coordinate: cursorCoordinate)
+                let pin = TripCursorAnnotation(coordinate: displayCursor)
                 context.coordinator.cursorAnnotation = pin
                 mapView.addAnnotation(pin)
             }
@@ -1265,7 +1270,10 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
         self.maxAltitude = max(self.minAltitude + 1.0, alts.max() ?? 50.0)
 
         let segMPs = splitSegs.map { seg in
-            seg.map { MKMapPoint(CLLocationCoordinate2D(latitude: $0.latitude, longitude: $0.longitude)) }
+            seg.map { pt in
+                let d = TripGeoMath.toDisplayCoordinate(latitude: pt.latitude, longitude: pt.longitude)
+                return MKMapPoint(CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude))
+            }
         }
         self.segmentMapPoints = segMPs
 
