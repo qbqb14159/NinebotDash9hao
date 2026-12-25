@@ -4196,9 +4196,14 @@ final class SmartBMSTests: XCTestCase {
 
             // Channel B also silent -> all channels exhausted -> client disconnects and schedules reconnect retry
             nowUptime += 15.0
-            let expExhaust = expectation(description: "all channels exhausted triggers reconnect")
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { expExhaust.fulfill() }
-            wait(for: [expExhaust], timeout: 2.0)
+            let deadline = Date().addingTimeInterval(1.5)
+            while Date() < deadline {
+                client.syncBarrier()
+                if transport.disconnectCalls >= 1 && transport.connectCalls >= 2 {
+                    break
+                }
+                Thread.sleep(forTimeInterval: 0.05)
+            }
             client.syncBarrier()
 
             XCTAssertGreaterThanOrEqual(transport.disconnectCalls, 1)
