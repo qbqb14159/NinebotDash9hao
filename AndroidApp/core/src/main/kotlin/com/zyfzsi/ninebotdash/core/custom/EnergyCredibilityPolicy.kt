@@ -282,6 +282,12 @@ class YanyangPollScheduler {
             if (consecutiveSuccessesSinceFallback >= EnergyCredibilityPolicy.YANYANG_RECOVERY_SUCCESS_THRESHOLD) {
                 isFallbackDegraded = false
                 consecutiveSuccessesSinceFallback = 0
+                CustomDiagnosticLogStore.shared.info(
+                    module = CustomDiagModule.YYBMS,
+                    event = "yanyang_poll_recovered",
+                    message = "彦阳 BMS 轮询已从降级恢复",
+                    kv = mapOf("group" to group.name)
+                )
             }
         }
     }
@@ -291,8 +297,20 @@ class YanyangPollScheduler {
         val ignored = nowSec
         consecutiveTimeouts += 1
         consecutiveSuccessesSinceFallback = 0
+        val wasDegraded = isFallbackDegraded
         if (consecutiveTimeouts >= EnergyCredibilityPolicy.YANYANG_CONSECUTIVE_TIMEOUT_FALLBACK_THRESHOLD) {
             isFallbackDegraded = true
+            if (!wasDegraded) {
+                CustomDiagnosticLogStore.shared.warn(
+                    module = CustomDiagModule.YYBMS,
+                    event = "yanyang_poll_degraded",
+                    message = "彦阳 BMS 连续超时触发轮询降级",
+                    kv = mapOf(
+                        "timeouts" to consecutiveTimeouts.toString(),
+                        "fallbackSec" to EnergyCredibilityPolicy.YANYANG_FALLBACK_PACK_INTERVAL_SEC.toString()
+                    )
+                )
+            }
         }
     }
 

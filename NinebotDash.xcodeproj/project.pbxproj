@@ -46,6 +46,9 @@
 		EC69BB88EE4DD50D7C3F62E0 /* YanxinControllerDriver.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11FEAB7A480E549D93DEF986 /* YanxinControllerDriver.swift */; };
 		C0D53E1F43AB4B3DBC8B0E27 /* AmapHDTileFetcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */; };
 		CBDD9A9E4DED1F6FE8AE6828 /* CastStartupDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4ECBCA026734C19EAA57A0E8 /* CastStartupDiagnostics.swift */; };
+		795959C0D3FF803C0E17CD3C /* CustomDiagnosticAggregator.swift in Sources */ = {isa = PBXBuildFile; fileRef = CF7B4CFC527BE37F3B688479 /* CustomDiagnosticAggregator.swift */; };
+		E566EC443AE4115CF52C6884 /* CustomDiagnosticBundleExporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED681A2901B3C3C5CC16DA02 /* CustomDiagnosticBundleExporter.swift */; };
+		ABBDED1730108028DD38CD2E /* CustomDiagnosticLogStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3FFD2F992C9F8A327B6EFDAB /* CustomDiagnosticLogStore.swift */; };
 		C0D0075782FBBD8EE50DB840 /* CustomOverlayHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = EF8C11EB7928A5D7D0B19DA7 /* CustomOverlayHub.swift */; };
 		C67F9AF39154B3E290F6AF34 /* CustomPreinstalledThemeInstaller.swift in Sources */ = {isa = PBXBuildFile; fileRef = DC145681E3ADDA805EB88023 /* CustomPreinstalledThemeInstaller.swift */; };
 		4991EC0D137DD05AF0522237 /* CustomRideSessionHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8E80EAC5320B721A44190B4C /* CustomRideSessionHub.swift */; };
@@ -62,6 +65,7 @@
 		5BA72E79AB2B26820D344BC7 /* ReconnectBackoffPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9400BC784AC11E35AF5CD217 /* ReconnectBackoffPolicy.swift */; };
 		19BBCFA0E19C01FDDB2D1774 /* RideBatteryAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 670A5F83FA7ADA9C224A7BBF /* RideBatteryAnalytics.swift */; };
 		A479DEA588BEB1AE4FFA32CA /* RideBehaviorAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1F1E94F2EC8F119FA16E82C /* RideBehaviorAnalytics.swift */; };
+		442A0B1F3624BD634EB82D9B /* RideElevationAccumulator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 086FDCC22CBB117DE41E2720 /* RideElevationAccumulator.swift */; };
 		6BC4CC7397212C9722070D41 /* RideExtensionModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73A8AB0F15CFEED1F2C7C5DC /* RideExtensionModels.swift */; };
 		BC4BA19855B661735C6F9BEA /* RideHistoryAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 557A06995A2F611C44722346 /* RideHistoryAnalytics.swift */; };
 		D5DBA12CA407C3080FE0DC85 /* RidePeriodicReportEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0983227FC004F81906753BD0 /* RidePeriodicReportEngine.swift */; };
@@ -69,7 +73,6 @@
 		C7C027D0B77AFF42A97C7EF0 /* RidePowerEnergyAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 703F1A95BB181B424271324C /* RidePowerEnergyAnalytics.swift */; };
 		0F579298943CE8D44ADCEC0F /* RideProAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = A22B89EEBA51944D8D169034 /* RideProAnalytics.swift */; };
 		59D1F40D2313D6DA4971FEB2 /* RideSplitAnalytics.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE2D49F6FE68D9C944321494 /* RideSplitAnalytics.swift */; };
-		A7E1C40D2313D6DA4971FEB2 /* RideElevationAccumulator.swift in Sources */ = {isa = PBXBuildFile; fileRef = A7E1C4F6FE68D9C944321494 /* RideElevationAccumulator.swift */; };
 		649A155AF941910F712B1139 /* SafetyGuardianOverlay.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */; };
 		493A04DF2563C2E237502B9A /* TripArchiveTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = D93543CA405780072B5E2B98 /* TripArchiveTransfer.swift */; };
 		7152E05F4D60F701F3E0734F /* TripDraftCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62EC3C7B3042787C21A3112E /* TripDraftCoordinator.swift */; };
@@ -166,6 +169,7 @@
 		7700BF7AD9821E2EF80CBBAB /* CoreBluetoothTransport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6AA45959B827CC7286577649 /* CoreBluetoothTransport.swift */; };
 		B61686B53CB4B848263B865F /* AppleMapTileProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = AB8CE87C7ABA2C181C6F5A72 /* AppleMapTileProvider.swift */; };
 		00674EF3EBF1B18973E1C03F /* CustomDesignSystem.swift in Sources */ = {isa = PBXBuildFile; fileRef = C11C4525C01DBEB0711B343B /* CustomDesignSystem.swift */; };
+		96F94EFBB9D0ECD20F1D4B38 /* CustomDiagnosticsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 21328A38B7A77EBFCEB887EF /* CustomDiagnosticsView.swift */; };
 		9AF2DF05E7A562F2021687B9 /* CustomFeatureStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04B9BFD52F332412DFC5A790 /* CustomFeatureStore.swift */; };
 		1F5D299057BDFF4589880B58 /* CustomRootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0571BB6F973A50178D428B6E /* CustomRootView.swift */; };
 		37C2DE0B694F173626D91AD4 /* NavigationEnergyCardView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9582337862A2C16F29D28467 /* NavigationEnergyCardView.swift */; };
@@ -352,6 +356,9 @@
 		11FEAB7A480E549D93DEF986 /* YanxinControllerDriver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "YanxinControllerDriver.swift"; path = "Sources/NinebotDashCore/Controllers/YanxinControllerDriver.swift"; sourceTree = "<group>"; };
 		334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AmapHDTileFetcher.swift"; path = "Sources/NinebotDashCore/Custom/AmapHDTileFetcher.swift"; sourceTree = "<group>"; };
 		4ECBCA026734C19EAA57A0E8 /* CastStartupDiagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CastStartupDiagnostics.swift"; path = "Sources/NinebotDashCore/Custom/CastStartupDiagnostics.swift"; sourceTree = "<group>"; };
+		CF7B4CFC527BE37F3B688479 /* CustomDiagnosticAggregator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomDiagnosticAggregator.swift"; path = "Sources/NinebotDashCore/Custom/CustomDiagnosticAggregator.swift"; sourceTree = "<group>"; };
+		ED681A2901B3C3C5CC16DA02 /* CustomDiagnosticBundleExporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomDiagnosticBundleExporter.swift"; path = "Sources/NinebotDashCore/Custom/CustomDiagnosticBundleExporter.swift"; sourceTree = "<group>"; };
+		3FFD2F992C9F8A327B6EFDAB /* CustomDiagnosticLogStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomDiagnosticLogStore.swift"; path = "Sources/NinebotDashCore/Custom/CustomDiagnosticLogStore.swift"; sourceTree = "<group>"; };
 		EF8C11EB7928A5D7D0B19DA7 /* CustomOverlayHub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomOverlayHub.swift"; path = "Sources/NinebotDashCore/Custom/CustomOverlayHub.swift"; sourceTree = "<group>"; };
 		DC145681E3ADDA805EB88023 /* CustomPreinstalledThemeInstaller.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomPreinstalledThemeInstaller.swift"; path = "Sources/NinebotDashCore/Custom/CustomPreinstalledThemeInstaller.swift"; sourceTree = "<group>"; };
 		8E80EAC5320B721A44190B4C /* CustomRideSessionHub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomRideSessionHub.swift"; path = "Sources/NinebotDashCore/Custom/CustomRideSessionHub.swift"; sourceTree = "<group>"; };
@@ -368,6 +375,7 @@
 		9400BC784AC11E35AF5CD217 /* ReconnectBackoffPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "ReconnectBackoffPolicy.swift"; path = "Sources/NinebotDashCore/Custom/ReconnectBackoffPolicy.swift"; sourceTree = "<group>"; };
 		670A5F83FA7ADA9C224A7BBF /* RideBatteryAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideBatteryAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RideBatteryAnalytics.swift"; sourceTree = "<group>"; };
 		A1F1E94F2EC8F119FA16E82C /* RideBehaviorAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideBehaviorAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RideBehaviorAnalytics.swift"; sourceTree = "<group>"; };
+		086FDCC22CBB117DE41E2720 /* RideElevationAccumulator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideElevationAccumulator.swift"; path = "Sources/NinebotDashCore/Custom/RideElevationAccumulator.swift"; sourceTree = "<group>"; };
 		73A8AB0F15CFEED1F2C7C5DC /* RideExtensionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideExtensionModels.swift"; path = "Sources/NinebotDashCore/Custom/RideExtensionModels.swift"; sourceTree = "<group>"; };
 		557A06995A2F611C44722346 /* RideHistoryAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideHistoryAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RideHistoryAnalytics.swift"; sourceTree = "<group>"; };
 		0983227FC004F81906753BD0 /* RidePeriodicReportEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RidePeriodicReportEngine.swift"; path = "Sources/NinebotDashCore/Custom/RidePeriodicReportEngine.swift"; sourceTree = "<group>"; };
@@ -375,7 +383,6 @@
 		703F1A95BB181B424271324C /* RidePowerEnergyAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RidePowerEnergyAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RidePowerEnergyAnalytics.swift"; sourceTree = "<group>"; };
 		A22B89EEBA51944D8D169034 /* RideProAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideProAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RideProAnalytics.swift"; sourceTree = "<group>"; };
 		FE2D49F6FE68D9C944321494 /* RideSplitAnalytics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideSplitAnalytics.swift"; path = "Sources/NinebotDashCore/Custom/RideSplitAnalytics.swift"; sourceTree = "<group>"; };
-		A7E1C4F6FE68D9C944321494 /* RideElevationAccumulator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "RideElevationAccumulator.swift"; path = "Sources/NinebotDashCore/Custom/RideElevationAccumulator.swift"; sourceTree = "<group>"; };
 		9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "SafetyGuardianOverlay.swift"; path = "Sources/NinebotDashCore/Custom/SafetyGuardianOverlay.swift"; sourceTree = "<group>"; };
 		D93543CA405780072B5E2B98 /* TripArchiveTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TripArchiveTransfer.swift"; path = "Sources/NinebotDashCore/Custom/TripArchiveTransfer.swift"; sourceTree = "<group>"; };
 		62EC3C7B3042787C21A3112E /* TripDraftCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TripDraftCoordinator.swift"; path = "Sources/NinebotDashCore/Custom/TripDraftCoordinator.swift"; sourceTree = "<group>"; };
@@ -472,6 +479,7 @@
 		6AA45959B827CC7286577649 /* CoreBluetoothTransport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CoreBluetoothTransport.swift"; path = "iOSApp/CoreBluetoothTransport.swift"; sourceTree = "<group>"; };
 		AB8CE87C7ABA2C181C6F5A72 /* AppleMapTileProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AppleMapTileProvider.swift"; path = "iOSApp/CustomUI/AppleMapTileProvider.swift"; sourceTree = "<group>"; };
 		C11C4525C01DBEB0711B343B /* CustomDesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomDesignSystem.swift"; path = "iOSApp/CustomUI/CustomDesignSystem.swift"; sourceTree = "<group>"; };
+		21328A38B7A77EBFCEB887EF /* CustomDiagnosticsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomDiagnosticsView.swift"; path = "iOSApp/CustomUI/CustomDiagnosticsView.swift"; sourceTree = "<group>"; };
 		04B9BFD52F332412DFC5A790 /* CustomFeatureStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomFeatureStore.swift"; path = "iOSApp/CustomUI/CustomFeatureStore.swift"; sourceTree = "<group>"; };
 		0571BB6F973A50178D428B6E /* CustomRootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "CustomRootView.swift"; path = "iOSApp/CustomUI/CustomRootView.swift"; sourceTree = "<group>"; };
 		9582337862A2C16F29D28467 /* NavigationEnergyCardView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "NavigationEnergyCardView.swift"; path = "iOSApp/CustomUI/NavigationEnergyCardView.swift"; sourceTree = "<group>"; };
@@ -679,6 +687,9 @@
 				11FEAB7A480E549D93DEF986 /* YanxinControllerDriver.swift */,
 				334D9A682F56EEA2AC4C4C63 /* AmapHDTileFetcher.swift */,
 				4ECBCA026734C19EAA57A0E8 /* CastStartupDiagnostics.swift */,
+				CF7B4CFC527BE37F3B688479 /* CustomDiagnosticAggregator.swift */,
+				ED681A2901B3C3C5CC16DA02 /* CustomDiagnosticBundleExporter.swift */,
+				3FFD2F992C9F8A327B6EFDAB /* CustomDiagnosticLogStore.swift */,
 				EF8C11EB7928A5D7D0B19DA7 /* CustomOverlayHub.swift */,
 				DC145681E3ADDA805EB88023 /* CustomPreinstalledThemeInstaller.swift */,
 				8E80EAC5320B721A44190B4C /* CustomRideSessionHub.swift */,
@@ -695,6 +706,7 @@
 				9400BC784AC11E35AF5CD217 /* ReconnectBackoffPolicy.swift */,
 				670A5F83FA7ADA9C224A7BBF /* RideBatteryAnalytics.swift */,
 				A1F1E94F2EC8F119FA16E82C /* RideBehaviorAnalytics.swift */,
+				086FDCC22CBB117DE41E2720 /* RideElevationAccumulator.swift */,
 				73A8AB0F15CFEED1F2C7C5DC /* RideExtensionModels.swift */,
 				557A06995A2F611C44722346 /* RideHistoryAnalytics.swift */,
 				0983227FC004F81906753BD0 /* RidePeriodicReportEngine.swift */,
@@ -702,7 +714,6 @@
 				703F1A95BB181B424271324C /* RidePowerEnergyAnalytics.swift */,
 				A22B89EEBA51944D8D169034 /* RideProAnalytics.swift */,
 				FE2D49F6FE68D9C944321494 /* RideSplitAnalytics.swift */,
-				A7E1C4F6FE68D9C944321494 /* RideElevationAccumulator.swift */,
 				9E028D8C2885611A745640F5 /* SafetyGuardianOverlay.swift */,
 				D93543CA405780072B5E2B98 /* TripArchiveTransfer.swift */,
 				62EC3C7B3042787C21A3112E /* TripDraftCoordinator.swift */,
@@ -921,6 +932,7 @@
 				6AA45959B827CC7286577649 /* CoreBluetoothTransport.swift */,
 				AB8CE87C7ABA2C181C6F5A72 /* AppleMapTileProvider.swift */,
 				C11C4525C01DBEB0711B343B /* CustomDesignSystem.swift */,
+				21328A38B7A77EBFCEB887EF /* CustomDiagnosticsView.swift */,
 				04B9BFD52F332412DFC5A790 /* CustomFeatureStore.swift */,
 				0571BB6F973A50178D428B6E /* CustomRootView.swift */,
 				9582337862A2C16F29D28467 /* NavigationEnergyCardView.swift */,
@@ -1183,6 +1195,9 @@
 				EC69BB88EE4DD50D7C3F62E0 /* YanxinControllerDriver.swift in Sources */,
 				C0D53E1F43AB4B3DBC8B0E27 /* AmapHDTileFetcher.swift in Sources */,
 				CBDD9A9E4DED1F6FE8AE6828 /* CastStartupDiagnostics.swift in Sources */,
+				795959C0D3FF803C0E17CD3C /* CustomDiagnosticAggregator.swift in Sources */,
+				E566EC443AE4115CF52C6884 /* CustomDiagnosticBundleExporter.swift in Sources */,
+				ABBDED1730108028DD38CD2E /* CustomDiagnosticLogStore.swift in Sources */,
 				C0D0075782FBBD8EE50DB840 /* CustomOverlayHub.swift in Sources */,
 				C67F9AF39154B3E290F6AF34 /* CustomPreinstalledThemeInstaller.swift in Sources */,
 				4991EC0D137DD05AF0522237 /* CustomRideSessionHub.swift in Sources */,
@@ -1199,6 +1214,7 @@
 				5BA72E79AB2B26820D344BC7 /* ReconnectBackoffPolicy.swift in Sources */,
 				19BBCFA0E19C01FDDB2D1774 /* RideBatteryAnalytics.swift in Sources */,
 				A479DEA588BEB1AE4FFA32CA /* RideBehaviorAnalytics.swift in Sources */,
+				442A0B1F3624BD634EB82D9B /* RideElevationAccumulator.swift in Sources */,
 				6BC4CC7397212C9722070D41 /* RideExtensionModels.swift in Sources */,
 				BC4BA19855B661735C6F9BEA /* RideHistoryAnalytics.swift in Sources */,
 				D5DBA12CA407C3080FE0DC85 /* RidePeriodicReportEngine.swift in Sources */,
@@ -1206,7 +1222,6 @@
 				C7C027D0B77AFF42A97C7EF0 /* RidePowerEnergyAnalytics.swift in Sources */,
 				0F579298943CE8D44ADCEC0F /* RideProAnalytics.swift in Sources */,
 				59D1F40D2313D6DA4971FEB2 /* RideSplitAnalytics.swift in Sources */,
-				A7E1C40D2313D6DA4971FEB2 /* RideElevationAccumulator.swift in Sources */,
 				649A155AF941910F712B1139 /* SafetyGuardianOverlay.swift in Sources */,
 				493A04DF2563C2E237502B9A /* TripArchiveTransfer.swift in Sources */,
 				7152E05F4D60F701F3E0734F /* TripDraftCoordinator.swift in Sources */,
@@ -1303,6 +1318,7 @@
 				7700BF7AD9821E2EF80CBBAB /* CoreBluetoothTransport.swift in Sources */,
 				B61686B53CB4B848263B865F /* AppleMapTileProvider.swift in Sources */,
 				00674EF3EBF1B18973E1C03F /* CustomDesignSystem.swift in Sources */,
+				96F94EFBB9D0ECD20F1D4B38 /* CustomDiagnosticsView.swift in Sources */,
 				9AF2DF05E7A562F2021687B9 /* CustomFeatureStore.swift in Sources */,
 				1F5D299057BDFF4589880B58 /* CustomRootView.swift in Sources */,
 				37C2DE0B694F173626D91AD4 /* NavigationEnergyCardView.swift in Sources */,

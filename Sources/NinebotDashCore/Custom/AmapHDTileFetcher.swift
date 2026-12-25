@@ -158,6 +158,13 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
         return ctx.makeImage()
     }
 
+    private let tileErrorAggregator = CustomDiagnosticAggregator(
+        module: .navTile,
+        eventName: "amap_tile_fetch_errors",
+        level: .warn,
+        windowSec: 30.0
+    )
+
     private func fetchSingleScale2Tile(x: Int, y: Int, z: Int, styleMode: MapTileStyleMode) async -> CGImage? {
         let key = "\(styleMode.rawValue)_\(z)_\(x)_\(y)"
         if let hit = lookupTile(key) {
@@ -178,9 +185,14 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
         req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         do {
             let (data, resp) = try await session.data(for: req)
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let src = CGImageSourceCreateWithData(data as CFData, nil),
+            let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1
+            guard statusCode == 200 else {
+                tileErrorAggregator.recordError(category: "http_\(statusCode)")
+                return nil
+            }
+            guard let src = CGImageSourceCreateWithData(data as CFData, nil),
                   let raw = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
+                tileErrorAggregator.recordError(category: "image_decode_failed")
                 return nil
             }
             let styled: CGImage
@@ -193,6 +205,8 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
             storeTile(key, image: styled)
             return styled
         } catch {
+            let nsErr = error as NSError
+            tileErrorAggregator.recordError(category: "\(nsErr.domain)_\(nsErr.code)")
             return nil
         }
     }

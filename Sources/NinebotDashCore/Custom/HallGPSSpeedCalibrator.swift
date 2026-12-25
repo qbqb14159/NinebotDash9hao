@@ -236,6 +236,12 @@ public final class HallGPSSpeedCalibrator {
     private var lastPromptedAt: TimeInterval = -.infinity
     private var ignoredMultiplier: Double?
     private var lastConsumedGPSSampleTimestamp: TimeInterval?
+    private let rejectionAggregator = CustomDiagnosticAggregator(
+        module: .sched,
+        eventName: "hall_cal_rejections",
+        level: .info,
+        windowSec: 60.0
+    )
 
     public init(config: Config = Config()) {
         self.config = config
@@ -477,6 +483,12 @@ public final class HallGPSSpeedCalibrator {
         lastPromptedAt = uptime
         window.removeAll(keepingCapacity: true)
         diagnostics.acceptedWindowCount = 0
+        CustomDiagnosticLogStore.shared.info(
+            .sched,
+            "hall_cal_applied",
+            "用户应用霍尔车速校准倍率",
+            kv: ["uptime_s": String(format: "%.1f", uptime)]
+        )
     }
 
     /// 喂入一条独立 GPS + 原始霍尔配对样本（建议 1Hz 随 GPS 更新调用）。
@@ -489,14 +501,14 @@ public final class HallGPSSpeedCalibrator {
         // Deduplicate: never consume the exact same underlying GPS fix more than once.
         if let sampleTs = sample.gpsSampleTimestamp {
             guard sampleTs.isFinite else {
-                recordRejection(.invalidValues, resetSteadyWindow: true)
+                recordRejection(.invalidValues, resetSteadyWindow: true, atUptime: sample.uptime)
                 return nil
             }
             if let lastTs = lastConsumedGPSSampleTimestamp, abs(sampleTs - lastTs) < 1e-4 {
                 return nil
             }
             if let lastTs = lastConsumedGPSSampleTimestamp, sampleTs < lastTs {
-                recordRejection(.duplicateOrOutOfOrderGPS, resetSteadyWindow: false)
+                recordRejection(.duplicateOrOutOfOrderGPS, resetSteadyWindow: false, atUptime: sample.uptime)
                 return nil
             }
             // Mark this unique GPS fix as seen so higher-frequency render ticks do not re-evaluate it.
@@ -504,7 +516,7 @@ public final class HallGPSSpeedCalibrator {
         }
 
         if let rejection = validateSampleEligibility(sample) {
-            recordRejection(rejection, resetSteadyWindow: true)
+            recordRejection(rejection, resetSteadyWindow: true, atUptime: sample.uptime)
             return nil
         }
 
@@ -518,7 +530,7 @@ public final class HallGPSSpeedCalibrator {
             guard let aligned = alignedRawHallSpeed(atTargetUptime: gpsObsUptime) else {
                 diagnostics.lastAlignmentMode = .unavailable
                 diagnostics.lastResidualOffsetSeconds = nil
-                recordRejection(.timeAlignmentUnavailable, resetSteadyWindow: true)
+                recordRejection(.timeAlignmentUnavailable, resetSteadyWindow: true, atUptime: sample.uptime)
                 return nil
             }
             effectiveRawHallKmh = aligned.alignedRawHallSpeedKmh
@@ -536,7 +548,7 @@ public final class HallGPSSpeedCalibrator {
             guard rawSkew <= max(0.0, config.maxDirectAlignmentSkewSeconds) else {
                 diagnostics.lastAlignmentMode = .unavailable
                 diagnostics.lastResidualOffsetSeconds = rawSkew
-                recordRejection(.timeAlignmentUnavailable, resetSteadyWindow: true)
+                recordRejection(.timeAlignmentUnavailable, resetSteadyWindow: true, atUptime: sample.uptime)
                 return nil
             }
             effectiveRawHallKmh = sample.rawHallSpeedKmh
@@ -546,7 +558,7 @@ public final class HallGPSSpeedCalibrator {
         }
 
         guard effectiveRawHallKmh.isFinite, effectiveRawHallKmh >= config.minRawHallSpeedKmh else {
-            recordRejection(.speedTooLow, resetSteadyWindow: true)
+            recordRejection(.speedTooLow, resetSteadyWindow: true, atUptime: sample.uptime)
             return nil
         }
 
@@ -556,16 +568,17 @@ public final class HallGPSSpeedCalibrator {
         }
         // 忽略时间回退或同拍重复样本（至少间隔 0.4 秒以确保独立 GPS 观测量）
         if let last = window.last, sample.uptime - last.uptime < 0.4 {
-            recordRejection(.sampleTooFrequent, resetSteadyWindow: false)
+            recordRejection(.sampleTooFrequent, resetSteadyWindow: false, atUptime: sample.uptime)
             return nil
         }
 
         // 严格：被除数 = GPS 车速，除数 = 对齐后的原始未校准霍尔车速
         let ratio = sample.gpsSpeedKmh / effectiveRawHallKmh
         guard ratio.isFinite, ratio >= Self.minMultiplier, ratio <= Self.maxMultiplier else {
-            recordRejection(.ratioOutOfBounds, resetSteadyWindow: true)
+            recordRejection(.ratioOutOfBounds, resetSteadyWindow: true, atUptime: sample.uptime)
             return nil
         }
+        rejectionAggregator.recordSample(atUptime: sample.uptime)
 
         let point = WindowPoint(
             uptime: sample.uptime,
@@ -640,6 +653,17 @@ public final class HallGPSSpeedCalibrator {
         window.removeAll(keepingCapacity: true)
         diagnostics.acceptedWindowCount = 0
 
+        CustomDiagnosticLogStore.shared.info(
+            .sched,
+            "hall_cal_suggested",
+            "霍尔速度标定生成推荐倍率",
+            kv: [
+                "suggested": String(format: "%.3f", suggested),
+                "current": String(format: "%.3f", current),
+                "samples": "\(count)",
+                "spread": String(format: "%.4f", spreadRatio),
+            ]
+        )
         return CalibrationSuggestion(
             suggestedMultiplier: suggested,
             currentMultiplier: current,
@@ -650,9 +674,10 @@ public final class HallGPSSpeedCalibrator {
         )
     }
 
-    private func recordRejection(_ reason: SampleRejectionReason, resetSteadyWindow: Bool) {
+    private func recordRejection(_ reason: SampleRejectionReason, resetSteadyWindow: Bool, atUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         diagnostics.totalRejectedSamples += 1
         diagnostics.lastRejectionReason = reason
+        rejectionAggregator.recordError(category: reason.rawValue, atUptime: atUptime)
         if resetSteadyWindow {
             window.removeAll(keepingCapacity: true)
             diagnostics.acceptedWindowCount = 0

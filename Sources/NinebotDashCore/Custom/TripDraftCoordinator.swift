@@ -639,12 +639,26 @@ public final class TripDraftCoordinator: @unchecked Sendable {
             let persistenceError = TripPersistenceError.classify(error)
             let failureCount = (draftFlushFailureCountBySessionId[sid] ?? 0) + 1
             draftFlushFailureCountBySessionId[sid] = failureCount
+            var delayApplied = 0.0
             let backoffs = config.draftFlushFailureBackoffSec
             if !backoffs.isEmpty {
                 let idx = min(failureCount - 1, backoffs.count - 1)
                 let delay = max(0.0, backoffs[idx])
+                delayApplied = delay
                 draftFlushNextAllowedAtBySessionId[sid] = now + delay
             }
+            CustomDiagnosticLogStore.shared.log(
+                level: .warn,
+                module: .tripIO,
+                event: "draft_flush_failed",
+                message: "Trip draft flush failed (attempt #\(failureCount)): \(persistenceError.userFacingMessage)",
+                sessionId: sid,
+                kv: [
+                    "failures": "\(failureCount)",
+                    "backoff_s": String(format: "%.1f", delayApplied),
+                    "error": error.localizedDescription
+                ]
+            )
             lastErrorMessage = persistenceError.userFacingMessage
             emitStateOnIOQueue()
             return false
@@ -907,6 +921,17 @@ public final class TripDraftCoordinator: @unchecked Sendable {
             return .success(trip)
         } catch {
             let persistenceError = TripPersistenceError.classify(error)
+            CustomDiagnosticLogStore.shared.log(
+                level: .error,
+                module: .tripIO,
+                event: "archive_save_failed",
+                message: "Formal trip archive save failed: \(persistenceError.userFacingMessage)",
+                sessionId: sid,
+                kv: [
+                    "attempt": "\(initialAttempt)",
+                    "error": error.localizedDescription
+                ]
+            )
             return recordArchiveFailureOnIOQueue(
                 sessionId: sid,
                 tripForDisplay: trip,

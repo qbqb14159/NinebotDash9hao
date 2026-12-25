@@ -11,6 +11,9 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Rect
 import android.graphics.RectF
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticAggregator
 import com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath
 import com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
@@ -57,6 +60,12 @@ class AmapHDTileFetcher(private val appContext: Context) {
     private val tileExecutor = Executors.newFixedThreadPool(4) { r ->
         Thread(r, "NinebotDash-AmapHDTile").apply { isDaemon = true }
     }
+    private val errorAggregator = CustomDiagnosticAggregator(
+        module = CustomDiagModule.NAV_TILE,
+        eventName = "amap_tile_fetch_errors",
+        level = CustomDiagLevel.WARN,
+        windowSec = 30.0
+    )
 
     /**
      * 拉取并拼接覆盖 `cell` 的高清 2x 瓦片图（逻辑覆盖 `sizePx` 个 Web Mercator 像素，输出像素为 `sizePx * 2`）。
@@ -191,15 +200,25 @@ class AmapHDTileFetcher(private val appContext: Context) {
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "Mozilla/5.0")
             }
-            if (conn.responseCode != 200) return null
+            if (conn.responseCode != 200) {
+                errorAggregator.recordError("http_${conn.responseCode}")
+                return null
+            }
             val bytes = conn.inputStream.use { it.readBytes() }
-            if (bytes.isEmpty()) return null
+            if (bytes.isEmpty()) {
+                errorAggregator.recordError("empty_body")
+                return null
+            }
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
-            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+            val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: run {
+                errorAggregator.recordError("decode_failed")
+                return null
+            }
             if (raw.width <= 0 || raw.height <= 0) {
                 raw.recycle()
+                errorAggregator.recordError("invalid_dim")
                 return null
             }
             val styled = when (styleMode) {
@@ -211,8 +230,10 @@ class AmapHDTileFetcher(private val appContext: Context) {
                 AndroidDarkMapTileManager.StyleMode.ORIGINAL_DAYLIGHT -> raw
             }
             storeTile(key, styled)
+            errorAggregator.recordSample()
             styled
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            errorAggregator.recordError(t.javaClass.simpleName)
             null
         } finally {
             conn?.disconnect()

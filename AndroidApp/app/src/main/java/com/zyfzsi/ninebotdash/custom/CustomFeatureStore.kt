@@ -306,6 +306,15 @@ class CustomFeatureStore internal constructor(
         )
         uiState = _uiState.asStateFlow()
         isInitialized = true
+        runCatching {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.configure(
+                directory = File(appContext.filesDir, "CustomDiagnostics"),
+                persistence = SharedPrefsCustomDiagPersistence(prefs)
+            )
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.setActiveSessionId(
+                CustomRideSessionHub.shared.currentSessionId
+            )
+        }
         syncSafetyGuardianConfig()
         syncRideSessionConfig()
         syncOdometerCalibrationToHub()
@@ -1241,6 +1250,100 @@ class CustomFeatureStore internal constructor(
             calibrator.resetAll()
         }
         _uiState.update { it.copy(pendingCalibrationSuggestion = null) }
+    }
+
+    fun buildCustomDiagnosticManifestContext(
+        runtime: DashboardRuntime? = boundRuntimeRef?.get()
+    ): com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticManifestContext {
+        val state = _uiState.value
+        val tombstoneCount = runCatching {
+            tripDraftCoordinator.deletedMarkersRootDir.listFiles()?.count { it.isFile } ?: 0
+        }.getOrDefault(0)
+        val flags = linkedMapOf(
+            "releaseTag" to com.zyfzsi.ninebotdash.BuildConfig.CUSTOM_RELEASE_TAG.trim(),
+            "autoStopOnPowerOff" to state.autoStopOnPowerOffEnabled.toString(),
+            "safetyGuardian" to state.safetyGuardianEnabled.toString(),
+            "hallAutoCalibrate" to state.hallAutoCalibrateEnabled.toString(),
+            "odometerFollowsHall" to state.odometerFollowsHallMultiplier.toString(),
+            "mapTileProvider" to state.mapTileProvider.rawValue,
+            "uiStyleMode" to state.uiStyleMode.rawValue,
+            "redactLogs" to (runtime?.uiState?.value?.redactDiagnosticLogs?.toString() ?: "true")
+        )
+        return com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticManifestContext(
+            appVersion = com.zyfzsi.ninebotdash.BuildConfig.VERSION_NAME,
+            buildNumber = com.zyfzsi.ninebotdash.BuildConfig.VERSION_CODE.toString(),
+            deviceModel = "${android.os.Build.MANUFACTURER} ${android.os.Build.MODEL}".trim(),
+            osVersion = "Android ${android.os.Build.VERSION.RELEASE} (API ${android.os.Build.VERSION.SDK_INT})",
+            activeDraftCount = state.recoverableTripDrafts.size,
+            pendingRetryCount = state.pendingFailedTrips.size,
+            tombstoneCount = tombstoneCount,
+            featureFlags = flags
+        )
+    }
+
+    fun exportCustomDiagnosticZipFile(runtime: DashboardRuntime): File? {
+        return try {
+            val exportDir = File(appContext.cacheDir, "exports").apply { mkdirs() }
+            val context = buildCustomDiagnosticManifestContext(runtime)
+            val file = com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticBundleExporter.exportZipBundle(
+                exportDir = exportDir,
+                store = com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared,
+                context = context,
+                upstreamLogStore = runtime.upstreamLogStoreForCustomDiag,
+                upstreamMetadata = runtime.upstreamExportMetadataForCustomDiag(),
+                redacted = runtime.uiState.value.redactDiagnosticLogs
+            )
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.THEME_EXT,
+                event = "custom_diag_zip_exported",
+                message = "已导出定制诊断日志压缩包",
+                kv = mapOf("file" to file.name, "bytes" to file.length().toString())
+            )
+            file
+        } catch (t: Throwable) {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.warn(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.THEME_EXT,
+                event = "custom_diag_zip_export_failed",
+                message = "导出定制诊断日志压缩包失败",
+                kv = mapOf("error" to (t.message ?: t.javaClass.simpleName))
+            )
+            null
+        }
+    }
+
+    fun buildCustomDiagnosticReadableText(runtime: DashboardRuntime): String {
+        val context = buildCustomDiagnosticManifestContext(runtime)
+        return com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticBundleExporter.buildReadableText(
+            store = com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared,
+            context = context,
+            redacted = runtime.uiState.value.redactDiagnosticLogs
+        )
+    }
+
+    private class SharedPrefsCustomDiagPersistence(
+        private val prefs: android.content.SharedPreferences
+    ) : com.zyfzsi.ninebotdash.core.custom.CustomDiagPersistence {
+        override fun getString(key: String): String? = prefs.getString(key, null)
+
+        override fun putString(key: String, value: String) {
+            prefs.edit().putString(key, value).apply()
+        }
+
+        override fun getDouble(key: String): Double? {
+            if (!prefs.contains(key)) return null
+            return runCatching {
+                prefs.getString(key, null)?.toDoubleOrNull()
+                    ?: java.lang.Double.longBitsToDouble(prefs.getLong(key, 0L))
+            }.getOrNull()
+        }
+
+        override fun putDouble(key: String, value: Double) {
+            prefs.edit().putString(key, value.toString()).apply()
+        }
+
+        override fun remove(key: String) {
+            prefs.edit().remove(key).apply()
+        }
     }
 
     private fun syncLiveParams() {

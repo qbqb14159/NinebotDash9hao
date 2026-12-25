@@ -5,6 +5,9 @@ package com.zyfzsi.ninebotdash.custom
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
 import com.zyfzsi.ninebotdash.core.hottheme.HotThemeSourceKind
 import com.zyfzsi.ninebotdash.renderer.hottheme.AndroidHotThemeStore
 
@@ -64,7 +67,14 @@ object CustomPreinstalledThemeInstaller {
                 val bytes = assets.open(spec.assetPath).use { it.readBytes() }
                 packages.add(spec to bytes)
             } catch (t: Throwable) {
-                missingErrors[spec.installId] = t.message ?: "无法读取资产 ${spec.assetPath}"
+                val errMsg = t.message ?: "无法读取资产 ${spec.assetPath}"
+                missingErrors[spec.installId] = errMsg
+                CustomDiagnosticLogStore.shared.log(
+                    CustomDiagLevel.WARN,
+                    CustomDiagModule.THEME_EXT,
+                    "preinstalled_theme_install_failed",
+                    kv = mapOf("installId" to spec.installId, "stage" to "asset_read", "error" to errMsg)
+                )
             }
         }
         val res = installPackagesIfNeeded(
@@ -114,8 +124,21 @@ object CustomPreinstalledThemeInstaller {
                     overrideInstallId = spec.installId
                 )
                 installedIds.add(installed.installId)
+                CustomDiagnosticLogStore.shared.log(
+                    CustomDiagLevel.INFO,
+                    CustomDiagModule.THEME_EXT,
+                    "preinstalled_theme_installed",
+                    kv = mapOf("installId" to installed.installId, "version" to spec.version)
+                )
             } catch (t: Throwable) {
-                failedErrors[spec.installId] = t.message ?: t.javaClass.simpleName
+                val errMsg = t.message ?: t.javaClass.simpleName
+                failedErrors[spec.installId] = errMsg
+                CustomDiagnosticLogStore.shared.log(
+                    CustomDiagLevel.WARN,
+                    CustomDiagModule.THEME_EXT,
+                    "preinstalled_theme_install_failed",
+                    kv = mapOf("installId" to spec.installId, "stage" to "install", "error" to errMsg)
+                )
             }
         }
 

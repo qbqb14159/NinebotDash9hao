@@ -72,29 +72,72 @@ class CastStartupDiagnostics {
 
     fun recordFirstFrameNonWhiteRatio(ratio: Double) {
         if (!ratio.isFinite()) return
+        val clamped = min(max(ratio, 0.0), 1.0)
+        val badge: String?
         synchronized(lock) {
             if (sessionStartedUptime <= 0.0 || firstFrameNonWhitePixelRatio != null) return
-            firstFrameNonWhitePixelRatio = min(max(ratio, 0.0), 1.0)
+            firstFrameNonWhitePixelRatio = clamped
+            badge = modelBadge
         }
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.CAST_BOOT,
+            "first_frame_nonwhite_ratio",
+            kv = mapOf(
+                "model" to (badge ?: ""),
+                "ratioPct" to String.format(Locale.US, "%.1f", clamped * 100.0)
+            )
+        )
     }
 
-    fun recordHeartbeatReply(uptime: Double): String? = synchronized(lock) {
-        if (sessionStartedUptime <= 0.0 || firstHeartbeatReplyUptime != null) return@synchronized null
-        firstHeartbeatReplyUptime = uptime
-        formatMilestoneLocked(event = "heartbeat_5013", uptime = uptime)
+    fun recordHeartbeatReply(uptime: Double): String? {
+        val line: String?
+        val dtMs: Int
+        val badge: String
+        synchronized(lock) {
+            if (sessionStartedUptime <= 0.0 || firstHeartbeatReplyUptime != null) return null
+            firstHeartbeatReplyUptime = uptime
+            dtMs = max(0, ((uptime - sessionStartedUptime) * 1000.0).roundToInt())
+            badge = modelBadge
+            line = formatMilestoneLocked(event = "heartbeat_5013", uptime = uptime)
+        }
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.CAST_BOOT,
+            "cast_milestone_heartbeat",
+            kv = mapOf("model" to badge, "dtMs" to dtMs.toString())
+        )
+        return line
     }
 
-    fun recordWakeAck(uptime: Double): String? = synchronized(lock) {
-        if (sessionStartedUptime <= 0.0 || firstWakeAckUptime != null) return@synchronized null
-        firstWakeAckUptime = uptime
-        formatMilestoneLocked(event = "ble_wake_0x71", uptime = uptime)
+    fun recordWakeAck(uptime: Double): String? {
+        val line: String?
+        val dtMs: Int
+        val badge: String
+        synchronized(lock) {
+            if (sessionStartedUptime <= 0.0 || firstWakeAckUptime != null) return null
+            firstWakeAckUptime = uptime
+            dtMs = max(0, ((uptime - sessionStartedUptime) * 1000.0).roundToInt())
+            badge = modelBadge
+            line = formatMilestoneLocked(event = "ble_wake_0x71", uptime = uptime)
+        }
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.CAST_BOOT,
+            "cast_milestone_wake_ack",
+            kv = mapOf("model" to badge, "dtMs" to dtMs.toString())
+        )
+        return line
     }
 
     fun recordFrameSent(isKeyframe: Boolean, uptime: Double): String? {
         if (!isKeyframe) return null
-        return synchronized(lock) {
-            if (sessionStartedUptime <= 0.0) return@synchronized null
-            var event: String? = null
+        var event: String? = null
+        val line: String?
+        val dtMs: Int
+        val badge: String
+        synchronized(lock) {
+            if (sessionStartedUptime <= 0.0) return null
             if (firstIDRSentUptime == null) {
                 firstIDRSentUptime = uptime
                 event = "first_idr"
@@ -107,8 +150,20 @@ class CastStartupDiagnostics {
                 postWakeIDRSentUptime = uptime
                 event = event ?: "post_wake_idr"
             }
-            event?.let { formatMilestoneLocked(event = it, uptime = uptime) }
+            val ev = event ?: return null
+            dtMs = max(0, ((uptime - sessionStartedUptime) * 1000.0).roundToInt())
+            badge = modelBadge
+            line = formatMilestoneLocked(event = ev, uptime = uptime)
         }
+        event?.let { ev ->
+            CustomDiagnosticLogStore.shared.log(
+                CustomDiagLevel.INFO,
+                CustomDiagModule.CAST_BOOT,
+                "cast_milestone_$ev",
+                kv = mapOf("model" to badge, "dtMs" to dtMs.toString())
+            )
+        }
+        return line
     }
 
     fun snapshot(): Snapshot = synchronized(lock) {

@@ -140,9 +140,17 @@ public final class YanyangBMSDriver: BMSDriver {
         explicitVehicleMoving = moving
     }
 
+    private let crcAggregator = CustomDiagnosticAggregator(
+        module: .yybms,
+        eventName: "crc_mismatch_summary",
+        level: .warn,
+        windowSec: 30.0
+    )
+
     public init() {}
 
     public func reset() {
+        crcAggregator.flush(reason: "driver_reset")
         frameBuffer.removeAll(keepingCapacity: true)
         pendingQuery = nil
         pendingQuerySentUptime = nil
@@ -341,6 +349,7 @@ public final class YanyangBMSDriver: BMSDriver {
                 let expectedCrc = BMSChecksum.crc16Modbus(frame[0..<(totalLen - 2)])
                 let actualCrc = BMSChecksum.readUInt16LE(frame, at: totalLen - 2)
                 if expectedCrc != actualCrc {
+                    crcAggregator.recordError(category: "data_frame_crc", atUptime: uptime)
                     frameBuffer.removeFirst()
                     result.droppedBytes += 1
                     continue
@@ -361,6 +370,7 @@ public final class YanyangBMSDriver: BMSDriver {
                 let expectedCrc = BMSChecksum.crc16Modbus(frame[0..<3])
                 let actualCrc = BMSChecksum.readUInt16LE(frame, at: 3)
                 if expectedCrc != actualCrc {
+                    crcAggregator.recordError(category: "exception_frame_crc", atUptime: uptime)
                     frameBuffer.removeFirst()
                     result.droppedBytes += 1
                     continue
@@ -425,6 +435,13 @@ public final class YanyangBMSDriver: BMSDriver {
                 stepQueue.removeAll { $0 == .socTempCap }
                 stepQueue.insert(contentsOf: [.tempsOnly, .capSocOnly], at: 0)
                 result.diagnosticMessage = String(format: "彦阳 BMS 寄存器 112..120 返回异常 0x%02X，已自动切换为分段读取", code)
+                CustomDiagnosticLogStore.shared.log(
+                    level: .warn,
+                    module: .yybms,
+                    event: "modbus_exception_split",
+                    message: "Yanyang BMS 112..120 Modbus exception 0x\(String(format: "%02X", code)), switched to split polling",
+                    kv: ["reg_group": "socTempCap", "code": String(format: "0x%02X", code)]
+                )
             }
         case .statusFault:
             if !splitStatusFault {
@@ -432,6 +449,13 @@ public final class YanyangBMSDriver: BMSDriver {
                 stepQueue.removeAll { $0 == .statusFault }
                 stepQueue.insert(contentsOf: [.runStateOnly, .warningsOnly], at: 0)
                 result.diagnosticMessage = String(format: "彦阳 BMS 寄存器 152..157 返回异常 0x%02X，已自动切换为分段读取", code)
+                CustomDiagnosticLogStore.shared.log(
+                    level: .warn,
+                    module: .yybms,
+                    event: "modbus_exception_split",
+                    message: "Yanyang BMS 152..157 Modbus exception 0x\(String(format: "%02X", code)), switched to split polling",
+                    kv: ["reg_group": "statusFault", "code": String(format: "0x%02X", code)]
+                )
             }
         case .hwType:
             hwTypeReceived = true

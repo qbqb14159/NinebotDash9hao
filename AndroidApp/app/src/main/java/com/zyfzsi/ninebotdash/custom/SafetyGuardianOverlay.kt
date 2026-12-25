@@ -4,6 +4,9 @@
 package com.zyfzsi.ninebotdash.custom
 
 import com.zyfzsi.ninebotdash.core.bms.BMSTelemetry
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.renderer.DashCanvas
 import com.zyfzsi.ninebotdash.renderer.DashColor
@@ -213,6 +216,27 @@ class SafetyGuardianState {
                 if (curActive == null || best.kind.priority > curActive.kind.priority) {
                     if (curActive != null) {
                         cooldownUntilByKind[curActive.kind] = atTimestampSec + max(1.0, config.cooldownSec)
+                        CustomDiagnosticLogStore.shared.log(
+                            CustomDiagLevel.WARN,
+                            CustomDiagModule.GUARD_HUD,
+                            "safety_alert_preempted",
+                            kv = mapOf(
+                                "prev" to curActive.kind.rawValue,
+                                "next" to best.kind.rawValue,
+                                "severity" to best.severity.name
+                            )
+                        )
+                    } else {
+                        CustomDiagnosticLogStore.shared.log(
+                            CustomDiagLevel.WARN,
+                            CustomDiagModule.GUARD_HUD,
+                            "safety_alert_triggered",
+                            kv = mapOf(
+                                "kind" to best.kind.rawValue,
+                                "severity" to best.severity.name,
+                                "detail" to best.detail
+                            )
+                        )
                     }
                     activeAlert = best
                     activeAlertExpiresAt = atTimestampSec + max(1.0, config.displayDurationSec)

@@ -153,6 +153,12 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
     private var lastPromptedAt: Double = Double.NEGATIVE_INFINITY
     private var ignoredMultiplier: Double? = null
     private var lastConsumedGPSSampleTimestamp: Double? = null
+    private val rejectionAggregator = CustomDiagnosticAggregator(
+        module = CustomDiagModule.SCHED,
+        eventName = "hall_cal_rejections",
+        level = CustomDiagLevel.DEBUG,
+        windowSec = 60.0
+    )
 
     /**
      * 记录一条带观测时间戳的原始未缩放霍尔车速样本，供 GPS 到达时按观测时间对齐插值。
@@ -268,6 +274,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
      * 保留冷却期、已忽略倍率与 GPS 去重游标，避免跨来源混算污染。
      */
     fun resetSamplingSession() {
+        rejectionAggregator.flush(reason = "reset_session")
         hallHistory.clear()
         window.clear()
         diagnostics = diagnostics.copy(
@@ -277,6 +284,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
     }
 
     fun resetAll() {
+        rejectionAggregator.flush(reason = "reset_all")
         hallHistory.clear()
         window.clear()
         lastPromptedAt = Double.NEGATIVE_INFINITY
@@ -303,13 +311,18 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
         lastPromptedAt = atUptime
         window.clear()
         diagnostics = diagnostics.copy(acceptedWindowCount = 0)
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.SCHED,
+            "hall_cal_applied"
+        )
     }
 
     fun ingest(sample: PairedSample, currentMultiplier: Double): CalibrationSuggestion? {
         val sampleTs = sample.gpsSampleTimestamp
         if (sampleTs != null) {
             if (!sampleTs.isFinite()) {
-                recordRejection(SampleRejectionReason.INVALID_VALUES, resetSteadyWindow = true)
+                recordRejection(SampleRejectionReason.INVALID_VALUES, resetSteadyWindow = true, atUptime = sample.uptime)
                 return null
             }
             val prevTs = lastConsumedGPSSampleTimestamp
@@ -317,7 +330,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
                 return null
             }
             if (prevTs != null && sampleTs < prevTs) {
-                recordRejection(SampleRejectionReason.DUPLICATE_OR_OUT_OF_ORDER_GPS, resetSteadyWindow = false)
+                recordRejection(SampleRejectionReason.DUPLICATE_OR_OUT_OF_ORDER_GPS, resetSteadyWindow = false, atUptime = sample.uptime)
                 return null
             }
             lastConsumedGPSSampleTimestamp = sampleTs
@@ -325,7 +338,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
 
         val rejection = validateSampleEligibility(sample)
         if (rejection != null) {
-            recordRejection(rejection, resetSteadyWindow = true)
+            recordRejection(rejection, resetSteadyWindow = true, atUptime = sample.uptime)
             return null
         }
 
@@ -342,7 +355,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
                     lastAlignmentMode = AlignmentMode.UNAVAILABLE,
                     lastResidualOffsetSeconds = null
                 )
-                recordRejection(SampleRejectionReason.TIME_ALIGNMENT_UNAVAILABLE, resetSteadyWindow = true)
+                recordRejection(SampleRejectionReason.TIME_ALIGNMENT_UNAVAILABLE, resetSteadyWindow = true, atUptime = sample.uptime)
                 return null
             }
             effectiveRawHallKmh = aligned.alignedRawHallSpeedKmh
@@ -360,7 +373,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
                     lastAlignmentMode = AlignmentMode.UNAVAILABLE,
                     lastResidualOffsetSeconds = rawSkew
                 )
-                recordRejection(SampleRejectionReason.TIME_ALIGNMENT_UNAVAILABLE, resetSteadyWindow = true)
+                recordRejection(SampleRejectionReason.TIME_ALIGNMENT_UNAVAILABLE, resetSteadyWindow = true, atUptime = sample.uptime)
                 return null
             }
             effectiveRawHallKmh = sample.rawHallSpeedKmh
@@ -372,7 +385,7 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
         }
 
         if (!effectiveRawHallKmh.isFinite() || effectiveRawHallKmh < config.minRawHallSpeedKmh) {
-            recordRejection(SampleRejectionReason.SPEED_TOO_LOW, resetSteadyWindow = true)
+            recordRejection(SampleRejectionReason.SPEED_TOO_LOW, resetSteadyWindow = true, atUptime = sample.uptime)
             return null
         }
 
@@ -382,17 +395,18 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
         }
         val latest = window.lastOrNull()
         if (latest != null && sample.uptime - latest.uptime < 0.4) {
-            recordRejection(SampleRejectionReason.SAMPLE_TOO_FREQUENT, resetSteadyWindow = false)
+            recordRejection(SampleRejectionReason.SAMPLE_TOO_FREQUENT, resetSteadyWindow = false, atUptime = sample.uptime)
             return null
         }
 
         // 严格：被除数 = GPS 实测车速，除数 = 对齐后的原始未校准霍尔车速
         val ratio = sample.gpsSpeedKmh / effectiveRawHallKmh
         if (!ratio.isFinite() || ratio < MIN_MULTIPLIER || ratio > MAX_MULTIPLIER) {
-            recordRejection(SampleRejectionReason.RATIO_OUT_OF_BOUNDS, resetSteadyWindow = true)
+            recordRejection(SampleRejectionReason.RATIO_OUT_OF_BOUNDS, resetSteadyWindow = true, atUptime = sample.uptime)
             return null
         }
 
+        rejectionAggregator.recordSample(atUptime = sample.uptime)
         window.add(WindowPoint(sample.uptime, effectiveRawHallKmh, sample.gpsSpeedKmh, ratio))
         diagnostics = diagnostics.copy(
             totalAcceptedSamples = diagnostics.totalAcceptedSamples + 1,
@@ -442,6 +456,18 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
         window.clear()
         diagnostics = diagnostics.copy(acceptedWindowCount = 0)
 
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.SCHED,
+            "hall_cal_suggested",
+            kv = mapOf(
+                "suggested" to String.format(Locale.US, "%.3f", suggested),
+                "current" to String.format(Locale.US, "%.3f", current),
+                "samples" to count.toString(),
+                "spread" to String.format(Locale.US, "%.4f", spreadRatio)
+            )
+        )
+
         return CalibrationSuggestion(
             suggestedMultiplier = suggested,
             currentMultiplier = current,
@@ -452,10 +478,15 @@ class HallGPSSpeedCalibrator(val config: Config = Config()) {
         )
     }
 
-    private fun recordRejection(reason: SampleRejectionReason, resetSteadyWindow: Boolean) {
+    private fun recordRejection(
+        reason: SampleRejectionReason,
+        resetSteadyWindow: Boolean,
+        atUptime: Double = System.nanoTime() / 1_000_000_000.0
+    ) {
         if (resetSteadyWindow) {
             window.clear()
         }
+        rejectionAggregator.recordError(reason.rawValue, atUptime = atUptime)
         diagnostics = diagnostics.copy(
             totalRejectedSamples = diagnostics.totalRejectedSamples + 1,
             lastRejectionReason = reason,

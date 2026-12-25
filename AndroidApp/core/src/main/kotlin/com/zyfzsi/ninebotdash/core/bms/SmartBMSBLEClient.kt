@@ -4,6 +4,10 @@
 
 package com.zyfzsi.ninebotdash.core.bms
 
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticSanitizer
 import com.zyfzsi.ninebotdash.core.custom.ReconnectBackoffTracker
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -483,6 +487,16 @@ class SmartBMSBLEClient(
         }
         emitLiveUpdate(nextState, resolvedID, transition.generation, transition.telemetry)
         emitLog("蓝牙 BMS 已建链（$displayLabel · 服务=${activeServiceUUID ?: "默认"}），开始只读采集电量…")
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.YYBMS,
+            "bms_connected",
+            kv = mapOf(
+                "kind" to activeConfig.kind.name,
+                "device" to CustomDiagnosticSanitizer.fingerprintDeviceID(resolvedID ?: deviceID),
+                "service" to (activeServiceUUID ?: "default")
+            )
+        )
         val trimmedName = deviceName.trim()
         onConnectedDeviceUpdated?.invoke(trimmedName, deviceID)
         onConnectedDeviceUpdatedWithGeneration?.invoke(trimmedName, deviceID, transition.generation)
@@ -525,6 +539,15 @@ class SmartBMSBLEClient(
         }
         onTelemetryUpdated?.invoke(cleared.first)
         emitLiveUpdate(BMSConnectionState.Disconnected, null, cleared.second, cleared.first)
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.YYBMS,
+            "bms_disconnected",
+            kv = mapOf(
+                "reason" to (reason ?: "unknown"),
+                "userWants" to userWantsConnection.toString()
+            )
+        )
 
         if (!userWantsConnection) {
             if (state != BMSConnectionState.Disconnected) {
@@ -574,6 +597,12 @@ class SmartBMSBLEClient(
             lastValidFrameUptimeSec = nowUptime
             if (wasFirst && decodeResult.protocolLabel != null) {
                 emitLog("BMS 协议数据就绪：${decodeResult.protocolLabel}")
+                CustomDiagnosticLogStore.shared.log(
+                    CustomDiagLevel.INFO,
+                    CustomDiagModule.YYBMS,
+                    "bms_protocol_ready",
+                    kv = mapOf("protocol" to decodeResult.protocolLabel!!)
+                )
             }
         }
         snapshot?.let { snap ->
@@ -718,6 +747,16 @@ class SmartBMSBLEClient(
         }
         setState(BMSConnectionState.Reconnecting(reconnectAttempt, reason))
         emitLog(String.format(Locale.US, "蓝牙 BMS 将在 %.1fs 后尝试第 %d 次自动重连（原因：%s）%s", delaySec, reconnectAttempt, reason, stageSuffix))
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.YYBMS,
+            "bms_reconnect_scheduled",
+            kv = mapOf(
+                "attempt" to reconnectAttempt.toString(),
+                "delaySec" to String.format(Locale.US, "%.2f", delaySec),
+                "reason" to reason
+            )
+        )
 
         reconnectFuture = worker.schedule({
             if (!userWantsConnection) return@schedule

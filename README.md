@@ -1,6 +1,6 @@
 <div align="center">
   <h1>九号仪表投屏 · NinebotDash9hao</h1>
-  <p><strong>iOS / Android 非官方定制版 · Android <code>v1.7.2-custom.8</code>（Build 51）· iOS <code>v1.7.2-custom.7</code>（Build 42）· 2026-12-25 更新</strong></p>
+  <p><strong>iOS / Android 非官方定制版 · 双端统一 <code>v1.7.2-custom.9</code>（Build 52）· 2026-12-25 更新</strong></p>
   <p>
     <a href="https://github.com/qbqb14159/NinebotDash9hao/releases/latest">
       <img src="https://img.shields.io/github/v/release/qbqb14159/NinebotDash9hao?label=NinebotDash9hao%20Release&color=0ea5e9&style=flat-square" alt="NinebotDash9hao Latest Release" />
@@ -17,24 +17,20 @@
 
 | 平台 | 安装包 | 安装方式 |
 | --- | --- | --- |
-| **Android** | [Android 正式签名 APK（v1.7.2-custom.8 / Build 51）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.8/NinebotDash9hao-Android-1.7.2-custom.8-build51-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
-| **iOS** | [iOS 未签名 IPA（v1.7.2-custom.7 / Build 42）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.7/NinebotDash9hao-1.7.2-custom.7-build42-unsigned.ipa) | 未签名包，需使用 SideStore / AltStore / Feather / TrollStore 等自行签名安装 |
-| **校验与说明** | [v1.7.2-custom.8 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.2-custom.8) | 含安装包 `.sha256` 校验文件与更新说明 |
+| **Android** | [Android 正式签名 APK（v1.7.2-custom.9 / Build 52）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.9/NinebotDash9hao-Android-1.7.2-custom.9-build52-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
+| **iOS** | [iOS 未签名 IPA（v1.7.2-custom.9 / Build 52）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.9/NinebotDash9hao-1.7.2-custom.9-build52-unsigned.ipa) | 未签名包，需使用 SideStore / AltStore / Feather / TrollStore 等自行签名安装 |
+| **校验与说明** | [v1.7.2-custom.9 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.2-custom.9) | 含安装包 `.sha256` 校验文件与更新说明 |
 
-## 本版更新（v1.7.2-custom.8 / Build 51 · Android UI 更新）
+## 本版更新（v1.7.2-custom.9 / Build 52 · 双端正式版）
 
-本版为 **Android 端界面专项更新**，聚焦 App 自身 UI 壳层的液态玻璃视觉与交互体验：
+本版为 **iOS & Android 双端统一正式版**，落地双端 1:1 对齐的「定制模块专属诊断日志系统」，并同步包含 Android 液态玻璃 UI 壳层更新：
 
-1. **三档界面风格自由切换**
-   - 在「设置 → 界面风格」新增 **液态玻璃（默认） / 纯色悬浮 / 安卓原生** 三档选项并本地持久化；可随时在悬浮玻璃风格与标准 Material 3 实色顶/底栏之间一键切换。
-2. **硬件 AGSL 光学折射液态玻璃与可拖拽透镜底栏**
-   - Android 13+（API 33+）启用原生 AGSL `RuntimeShader` 光学折射与微色散渲染；低版本自动回退为纯色悬浮胶囊，零额外外部依赖。
-   - 4-Tab 悬浮底栏支持轻点直达与手指按住横向拖动跟手切换，拖动时凸起液态透镜气泡带果冻弹性形变与光学放大效果。
-3. **液态玻璃「底栏白底 / 黑底」选项**
-   - 在液态玻璃模式下新增「底栏白底 / 黑底」开关：开启后底栏透明度与纯色悬浮一致（浅色纯白、深色纯黑），拖动时的透镜气泡仅折射放大底栏自身与图标文字，不透视页面底层杂字。
-4. **顶栏护幕与整体浅/深色细节统一**
-   - 顶栏新增状态栏渐变护幕，滚动页面内容自然渐隐、不再与系统状态栏图标重叠；右侧操作按钮改为清澈悬浮玻璃胶囊。
-   - 系统状态栏与导航栏图标随浅色/深色外观自动切换，并统一设置页胶囊按钮的蓝白配色。
+1. **双端「定制模块专属诊断日志系统」（iOS & Android 1:1 对齐）**
+   - 独立于原版日志的 5×512 KB 磁盘滚动 JSONL + 500 条内存热环，覆盖调度、骑行中枢、轨迹存储、云同步、蓝牙密钥、研阳 BMS、安全守护、投屏启动、导航瓦片、主题扩展 10 大定制模块，零热路径阻塞并在应用退后台/退出时自动刷盘。
+   - 消除 BLE 密钥会话重建静默吞错、研阳 BMS 丢包盲区及 `<100 m` 短程静默丢弃盲区，高频异常采用 30s/60s 窗口聚合，避免刷屏与 I/O 抖动。
+   - 设置页「诊断与反馈」新增 **定制诊断 / 原版日志** 分段切换，共用默认开启的隐私脱敏开关（覆盖 SN / MAC / 坐标 / 本机路径 / iCloud 书签 / SAF URI / `dev#<6hex>` 设备指纹与敏感键名），支持 **INFO / DEBUG（24 小时自动回落 INFO）** 切换、10 大模块胶囊筛选、一键导出三件套 ZIP 诊断包（`manifest.json` + `custom-diag.jsonl` + `upstream-recent.txt`）与一键复制可读摘要。
+2. **Android 端三档界面风格与液态玻璃 UI（一并包含）**
+   - 在「设置 → 界面风格」提供 **液态玻璃（默认） / 纯色悬浮 / 安卓原生** 三档选项并持久化；Android 13+ 启用原生 AGSL 光学折射与可拖拽透镜底栏，支持「底栏白底 / 黑底」与顶栏状态栏渐变护幕防叠字。
 
 ## 功能入口一览
 
@@ -43,7 +39,7 @@
 | **仪表** | 连接九号仪表开始无线投屏，一键切换日间白底模式与 TFT 日夜联动，开启实时功率波形浮窗，查看实时状态胶囊与预计到达电量。 |
 | **骑行** | 黑匣子行程自动记录、轨迹与海拔爬升回放、分段能耗分析、行程标签编辑、车辆/电池配置绑定、周/月/年周期报告、个人纪录（PR）、300 m 脱敏海报分享及 GPX/CSV 导入导出。 |
 | **导航** | 锁屏独立后台导航（确认路线后锁屏等待投屏或骑行中断屏均可继续更新进度、判断偏航并播报语音）、到达电量估算、剩余续航与返程余量提示（偏航重算后按原出发路线基准估算）。 |
-| **设置** | 连接九号原车蓝牙（含离线密钥修复）与彦阳 BMS，调整霍尔测速倍率与独立仪表里程倍率，管理主题与预装 FluxVM 皮肤（复古双盘 / 跃马黄表）。 |
+| **设置** | 连接九号原车蓝牙（含离线密钥修复）与彦阳 BMS，调整霍尔测速倍率与独立仪表里程倍率，管理主题与预装 FluxVM 皮肤（复古双盘 / 跃马黄表），以及查看/导出「定制诊断 / 原版日志」脱敏 ZIP 诊断包。 |
 
 > 上游部分外置控制器（如雁鑫 / VIT MCU / 蓝石）界面入口在本定制版的 4-Tab UI 中默认隐藏，仅保留底层兼容能力。
 

@@ -827,13 +827,21 @@ public final class TripRecorderStore: @unchecked Sendable {
                 if TripPersistenceError.isFileNotFoundError(error) {
                     return FormalTripScanResult(validBySessionId: [:], corruptedFiles: [], ioFailures: [])
                 }
+                let classified = TripPersistenceError.classify(error)
+                CustomDiagnosticLogStore.shared.log(
+                    level: .error,
+                    module: .tripIO,
+                    event: "formal_scan_dir_failed",
+                    message: "Failed to list trip storage directory: \(classified.userFacingMessage)",
+                    kv: ["error": error.localizedDescription]
+                )
                 return FormalTripScanResult(
                     validBySessionId: [:],
                     corruptedFiles: [],
                     ioFailures: [
                         FormalTripScanResult.IOFailureEntry(
                             url: storageDirectory,
-                            error: TripPersistenceError.classify(error)
+                            error: classified
                         )
                     ]
                 )
@@ -1014,8 +1022,22 @@ public final class TripRecorderStore: @unchecked Sendable {
                 let dstName = "\(url.lastPathComponent).quarantine_\(stamp)_\(suffix)"
                 let dstURL = quarantineDirectoryURL.appendingPathComponent(dstName)
                 try fileSystem.moveItem(from: url, to: dstURL)
+                CustomDiagnosticLogStore.shared.log(
+                    level: .warn,
+                    module: .tripIO,
+                    event: "corrupted_trip_quarantined",
+                    message: "Quarantined corrupted trip file \(url.lastPathComponent)",
+                    kv: ["file": url.lastPathComponent, "quarantine": dstName]
+                )
                 return dstURL
             } catch {
+                CustomDiagnosticLogStore.shared.log(
+                    level: .error,
+                    module: .tripIO,
+                    event: "quarantine_move_failed",
+                    message: "Failed to quarantine corrupted trip file \(url.lastPathComponent): \(error.localizedDescription)",
+                    kv: ["file": url.lastPathComponent, "error": error.localizedDescription]
+                )
                 return nil
             }
         }

@@ -13,6 +13,9 @@ import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import javax.xml.parsers.DocumentBuilderFactory
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
 import com.zyfzsi.ninebotdash.core.custom.RideAltitudeSource
 import com.zyfzsi.ninebotdash.core.custom.RideElevationAccumulator
 import kotlin.math.abs
@@ -376,7 +379,14 @@ object TripArchiveTransfer {
                             importedIds.add(trip.id)
                         } catch (t: Throwable) {
                             failedCount += 1
-                            errors.add("更新行程失败(${trip.id}): ${t.message ?: t.javaClass.simpleName}")
+                            val err = t.message ?: t.javaClass.simpleName
+                            errors.add("更新行程失败(${trip.id}): $err")
+                            CustomDiagnosticLogStore.shared.log(
+                                CustomDiagLevel.WARN,
+                                CustomDiagModule.TRIP_IO,
+                                "trip_import_item_failed",
+                                kv = mapOf("format" to detectedFormat, "stage" to "update", "error" to err)
+                            )
                         }
                     } else {
                         skippedDuplicateCount += 1
@@ -395,7 +405,14 @@ object TripArchiveTransfer {
                         importedIds.add(trip.id)
                     } catch (t: Throwable) {
                         failedCount += 1
-                        errors.add("保存行程失败(${trip.id}): ${t.message ?: t.javaClass.simpleName}")
+                        val err = t.message ?: t.javaClass.simpleName
+                        errors.add("保存行程失败(${trip.id}): $err")
+                        CustomDiagnosticLogStore.shared.log(
+                            CustomDiagLevel.WARN,
+                            CustomDiagModule.TRIP_IO,
+                            "trip_import_item_failed",
+                            kv = mapOf("format" to detectedFormat, "stage" to "save", "error" to err)
+                        )
                     }
                 }
 
@@ -412,20 +429,53 @@ object TripArchiveTransfer {
                             importedIds.add(trip.id)
                         } catch (t: Throwable) {
                             failedCount += 1
-                            errors.add("覆盖损坏行程失败(${trip.id}): ${t.message ?: t.javaClass.simpleName}")
+                            val err = t.message ?: t.javaClass.simpleName
+                            errors.add("覆盖损坏行程失败(${trip.id}): $err")
+                            CustomDiagnosticLogStore.shared.log(
+                                CustomDiagLevel.WARN,
+                                CustomDiagModule.TRIP_IO,
+                                "trip_import_item_failed",
+                                kv = mapOf("format" to detectedFormat, "stage" to "overwrite_corrupted", "error" to err)
+                            )
                         }
                     } else {
                         failedCount += 1
                         errors.add("本地行程文件已损坏，已跳过盲覆盖以保留现场(${trip.id}): ${outcome.reason}")
+                        CustomDiagnosticLogStore.shared.log(
+                            CustomDiagLevel.WARN,
+                            CustomDiagModule.TRIP_IO,
+                            "trip_import_item_failed",
+                            kv = mapOf("format" to detectedFormat, "stage" to "corrupted_conflict", "error" to outcome.reason)
+                        )
                     }
                 }
 
                 is TripFileReadOutcome.IOFailure -> {
                     failedCount += 1
                     errors.add("读取本地行程冲突状态失败(${trip.id}): ${outcome.error.userFacingMessage}")
+                    CustomDiagnosticLogStore.shared.log(
+                        CustomDiagLevel.WARN,
+                        CustomDiagModule.TRIP_IO,
+                        "trip_import_item_failed",
+                        kv = mapOf("format" to detectedFormat, "stage" to "conflict_check", "error" to outcome.error.userFacingMessage)
+                    )
                 }
             }
         }
+
+        CustomDiagnosticLogStore.shared.log(
+            if (failedCount > 0) CustomDiagLevel.WARN else CustomDiagLevel.INFO,
+            CustomDiagModule.TRIP_IO,
+            "trip_import_completed",
+            kv = mapOf(
+                "format" to detectedFormat,
+                "imported" to importedCount.toString(),
+                "updated" to updatedCount.toString(),
+                "skippedDup" to skippedDuplicateCount.toString(),
+                "skippedDel" to skippedDeletedCount.toString(),
+                "failed" to failedCount.toString()
+            )
+        )
 
         return TripImportReport(
             detectedFormat = detectedFormat,

@@ -65,48 +65,99 @@ public final class CastStartupDiagnostics: @unchecked Sendable {
 
     public func recordFirstFrameNonWhiteRatio(_ ratio: Double) {
         guard ratio.isFinite else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        guard sessionStartedUptime > 0, firstFrameNonWhitePixelRatio == nil else { return }
-        firstFrameNonWhitePixelRatio = min(max(ratio, 0.0), 1.0)
+        let clamped: Double? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard sessionStartedUptime > 0, firstFrameNonWhitePixelRatio == nil else { return nil }
+            let val = min(max(ratio, 0.0), 1.0)
+            firstFrameNonWhitePixelRatio = val
+            return val
+        }()
+        guard let clamped else { return }
+        CustomDiagnosticLogStore.shared.log(
+            level: clamped < 0.01 ? .warn : .info,
+            module: .castBoot,
+            event: "first_frame_nonwhite_ratio",
+            message: "Cast first frame non-white pixel ratio: \(String(format: "%.3f", clamped))",
+            kv: ["ratio": String(format: "%.4f", clamped)]
+        )
     }
 
     public func recordHeartbeatReply(uptime: Double) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard sessionStartedUptime > 0, firstHeartbeatReplyUptime == nil else { return nil }
-        firstHeartbeatReplyUptime = uptime
-        return formatMilestoneLocked(event: "heartbeat_5013", uptime: uptime)
+        let result: (line: String, dtMs: Int)? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard sessionStartedUptime > 0, firstHeartbeatReplyUptime == nil else { return nil }
+            firstHeartbeatReplyUptime = uptime
+            let line = formatMilestoneLocked(event: "heartbeat_5013", uptime: uptime)
+            let dtMs = Int(max(0.0, (uptime - sessionStartedUptime) * 1000.0))
+            return (line, dtMs)
+        }()
+        guard let result else { return nil }
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .castBoot,
+            event: "cast_milestone_heartbeat",
+            message: result.line,
+            kv: ["dt_ms": "\(result.dtMs)"]
+        )
+        return result.line
     }
 
     public func recordWakeAck(uptime: Double) -> String? {
-        lock.lock()
-        defer { lock.unlock() }
-        guard sessionStartedUptime > 0, firstWakeAckUptime == nil else { return nil }
-        firstWakeAckUptime = uptime
-        return formatMilestoneLocked(event: "ble_wake_0x71", uptime: uptime)
+        let result: (line: String, dtMs: Int)? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard sessionStartedUptime > 0, firstWakeAckUptime == nil else { return nil }
+            firstWakeAckUptime = uptime
+            let line = formatMilestoneLocked(event: "ble_wake_0x71", uptime: uptime)
+            let dtMs = Int(max(0.0, (uptime - sessionStartedUptime) * 1000.0))
+            return (line, dtMs)
+        }()
+        guard let result else { return nil }
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .castBoot,
+            event: "cast_milestone_wake_ack",
+            message: result.line,
+            kv: ["dt_ms": "\(result.dtMs)"]
+        )
+        return result.line
     }
 
     public func recordFrameSent(isKeyframe: Bool, uptime: Double) -> String? {
         guard isKeyframe else { return nil }
-        lock.lock()
-        defer { lock.unlock() }
-        guard sessionStartedUptime > 0 else { return nil }
-        var event: String?
-        if firstIDRSentUptime == nil {
-            firstIDRSentUptime = uptime
-            event = "first_idr"
-        }
-        if firstHeartbeatReplyUptime != nil && postHeartbeatIDRSentUptime == nil {
-            postHeartbeatIDRSentUptime = uptime
-            event = event ?? "post_heartbeat_idr"
-        }
-        if firstWakeAckUptime != nil && postWakeIDRSentUptime == nil {
-            postWakeIDRSentUptime = uptime
-            event = event ?? "post_wake_idr"
-        }
-        guard let event else { return nil }
-        return formatMilestoneLocked(event: event, uptime: uptime)
+        let result: (event: String, line: String, dtMs: Int)? = {
+            lock.lock()
+            defer { lock.unlock() }
+            guard sessionStartedUptime > 0 else { return nil }
+            var event: String?
+            if firstIDRSentUptime == nil {
+                firstIDRSentUptime = uptime
+                event = "first_idr"
+            }
+            if firstHeartbeatReplyUptime != nil && postHeartbeatIDRSentUptime == nil {
+                postHeartbeatIDRSentUptime = uptime
+                event = event ?? "post_heartbeat_idr"
+            }
+            if firstWakeAckUptime != nil && postWakeIDRSentUptime == nil {
+                postWakeIDRSentUptime = uptime
+                event = event ?? "post_wake_idr"
+            }
+            guard let event else { return nil }
+            let line = formatMilestoneLocked(event: event, uptime: uptime)
+            let dtMs = Int(max(0.0, (uptime - sessionStartedUptime) * 1000.0))
+            return (event, line, dtMs)
+        }()
+        guard let result else { return nil }
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .castBoot,
+            event: "cast_milestone_\(result.event)",
+            message: result.line,
+            kv: ["dt_ms": "\(result.dtMs)"]
+        )
+        return result.line
     }
 
     public func snapshot() -> Snapshot {

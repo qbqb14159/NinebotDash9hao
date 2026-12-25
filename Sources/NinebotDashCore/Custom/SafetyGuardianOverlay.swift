@@ -242,12 +242,24 @@ public final class SafetyGuardianState: @unchecked Sendable {
             // Pick highest-priority ready candidate; preempt active alert only if strictly higher priority
             if let best = readyCandidates.max(by: { $0.kind.priority < $1.kind.priority }) {
                 if activeAlert == nil || best.kind.priority > (activeAlert?.kind.priority ?? -1) {
+                    let preemptedKind = activeAlert?.kind.rawValue
                     if let prev = activeAlert {
                         cooldownUntilByKind[prev.kind] = timestamp + max(1.0, config.cooldownSec)
                     }
                     activeAlert = best
                     activeAlertExpiresAt = timestamp + max(1.0, config.displayDurationSec)
                     pendingSinceByKind.removeValue(forKey: best.kind)
+                    CustomDiagnosticLogStore.shared.log(
+                        level: best.severity == .critical ? .warn : .info,
+                        module: .guardHUD,
+                        event: preemptedKind == nil ? "safety_alert_triggered" : "safety_alert_preempted",
+                        message: "Safety alert triggered: \(best.bannerText)",
+                        kv: [
+                            "kind": best.kind.rawValue,
+                            "severity": best.severity == .critical ? "critical" : "warning",
+                            "preempted": preemptedKind ?? "none"
+                        ]
+                    )
                 }
             }
 

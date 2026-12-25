@@ -273,6 +273,13 @@ final class TripCloudFolderManager: ObservableObject {
                     bookmarkDataIsStale: &isStale
                 )
             } catch {
+                CustomDiagnosticLogStore.shared.log(
+                    level: .error,
+                    module: .cloudSync,
+                    event: "bookmark_resolve_failed",
+                    message: "Failed to resolve cloud folder security-scoped bookmark: \(error.localizedDescription)",
+                    kv: ["error": error.localizedDescription]
+                )
                 DispatchQueue.main.async {
                     guard state.currentEpoch() == expectedEpoch else {
                         completion?(nil)
@@ -297,12 +304,31 @@ final class TripCloudFolderManager: ObservableObject {
                 return
             }
 
-            if isStale, let refreshed = try? resolvedURL.bookmarkData(
-                options: .minimalBookmark,
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            ), state.currentEpoch() == expectedEpoch {
-                UserDefaults.standard.set(refreshed, forKey: Keys.folderBookmark)
+            if isStale {
+                do {
+                    let refreshed = try resolvedURL.bookmarkData(
+                        options: .minimalBookmark,
+                        includingResourceValuesForKeys: nil,
+                        relativeTo: nil
+                    )
+                    if state.currentEpoch() == expectedEpoch {
+                        UserDefaults.standard.set(refreshed, forKey: Keys.folderBookmark)
+                        CustomDiagnosticLogStore.shared.log(
+                            level: .info,
+                            module: .cloudSync,
+                            event: "bookmark_refreshed",
+                            message: "Refreshed stale security-scoped bookmark for cloud sync folder"
+                        )
+                    }
+                } catch {
+                    CustomDiagnosticLogStore.shared.log(
+                        level: .warn,
+                        module: .cloudSync,
+                        event: "bookmark_refresh_failed",
+                        message: "Failed to refresh stale cloud folder bookmark: \(error.localizedDescription)",
+                        kv: ["error": error.localizedDescription]
+                    )
+                }
             }
 
             let scopeId = TripSyncOutboxStore.scopeId(for: resolvedURL)
@@ -387,6 +413,21 @@ final class TripCloudFolderManager: ObservableObject {
                 } else {
                     self.lastSyncError = nil
                 }
+                CustomDiagnosticLogStore.shared.log(
+                    level: report.errors.isEmpty ? .info : .warn,
+                    module: .cloudSync,
+                    event: "cloud_sync_completed",
+                    message: "Cloud folder sync completed: \(report.summaryText)",
+                    kv: [
+                        "pushed": "\(report.pushedCount)",
+                        "pulled": "\(report.pulledCount)",
+                        "updated_local": "\(report.updatedLocalCount)",
+                        "updated_remote": "\(report.updatedRemoteCount)",
+                        "deleted_local": "\(report.deletedLocalCount)",
+                        "deleted_remote": "\(report.deletedRemoteCount)",
+                        "errors": "\(report.errors.count)"
+                    ]
+                )
                 let ud = UserDefaults.standard
                 ud.set(report.syncedAt, forKey: Keys.lastSyncedAt)
                 ud.set(report.summaryText, forKey: Keys.lastSyncSummary)

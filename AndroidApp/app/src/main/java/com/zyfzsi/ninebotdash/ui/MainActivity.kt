@@ -318,6 +318,9 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         com.zyfzsi.ninebotdash.custom.CustomFeatureStore.get(this).flushActiveTripDraftAsync()
+        runCatching {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.flushSync(timeoutMs = 200L)
+        }
         runtime.setAppForeground(false)
     }
 

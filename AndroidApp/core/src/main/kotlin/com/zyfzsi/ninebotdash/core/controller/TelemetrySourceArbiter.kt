@@ -5,6 +5,8 @@
 package com.zyfzsi.ninebotdash.core.controller
 
 import com.zyfzsi.ninebotdash.core.ble.VehicleBLETelemetry
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
 import com.zyfzsi.ninebotdash.core.custom.HallGPSSpeedCalibrator
 import com.zyfzsi.ninebotdash.core.telemetry.NinebotRangeMode
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
@@ -29,6 +31,12 @@ enum class TelemetryPowerSource(val rawValue: String) {
  */
 object TelemetrySourceArbiter {
     const val DEFAULT_CONTROLLER_BASE_LAG_SEC = 0.55
+
+    @Volatile
+    private var lastLoggedTelemetrySource: TelemetrySource? = null
+
+    @Volatile
+    private var lastLoggedPowerSource: TelemetryPowerSource? = null
 
     data class Result(
         val snapshot: TelemetrySnapshot,
@@ -254,6 +262,40 @@ object TelemetrySourceArbiter {
         val ctrlSoc = if (activeControllerConnected) controllerTelemetry.batteryPercent?.takeIf { it > 0 } else null
         val nbSoc = if (ninebotConnected) freshNinebot.batteryPercent?.takeIf { it > 0 } else null
         val effectiveSoc = ctrlSoc ?: nbSoc
+
+        if (!baseGpsSnapshot.isSimulated && baseGpsSnapshot.telemetrySource != TelemetrySource.DEMO) {
+            val prevSource = lastLoggedTelemetrySource
+            if (prevSource != snap.telemetrySource) {
+                lastLoggedTelemetrySource = snap.telemetrySource
+                if (prevSource != null) {
+                    CustomDiagnosticLogStore.shared.info(
+                        module = CustomDiagModule.SCHED,
+                        event = "telemetry_source_switched",
+                        message = "遥测数据源切换 ${prevSource.name} -> ${snap.telemetrySource.name}",
+                        kv = mapOf(
+                            "from" to prevSource.name,
+                            "to" to snap.telemetrySource.name,
+                            "reason" to switchReason
+                        )
+                    )
+                }
+            }
+            val prevPower = lastLoggedPowerSource
+            if (prevPower != resolvedPowerSource) {
+                lastLoggedPowerSource = resolvedPowerSource
+                if (prevPower != null) {
+                    CustomDiagnosticLogStore.shared.info(
+                        module = CustomDiagModule.SCHED,
+                        event = "power_source_switched",
+                        message = "功率数据源切换 ${prevPower.rawValue} -> ${resolvedPowerSource.rawValue}",
+                        kv = mapOf(
+                            "from" to prevPower.rawValue,
+                            "to" to resolvedPowerSource.rawValue
+                        )
+                    )
+                }
+            }
+        }
 
         return Result(
             snapshot = snap,

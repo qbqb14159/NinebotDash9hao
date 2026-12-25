@@ -24,7 +24,21 @@ import kotlin.math.min
  */
 object GlobalDashboardLightMode {
     @Volatile
-    var isEnabled: Boolean = false
+    private var _isEnabled: Boolean = false
+
+    var isEnabled: Boolean
+        get() = _isEnabled
+        set(value) {
+            if (_isEnabled != value) {
+                _isEnabled = value
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+                    module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.GUARD_HUD,
+                    event = "light_mode_toggled",
+                    message = if (value) "仪表盘浅色日间模式已开启" else "仪表盘浅色日间模式已关闭",
+                    kv = mapOf("enabled" to value.toString())
+                )
+            }
+        }
 }
 
 /** Local luminance statistics sampled from pixels already rendered beneath a text region. */

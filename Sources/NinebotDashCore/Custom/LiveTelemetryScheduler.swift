@@ -146,6 +146,8 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
     private var _lastHistoryUptime: TimeInterval = 0
     private var _latestArbitratedSnapshot: TelemetrySnapshot?
     private var _totalIngestedSamples: Int = 0
+    private var _lastSpeedSource: TelemetrySource?
+    private var _lastBMSPowerFresh: Bool?
 
     public init(
         config: Config = Config(),
@@ -157,7 +159,25 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
 
     public var isRenderPaused: Bool {
         get { lock.withLock { _isRenderPaused } }
-        set { lock.withLock { _isRenderPaused = newValue } }
+        set {
+            let changed: Bool = lock.withLock {
+                let prev = _isRenderPaused
+                _isRenderPaused = newValue
+                return prev != newValue
+            }
+            if changed {
+                let targetHz = newValue ? config.backgroundHz : config.activeHz
+                CustomDiagnosticLogStore.shared.info(
+                    .sched,
+                    "cadence_switched",
+                    newValue ? "遥测切频至后台低频" : "遥测切频至前台高频",
+                    kv: [
+                        "render_paused": newValue ? "true" : "false",
+                        "target_hz": String(format: "%.1f", targetHz),
+                    ]
+                )
+            }
+        }
     }
 
     /// Current target telemetry sampling interval (seconds), independent of render FPS.
@@ -210,6 +230,30 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
 
             let bmsFallbackPower: Double? = bmsFreshForArbiter ? raw.bmsTelemetry.dischargePowerWatts : nil
 
+            if raw.bmsEnabled && raw.bmsConnected {
+                if let prevFresh = _lastBMSPowerFresh, prevFresh != bmsFreshForArbiter {
+                    let ageStr = bmsPowerUpdatedAt.map { String(format: "%.2f", now - $0) } ?? "nil"
+                    if bmsFreshForArbiter {
+                        CustomDiagnosticLogStore.shared.info(
+                            .sched,
+                            "bms_power_recovered",
+                            "BMS 功率帧恢复新鲜",
+                            kv: ["age_sec": ageStr]
+                        )
+                    } else {
+                        CustomDiagnosticLogStore.shared.warn(
+                            .sched,
+                            "bms_power_stale",
+                            "BMS 功率帧超时失鲜 (>5s)",
+                            kv: ["age_sec": ageStr, "max_age_sec": String(format: "%.1f", bmsMaxAge)]
+                        )
+                    }
+                }
+                _lastBMSPowerFresh = bmsFreshForArbiter
+            } else {
+                _lastBMSPowerFresh = nil
+            }
+
             let arb = TelemetrySourceArbiter.merge(
                 baseGpsSnapshot: raw.baseGpsSnapshot,
                 nowUptime: now,
@@ -236,6 +280,23 @@ public final class LiveTelemetryScheduler: @unchecked Sendable {
                 speedHistory: &_speedHistory,
                 lastHistoryUptime: &_lastHistoryUptime
             )
+
+            if !raw.isDemoMode && arb.snapshot.telemetrySource != .demo {
+                let newSrc = arb.snapshot.telemetrySource
+                if let prevSrc = _lastSpeedSource, prevSrc != newSrc {
+                    CustomDiagnosticLogStore.shared.info(
+                        .sched,
+                        "speed_source_switched",
+                        "速度源仲裁切换 \(prevSrc.rawValue) -> \(newSrc.rawValue)",
+                        kv: [
+                            "from": prevSrc.rawValue,
+                            "to": newSrc.rawValue,
+                            "power_src": arb.powerSource.rawValue,
+                        ]
+                    )
+                }
+                _lastSpeedSource = newSrc
+            }
 
             var finalSnap = arb.snapshot
             if finalSnap.vehicleBatteryPercent == nil {

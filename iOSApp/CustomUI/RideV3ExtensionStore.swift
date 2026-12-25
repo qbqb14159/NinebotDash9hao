@@ -65,14 +65,33 @@ final class RideV3ExtensionStore: ObservableObject {
             : true
 
         self.metadataByTripId = self.sidecarStore.allMetadata()
-        if let data = ud.data(forKey: Keys.manualRoutes),
-           let decoded = try? JSONDecoder().decode([RideManualRouteDefinition].self, from: data) {
-            self.manualRoutes = decoded
+        if let data = ud.data(forKey: Keys.manualRoutes) {
+            do {
+                self.manualRoutes = try JSONDecoder().decode([RideManualRouteDefinition].self, from: data)
+            } catch {
+                CustomDiagnosticLogStore.shared.log(
+                    level: .warn,
+                    module: .themeExt,
+                    event: "ride_v3_decode_failed",
+                    message: "Failed to decode persisted manual routes: \(error.localizedDescription)",
+                    kv: ["key": "manualRoutes", "error": error.localizedDescription]
+                )
+            }
         }
-        if let data = ud.data(forKey: Keys.maintenanceReminders),
-           let decoded = try? JSONDecoder().decode([RideMaintenanceReminder].self, from: data),
-           !decoded.isEmpty {
-            self.maintenanceReminders = decoded
+        if let data = ud.data(forKey: Keys.maintenanceReminders) {
+            do {
+                let decoded = try JSONDecoder().decode([RideMaintenanceReminder].self, from: data)
+                self.maintenanceReminders = decoded.isEmpty ? RideMaintenanceReminder.defaultReminders : decoded
+            } catch {
+                CustomDiagnosticLogStore.shared.log(
+                    level: .warn,
+                    module: .themeExt,
+                    event: "ride_v3_decode_failed",
+                    message: "Failed to decode persisted maintenance reminders: \(error.localizedDescription)",
+                    kv: ["key": "maintenanceReminders", "error": error.localizedDescription]
+                )
+                self.maintenanceReminders = RideMaintenanceReminder.defaultReminders
+            }
         } else {
             self.maintenanceReminders = RideMaintenanceReminder.defaultReminders
         }
@@ -192,20 +211,47 @@ final class RideV3ExtensionStore: ObservableObject {
     }
 
     private func persistTripMetadata() {
-        if let encoded = try? JSONEncoder().encode(metadataByTripId) {
+        do {
+            let encoded = try JSONEncoder().encode(metadataByTripId)
             UserDefaults.standard.set(encoded, forKey: Keys.tripMetadata)
+        } catch {
+            CustomDiagnosticLogStore.shared.log(
+                level: .warn,
+                module: .themeExt,
+                event: "ride_v3_encode_failed",
+                message: "Failed to encode trip metadata: \(error.localizedDescription)",
+                kv: ["key": "tripMetadata", "error": error.localizedDescription]
+            )
         }
     }
 
     private func persistManualRoutes() {
-        if let encoded = try? JSONEncoder().encode(manualRoutes) {
+        do {
+            let encoded = try JSONEncoder().encode(manualRoutes)
             UserDefaults.standard.set(encoded, forKey: Keys.manualRoutes)
+        } catch {
+            CustomDiagnosticLogStore.shared.log(
+                level: .warn,
+                module: .themeExt,
+                event: "ride_v3_encode_failed",
+                message: "Failed to encode manual routes: \(error.localizedDescription)",
+                kv: ["key": "manualRoutes", "error": error.localizedDescription]
+            )
         }
     }
 
     private func persistMaintenance() {
-        if let encoded = try? JSONEncoder().encode(maintenanceReminders) {
+        do {
+            let encoded = try JSONEncoder().encode(maintenanceReminders)
             UserDefaults.standard.set(encoded, forKey: Keys.maintenanceReminders)
+        } catch {
+            CustomDiagnosticLogStore.shared.log(
+                level: .warn,
+                module: .themeExt,
+                event: "ride_v3_encode_failed",
+                message: "Failed to encode maintenance reminders: \(error.localizedDescription)",
+                kv: ["key": "maintenanceReminders", "error": error.localizedDescription]
+            )
         }
     }
 }

@@ -2887,110 +2887,13 @@ private fun SettingsTabContent(
             }
 
             if (showDiagnosticLogs) {
-                HorizontalDivider(
-                    modifier = Modifier.padding(vertical = 8.dp),
-                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
+                CustomDiagnosticsPanel(
+                    runtime = runtime,
+                    state = state,
+                    customStore = customStore,
+                    onCopyText = onCopyText,
+                    onShareLogsFile = onShareLogsFile
                 )
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                        Text("隐私脱敏（默认开启）", fontSize = 14.sp)
-                        Text(
-                            text = if (state.redactDiagnosticLogs) {
-                                "自动隐藏 SN / MAC / 目的地 / IP，方便直接提交反馈"
-                            } else {
-                                "已关闭脱敏，请勿直接公开分享或提交"
-                            },
-                            fontSize = 11.5.sp,
-                            color = if (state.redactDiagnosticLogs) MaterialTheme.colorScheme.onSurfaceVariant else Color(0xFFFF9500)
-                        )
-                    }
-                    Switch(
-                        checked = state.redactDiagnosticLogs,
-                        onCheckedChange = { runtime.setRedactDiagnosticLogs(it) }
-                    )
-                }
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Button(
-                        onClick = onShareLogsFile,
-                        modifier = Modifier.weight(1.25f),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(5.dp))
-                        Text("导出分享", fontSize = 13.sp, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { onCopyText("完整诊断日志", runtime.exportDiagnosticText()) },
-                        modifier = Modifier.weight(1f),
-                        shape = RoundedCornerShape(10.dp),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("复制", fontSize = 13.sp, maxLines = 1)
-                    }
-                    OutlinedButton(
-                        onClick = { runtime.clearLogs() },
-                        modifier = Modifier.weight(0.95f),
-                        shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
-                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 8.dp)
-                    ) {
-                        Icon(Icons.Default.Delete, contentDescription = null, modifier = Modifier.size(15.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("清空", fontSize = 13.sp, maxLines = 1)
-                    }
-                }
-                Spacer(Modifier.height(10.dp))
-                val logListState = rememberLazyListState()
-                LaunchedEffect(state.logs.size) {
-                    if (state.logs.isNotEmpty()) {
-                        logListState.scrollToItem(state.logs.lastIndex)
-                    }
-                }
-                SelectionContainer {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(200.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
-                            .padding(10.dp)
-                    ) {
-                        if (state.logs.isEmpty()) {
-                            Text(
-                                text = "暂无诊断日志",
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        } else {
-                            LazyColumn(
-                                state = logListState,
-                                modifier = Modifier.fillMaxSize(),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                itemsIndexed(state.logs) { _, line ->
-                                    Text(
-                                        text = line,
-                                        fontSize = 10.5.sp,
-                                        lineHeight = 14.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
             }
         }
 

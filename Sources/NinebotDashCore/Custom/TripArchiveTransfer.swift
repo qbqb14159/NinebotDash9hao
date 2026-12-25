@@ -472,6 +472,36 @@ public enum TripArchiveTransfer {
             }
         }
 
+        let sourceFile = detectedFormat
+        if failedCount > 0 {
+            for errMsg in errors {
+                CustomDiagnosticLogStore.shared.warn(
+                    .tripIO,
+                    "trip_import_item_failed",
+                    "行程导入单条失败: \(errMsg)",
+                    kv: [
+                        "file": sourceFile,
+                        "format": detectedFormat,
+                        "reason": errMsg,
+                    ]
+                )
+            }
+        }
+        CustomDiagnosticLogStore.shared.info(
+            .tripIO,
+            "trip_import_completed",
+            "行程导入完成: \(detectedFormat) 新增=\(importedCount) 更新=\(updatedCount) 失败=\(failedCount)",
+            kv: [
+                "file": sourceFile,
+                "format": detectedFormat,
+                "imported": "\(importedCount)",
+                "updated": "\(updatedCount)",
+                "dup": "\(skippedDuplicateCount)",
+                "deleted": "\(skippedDeletedCount)",
+                "failed": "\(failedCount)",
+            ]
+        )
+
         return TripImportReport(
             detectedFormat: detectedFormat,
             importedCount: importedCount,

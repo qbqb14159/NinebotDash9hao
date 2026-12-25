@@ -6,6 +6,10 @@ package com.zyfzsi.ninebotdash.core.bms
 
 import com.zyfzsi.ninebotdash.core.battery.BatteryChemistry
 import com.zyfzsi.ninebotdash.core.ble.BLEDiscoveredDevice
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticAggregator
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
 import com.zyfzsi.ninebotdash.core.custom.YanyangPollGroup
 import com.zyfzsi.ninebotdash.core.custom.YanyangPollScheduler
 import kotlin.math.abs
@@ -167,6 +171,12 @@ class YanyangBMSDriver : BMSDriver {
     private val pollScheduler = YanyangPollScheduler()
     private var explicitVehicleMoving: Boolean? = null
     private var lastObservedCurrentAmps: Double = 0.0
+    private val crcAggregator = CustomDiagnosticAggregator(
+        module = CustomDiagModule.YYBMS,
+        eventName = "crc_mismatch_summary",
+        level = CustomDiagLevel.WARN,
+        windowSec = 30.0
+    )
 
     val isPollFallbackDegraded: Boolean
         get() = pollScheduler.isFallbackDegraded
@@ -176,6 +186,7 @@ class YanyangBMSDriver : BMSDriver {
     }
 
     override fun reset() {
+        crcAggregator.flush(reason = "reset")
         frameBuffer.clear()
         pendingQuery = null
         pendingQuerySentUptimeSec = null
@@ -372,6 +383,7 @@ class YanyangBMSDriver : BMSDriver {
                 if (byteCount < 2 || byteCount > 128 || (byteCount % 2) != 0) {
                     frameBuffer.removeAt(0)
                     droppedBytes += 1
+                    crcAggregator.recordError("invalid_byte_count", atUptime = uptimeSec)
                     continue
                 }
                 val totalLen = byteCount + 5
@@ -383,6 +395,7 @@ class YanyangBMSDriver : BMSDriver {
                 if (expectedCrc != actualCrc) {
                     frameBuffer.removeAt(0)
                     droppedBytes += 1
+                    crcAggregator.recordError("crc_0x03", atUptime = uptimeSec)
                     continue
                 }
 
@@ -391,6 +404,11 @@ class YanyangBMSDriver : BMSDriver {
                 val (nextTel, res) = dispatchValidPayload(payload, tel, nowWallMs, uptimeSec)
                 tel = nextTel
                 validFrames += res.validFrames
+                if (res.validFrames > 0) {
+                    crcAggregator.recordSample(atUptime = uptimeSec)
+                } else {
+                    crcAggregator.recordError("payload_parse_failed", atUptime = uptimeSec)
+                }
                 if (res.telemetryUpdated) telemetryUpdated = true
                 if (res.detectedKind != null) detectedKind = res.detectedKind
                 if (res.protocolLabel != null) protocolLabel = res.protocolLabel
@@ -407,6 +425,7 @@ class YanyangBMSDriver : BMSDriver {
                 if (expectedCrc != actualCrc) {
                     frameBuffer.removeAt(0)
                     droppedBytes += 1
+                    crcAggregator.recordError("crc_0x83", atUptime = uptimeSec)
                     continue
                 }
                 frameBuffer.subList(0, 5).clear()
@@ -421,12 +440,14 @@ class YanyangBMSDriver : BMSDriver {
             if (nextIdx != null) {
                 frameBuffer.subList(0, nextIdx).clear()
                 droppedBytes += nextIdx
+                crcAggregator.recordError("header_resync", atUptime = uptimeSec)
             } else {
                 val keep = min(2, frameBuffer.size)
                 val drop = frameBuffer.size - keep
                 if (drop > 0) {
                     frameBuffer.subList(0, drop).clear()
                     droppedBytes += drop
+                    crcAggregator.recordError("header_resync", atUptime = uptimeSec)
                 }
                 break
             }
@@ -436,6 +457,7 @@ class YanyangBMSDriver : BMSDriver {
             val drop = frameBuffer.size - 160
             frameBuffer.subList(0, drop).clear()
             droppedBytes += drop
+            crcAggregator.recordError("buffer_overflow", atUptime = uptimeSec)
         }
 
         return tel to BMSDecodeResult(
@@ -479,7 +501,14 @@ class YanyangBMSDriver : BMSDriver {
                     stepQueue.removeAll { it == QueryKind.SocTempCap }
                     stepQueue.addFirst(QueryKind.CapSocOnly)
                     stepQueue.addFirst(QueryKind.TempsOnly)
-                    diag = "彦阳 BMS 寄存器 112..120 返回异常 0x${code.toString(16).uppercase().padStart(2, '0')}，已自动切换为分段读取"
+                    val hexCode = "0x${code.toString(16).uppercase().padStart(2, '0')}"
+                    diag = "彦阳 BMS 寄存器 112..120 返回异常 $hexCode，已自动切换为分段读取"
+                    CustomDiagnosticLogStore.shared.log(
+                        CustomDiagLevel.WARN,
+                        CustomDiagModule.YYBMS,
+                        "modbus_exception_split",
+                        kv = mapOf("group" to "soc_temp_cap", "code" to hexCode)
+                    )
                 }
             }
             QueryKind.StatusFault -> {
@@ -488,7 +517,14 @@ class YanyangBMSDriver : BMSDriver {
                     stepQueue.removeAll { it == QueryKind.StatusFault }
                     stepQueue.addFirst(QueryKind.WarningsOnly)
                     stepQueue.addFirst(QueryKind.RunStateOnly)
-                    diag = "彦阳 BMS 寄存器 152..157 返回异常 0x${code.toString(16).uppercase().padStart(2, '0')}，已自动切换为分段读取"
+                    val hexCode = "0x${code.toString(16).uppercase().padStart(2, '0')}"
+                    diag = "彦阳 BMS 寄存器 152..157 返回异常 $hexCode，已自动切换为分段读取"
+                    CustomDiagnosticLogStore.shared.log(
+                        CustomDiagLevel.WARN,
+                        CustomDiagModule.YYBMS,
+                        "modbus_exception_split",
+                        kv = mapOf("group" to "status_fault", "code" to hexCode)
+                    )
                 }
             }
             QueryKind.HwType -> {

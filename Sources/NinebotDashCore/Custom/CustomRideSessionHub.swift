@@ -793,7 +793,13 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var sessionHasEverConnectedValidVehicle: Bool = false
     /// Tracks whether the active session was armed via an unknown-power vehicle BLE link with valid speed.
     private var sessionArmedByUnknownPowerVehicleBLE: Bool = false
-    private var sessionId: String? = nil
+    private var sessionId: String? = nil {
+        didSet {
+            if self === CustomRideSessionHub.shared {
+                CustomDiagnosticLogStore.shared.setActiveSessionId(sessionId)
+            }
+        }
+    }
     private var sessionStartedAt: TimeInterval?
     private var sessionLastActiveWallTimestamp: TimeInterval?
     private var sessionStartedMonotonicUptime: TimeInterval?
@@ -825,6 +831,11 @@ public final class CustomRideSessionHub: @unchecked Sendable {
     private var pendingPowerOffSince: TimeInterval?
     private var pendingPowerOffReason: PowerOffAutoStopReason?
     private var hasTriggeredForCurrentOff: Bool = false
+
+    // Custom diagnostic transition trackers (lock-protected, zero hot-path I/O)
+    private var lastLoggedVehiclePowerState: VehiclePowerState?
+    private var sessionValidGPSPointCount: Int = 0
+    private var lastSessionSpeedSource: String = "unknown"
 
     // Optional archive & draft listeners (Stage 2 TripRecorderStore / TripDraftCoordinator / CustomFeatureStore)
     private var _onTripArchived: ((CustomTripArchiveSummary) -> Void)?
@@ -1767,6 +1778,23 @@ public final class CustomRideSessionHub: @unchecked Sendable {
 
             let validSpeedKmh = resolveDistanceSpeedKmhLocked(input: input)
 
+            if lastLoggedVehiclePowerState != input.vehiclePowerState {
+                let prevState = lastLoggedVehiclePowerState?.rawValue ?? "none"
+                lastLoggedVehiclePowerState = input.vehiclePowerState
+                CustomDiagnosticLogStore.shared.log(
+                    level: .info,
+                    module: .rideHub,
+                    event: "vehicle_power_state_changed",
+                    message: "Vehicle power state transitioned \(prevState) -> \(input.vehiclePowerState.rawValue)",
+                    sessionId: sessionId ?? "",
+                    kv: [
+                        "from": prevState,
+                        "to": input.vehiclePowerState.rawValue,
+                        "ble": (input.ninebotBleConnected ?? snapshot.bleConnected) ? "true" : "false"
+                    ]
+                )
+            }
+
             let effectiveNinebotConnectedForGate = input.ninebotBleConnected ?? snapshot.bleConnected
             let isValidVehiclePoweredOn = effectiveNinebotConnectedForGate && (input.vehiclePowerState == .poweredOn)
             let isVehicleExplicitlyPoweredOff = effectiveNinebotConnectedForGate && (input.vehiclePowerState == .poweredOff)
@@ -1802,16 +1830,39 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 sessionHasEverConnectedValidVehicle = false
                 sessionArmedByUnknownPowerVehicleBLE = false
                 sessionJustStarted = true
-                sessionId = UUID().uuidString
+                let newSid = UUID().uuidString
+                sessionId = newSid
                 sessionStartedAt = wallTs
                 sessionLastActiveWallTimestamp = wallTs
                 sessionStartedMonotonicUptime = mono
                 accumulatedActiveDurationSec = 0.0
                 sessionDeviceId = input.deviceId ?? _bmsDeviceId
+                sessionValidGPSPointCount = 0
+                lastSessionSpeedSource = snapshot.telemetrySource.rawValue
                 // Re-anchor monotonic integration & odometer baseline when a new session starts.
                 lastMonotonicUptimeSec = mono
                 lastVehicleOdoKm = nil
                 lastObservedOdoUpdateUptime = nil
+                let triggerSource: String = {
+                    if isVehicleExplicitlyPoweredOff { return "motion" }
+                    if input.isStreaming { return "streaming" }
+                    if snapshot.dashboardConnected { return "dashboard" }
+                    if isValidVehiclePoweredOn { return "vehicle_powered_on" }
+                    return "motion"
+                }()
+                CustomDiagnosticLogStore.shared.log(
+                    level: .info,
+                    module: .rideHub,
+                    event: "session_started",
+                    message: "Ride session started via \(triggerSource)",
+                    sessionId: newSid,
+                    kv: [
+                        "trigger": triggerSource,
+                        "power_state": input.vehiclePowerState.rawValue,
+                        "speed_src": snapshot.telemetrySource.rawValue,
+                        "streaming": input.isStreaming ? "true" : "false"
+                    ]
+                )
                 invalidatePairedIntervalLocked()
                 if isBMSFreshLocked(atMonotonicUptime: mono), let bms = _bmsTelemetry {
                     updateSessionBMSExtremesLocked(
@@ -2082,6 +2133,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                             )
                             if didAppend {
                                 didPersistValidGPSPoint = true
+                                sessionValidGPSPointCount += 1
                                 lastRecordedCoordFixUptime = coord.fixUptimeSec
                                 lastRecordedCoordSampleTimestamp = coord.sampleTimestampSec
                             }
@@ -2231,6 +2283,20 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 vehicleBLEOnline || externalControllerConnected || bmsConnected
             )
             if anyValidVehicleOnline {
+                if let since = pendingPowerOffSince {
+                    let elapsedMs = Int(max(0.0, (now - since) * 1000.0))
+                    CustomDiagnosticLogStore.shared.log(
+                        level: .info,
+                        module: .rideHub,
+                        event: "power_off_debounce_cancelled",
+                        message: "Power-off auto-stop debounce cancelled after \(elapsedMs)ms",
+                        sessionId: sessionId ?? "",
+                        kv: [
+                            "elapsed_ms": "\(elapsedMs)",
+                            "prev_reason": pendingPowerOffReason?.rawValue ?? "unknown"
+                        ]
+                    )
+                }
                 if bleConnected && vehiclePowerState == .unknown && hasValidVehicleSpeed {
                     sessionArmedByUnknownPowerVehicleBLE = true
                 }
@@ -2268,6 +2334,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                 if now - since >= max(0.5, _config.powerOffDebounceSec) {
                     hasTriggeredForCurrentOff = true
                     let finalReason = pendingPowerOffReason ?? reason
+                    let activeSid = sessionId ?? ""
                     pendingPowerOffSince = nil
                     pendingPowerOffReason = nil
 
@@ -2278,6 +2345,20 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     )
                     discardedSessionId = discardedId
                     discardedCallback = _onShortSessionDiscarded
+
+                    CustomDiagnosticLogStore.shared.log(
+                        level: .info,
+                        module: .rideHub,
+                        event: "power_off_debounce_triggered",
+                        message: "Power-off auto-stop triggered (\(finalReason.rawValue))",
+                        sessionId: activeSid,
+                        kv: [
+                            "reason": finalReason.rawValue,
+                            "streaming": isStreaming ? "true" : "false",
+                            "archived": packet != nil ? "true" : "false",
+                            "discarded_short": discardedId != nil ? "true" : "false"
+                        ]
+                    )
 
                     var recorded: RecordedTrip? = nil
                     if let packet {
@@ -2304,6 +2385,17 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             } else {
                 pendingPowerOffSince = now
                 pendingPowerOffReason = reason
+                CustomDiagnosticLogStore.shared.log(
+                    level: .info,
+                    module: .rideHub,
+                    event: "power_off_debounce_armed",
+                    message: "Power-off auto-stop debounce armed (\(reason.rawValue))",
+                    sessionId: sessionId ?? "",
+                    kv: [
+                        "reason": reason.rawValue,
+                        "debounce_s": String(format: "%.1f", max(0.5, _config.powerOffDebounceSec))
+                    ]
+                )
                 return nil
             }
         }
@@ -2483,6 +2575,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         lastValidPowerWatts = nil
         lastValidPowerMonotonicUptime = nil
         sessionStartRemainingAh = nil
+        sessionValidGPSPointCount = 0
+        lastSessionSpeedSource = "unknown"
         sessionLatestRemainingAh = nil
         sessionVoltageSumV = 0.0
         sessionVoltageSampleCount = 0
@@ -3362,8 +3456,18 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             ? candidateId?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             : nil
         if normDeviceUUID != _lastResolvedDeviceUUID {
+            let prevDevice = _lastResolvedDeviceUUID.map { CustomDiagnosticSanitizer.fingerprintDeviceID($0) } ?? "none"
+            let nextDevice = normDeviceUUID.map { CustomDiagnosticSanitizer.fingerprintDeviceID($0) } ?? "none"
             _lastResolvedDeviceUUID = normDeviceUUID
             sessionLockedTransientNominalV = nil
+            CustomDiagnosticLogStore.shared.log(
+                level: .info,
+                module: .rideHub,
+                event: "battery_target_changed",
+                message: "Battery target device changed \(prevDevice) -> \(nextDevice)",
+                sessionId: sessionId ?? "",
+                kv: ["from": prevDevice, "to": nextDevice]
+            )
         }
 
         let confirmedProfile = resolveConfirmedBatteryProfileLocked(deviceId: normDeviceUUID)
@@ -3472,7 +3576,30 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         reason: String,
         bypassMinimumDistance: Bool = false
     ) -> CustomTripArchiveSummary? {
-        guard sessionActive, (bypassMinimumDistance || sessionDistanceKm >= _config.minimumArchiveDistanceKm) else {
+        guard sessionActive else {
+            return nil
+        }
+        guard bypassMinimumDistance || sessionDistanceKm >= _config.minimumArchiveDistanceKm else {
+            let elapsedSec: TimeInterval = {
+                if accumulatedActiveDurationSec > 0 { return accumulatedActiveDurationSec }
+                if let s = sessionStartedAt { return max(0.0, endTs - s) }
+                return 0.0
+            }()
+            CustomDiagnosticLogStore.shared.log(
+                level: .warn,
+                module: .rideHub,
+                event: "short_trip_discarded",
+                message: "Short trip discarded below minimum archive distance",
+                sessionId: sessionId,
+                kv: [
+                    "dist_km": String(format: "%.3f", sessionDistanceKm),
+                    "min_km": String(format: "%.2f", _config.minimumArchiveDistanceKm),
+                    "dur_s": String(format: "%.1f", elapsedSec),
+                    "speed_src": lastSessionSpeedSource,
+                    "valid_gps_pts": "\(sessionValidGPSPointCount)",
+                    "reason": reason
+                ]
+            )
             return nil
         }
         let startTs = sessionStartedAt ?? endTs
@@ -3506,6 +3633,42 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             return nil
         }()
 
+        let avgVForCheck: Double? = sessionVoltageSampleCount > 0
+            ? (sessionVoltageSumV / Double(sessionVoltageSampleCount))
+            : nil
+        if let check = EnergyCredibilityPolicy.coulombCounterCrossCheck(
+            startRemainingAh: sessionStartRemainingAh,
+            endRemainingAh: sessionLatestRemainingAh,
+            avgVoltageV: avgVForCheck,
+            integratedNetWh: consumedWh - regenWh
+        ), let devPct = check.deviationPercent, abs(devPct) > 25.0 {
+            CustomDiagnosticLogStore.shared.log(
+                level: .warn,
+                module: .rideHub,
+                event: "coulomb_crosscheck_divergence",
+                message: "Coulomb counter diverges from integrated Wh by \(String(format: "%.1f", devPct))%",
+                sessionId: sessionId,
+                kv: [
+                    "dev_pct": String(format: "%.1f", devPct),
+                    "integrated_wh": String(format: "%.1f", consumedWh - regenWh)
+                ]
+            )
+        }
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .rideHub,
+            event: "trip_archived",
+            message: "Trip archived (\(String(format: "%.2f", sessionDistanceKm)) km, \(Int(duration))s, reason=\(reason))",
+            sessionId: sessionId,
+            kv: [
+                "dist_km": String(format: "%.3f", sessionDistanceKm),
+                "dur_s": String(format: "%.1f", duration),
+                "consumed_wh": String(format: "%.1f", consumedWh),
+                "regen_wh": String(format: "%.1f", regenWh),
+                "valid_gps_pts": "\(sessionValidGPSPointCount)",
+                "reason": reason
+            ]
+        )
         return CustomTripArchiveSummary(
             id: sessionId,
             startedAt: startTs,

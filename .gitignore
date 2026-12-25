@@ -28,3 +28,4 @@ AGENTS.md
 .handoff.md
 Custom/.release_version.json.lock
 Tools/__pycache__/
+.gemini-task/

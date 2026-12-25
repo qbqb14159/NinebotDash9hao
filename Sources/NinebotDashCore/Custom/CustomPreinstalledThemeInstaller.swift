@@ -154,8 +154,22 @@ public enum CustomPreinstalledThemeInstaller {
                     overrideInstallId: spec.installId
                 )
                 installedIds.append(installed.installId)
+                CustomDiagnosticLogStore.shared.log(
+                    level: .info,
+                    module: .themeExt,
+                    event: "preinstalled_theme_installed",
+                    message: "Installed bundled theme \(spec.installId)",
+                    kv: ["install_id": spec.installId, "resource": spec.resourceName]
+                )
             } catch {
                 failedErrors[spec.installId] = error.localizedDescription
+                CustomDiagnosticLogStore.shared.log(
+                    level: .error,
+                    module: .themeExt,
+                    event: "preinstalled_theme_install_failed",
+                    message: "Failed to install bundled theme \(spec.installId): \(error.localizedDescription)",
+                    kv: ["install_id": spec.installId, "error": error.localizedDescription]
+                )
             }
         }
 

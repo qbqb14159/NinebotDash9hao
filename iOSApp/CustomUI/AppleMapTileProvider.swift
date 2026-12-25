@@ -13,6 +13,12 @@ import UIKit
 /// 确保与 `CyclingNavigationEngine` 路线折线精准贴合。
 final class AppleMapTileProvider: @unchecked Sendable {
     private let snapshotQueue = DispatchQueue(label: "com.ninebotdash9hao.applemap.snapshot", qos: .userInitiated)
+    private let snapshotErrorAggregator = CustomDiagnosticAggregator(
+        module: .navTile,
+        eventName: "apple_tile_snapshot_errors",
+        level: .warn,
+        windowSec: 30.0
+    )
 
     func fetchAppleTile(
         cell: GeoCoordMath.QuantizedTileCell,
@@ -55,8 +61,15 @@ final class AppleMapTileProvider: @unchecked Sendable {
         }
 
         let snapshotter = MKMapSnapshotter(options: options)
+        let aggregator = snapshotErrorAggregator
         let snapshot: MKMapSnapshotter.Snapshot? = await withCheckedContinuation { continuation in
-            snapshotter.start(with: snapshotQueue) { snap, _ in
+            snapshotter.start(with: snapshotQueue) { snap, error in
+                if let error {
+                    let nsErr = error as NSError
+                    aggregator.recordError(category: "\(nsErr.domain)_\(nsErr.code)")
+                } else if snap == nil {
+                    aggregator.recordError(category: "nil_snapshot")
+                }
                 continuation.resume(returning: snap)
             }
         }

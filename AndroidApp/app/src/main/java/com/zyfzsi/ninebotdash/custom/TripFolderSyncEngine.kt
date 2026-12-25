@@ -3465,6 +3465,25 @@ object TripFolderSyncEngine {
             }
         }
 
+        if (pushedDeletions > 0 || pushedSaves > 0 || failedCount > 0) {
+            val lvl = if (failedCount > 0) {
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel.WARN
+            } else {
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel.INFO
+            }
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.log(
+                level = lvl,
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.CLOUD_SYNC,
+                event = "outbox_drained",
+                message = "同步待发队列已排空",
+                kv = mapOf(
+                    "pushedDel" to pushedDeletions.toString(),
+                    "pushedSave" to pushedSaves.toString(),
+                    "skipped" to skippedCount.toString(),
+                    "failed" to failedCount.toString()
+                )
+            )
+        }
         return TripOutboxDrainReport(
             pushedDeletions = pushedDeletions,
             pushedSaves = pushedSaves,
@@ -3556,10 +3575,22 @@ object TripFolderSyncEngine {
             return TripFolderSyncReport(syncedAt = nowSec)
         }
 
+        com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+            module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.CLOUD_SYNC,
+            event = "sync_started",
+            message = "开始双向目录同步",
+            kv = mapOf("scope" to effectiveScopeId.take(12))
+        )
         try {
             backend.ensureRoot()
             backend.recoverInterruptedWrites()
         } catch (t: Throwable) {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.warn(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.CLOUD_SYNC,
+                event = "sync_root_failed",
+                message = "同步目录访问失败：${t.message ?: t.javaClass.simpleName}",
+                kv = mapOf("scope" to effectiveScopeId.take(12))
+            )
             return TripFolderSyncReport(
                 failedCount = 1,
                 errors = listOf("无法访问同步文件夹：${t.message ?: t.javaClass.simpleName}"),
@@ -3990,7 +4021,7 @@ object TripFolderSyncEngine {
             }
         }
 
-        return TripFolderSyncReport(
+        val report = TripFolderSyncReport(
             pushedCount = pushedCount,
             pulledCount = pulledCount,
             updatedLocalCount = updatedLocalCount,
@@ -4002,5 +4033,27 @@ object TripFolderSyncEngine {
             errors = errors,
             syncedAt = nowSec
         )
+        val completeLevel = if (failedCount > 0) {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel.WARN
+        } else {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel.INFO
+        }
+        com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.log(
+            level = completeLevel,
+            module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.CLOUD_SYNC,
+            event = "sync_completed",
+            message = "双向目录同步完成：${report.summaryText}",
+            kv = mapOf(
+                "pushed" to pushedCount.toString(),
+                "pulled" to pulledCount.toString(),
+                "updLocal" to updatedLocalCount.toString(),
+                "updRemote" to updatedRemoteCount.toString(),
+                "delLocal" to deletedLocalCount.toString(),
+                "delRemote" to deletedRemoteCount.toString(),
+                "skipped" to skippedCount.toString(),
+                "failed" to failedCount.toString()
+            )
+        )
+        return report
     }
 }

@@ -7,9 +7,13 @@ import com.zyfzsi.ninebotdash.core.ble.VehicleBLETelemetry
 import com.zyfzsi.ninebotdash.core.bms.BMSTelemetry
 import com.zyfzsi.ninebotdash.core.controller.ExternalControllerTelemetry
 import com.zyfzsi.ninebotdash.core.controller.TelemetrySourceArbiter
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
 import com.zyfzsi.ninebotdash.core.telemetry.NinebotRangeMode
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
+import java.util.Locale
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -78,17 +82,32 @@ class LiveTelemetryScheduler(
     private var _lastHistoryUptimeSec: Double = 0.0
     private var _latestArbitratedSnapshot: TelemetrySnapshot? = null
     private var _totalIngestedSamples: Int = 0
+    private var _lastTelemetrySource: TelemetrySource? = null
+    private var _lastBmsPowerStale: Boolean = false
 
     var isRenderPaused: Boolean
         get() = synchronized(lock) { _isRenderPaused }
         set(value) {
-            synchronized(lock) {
-                if (_isRenderPaused == value) return
+            val changed = synchronized(lock) {
+                if (_isRenderPaused == value) return@synchronized false
                 _isRenderPaused = value
                 val last = _lastSampledUptimeSec
                 if (last != null) {
                     _nextTargetUptimeSec = last + currentIntervalLocked()
                 }
+                true
+            }
+            if (changed) {
+                val hz = if (value) config.clampedBackgroundHz else config.clampedActiveHz
+                CustomDiagnosticLogStore.shared.log(
+                    CustomDiagLevel.INFO,
+                    CustomDiagModule.SCHED,
+                    "cadence_switched",
+                    kv = mapOf(
+                        "paused" to value.toString(),
+                        "hz" to String.format(Locale.US, "%.1f", hz)
+                    )
+                )
             }
         }
 
@@ -162,6 +181,31 @@ class LiveTelemetryScheduler(
         }
 
         val bmsFallbackPower = if (bmsFreshForArbiter) raw.bmsTelemetry.dischargePowerWatts else null
+        if (raw.bmsEnabled && raw.bmsUsePowerFallback && raw.bmsConnected) {
+            val isStaleNow = !bmsFreshForArbiter && bmsPowerUpdatedAt != null
+            if (isStaleNow && !_lastBmsPowerStale) {
+                _lastBmsPowerStale = true
+                val ageSec = bmsPowerUpdatedAt?.let { max(0.0, now - it) } ?: -1.0
+                CustomDiagnosticLogStore.shared.log(
+                    CustomDiagLevel.WARN,
+                    CustomDiagModule.SCHED,
+                    "bms_power_stale",
+                    kv = mapOf(
+                        "ageSec" to String.format(Locale.US, "%.2f", ageSec),
+                        "maxAgeSec" to String.format(Locale.US, "%.1f", bmsMaxAge)
+                    )
+                )
+            } else if (bmsFreshForArbiter && _lastBmsPowerStale) {
+                _lastBmsPowerStale = false
+                CustomDiagnosticLogStore.shared.log(
+                    CustomDiagLevel.INFO,
+                    CustomDiagModule.SCHED,
+                    "bms_power_recovered"
+                )
+            }
+        } else {
+            _lastBmsPowerStale = false
+        }
 
         val arb = TelemetrySourceArbiter.merge(
             baseGpsSnapshot = raw.baseGpsSnapshot,
@@ -200,6 +244,20 @@ class LiveTelemetryScheduler(
         }
         val finalArb = arb.copy(snapshot = finalSnap)
         _latestArbitratedSnapshot = finalSnap
+        val prevSource = _lastTelemetrySource
+        if (prevSource != finalSnap.telemetrySource) {
+            _lastTelemetrySource = finalSnap.telemetrySource
+            CustomDiagnosticLogStore.shared.log(
+                CustomDiagLevel.INFO,
+                CustomDiagModule.SCHED,
+                "speed_source_switched",
+                kv = mapOf(
+                    "from" to (prevSource?.name ?: "NONE"),
+                    "to" to finalSnap.telemetrySource.name,
+                    "reason" to (arb.sourceSwitchReason ?: "")
+                )
+            )
+        }
 
         if (raw.isDemoMode || finalSnap.isSimulated || finalSnap.telemetrySource == TelemetrySource.DEMO) {
             advanceScheduleLocked(now)

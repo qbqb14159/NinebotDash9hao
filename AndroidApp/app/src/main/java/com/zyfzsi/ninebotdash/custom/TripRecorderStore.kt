@@ -914,6 +914,13 @@ class TripRecorderStore(
             if (TripPersistenceError.isFileNotFoundError(t)) {
                 return FormalTripScanResult(emptyMap(), emptyList(), emptyList())
             }
+            val classified = TripPersistenceError.classify(t)
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.warn(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.TRIP_IO,
+                event = "formal_scan_dir_failed",
+                message = "扫描正式行程目录失败",
+                kv = mapOf("error" to classified.userFacingMessage)
+            )
             return FormalTripScanResult(
                 validBySessionId = emptyMap(),
                 corruptedFiles = emptyList(),
@@ -1068,8 +1075,20 @@ class TripRecorderStore(
             val suffix = UUID.randomUUID().toString().take(6)
             val dst = File(quarantineDir, "${file.name}.quarantine_${stamp}_$suffix")
             fileSystem.moveItem(file, dst)
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.warn(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.TRIP_IO,
+                event = "corrupted_trip_quarantined",
+                message = "已隔离损坏的行程文件",
+                kv = mapOf("src" to file.name, "dst" to dst.name)
+            )
             dst
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.error(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.TRIP_IO,
+                event = "quarantine_move_failed",
+                message = "隔离损坏行程文件失败",
+                kv = mapOf("src" to file.name, "error" to (t.message ?: t.javaClass.simpleName))
+            )
             null
         }
     }

@@ -1020,18 +1020,57 @@ public final class NinebotBLETelemetryClient {
         let retryV2 = v2Fallback == .retryOnNextLink
         if !retryV2 {
             if effectiveCreds.preferredDeviceName != creds.preferredDeviceName {
-                if let rebuilt = try? sessionFactory(effectiveCreds) {
+                do {
+                    let rebuilt = try sessionFactory(effectiveCreds)
                     session = rebuilt
                     setActiveProtocolKind(rebuilt.kind)
+                } catch {
+                    CustomDiagnosticLogStore.shared.log(
+                        level: .warn,
+                        module: .bleKey,
+                        event: "session_rebuild_failed",
+                        message: "Failed to rebuild BLE session with live device name: \(error.localizedDescription)",
+                        kv: [
+                            "phase": "live_ble_name",
+                            "protocol": effectiveCreds.protocolKind.rawValue,
+                            "error": error.localizedDescription
+                        ]
+                    )
                 }
             } else if session?.kind != creds.protocolKind {
-                if let restored = try? sessionFactory(creds) {
+                do {
+                    let restored = try sessionFactory(creds)
                     session = restored
                     setActiveProtocolKind(restored.kind)
+                } catch {
+                    CustomDiagnosticLogStore.shared.log(
+                        level: .warn,
+                        module: .bleKey,
+                        event: "session_rebuild_failed",
+                        message: "Failed to restore BLE session protocol: \(error.localizedDescription)",
+                        kv: [
+                            "phase": "protocol_restore",
+                            "protocol": creds.protocolKind.rawValue,
+                            "error": error.localizedDescription
+                        ]
+                    )
                 }
             }
         }
         guard let session else { return }
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .bleKey,
+            event: "ble_handshake_start",
+            message: "Starting Ninebot BLE handshake (protocol=\(session.kind.rawValue))",
+            kv: [
+                "protocol": session.kind.rawValue,
+                "ble_name": effectiveCreds.effectiveBLEName,
+                "structured_payload": (creds.issuedAtEpochSec != nil || creds.validityDurationRaw != nil) ? "true" : "false",
+                "prefer_short_frame": creds.protocolKind == .shortFrameAuth ? "true" : "false",
+                "retry_v2": retryV2 ? "true" : "false"
+            ]
+        )
         framer.reset(isEncryptedMode: session.usesEncryptedFramingDuringHandshake)
         session.reset()
         inFlight = nil
@@ -2711,22 +2750,39 @@ public final class NinebotBLETelemetryClient {
         reconnectAttempt += 1
         let delay: TimeInterval
         let stageSuffix: String
+        let backoffStageName: String
         if let overrideDelaySec {
             delay = overrideDelaySec
             stageSuffix = ""
+            backoffStageName = "override"
         } else if usesDefaultReconnectTiming {
             let decision = reconnectBackoff.nextDelay(now: uptimeProvider(), isBackground: backgroundStandbyMode)
             delay = decision.delaySec
             stageSuffix = " [backoff=\(decision.stage.rawValue)]"
+            backoffStageName = decision.stage.rawValue
         } else {
             delay = min(
                 timing.reconnectMaxDelaySec,
                 timing.reconnectBaseDelaySec * pow(2.0, Double(min(reconnectAttempt - 1, 4)))
             )
             stageSuffix = ""
+            backoffStageName = "custom_exponential"
         }
         setState(.reconnecting(attempt: reconnectAttempt, reason: reason))
         emitLog("BLE 断开（\(reason)），\(String(format: "%.1fs", delay)) 后自动重连（将重置 counter 并重新握手）\(stageSuffix)")
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .bleKey,
+            event: "ble_reconnect_scheduled",
+            message: "BLE reconnect scheduled in \(String(format: "%.1fs", delay)) (attempt #\(reconnectAttempt), stage=\(backoffStageName))",
+            kv: [
+                "attempt": "\(reconnectAttempt)",
+                "delay_s": String(format: "%.1f", delay),
+                "stage": backoffStageName,
+                "bg": backgroundStandbyMode ? "true" : "false",
+                "reason": reason
+            ]
+        )
 
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.userWantsConnection, let creds = self.activeCredentials else { return }

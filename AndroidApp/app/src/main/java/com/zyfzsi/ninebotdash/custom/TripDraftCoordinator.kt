@@ -625,6 +625,16 @@ class TripDraftCoordinator(
                 val delaySec = max(0.0, backoffs[idx])
                 draftFlushNextAllowedAtBySessionId[sid] = nowSec + delaySec
             }
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.warn(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.TRIP_IO,
+                event = "draft_flush_failed",
+                message = "骑行草稿刷盘失败",
+                sessionId = sid,
+                kv = mapOf(
+                    "failCount" to failureCount.toString(),
+                    "error" to persistenceError.userFacingMessage
+                )
+            )
             lastErrorMessage = persistenceError.userFacingMessage
             emitStateOnIOQueue()
             false
@@ -904,6 +914,16 @@ class TripDraftCoordinator(
         )
         pendingRetryRecordsBySessionId[sessionId] = record
         lastErrorMessage = error.userFacingMessage
+        com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.error(
+            module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.TRIP_IO,
+            event = "archive_save_failed",
+            message = "骑行归档保存失败，已加入重试队列",
+            sessionId = sessionId,
+            kv = mapOf(
+                "retryCount" to record.retryCount.toString(),
+                "error" to error.userFacingMessage
+            )
+        )
 
         persistPendingRetryRecordBestEffortOnIOQueue(record)
 
@@ -2357,6 +2377,16 @@ class TripDraftCoordinator(
         if (hadCorruptedTail && truncateCorruptedTail) {
             try {
                 fileSystem.truncateFile(file, validByteLength)
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.warn(
+                    module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.TRIP_IO,
+                    event = "corrupt_tail_truncated",
+                    message = "已截断草稿轨迹尾部损坏行",
+                    kv = mapOf(
+                        "file" to file.name,
+                        "validBytes" to validByteLength.toString(),
+                        "maxSeq" to maxValidSeq.toString()
+                    )
+                )
             } catch (t: Throwable) {
                 return TripFileReadOutcome.IOFailure(TripPersistenceError.classify(t))
             }

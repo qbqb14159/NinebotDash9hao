@@ -508,6 +508,12 @@ class CustomRideSessionHub(
     // Session summary & extremes tracking
     private var sessionActive: Boolean = false
     private var sessionId: String? = null
+        set(value) {
+            field = value
+            if (this === shared) {
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.setActiveSessionId(value)
+            }
+        }
     private var sessionStartedAt: Double? = null
     private var sessionLastActiveWallTimestamp: Double? = null
     private var sessionStartedMonotonicUptime: Double? = null
@@ -1433,6 +1439,17 @@ class CustomRideSessionHub(
                 sessionJustStarted = true
                 sessionId = UUID.randomUUID().toString()
                 sessionStartedAt = wallTs
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+                    module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.RIDE_HUB,
+                    event = "session_started",
+                    message = "骑行会话已启动",
+                    sessionId = sessionId,
+                    kv = mapOf(
+                        "streaming" to input.isStreaming.toString(),
+                        "ble" to effectiveNinebotConnected.toString(),
+                        "power" to input.vehiclePowerState.name
+                    )
+                )
                 sessionLastActiveWallTimestamp = wallTs
                 sessionStartedMonotonicUptime = mono
                 accumulatedActiveDurationSec = 0.0
@@ -1802,6 +1819,15 @@ class CustomRideSessionHub(
                     (bleConnected && vehicleMainPowerOn == null && (hasValidVehicleSpeed || sessionArmedByUnknownPowerVehicleBLE))
             }
             if (vehicleOnline) {
+                if (pendingPowerOffSince != null) {
+                    com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+                        module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.RIDE_HUB,
+                        event = "power_off_debounce_cancelled",
+                        message = "车辆恢复在线，取消关机自动停止防抖",
+                        sessionId = sessionId,
+                        kv = mapOf("prevReason" to (pendingPowerOffReason?.rawValue ?: "unknown"))
+                    )
+                }
                 hasSeenActiveVehicle = true
                 pendingPowerOffSince = null
                 pendingPowerOffReason = null
@@ -1846,6 +1872,16 @@ class CustomRideSessionHub(
                     val finalReason = pendingPowerOffReason ?: reason
                     pendingPowerOffSince = null
                     pendingPowerOffReason = null
+                    com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+                        module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.RIDE_HUB,
+                        event = "power_off_debounce_triggered",
+                        message = "关机自动停止防抖触发",
+                        sessionId = sessionId,
+                        kv = mapOf(
+                            "reason" to finalReason.rawValue,
+                            "elapsedSec" to String.format(Locale.US, "%.1f", atTimestampSec - since)
+                        )
+                    )
 
                     val (packet, discardedId) = freezeAndDetachActiveSessionLocked(
                         atTimestampSec = atTimestampSec,
@@ -1880,6 +1916,16 @@ class CustomRideSessionHub(
             } else {
                 pendingPowerOffSince = atTimestampSec
                 pendingPowerOffReason = reason
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+                    module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.RIDE_HUB,
+                    event = "power_off_debounce_armed",
+                    message = "进入关机自动停止防抖倒计时",
+                    sessionId = sessionId,
+                    kv = mapOf(
+                        "reason" to reason.rawValue,
+                        "debounceSec" to String.format(Locale.US, "%.1f", max(0.5, _config.powerOffDebounceSec))
+                    )
+                )
                 return@synchronized null
             }
         }
@@ -2113,9 +2159,58 @@ class CustomRideSessionHub(
                 reason = reason,
                 frozenAt = atTimestampSec
             )
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.RIDE_HUB,
+                event = "trip_archived",
+                message = "骑行会话已冻结归档",
+                sessionId = sid,
+                kv = mapOf(
+                    "reason" to reason,
+                    "distKm" to String.format(Locale.US, "%.2f", summary.distanceKm),
+                    "durSec" to String.format(Locale.US, "%.0f", summary.durationSec),
+                    "points" to packet.totalTrackPointCount.toString()
+                )
+            )
+            val avgV = if (sessionVoltageSampleCount > 0) {
+                sessionVoltageSumV / sessionVoltageSampleCount.toDouble()
+            } else {
+                null
+            }
+            val cc = EnergyCredibilityPolicy.coulombCounterCrossCheck(
+                startRemainingAh = sessionStartRemainingAh,
+                endRemainingAh = sessionLatestRemainingAh,
+                avgVoltageV = avgV,
+                integratedNetWh = consumedWh - regenWh
+            )
+            val devPct = cc?.deviationPercent
+            if (devPct != null && abs(devPct) >= 25.0) {
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.warn(
+                    module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.RIDE_HUB,
+                    event = "coulomb_crosscheck_divergence",
+                    message = "库仑计与积分能耗偏差超过阈值",
+                    sessionId = sid,
+                    kv = mapOf(
+                        "devPct" to String.format(Locale.US, "%.1f", devPct),
+                        "ahDelta" to String.format(Locale.US, "%.2f", cc.consumedAhDelta),
+                        "estWh" to String.format(Locale.US, "%.1f", cc.estimatedWh)
+                    )
+                )
+            }
             discardedId = null
         } else {
             batterySnapshotCoordinator.discardUnfrozenSession(sid)
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.info(
+                module = com.zyfzsi.ninebotdash.core.custom.CustomDiagModule.RIDE_HUB,
+                event = "short_trip_discarded",
+                message = "短途骑行会话未达归档阈值已丢弃",
+                sessionId = sid,
+                kv = mapOf(
+                    "reason" to reason,
+                    "distKm" to String.format(Locale.US, "%.3f", sessionDistanceKm),
+                    "durSec" to String.format(Locale.US, "%.0f", accumulatedActiveDurationSec),
+                    "minDistKm" to String.format(Locale.US, "%.2f", _config.minimumArchiveDistanceKm)
+                )
+            )
             packet = null
             discardedId = sid
         }

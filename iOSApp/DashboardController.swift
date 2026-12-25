@@ -2570,6 +2570,7 @@ final class DashboardController: ObservableObject {
     @Published var redactDiagnosticLogs: Bool = true {
         didSet {
             logStore.isRedactionEnabled = redactDiagnosticLogs
+            CustomDiagnosticLogStore.shared.isRedactionEnabled = redactDiagnosticLogs
             logs = logStore.allEntries(redacted: redactDiagnosticLogs)
         }
     }
@@ -4050,6 +4051,118 @@ final class DashboardController: ObservableObject {
         }
     }
 
+    /// Builds `CustomDiagnosticManifestContext` from current iOS app/device/coordinator state.
+    func currentCustomDiagnosticManifestContext() -> CustomDiagnosticManifestContext {
+        let info = Bundle.main.infoDictionary
+        let version = (info?["CFBundleShortVersionString"] as? String) ?? "unknown"
+        let build = (info?["CFBundleVersion"] as? String) ?? "0"
+        let coordinatorState = TripDraftCoordinator.shared.currentState()
+        return CustomDiagnosticManifestContext(
+            appVersion: version,
+            buildNumber: build,
+            deviceModel: UIDevice.current.model,
+            osVersion: "iOS \(UIDevice.current.systemVersion)",
+            activeDraftCount: coordinatorState.recoverableDrafts.count,
+            pendingRetryCount: coordinatorState.pendingFailedTrips.count,
+            tombstoneCount: 0,
+            featureFlags: [
+                "streaming": isStreamingToNinebot ? "true" : "false",
+                "power_saving": powerSavingEnabled ? "true" : "false",
+                "redact": redactDiagnosticLogs ? "true" : "false"
+            ]
+        )
+    }
+
+    /// Asynchronously exports the custom diagnostic bundle ZIP off the main thread.
+    func exportCustomDiagnosticZipURLAsync(includeUpstream: Bool = true) async -> URL? {
+        let meta = currentExportMetadata()
+        let ctx = currentCustomDiagnosticManifestContext()
+        let upstream = includeUpstream ? logStore : nil
+        let shouldRedact = redactDiagnosticLogs
+        return await Task.detached(priority: .userInitiated) {
+            do {
+                let url = try CustomDiagnosticBundleExporter.exportZipBundle(
+                    store: CustomDiagnosticLogStore.shared,
+                    context: ctx,
+                    upstreamLogStore: upstream,
+                    upstreamMetadata: meta,
+                    redacted: shouldRedact
+                )
+                CustomDiagnosticLogStore.shared.log(
+                    level: .info,
+                    module: .themeExt,
+                    event: "custom_diag_zip_exported",
+                    message: "Exported custom diagnostics ZIP bundle \(url.lastPathComponent)",
+                    kv: ["redacted": shouldRedact ? "true" : "false"]
+                )
+                return url
+            } catch {
+                CustomDiagnosticLogStore.shared.log(
+                    level: .error,
+                    module: .themeExt,
+                    event: "custom_diag_zip_export_failed",
+                    message: "Failed to export custom diagnostics ZIP: \(error.localizedDescription)",
+                    kv: ["error": error.localizedDescription]
+                )
+                return nil
+            }
+        }.value
+    }
+
+    /// Asynchronously builds the readable custom diagnostic text off the main thread.
+    func exportCustomDiagnosticReadableTextAsync() async -> String {
+        let ctx = currentCustomDiagnosticManifestContext()
+        let shouldRedact = redactDiagnosticLogs
+        return await Task.detached(priority: .userInitiated) {
+            CustomDiagnosticBundleExporter.buildReadableText(
+                store: CustomDiagnosticLogStore.shared,
+                context: ctx,
+                redacted: shouldRedact
+            )
+        }.value
+    }
+
+    /// Exports the custom diagnostic bundle ZIP (`manifest.json` + `custom-diag.jsonl` + optional `upstream-recent.txt`).
+    func exportCustomDiagnosticZipURL(includeUpstream: Bool = true) -> URL? {
+        let meta = currentExportMetadata()
+        let ctx = currentCustomDiagnosticManifestContext()
+        do {
+            let url = try CustomDiagnosticBundleExporter.exportZipBundle(
+                store: CustomDiagnosticLogStore.shared,
+                context: ctx,
+                upstreamLogStore: includeUpstream ? logStore : nil,
+                upstreamMetadata: meta,
+                redacted: redactDiagnosticLogs
+            )
+            CustomDiagnosticLogStore.shared.log(
+                level: .info,
+                module: .themeExt,
+                event: "custom_diag_zip_exported",
+                message: "Exported custom diagnostics ZIP bundle \(url.lastPathComponent)",
+                kv: ["redacted": redactDiagnosticLogs ? "true" : "false"]
+            )
+            return url
+        } catch {
+            CustomDiagnosticLogStore.shared.log(
+                level: .error,
+                module: .themeExt,
+                event: "custom_diag_zip_export_failed",
+                message: "Failed to export custom diagnostics ZIP: \(error.localizedDescription)",
+                kv: ["error": error.localizedDescription]
+            )
+            return nil
+        }
+    }
+
+    /// Builds readable plain-text summary of custom diagnostic logs for clipboard copy.
+    func exportCustomDiagnosticReadableText() -> String {
+        CustomDiagnosticBundleExporter.buildReadableText(
+            store: CustomDiagnosticLogStore.shared,
+            context: currentCustomDiagnosticManifestContext(),
+            redacted: redactDiagnosticLogs
+        )
+    }
+
     func clearLogs() {
         logStore.clear()
         logs = []
@@ -4085,21 +4198,26 @@ final class DashboardController: ObservableObject {
                 self?.handleEnterForeground()
             }
         }
+        CustomDiagnosticLogStore.shared.isRedactionEnabled = redactDiagnosticLogs
+        CustomDiagnosticLogStore.shared.setActiveSessionId(CustomRideSessionHub.shared.currentSessionId)
         let active = nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.handleEnterForeground()
             }
         }
         let bg = nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+            CustomDiagnosticLogStore.shared.flushSync(timeoutMs: 200)
             MainActor.assumeIsolated {
                 self?.handleEnterBackground()
             }
         }
         let resign = nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { _ in
             TripDraftCoordinator.shared.flushActiveDraftAsync()
+            CustomDiagnosticLogStore.shared.flushSync(timeoutMs: 200)
         }
         let terminate = nc.addObserver(forName: UIApplication.willTerminateNotification, object: nil, queue: .main) { _ in
             TripDraftCoordinator.shared.flushActiveDraftAsync()
+            CustomDiagnosticLogStore.shared.flushSync(timeoutMs: 200)
         }
         lifecycleObservers.append(contentsOf: [fg, active, bg, resign, terminate])
     }

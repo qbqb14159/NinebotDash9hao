@@ -4,6 +4,9 @@
 
 package com.zyfzsi.ninebotdash.core.ble
 
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
 import com.zyfzsi.ninebotdash.core.custom.ReconnectBackoffTracker
 import com.zyfzsi.ninebotdash.core.telemetry.ThemeCapabilities
 import com.zyfzsi.ninebotdash.core.telemetry.TirePressureReading
@@ -926,14 +929,32 @@ class NinebotBLETelemetryClient(
                     val rebuilt = sessionFactory(effectiveCreds)
                     session = rebuilt
                     setActiveProtocolKind(rebuilt.kind)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    CustomDiagnosticLogStore.shared.log(
+                        CustomDiagLevel.WARN,
+                        CustomDiagModule.BLE_KEY,
+                        "session_rebuild_failed",
+                        kv = mapOf(
+                            "reason" to "ble_name_changed",
+                            "error" to (e.message ?: e.javaClass.simpleName)
+                        )
+                    )
                 }
             } else if (session?.kind != creds.protocolKind) {
                 try {
                     val restored = sessionFactory(creds)
                     session = restored
                     setActiveProtocolKind(restored.kind)
-                } catch (_: Exception) {
+                } catch (e: Exception) {
+                    CustomDiagnosticLogStore.shared.log(
+                        CustomDiagLevel.WARN,
+                        CustomDiagModule.BLE_KEY,
+                        "session_rebuild_failed",
+                        kv = mapOf(
+                            "reason" to "protocol_restore",
+                            "error" to (e.message ?: e.javaClass.simpleName)
+                        )
+                    )
                 }
             }
         }
@@ -955,6 +976,16 @@ class NinebotBLETelemetryClient(
         lastKnownSpeedKmh = 0.0
         lastLoggedGearRaw = null
 
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.BLE_KEY,
+            "ble_handshake_start",
+            kv = mapOf(
+                "protocol" to s.kind.shortLogTag,
+                "retryV2" to retryV2.toString(),
+                "bleBoard" to String.format(Locale.US, "0x%02X", activeProfile.bleBoard and 0xFF)
+            )
+        )
         try {
             if (s.kind == NinebotBLEProtocolKind.SHORT_FRAME_AUTH) {
                 handshakePhase = HandshakePhase.AWAITING_SHORT_HANDSHAKE
@@ -2644,6 +2675,17 @@ class NinebotBLETelemetryClient(
         }
         setState(NinebotBLEConnectionState.Reconnecting(reconnectAttempt, reason))
         emitLog(String.format(Locale.US, "BLE 断开（%s），%.1fs 后自动重连（将重置 counter 并重新握手）%s", reason, delay, stageSuffix))
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.INFO,
+            CustomDiagModule.BLE_KEY,
+            "ble_reconnect_scheduled",
+            kv = mapOf(
+                "attempt" to reconnectAttempt.toString(),
+                "delaySec" to String.format(Locale.US, "%.2f", delay),
+                "reason" to reason,
+                "bgStandby" to backgroundStandbyMode.toString()
+            )
+        )
 
         val delayMs = (delay * 1000.0).toLong().coerceAtLeast(10L)
         reconnectFuture = executor.schedule({

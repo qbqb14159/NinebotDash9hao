@@ -468,6 +468,16 @@ public final class SmartBMSBLEClient {
         let displayLabel = deviceName.isEmpty
             ? (activeConfig.deviceNameHint.isEmpty ? activeConfig.kind.displayName : activeConfig.deviceNameHint)
             : deviceName
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .yybms,
+            event: "bms_connected",
+            message: "Smart BMS connected (\(displayLabel), driver=\(activeConfig.kind.rawValue))",
+            kv: [
+                "driver": activeConfig.kind.rawValue,
+                "service": activeServiceUUID ?? "none"
+            ]
+        )
         let nextState: BMSConnectionState = .connected(deviceName: displayLabel)
         let connectedTransition = stateLock.withLock { () -> (BMSTelemetry, UInt64, Bool) in
             _connectedAttemptToken = attemptToken
@@ -515,6 +525,16 @@ public final class SmartBMSBLEClient {
         hasSentInitialHandshake = false
         lastValidFrameUptime = nil
         lastPollUptime = nil
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .yybms,
+            event: "bms_disconnected",
+            message: "Smart BMS disconnected (reason=\(reason ?? "unknown"))",
+            kv: [
+                "driver": activeConfig.kind.rawValue,
+                "reason": reason ?? "unknown"
+            ]
+        )
 
         let cleared = stateLock.withLock { () -> (BMSTelemetry, UInt64) in
             _connectedAttemptToken = nil
@@ -581,6 +601,13 @@ public final class SmartBMSBLEClient {
             lastValidFrameUptime = nowUptime
             if wasFirst, let label = decodeResult.protocolLabel {
                 emitLog("BMS 协议数据就绪：\(label)")
+                CustomDiagnosticLogStore.shared.log(
+                    level: .info,
+                    module: .yybms,
+                    event: "bms_protocol_ready",
+                    message: "Smart BMS protocol frame ready (\(label))",
+                    kv: ["protocol": label, "driver": activeConfig.kind.rawValue]
+                )
             }
         }
         if let (snap, curState, devID, gen) = snapshot {
@@ -717,17 +744,33 @@ public final class SmartBMSBLEClient {
         reconnectAttempt += 1
         let delay: TimeInterval
         let stageSuffix: String
+        let backoffStageName: String
         if usesDefaultReconnectTiming {
             let decision = reconnectBackoff.nextDelay(now: uptimeProvider(), isBackground: backgroundStandbyMode)
             delay = decision.delaySec
             stageSuffix = " [backoff=\(decision.stage.rawValue)]"
+            backoffStageName = decision.stage.rawValue
         } else {
             let expFactor = pow(1.6, Double(min(reconnectAttempt - 1, 6)))
             delay = min(timing.reconnectMaxDelaySec, timing.reconnectBaseDelaySec * expFactor)
             stageSuffix = ""
+            backoffStageName = "custom_exponential"
         }
         setState(.reconnecting(attempt: reconnectAttempt, reason: reason))
         emitLog(String(format: "蓝牙 BMS 将在 %.1fs 后尝试第 %d 次自动重连（原因：%@）%@", delay, reconnectAttempt, reason, stageSuffix))
+        CustomDiagnosticLogStore.shared.log(
+            level: .info,
+            module: .yybms,
+            event: "bms_reconnect_scheduled",
+            message: "Smart BMS reconnect scheduled in \(String(format: "%.1fs", delay)) (attempt #\(reconnectAttempt), stage=\(backoffStageName))",
+            kv: [
+                "attempt": "\(reconnectAttempt)",
+                "delay_s": String(format: "%.1f", delay),
+                "stage": backoffStageName,
+                "bg": backgroundStandbyMode ? "true" : "false",
+                "reason": reason
+            ]
+        )
 
         let item = DispatchWorkItem { [weak self] in
             guard let self, self.userWantsConnection else { return }

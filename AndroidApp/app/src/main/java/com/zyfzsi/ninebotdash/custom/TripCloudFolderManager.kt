@@ -7,6 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.DocumentsContract
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagLevel
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagModule
+import com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -178,6 +181,13 @@ class TripCloudFolderManager(
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
         runCatching {
             appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
+        }.onFailure { err ->
+            CustomDiagnosticLogStore.shared.log(
+                CustomDiagLevel.WARN,
+                CustomDiagModule.CLOUD_SYNC,
+                "saf_permission_lost",
+                kv = mapOf("stage" to "bind_take_perm", "error" to (err.message ?: err.javaClass.simpleName))
+            )
         }
         val displayName = resolveDisplayName(treeUri)
         val newScopeId = currentScopeId(treeUri)
@@ -275,6 +285,13 @@ class TripCloudFolderManager(
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
+                    val isPermErr = t is SecurityException
+                    CustomDiagnosticLogStore.shared.log(
+                        CustomDiagLevel.ERROR,
+                        CustomDiagModule.CLOUD_SYNC,
+                        if (isPermErr) "saf_permission_lost" else "cloud_sync_failed",
+                        kv = mapOf("error" to (t.message ?: t.javaClass.simpleName))
+                    )
                     TripFolderSyncReport(
                         failedCount = 1,
                         errors = listOf("同步失败：${t.message ?: t.javaClass.simpleName}")
@@ -287,6 +304,29 @@ class TripCloudFolderManager(
                 }
 
                 val errMsg = report.errors.firstOrNull()
+                if (report.failedCount > 0 || errMsg != null) {
+                    CustomDiagnosticLogStore.shared.log(
+                        CustomDiagLevel.WARN,
+                        CustomDiagModule.CLOUD_SYNC,
+                        "cloud_sync_failed",
+                        kv = mapOf(
+                            "failed" to report.failedCount.toString(),
+                            "error" to (errMsg ?: "unknown")
+                        )
+                    )
+                } else {
+                    CustomDiagnosticLogStore.shared.log(
+                        CustomDiagLevel.INFO,
+                        CustomDiagModule.CLOUD_SYNC,
+                        "cloud_sync_completed",
+                        kv = mapOf(
+                            "pulled" to report.pulledCount.toString(),
+                            "pushed" to report.pushedCount.toString(),
+                            "updated" to report.updatedLocalCount.toString(),
+                            "deleted" to report.deletedLocalCount.toString()
+                        )
+                    )
+                }
                 prefs.edit()
                     .putLong(KEY_LAST_SYNCED_AT, report.syncedAt.toLong())
                     .putString(KEY_LAST_SYNC_SUMMARY, report.summaryText)

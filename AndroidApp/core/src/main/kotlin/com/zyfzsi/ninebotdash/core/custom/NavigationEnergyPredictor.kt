@@ -892,6 +892,7 @@ class NavigationEnergyPredictionSmoother {
     private var lastUpdateUptimeSec: Double? = null
     private var lastRemainingMeters: Double? = null
     private var lastPrediction: NavigationEnergyPrediction? = null
+    private var lastLoggedStateKey: String? = null
 
     fun reset() {
         lastRouteKey = null
@@ -948,6 +949,24 @@ class NavigationEnergyPredictionSmoother {
             fresh.copy(arrivalSocPercent = prevSoc)
         } else {
             fresh
+        }
+
+        val stateKey = "${stabilized.isAvailable}|${stabilized.unavailableReason?.rawValue ?: "ok"}|${stabilized.batterySource?.rawValue ?: "none"}|${stabilized.canReachDestination}"
+        if (stateKey != lastLoggedStateKey && stabilized.unavailableReason != NavigationEnergyUnavailableReason.DEMO_MODE) {
+            lastLoggedStateKey = stateKey
+            val lvl = if (stabilized.isAvailable) CustomDiagLevel.INFO else CustomDiagLevel.WARN
+            CustomDiagnosticLogStore.shared.log(
+                level = lvl,
+                module = CustomDiagModule.NAV_TILE,
+                event = "nav_energy_state_changed",
+                message = if (stabilized.isAvailable) "导航到达电量预测可用" else "导航到达电量预测不可用",
+                kv = mapOf(
+                    "available" to stabilized.isAvailable.toString(),
+                    "reason" to (stabilized.unavailableReason?.rawValue ?: "ok"),
+                    "source" to (stabilized.batterySource?.rawValue ?: "none"),
+                    "canReach" to stabilized.canReachDestination.toString()
+                )
+            )
         }
 
         lastRouteKey = routeKey

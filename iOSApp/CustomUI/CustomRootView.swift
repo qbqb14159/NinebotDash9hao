@@ -1481,84 +1481,10 @@ struct CustomSettingsTabView: View {
                     }
 
                     if showDiagnosticLogs {
-                        Toggle(isOn: $controller.redactDiagnosticLogs) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("隐私脱敏（默认开启）")
-                                Text(controller.redactDiagnosticLogs ? "自动隐藏 SN / MAC / 目的地 / IP，方便直接提交反馈" : "已关闭脱敏，请勿直接公开分享或提交")
-                                    .font(.caption2)
-                                    .foregroundStyle(controller.redactDiagnosticLogs ? Color.secondary : Color.orange)
-                            }
-                        }
-
-                        HStack(spacing: 10) {
-                            Button {
-                                guard exportedShareItem == nil,
-                                      let url = controller.exportDiagnosticFileURL() else { return }
-                                exportedShareItem = CustomShareableURL(url: url)
-                            } label: {
-                                Label("导出分享", systemImage: "square.and.arrow.up")
-                                    .font(.subheadline.weight(.semibold))
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-
-                            Button {
-                                UIPasteboard.general.string = controller.exportDiagnosticText()
-                                copiedLogHint = true
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                    copiedLogHint = false
-                                }
-                            } label: {
-                                Label(copiedLogHint ? "已复制" : "复制", systemImage: "doc.on.doc")
-                                    .font(.subheadline)
-                            }
-                            .buttonStyle(.bordered)
-
-                            Button(role: .destructive) {
-                                controller.clearLogs()
-                            } label: {
-                                Label("清空", systemImage: "trash")
-                                    .font(.subheadline)
-                            }
-                            .buttonStyle(.bordered)
-                        }
-                        .padding(.vertical, 2)
-
-                        ScrollViewReader { proxy in
-                            ScrollView {
-                                LazyVStack(alignment: .leading, spacing: 4) {
-                                    if controller.logs.isEmpty {
-                                        Text("暂无诊断日志")
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    ForEach(Array(controller.logs.enumerated()), id: \.offset) { idx, line in
-                                        Text(line)
-                                            .font(.caption2.monospaced())
-                                            .foregroundStyle(.primary)
-                                            .textSelection(.enabled)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                            .id(idx)
-                                    }
-                                }
-                            }
-                            .frame(height: 200)
-                            .padding(10)
-                            .background(Color(.secondarySystemGroupedBackground))
-                            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                            .onAppear {
-                                if !controller.logs.isEmpty {
-                                    proxy.scrollTo(controller.logs.count - 1, anchor: .bottom)
-                                }
-                            }
-                            .onChange(of: controller.logs.count) { count in
-                                if count > 0 {
-                                    withAnimation(.easeOut(duration: 0.15)) {
-                                        proxy.scrollTo(count - 1, anchor: .bottom)
-                                    }
-                                }
-                            }
-                        }
+                        CustomDiagnosticsView(
+                            controller: controller,
+                            exportedShareItem: $exportedShareItem
+                        )
                     }
                 } header: {
                     Text("诊断与反馈")

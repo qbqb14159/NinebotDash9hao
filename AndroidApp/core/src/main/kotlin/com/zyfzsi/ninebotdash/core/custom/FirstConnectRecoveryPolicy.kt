@@ -84,6 +84,15 @@ class FirstConnectWiFiRecoveryState {
     fun recordRecoveryTriggered(at: Double) {
         attemptCount += 1
         lastRecoveryAt = at
+        CustomDiagnosticLogStore.shared.log(
+            CustomDiagLevel.WARN,
+            CustomDiagModule.CAST_BOOT,
+            "first_connect_recovery_triggered",
+            kv = mapOf(
+                "attempt" to attemptCount.toString(),
+                "nextCooldownSec" to String.format(java.util.Locale.US, "%.1f", FirstConnectRecoveryPolicy.cooldownSec(attemptCount))
+            )
+        )
     }
 
     /**

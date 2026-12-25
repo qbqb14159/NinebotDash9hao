@@ -403,6 +403,9 @@ class DashboardForegroundService : Service() {
             com.zyfzsi.ninebotdash.custom.CustomFeatureStore.get(applicationContext)
                 .flushActiveTripDraftForLifecycleExit()
         }
+        runCatching {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.flushSync(timeoutMs = 200L)
+        }
         super.onTaskRemoved(rootIntent)
     }
 
@@ -414,6 +417,9 @@ class DashboardForegroundService : Service() {
         runCatching {
             com.zyfzsi.ninebotdash.custom.CustomFeatureStore.get(applicationContext)
                 .flushActiveTripDraftForLifecycleExit()
+        }
+        runCatching {
+            com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.flushSync(timeoutMs = 200L)
         }
         // Never wipe companion pendingStartTokens here: an older dying service instance must not
         // clear tokens belonging to a newly scheduled startForegroundService() call.

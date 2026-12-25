@@ -1184,6 +1184,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 scheduleStreamP2pRecovery("应用回到前台恢复直连", immediate = true)
             }
         } else {
+            runCatching {
+                com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.flushSync(timeoutMs = 200L)
+            }
             val ignoringNow = isIgnoringBatteryOptimizations()
             if (_uiState.value.ignoringBatteryOptimizations != ignoringNow) {
                 _uiState.update { it.copy(ignoringBatteryOptimizations = ignoringNow) }
@@ -3937,6 +3940,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
     fun setRedactDiagnosticLogs(enabled: Boolean) {
         logStore.isRedactionEnabled = enabled
+        com.zyfzsi.ninebotdash.core.custom.CustomDiagnosticLogStore.shared.isRedactionEnabled = enabled
         val snapshot = logStore.allEntries(redacted = enabled)
         uiLogsDirtyInBackground = false
         _uiState.update {
@@ -3946,6 +3950,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             )
         }
     }
+
+    internal val upstreamLogStoreForCustomDiag: DiagnosticLogStore
+        get() = logStore
+
+    internal fun upstreamExportMetadataForCustomDiag(): List<Pair<String, String>> =
+        currentExportMetadata()
 
     fun exportDiagnosticText(): String =
         logStore.buildExportText(currentExportMetadata(), redacted = _uiState.value.redactDiagnosticLogs)
