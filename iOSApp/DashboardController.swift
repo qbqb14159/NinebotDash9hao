@@ -6163,21 +6163,25 @@ final class DashboardController: ObservableObject {
     ) {
         let hub = CustomRideSessionHub.shared
         let snap = hub.currentOverlaySnapshot()
-        let activeUUID = hub.activeBatteryDeviceUUID
-        let profile = CustomFeatureStore.shared.activeBatteryProfile
+        let featureStore = CustomFeatureStore.shared
+        let activeUUID: String? = featureStore.activeBatteryProfileTarget.isOnline
+            ? featureStore.activeBatteryProfileDeviceUUID
+            : nil
+        let capAh: Double? = featureStore.batteryConfigCapacityAh > 0 ? featureStore.batteryConfigCapacityAh : nil
+        let nomV: Double? = featureStore.batteryConfigNominalVoltage > 0 ? featureStore.batteryConfigNominalVoltage : nil
         NavigationArrivalReviewCoordinator.shared.beginNavigation(
             navSessionId: navSessionId,
             rideSessionId: hub.currentSessionId,
             destinationName: destinationName,
             plannedRouteDistanceKm: max(0.0, plannedTotalMeters / 1000.0),
-            currentRideDistanceKm: snap.sessionDistanceKm,
-            currentConsumedWh: snap.consumedWh,
-            currentRegenWh: snap.regenWh,
+            currentRideDistanceKm: snap.energyMetrics.sessionDistanceKm,
+            currentConsumedWh: snap.energyMetrics.consumedWh,
+            currentRegenWh: snap.energyMetrics.regenWh,
             vehicleSnapshotName: nil,
             batteryDeviceUUID: activeUUID,
             batterySnapshotLabel: nil,
-            batteryCapacityAh: profile.capacityAh,
-            batteryNominalVoltageV: profile.nominalVoltageV,
+            batteryCapacityAh: capAh,
+            batteryNominalVoltageV: nomV,
             isDemoMode: isDemoMode
         )
     }
@@ -6185,15 +6189,16 @@ final class DashboardController: ObservableObject {
     private func completeArrivalReviewTracking() {
         let hub = CustomRideSessionHub.shared
         let snap = hub.currentOverlaySnapshot()
+        let currentSnap = lastSnapshot ?? TelemetrySnapshot()
         let batteryInput = hub.currentBatteryEnergyInput(
-            snapshot: latestSnapshot,
+            snapshot: currentSnap,
             isDemoOrPreview: isDemoMode
         )
         _ = NavigationArrivalReviewCoordinator.shared.completeArrival(
             batteryInput: batteryInput,
-            currentRideDistanceKm: snap.sessionDistanceKm,
-            currentConsumedWh: snap.consumedWh,
-            currentRegenWh: snap.regenWh
+            currentRideDistanceKm: snap.energyMetrics.sessionDistanceKm,
+            currentConsumedWh: snap.energyMetrics.consumedWh,
+            currentRegenWh: snap.energyMetrics.regenWh
         )
         CustomFeatureStore.shared.reloadRecordedTrips()
     }

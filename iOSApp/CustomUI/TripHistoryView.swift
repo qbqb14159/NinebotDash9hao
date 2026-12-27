@@ -565,8 +565,8 @@ struct TripHistoryView: View {
                 from: TripRecorderStore.shared,
                 sidecarStore: extStore.sidecarStore,
                 manualMarkerStore: TripManualMarkerStore.shared,
-                vehicleProfiles: vehicleProfiles.isEmpty ? nil : vehicleProfiles,
-                vehicleProfileStore: VehicleProfileRegistryStore.shared
+                vehicleProfileStore: VehicleProfileRegistryStore.shared,
+                vehicleProfiles: vehicleProfiles.isEmpty ? nil : vehicleProfiles
             )
             shareItem = CustomShareableURL(url: url)
         } catch {
@@ -764,7 +764,7 @@ struct TripHistoryView: View {
                                 : "存储异常（已安全保护）"
                         )
                             .font(.caption2)
-                            .foregroundStyle(privacyHealth.isHealthy ? .secondary : .orange)
+                            .foregroundStyle(privacyHealth.isHealthy ? Color.secondary : Color.orange)
                             .lineLimit(1)
                     }
                     Spacer(minLength: 0)

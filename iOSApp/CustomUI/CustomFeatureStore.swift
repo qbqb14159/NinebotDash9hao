@@ -1065,7 +1065,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                     trips: sourceTrips,
                     metadataByTripId: meta,
                     timeRange: .last90Days,
-                    profileFilter: activeUUID,
+                    profileFilter: EcoSpeedProfileFilter(batteryDeviceUUID: activeUUID),
                     fallbackPackCapacityWh: nil,
                     storeMutationRevision: storeRev
                 )

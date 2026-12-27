@@ -472,7 +472,7 @@ struct TripSharePosterView: View {
                     }
                 }
                 for zone in policy.enabledCustomZones {
-                    appendCircle(rawLat: zone.centerLatitude, rawLon: zone.centerLongitude, radiusMeters: zone.radiusMeters)
+                    appendCircle(rawLat: zone.centerLatitudeWGS84, rawLon: zone.centerLongitudeWGS84, radiusMeters: zone.radiusMeters)
                 }
                 projectedPrivacyCircles = circles
             }

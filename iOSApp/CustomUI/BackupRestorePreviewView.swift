@@ -483,7 +483,7 @@ struct BackupRestorePreviewView: View {
                     let s = trip.summary
                     Text(Self.dateTimeFormatter.string(from: Date(timeIntervalSince1970: s.startedAt)))
                         .font(.subheadline.weight(.semibold))
-                    Text(String(format: "%.2f km · %@ · %d 轨迹点", s.distanceMeters / 1000.0, formatDuration(s.durationSec), trip.trackPoints.count))
+                    Text(String(format: "%.2f km · %@ · %d 轨迹点", s.distanceKm, formatDuration(s.durationSec), trip.trackPoints.count))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {

@@ -97,6 +97,11 @@ final class RideV3ExtensionStore: ObservableObject {
         }
     }
 
+    func bumpMetadataRevision() {
+        metadataByTripId = sidecarStore.allMetadata()
+        metadataRevision &+= 1
+    }
+
     func powerEnergyConfig() -> RidePowerEnergyConfig {
         RidePowerEnergyConfig(
             electricityPricePerKwh: electricityPricePerKwh,

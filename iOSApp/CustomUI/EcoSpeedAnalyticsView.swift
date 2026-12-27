@@ -47,7 +47,7 @@ struct EcoSpeedAnalyticsView: View {
                     }
 
                     if let reason = report.insufficientDataReason {
-                        insufficientNoticeCard(reason, notes: report.notes)
+                        insufficientNoticeCard(reason.message, notes: report.notes)
                     }
 
                     insightsSummaryCard(report)
@@ -91,7 +91,7 @@ struct EcoSpeedAnalyticsView: View {
                 trips: trips,
                 metadataByTripId: meta,
                 timeRange: range,
-                profileFilter: filter,
+                profileFilter: EcoSpeedProfileFilter(profileSignature: filter),
                 fallbackPackCapacityWh: nil,
                 storeMutationRevision: storeRev
             )
@@ -99,7 +99,7 @@ struct EcoSpeedAnalyticsView: View {
 
         guard !Task.isCancelled else { return }
         self.report = computed
-        if selectedProfileId == nil, let active = computed.activeProfileId, computed.availableProfiles.count > 1 {
+        if selectedProfileId == nil, let active = computed.resolvedProfile?.id, computed.availableProfiles.count > 1 {
             self.selectedProfileId = active
         }
         self.isLoading = false
@@ -144,7 +144,7 @@ struct EcoSpeedAnalyticsView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 8) {
                     ForEach(r.availableProfiles) { profile in
-                        let isSelected = (selectedProfileId ?? r.activeProfileId) == profile.id
+                        let isSelected = (selectedProfileId ?? r.resolvedProfile?.id) == profile.id
                         Button {
                             selectedProfileId = profile.id
                             selectedBinId = nil
@@ -190,13 +190,13 @@ struct EcoSpeedAnalyticsView: View {
                 insightTile(
                     title: "最低有效能耗区间",
                     primary: r.optimalBin?.displayLabel ?? "样本不足",
-                    secondary: r.optimalBin.map { String(format: "%.1f Wh/km", $0.avgWhPerKm) } ?? "需更多稳态巡航样本",
+                    secondary: r.optimalBin?.avgWhPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "需更多稳态巡航样本",
                     tint: r.optimalBin != nil ? .green : .secondary
                 )
                 insightTile(
                     title: "能耗明显增长区间",
                     primary: r.steepRiseBin?.displayLabel ?? "暂未检出",
-                    secondary: r.steepRiseBin.map { String(format: "%.1f Wh/km", $0.avgWhPerKm) } ?? "风阻拐点待样本确认",
+                    secondary: r.steepRiseBin?.avgWhPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "风阻拐点待样本确认",
                     tint: r.steepRiseBin != nil ? .orange : .secondary
                 )
                 insightTile(
@@ -283,7 +283,7 @@ struct EcoSpeedAnalyticsView: View {
 
     private func ecoSpeedChartCanvas(_ r: EcoSpeedAnalyticsReport) -> some View {
         let bins = r.bins
-        let maxWh = max(20.0, (bins.map(\.avgWhPerKm).max() ?? 50.0) * 1.18)
+        let maxWh = max(20.0, (bins.compactMap(\.avgWhPerKm).max() ?? 50.0) * 1.18)
         let optimalId = r.optimalBin?.id
         let steepId = r.steepRiseBin?.id
 
@@ -308,10 +308,10 @@ struct EcoSpeedAnalyticsView: View {
                     }
 
                     // Connecting trend polyline across credible bins
-                    let crediblePts: [CGPoint] = bins.enumerated().compactMap { idx, bin in
-                        guard bin.isCredible else { return nil }
+                    let crediblePts: [CGPoint] = bins.enumerated().compactMap { idx, bin -> CGPoint? in
+                        guard bin.isCredible, let avgWh = bin.avgWhPerKm else { return nil }
                         let cx = slotW * (CGFloat(idx) + 0.5)
-                        let ratio = min(1.0, max(0.0, bin.avgWhPerKm / maxWh))
+                        let ratio = min(1.0, max(0.0, avgWh / maxWh))
                         let y = padTop + chartH * (1.0 - CGFloat(ratio))
                         return CGPoint(x: cx, y: y)
                     }
@@ -328,7 +328,8 @@ struct EcoSpeedAnalyticsView: View {
                 // Interactive bars
                 HStack(alignment: .bottom, spacing: 0) {
                     ForEach(bins) { bin in
-                        let ratio = min(1.0, max(0.05, bin.avgWhPerKm / maxWh))
+                        let avgWh = bin.avgWhPerKm ?? 0.0
+                        let ratio = min(1.0, max(0.05, avgWh / maxWh))
                         let barH = max(6, chartH * CGFloat(ratio))
                         let isSelected = selectedBinId == bin.id
                         let barColor: Color = {
@@ -343,7 +344,7 @@ struct EcoSpeedAnalyticsView: View {
                         } label: {
                             VStack(spacing: 2) {
                                 Spacer(minLength: 0)
-                                Text(String(format: "%.0f", bin.avgWhPerKm))
+                                Text(bin.avgWhPerKm.map { String(format: "%.0f", $0) } ?? "--")
                                     .font(.system(size: 9, weight: isSelected ? .bold : .medium).monospacedDigit())
                                     .foregroundStyle(isSelected ? barColor : .secondary)
                                     .lineLimit(1)
@@ -354,7 +355,7 @@ struct EcoSpeedAnalyticsView: View {
                                         RoundedRectangle(cornerRadius: 4, style: .continuous)
                                             .strokeBorder(isSelected ? Color.primary : Color.clear, lineWidth: 1.2)
                                     )
-                                Text("\(Int(bin.lowerSpeedKmh))")
+                                Text("\(Int(bin.minSpeedKmh))")
                                     .font(.system(size: 9).monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .frame(height: 18)
@@ -392,66 +393,79 @@ struct EcoSpeedAnalyticsView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(r.bins) { bin in
-                    let isOptimal = bin.id == r.optimalBin?.id
-                    let isSteep = bin.id == r.steepRiseBin?.id
-                    let isHighlighted = selectedBinId == bin.id
-
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 6) {
-                            Text(bin.displayLabel)
-                                .font(.subheadline.weight(.bold).monospacedDigit())
-                            if isOptimal {
-                                tagPill("最优", color: .green)
-                            } else if isSteep {
-                                tagPill("陡升", color: .orange)
-                            }
-                            confidenceBadge(bin.confidence)
-                            Spacer()
-                            Text(String(format: "%.1f Wh/km", bin.avgWhPerKm))
-                                .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(isOptimal ? .green : (isSteep ? .orange : .primary))
-                        }
-
-                        HStack(spacing: 12) {
-                            Text(String(format: "里程 %.2f km", bin.effectiveDistanceKm))
-                            Text("时长 \(TripHistoryView.formatDuration(bin.effectiveDurationSec))")
-                            Text("样本 \(bin.sampleCount)")
-                            Spacer()
-                            if let rangeKm = bin.estimatedRangeKm {
-                                Text(String(format: "续航 ~%.0f km", rangeKm))
-                                    .fontWeight(.semibold)
-                                    .foregroundStyle(.blue)
-                            } else {
-                                Text("续航 --")
-                                    .foregroundStyle(.tertiary)
-                            }
-                        }
-                        .font(.caption2.monospacedDigit())
-                        .foregroundStyle(.secondary)
-
-                        if let p25 = bin.p25WhPerKm, let med = bin.medianWhPerKm, let p75 = bin.p75WhPerKm {
-                            Text(String(format: "能耗分布 P25 / 中位 / P75：%.1f / %.1f / %.1f Wh/km", p25, med, p75))
-                                .font(.caption2.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    .padding(10)
-                    .background(
-                        isHighlighted ? Color.blue.opacity(0.10) : Color(uiColor: .tertiarySystemGroupedBackground),
-                        in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    ecoBinDetailRow(
+                        bin: bin,
+                        isOptimal: bin.id == r.optimalBin?.id,
+                        isSteep: bin.id == r.steepRiseBin?.id,
+                        isHighlighted: selectedBinId == bin.id
                     )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(isHighlighted ? Color.blue.opacity(0.45) : Color.clear, lineWidth: 1)
-                    )
-                    .onTapGesture {
-                        selectedBinId = (selectedBinId == bin.id) ? nil : bin.id
-                    }
                 }
             }
         }
         .padding(14)
         .customNativeCard()
+    }
+
+    @ViewBuilder
+    private func ecoBinDetailRow(
+        bin: EcoSpeedBinStat,
+        isOptimal: Bool,
+        isSteep: Bool,
+        isHighlighted: Bool
+    ) -> some View {
+        let whText = bin.avgWhPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "-- Wh/km"
+        let whColor: Color = isOptimal ? .green : (isSteep ? .orange : .primary)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Text(bin.displayLabel)
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                if isOptimal {
+                    tagPill("最优", color: .green)
+                } else if isSteep {
+                    tagPill("陡升", color: .orange)
+                }
+                confidenceBadge(bin.confidence)
+                Spacer()
+                Text(whText)
+                    .font(.subheadline.weight(.bold).monospacedDigit())
+                    .foregroundStyle(whColor)
+            }
+
+            HStack(spacing: 12) {
+                Text(String(format: "里程 %.2f km", bin.effectiveDistanceKm))
+                Text("时长 \(TripHistoryView.formatDuration(bin.effectiveDurationSec))")
+                Text("样本 \(bin.sampleCount)")
+                Spacer()
+                if let rangeKm = bin.estimatedRangeKm {
+                    Text(String(format: "续航 ~%.0f km", rangeKm))
+                        .fontWeight(.semibold)
+                        .foregroundStyle(.blue)
+                } else {
+                    Text("续航 --")
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.secondary)
+
+            if let p25 = bin.p25WhPerKm, let med = bin.medianWhPerKm, let p75 = bin.p75WhPerKm {
+                Text(String(format: "能耗分布 P25 / 中位 / P75：%.1f / %.1f / %.1f Wh/km", p25, med, p75))
+                    .font(.caption2.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(10)
+        .background(
+            isHighlighted ? Color.blue.opacity(0.10) : Color(uiColor: .tertiarySystemGroupedBackground),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(isHighlighted ? Color.blue.opacity(0.45) : Color.clear, lineWidth: 1)
+        )
+        .onTapGesture {
+            selectedBinId = (selectedBinId == bin.id) ? nil : bin.id
+        }
     }
 
     // MARK: - Notices & Badges

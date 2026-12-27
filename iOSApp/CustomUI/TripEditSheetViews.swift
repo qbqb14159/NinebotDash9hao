@@ -537,32 +537,7 @@ struct TripUndoableEditsSheet: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(customStore.undoableEdits) { record in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 4) {
-                                Text(record.kind == .merged ? "合并行程（\(record.sourceTripIds.count) 段 → 1 段）" : "拆分行程（1 段 → \(record.resultTripIds.count) 段）")
-                                    .font(.subheadline.weight(.semibold))
-                                Text(Date(timeIntervalSince1970: record.createdAt).formatted(date: .abbreviated, time: .shortened))
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("撤销恢复") {
-                                let res = customStore.tripEditCoordinator.undoEditWithOutcome(editId: record.editId)
-                                switch res {
-                                case .success(let outcome):
-                                    customStore.reloadRecordedTrips()
-                                    customStore.bumpManualMarkersRevision()
-                                    extStore.bumpMetadataRevision()
-                                    if !outcome.unassignedMarkerIds.isEmpty {
-                                        unassignedAlertMessage = "已恢复 \(outcome.restoredTrips.count) 条行程，另有 \(outcome.unassignedMarkerIds.count) 个打点无法自动归属，已保留至未归属打点列表。"
-                                    }
-                                case .failure(let err):
-                                    errorMessage = err.localizedDescription
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .tint(.orange)
-                        }
+                        undoEditRow(record)
                     }
                 }
             }
@@ -592,6 +567,41 @@ struct TripUndoableEditsSheet: View {
             } message: {
                 Text(unassignedAlertMessage ?? "")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func undoEditRow(_ record: TripEditTransactionRecord) -> some View {
+        let titleText = record.kind == .merged
+            ? "合并行程（\(record.sourceTripIds.count) 段 → 1 段）"
+            : "拆分行程（1 段 → \(record.resultTripIds.count) 段）"
+        let dateText = Date(timeIntervalSince1970: record.createdAt)
+            .formatted(date: .abbreviated, time: .shortened)
+        HStack {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(titleText)
+                    .font(.subheadline.weight(.semibold))
+                Text(dateText)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("撤销恢复") {
+                let res = customStore.tripEditCoordinator.undoEditWithOutcome(editId: record.editId)
+                switch res {
+                case .success(let outcome):
+                    customStore.reloadRecordedTrips()
+                    customStore.bumpManualMarkersRevision()
+                    extStore.bumpMetadataRevision()
+                    if !outcome.unassignedMarkerIds.isEmpty {
+                        unassignedAlertMessage = "已恢复 \(outcome.restoredTrips.count) 条行程，另有 \(outcome.unassignedMarkerIds.count) 个打点无法自动归属，已保留至未归属打点列表。"
+                    }
+                case .failure(let err):
+                    errorMessage = err.localizedDescription
+                }
+            }
+            .buttonStyle(.bordered)
+            .tint(.orange)
         }
     }
 }

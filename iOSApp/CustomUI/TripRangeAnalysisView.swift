@@ -359,7 +359,7 @@ struct TripRangeAnalysisView: View {
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
 
-                    ForEach(r.timelineEvents.prefix(8)) { ev in
+                    ForEach(Array(r.timelineEvents.prefix(8))) { ev in
                         Button {
                             selectedTimestamp = ev.timestamp
                         } label: {

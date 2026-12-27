@@ -132,6 +132,7 @@ struct TripDetailView: View {
                 interactiveChartCard
                 TripRangeAnalysisView(
                     trip: currentTrip,
+                    manualMarkers: manualMarkers,
                     highlightRange: $highlightRange,
                     selectedTimestamp: $selectedTimestamp,
                     isExpanded: $expandRangeAnalysis
@@ -1286,9 +1287,15 @@ private struct TripHeatmapMapView: UIViewRepresentable {
             for marker in manualMarkers {
                 if marker.hasValidCoordinate, let lat = marker.latitude, let lon = marker.longitude {
                     let d = TripGeoMath.toDisplayCoordinate(latitude: lat, longitude: lon)
+                    let markerTitle: String = {
+                        if let note = marker.note, !note.isEmpty {
+                            return "\(marker.kind.displayName)：\(note)"
+                        }
+                        return marker.kind.displayName
+                    }()
                     mapView.addAnnotation(TripEndpointAnnotation(
                         coordinate: CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude),
-                        title: marker.displayTitle, kind: .manualMarker
+                        title: markerTitle, kind: .manualMarker
                     ))
                 }
             }
