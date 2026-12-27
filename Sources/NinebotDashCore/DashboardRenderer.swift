@@ -37,6 +37,12 @@ public final class DashboardRenderer {
     public static let height = 480
     /// Optional per-renderer daytime white-background override (combined with `GlobalDashboardLightMode.isEnabled`).
     public var forceLightAppearance: Bool = false
+    /// Optional isolated light-appearance override for offline replay (takes precedence over global toggle when non-nil).
+    public var lightAppearanceOverride: Bool? = nil
+    /// Optional isolated power-waveform visibility override for offline replay (does not mutate global toggle).
+    public var powerWaveformEnabledOverride: Bool? = nil
+    /// When true, post-frame waveform drawing renders the pre-populated replay window without re-ingesting live samples.
+    public var skipPowerWaveformIngest: Bool = false
     /// Default decoded sprite LRU cache budget per renderer (28 MiB fits all 3 tiers + blink states
     /// of the heaviest Live2D theme without thrashing, while evicting older themes on switch).
     public static let defaultSpriteCacheByteLimit = 28 * 1024 * 1024
@@ -77,9 +83,9 @@ public final class DashboardRenderer {
     private var customWallpaperImage: CGImage?
     private var customWallpaperConfig: CustomWallpaperConfig = CustomWallpaperConfig()
     private var customWallpaperGeneration: UInt64 = 0
-    private let powerFX = PowerFXState()
-    private let reactiveFX = ReactiveThemeState()
-    private let nitroFX = NitroOverlayFXState()
+    private var powerFX = PowerFXState()
+    private var reactiveFX = ReactiveThemeState()
+    private var nitroFX = NitroOverlayFXState()
     private let customOverlayHub = CustomOverlayHub()
     public var overlaySessionHub: CustomRideSessionHub? = .shared
     public var isPreviewRenderer: Bool = false
@@ -474,7 +480,7 @@ public final class DashboardRenderer {
         ctx.setShouldAntialias(true)
         ctx.setAllowsFontSmoothing(true)
         ctx.setShouldSmoothFonts(true)
-        let effectiveLight = desc.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
+        let effectiveLight = lightAppearanceOverride ?? (desc.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled)
         if effectiveLight {
             ctx.setFillColor(red: 0.988, green: 0.991, blue: 0.996, alpha: 1)
         } else {
@@ -603,8 +609,11 @@ public final class DashboardRenderer {
                 canvas: canvas,
                 snapshot: snapshot,
                 isLightTheme: effectiveLight,
+                themeId: installId,
                 sessionHub: overlaySessionHub,
-                isPreview: isPreviewRenderer
+                isPreview: isPreviewRenderer,
+                powerWaveformEnabledOverride: powerWaveformEnabledOverride,
+                skipPowerWaveformIngest: skipPowerWaveformIngest
             )
         }
 
@@ -687,7 +696,7 @@ public final class DashboardRenderer {
         ctx.setShouldAntialias(true)
         ctx.setAllowsFontSmoothing(true)
         ctx.setShouldSmoothFonts(true)
-        let effectiveLight = theme.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled
+        let effectiveLight = lightAppearanceOverride ?? (theme.isLightAppearance || forceLightAppearance || GlobalDashboardLightMode.isEnabled)
         if effectiveLight {
             ctx.setFillColor(red: 0.988, green: 0.991, blue: 0.996, alpha: 1)
         } else {
@@ -806,8 +815,11 @@ public final class DashboardRenderer {
                 canvas: canvas,
                 snapshot: snapshot,
                 isLightTheme: effectiveLight,
+                themeId: theme.rawValue,
                 sessionHub: overlaySessionHub,
-                isPreview: isPreviewRenderer
+                isPreview: isPreviewRenderer,
+                powerWaveformEnabledOverride: powerWaveformEnabledOverride,
+                skipPowerWaveformIngest: skipPowerWaveformIngest
             )
         }
 
@@ -1828,6 +1840,47 @@ private final class CoreGraphicsDashCanvas: DashCanvas, DashCanvasLocalLuminance
             }
         }
         return out
+    }
+}
+
+extension DashboardRenderer {
+    /// Resets stateful per-renderer effects (powerFX, reactiveFX, nitroFX, overlay hub)
+    /// when offline replay seeks, reverses, jumps across a gap, or switches themes.
+    public func resetReplayStatefulEffects() {
+        powerFX = PowerFXState()
+        reactiveFX = ReactiveThemeState()
+        nitroFX = NitroOverlayFXState()
+        customOverlayHub.reset()
+    }
+
+    /// Deterministically populates the replay power waveform window for the current playback timestamp.
+    public func replacePowerWaveformWindow(samples: [Double], latestTimestamp: TimeInterval?) {
+        customOverlayHub.powerWaveform.replaceWindow(samples: samples, latestTimestamp: latestTimestamp)
+    }
+
+    /// Read-only snapshot of the current power waveform buffer (for diagnostics & unit testing).
+    public var currentPowerWaveformSamples: [Double] {
+        customOverlayHub.powerWaveform.currentSamples
+    }
+
+    /// Releases cached pixel buffer pools, decoded sprites, gradients, and colors to reclaim memory
+    /// when an offline replay session backgrounds or exits.
+    public func releaseRenderCaches() {
+        poolLock.lock()
+        pixelBufferPools.removeAll(keepingCapacity: false)
+        poolLock.unlock()
+
+        imageCacheLock.lock()
+        imageCache.removeAll(keepingCapacity: false)
+        imageCacheBytes = 0
+        scaledImageCache.removeAll(keepingCapacity: false)
+        scaledImageCacheBytes = 0
+        imageCacheLock.unlock()
+
+        renderCacheLock.lock()
+        cgColorCache.removeAll(keepingCapacity: false)
+        cgGradientCache.removeAll(keepingCapacity: false)
+        renderCacheLock.unlock()
     }
 }
 

@@ -37,9 +37,12 @@ public final class CustomOverlayHub: @unchecked Sendable {
         canvas: DashCanvas,
         snapshot: TelemetrySnapshot,
         isLightTheme: Bool,
+        themeId: String? = nil,
         sessionHub: CustomRideSessionHub? = .shared,
         isPreview: Bool = false,
-        monotonicUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+        monotonicUptime: TimeInterval = ProcessInfo.processInfo.systemUptime,
+        powerWaveformEnabledOverride: Bool? = nil,
+        skipPowerWaveformIngest: Bool = false
     ) {
         let isolated = isPreview || snapshot.isSimulated || snapshot.telemetrySource == .demo || sessionHub == nil
         let overlaySnapshot: CustomRideOverlaySnapshot = isolated
@@ -50,7 +53,10 @@ public final class CustomOverlayHub: @unchecked Sendable {
             canvas: canvas,
             snapshot: snapshot,
             energyMetrics: overlaySnapshot.energyMetrics,
-            isLightTheme: isLightTheme
+            isLightTheme: isLightTheme,
+            themeId: themeId,
+            enabledOverride: powerWaveformEnabledOverride,
+            skipIngest: skipPowerWaveformIngest
         )
 
         safetyGuardian.evaluateAndDrawIfNeeded(
@@ -73,7 +79,8 @@ public final class CustomOverlayHub: @unchecked Sendable {
                 batteryInput: batteryInput,
                 energyMetrics: overlaySnapshot.energyMetrics,
                 isLightTheme: isLightTheme,
-                monotonicUptime: monotonicUptime
+                monotonicUptime: monotonicUptime,
+                allowTargetSocOverlay: !skipPowerWaveformIngest
             )
         }
     }

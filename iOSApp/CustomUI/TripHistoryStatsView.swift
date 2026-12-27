@@ -65,6 +65,34 @@ struct TripHistoryStatsView: View {
             }
             .buttonStyle(.plain)
 
+            // Eco-Speed Analytics Entry Banner (UI 1)
+            NavigationLink {
+                EcoSpeedAnalyticsView(customStore: customStore, extStore: extStore)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: "leaf.arrow.circlepath")
+                        .font(.title3.weight(.semibold))
+                        .foregroundStyle(.green)
+                        .frame(width: 34, height: 34)
+                        .background(Color.green.opacity(0.12), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("经济时速分析")
+                            .font(.subheadline.weight(.bold))
+                            .foregroundStyle(.primary)
+                        Text("按 5 km/h 巡航区间统计 Wh/km、最优经济车速与预计续航")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(14)
+                .customNativeCard()
+            }
+            .buttonStyle(.plain)
+
             // Period & Tag Filters
             VStack(spacing: 10) {
                 Picker("周期", selection: $selectedPeriodIndex) {
@@ -95,6 +123,10 @@ struct TripHistoryStatsView: View {
 
             if let report {
                 periodSummaryCard(report)
+                TripHistoryArrivalAccuracyCardView(
+                    records: customStore.arrivalReviews,
+                    activeTripIds: Set(customStore.recordedTrips.map(\.id))
+                )
                 if !report.trends.isEmpty {
                     trendBarCard(report.trends)
                 }

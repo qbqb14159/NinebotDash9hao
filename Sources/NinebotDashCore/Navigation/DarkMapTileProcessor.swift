@@ -32,6 +32,39 @@ public final class DarkMapTileProcessor {
     private static let maxFailedCells = 64
     private static let maxConcurrentFetches = 2
 
+    /// 富语义自定义底图返回结果：携带缺图原因、部分缺图子瓦片数与是否真正发起了可证实的网络请求（默认 false，来源不明按未验证处理）。
+    public enum CustomTileFetchResult: Sendable {
+        case hit(image: CGImage, partialMissingSubTiles: Int = 0, performedRealNetworkRequest: Bool = false)
+        case missing(reason: String?, performedRealNetworkRequest: Bool = false)
+    }
+
+    /// 不可变底图源配置快照：在锁内原子切换并换代，预留任务绑定创建时的快照，杜绝切源竞态。
+    public struct TileProviderConfiguration: Sendable {
+        public let customTileFetcher: CustomTileFetcher?
+        public let richCustomTileFetcher: RichCustomTileFetcher?
+        public let allowKeylessCustomTile: Bool
+        public let disallowOnlineStaticFallback: Bool
+        public let isOfflineSource: Bool
+
+        public init(
+            customTileFetcher: CustomTileFetcher? = nil,
+            richCustomTileFetcher: RichCustomTileFetcher? = nil,
+            allowKeylessCustomTile: Bool = false,
+            disallowOnlineStaticFallback: Bool = false,
+            isOfflineSource: Bool = false
+        ) {
+            self.customTileFetcher = customTileFetcher
+            self.richCustomTileFetcher = richCustomTileFetcher
+            self.allowKeylessCustomTile = allowKeylessCustomTile
+            self.disallowOnlineStaticFallback = disallowOnlineStaticFallback
+            self.isOfflineSource = isOfflineSource
+        }
+
+        public var hasCustomFetcher: Bool {
+            richCustomTileFetcher != nil || customTileFetcher != nil
+        }
+    }
+
     private struct InFlightRequest {
         let requestID: UInt64
         var task: Task<Void, Never>?
@@ -43,6 +76,8 @@ public final class DarkMapTileProcessor {
         let generation: UInt64
         let requestID: UInt64
         let isPrefetch: Bool
+        let config: TileProviderConfiguration
+        let pathEpoch: UInt64
     }
 
     private let lock = NSLock()
@@ -56,6 +91,15 @@ public final class DarkMapTileProcessor {
     private var generation: UInt64 = 1
     private var lastApiKeyHash: Int = 0
     private var activeTile: CachedTile?
+    private var consecutiveFailures: Int = 0
+    private var lastSuccessUptime: Double?
+    private var lastFailureUptime: Double?
+    private var lastFailureCategory: String?
+    private var offlineMissingCount: Int = 0
+    private var prefetchOfflineMissingCount: Int = 0
+    private var lastOfflineMissingReason: String?
+    private var lastPartialCoverageMissingSubTiles: Int = 0
+    private var providerConfig = TileProviderConfiguration()
 
     public var onLog: ((String) -> Void)?
     /// 失败冷却秒数（默认 20s；测试可覆盖）
@@ -66,8 +110,116 @@ public final class DarkMapTileProcessor {
         _ sizePx: Int,
         _ styleMode: MapTileStyleMode
     ) async -> CGImage?
-    public var customTileFetcher: CustomTileFetcher?
-    public var allowKeylessCustomTile: Bool = false
+    /// 富语义自定义底图拉取器（推荐用于本地 MBTiles 离线包，携带缺图原因与部分缺图计数）。
+    public typealias RichCustomTileFetcher = @Sendable (
+        _ cell: GeoCoordMath.QuantizedTileCell,
+        _ sizePx: Int,
+        _ styleMode: MapTileStyleMode
+    ) async -> CustomTileFetchResult
+
+    public var customTileFetcher: CustomTileFetcher? {
+        get { lock.withLock { providerConfig.customTileFetcher } }
+        set {
+            let old = lock.withLock { providerConfig }
+            setProviderConfiguration(
+                TileProviderConfiguration(
+                    customTileFetcher: newValue,
+                    richCustomTileFetcher: nil,
+                    allowKeylessCustomTile: old.allowKeylessCustomTile,
+                    disallowOnlineStaticFallback: old.disallowOnlineStaticFallback,
+                    isOfflineSource: old.isOfflineSource
+                )
+            )
+        }
+    }
+
+    public var allowKeylessCustomTile: Bool {
+        get { lock.withLock { providerConfig.allowKeylessCustomTile } }
+        set {
+            let old = lock.withLock { providerConfig }
+            setProviderConfiguration(
+                TileProviderConfiguration(
+                    customTileFetcher: old.customTileFetcher,
+                    richCustomTileFetcher: old.richCustomTileFetcher,
+                    allowKeylessCustomTile: newValue,
+                    disallowOnlineStaticFallback: old.disallowOnlineStaticFallback,
+                    isOfflineSource: old.isOfflineSource
+                )
+            )
+        }
+    }
+
+    /// 为 true 时（如本地 MBTiles 离线模式），customTileFetcher 未命中时严禁静默回退高德在线静态图。
+    public var disallowOnlineStaticFallback: Bool {
+        get { lock.withLock { providerConfig.disallowOnlineStaticFallback } }
+        set {
+            let old = lock.withLock { providerConfig }
+            setProviderConfiguration(
+                TileProviderConfiguration(
+                    customTileFetcher: old.customTileFetcher,
+                    richCustomTileFetcher: old.richCustomTileFetcher,
+                    allowKeylessCustomTile: old.allowKeylessCustomTile,
+                    disallowOnlineStaticFallback: newValue,
+                    isOfflineSource: newValue
+                )
+            )
+        }
+    }
+
+    /// 原子切换底图源配置：单锁内更新配置、递增 generation、取消全部在途任务并清空旧缓存与状态。
+    public func setProviderConfiguration(_ config: TileProviderConfiguration) {
+        let tasksToCancel: [Task<Void, Never>] = lock.withLock {
+            providerConfig = config
+            generation &+= 1
+            let tasks = inFlightRequests.values.compactMap(\.task)
+            inFlightRequests.removeAll()
+            cache.removeAll()
+            lruOrder.removeAll()
+            failedCooldownUntil.removeAll()
+            activeTile = nil
+            consecutiveFailures = 0
+            offlineMissingCount = 0
+            prefetchOfflineMissingCount = 0
+            lastOfflineMissingReason = nil
+            lastPartialCoverageMissingSubTiles = 0
+            return tasks
+        }
+        for t in tasksToCancel {
+            t.cancel()
+        }
+    }
+
+    /// 可选路径代次提供器（用于把真实网络请求回执与发起时的网络路径绑定，防止跨路径污染）。
+    public var networkPathEpochProvider: (@Sendable () -> UInt64)?
+
+    /// 被动观测真实底图请求结果（供网络连通状态机使用，零额外外部探测）。
+    /// `performedRealNetworkRequest`: 仅在线源真正发起网络调用时为 true；本地离线源或内存缓存命中为 false。
+    public var onFetchOutcome: (@Sendable (
+        _ succeeded: Bool,
+        _ uptimeSec: Double,
+        _ errorCategory: String?,
+        _ isOfflineSource: Bool,
+        _ requestPathEpoch: UInt64,
+        _ performedRealNetworkRequest: Bool
+    ) -> Void)?
+
+    public var runtimeStatus: MapTileProcessorRuntimeStatus {
+        lock.withLock {
+            MapTileProcessorRuntimeStatus(
+                memoryCachedTileCount: cache.count,
+                inFlightRequestCount: inFlightRequests.count,
+                cooldownCellCount: failedCooldownUntil.count,
+                consecutiveFailures: consecutiveFailures,
+                lastSuccessUptime: lastSuccessUptime,
+                lastFailureUptime: lastFailureUptime,
+                lastFailureCategory: lastFailureCategory,
+                offlineMissingCount: offlineMissingCount,
+                prefetchOfflineMissingCount: prefetchOfflineMissingCount,
+                lastOfflineMissingReason: lastOfflineMissingReason,
+                lastPartialCoverageMissingSubTiles: lastPartialCoverageMissingSubTiles
+            )
+        }
+    }
 
     internal var inFlightCountForTesting: Int {
         lock.withLock { inFlightRequests.count }
@@ -86,6 +238,11 @@ public final class DarkMapTileProcessor {
             lruOrder.removeAll()
             failedCooldownUntil.removeAll()
             activeTile = nil
+            consecutiveFailures = 0
+            offlineMissingCount = 0
+            prefetchOfflineMissingCount = 0
+            lastOfflineMissingReason = nil
+            lastPartialCoverageMissingSubTiles = 0
             return tasks
         }
         for t in tasksToCancel {
@@ -96,11 +253,15 @@ public final class DarkMapTileProcessor {
     /// Returns whether this processor can resolve tiles for the given Amap API key
     /// (either via a non-empty API key or via a keyless custom tile fetcher).
     public func canResolveTiles(apiKey: String) -> Bool {
-        let cleanKey = AmapWebServiceClient.normalizedKey(apiKey)
-        if !cleanKey.isEmpty {
+        let cfg = lock.withLock { providerConfig }
+        if cfg.allowKeylessCustomTile && cfg.hasCustomFetcher {
             return true
         }
-        return lock.withLock { allowKeylessCustomTile && customTileFetcher != nil }
+        if cfg.disallowOnlineStaticFallback {
+            return false
+        }
+        let cleanKey = AmapWebServiceClient.normalizedKey(apiKey)
+        return !cleanKey.isEmpty
     }
 
     private func makeCacheKey(
@@ -211,13 +372,16 @@ public final class DarkMapTileProcessor {
                 let reqID = nextRequestID
                 nextRequestID &+= 1
                 inFlightRequests[cacheKey] = InFlightRequest(requestID: reqID, task: nil)
+                let epoch = networkPathEpochProvider?() ?? 0
                 reservedFetches.append(
                     ReservedFetch(
                         cacheKey: cacheKey,
                         cell: cell,
                         generation: generation,
                         requestID: reqID,
-                        isPrefetch: isPrefetch
+                        isPrefetch: isPrefetch,
+                        config: providerConfig,
+                        pathEpoch: epoch
                     )
                 )
             }
@@ -267,7 +431,9 @@ public final class DarkMapTileProcessor {
                     requestUptime: uptime,
                     expectedGeneration: reserved.generation,
                     requestID: reserved.requestID,
-                    isPrefetch: reserved.isPrefetch
+                    isPrefetch: reserved.isPrefetch,
+                    boundConfig: reserved.config,
+                    requestPathEpoch: reserved.pathEpoch
                 )
             }
             let shouldCancelImmediately: Bool = lock.withLock {
@@ -293,6 +459,10 @@ public final class DarkMapTileProcessor {
         }
     }
 
+    private struct OfflineTileMissingError: Error {
+        let reason: String
+    }
+
     private func fetchAndStyleTile(
         cacheKey key: String,
         cell: GeoCoordMath.QuantizedTileCell,
@@ -302,20 +472,116 @@ public final class DarkMapTileProcessor {
         requestUptime: Double,
         expectedGeneration: UInt64,
         requestID: UInt64,
-        isPrefetch: Bool
+        isPrefetch: Bool,
+        boundConfig: TileProviderConfiguration,
+        requestPathEpoch: UInt64
     ) async {
+        // 发起任何网络/磁盘操作前先核对代次，过期请求直接退出不发请求、不污染状态
+        let stillValidBeforeFetch: Bool = lock.withLock {
+            guard generation == expectedGeneration else {
+                releaseInFlightLocked(key: key, requestID: requestID)
+                return false
+            }
+            return true
+        }
+        guard stillValidBeforeFetch else { return }
+
+        let noOnlineFallback = boundConfig.disallowOnlineStaticFallback
+        let isOfflineSource = boundConfig.isOfflineSource || noOnlineFallback
+        var performedRealNetworkRequest = false
+
         do {
             try Task.checkCancellation()
             let styled: CGImage
             let fromCustomFetcher: Bool
-            if let customFetcher = customTileFetcher,
-               let customImg = await customFetcher(cell, sizePx, styleMode) {
-                styled = customImg
-                fromCustomFetcher = true
-            } else {
-                guard !apiKey.isEmpty else {
-                    throw AmapNavigationError.invalidResponse
+            var partialMissingSubTiles = 0
+
+            if let richFetcher = boundConfig.richCustomTileFetcher {
+                let result = await richFetcher(cell, sizePx, styleMode)
+                try Task.checkCancellation()
+                switch result {
+                case .hit(let img, let partial, let didRealNet):
+                    styled = img
+                    fromCustomFetcher = true
+                    partialMissingSubTiles = max(0, partial)
+                    performedRealNetworkRequest = !isOfflineSource && didRealNet
+                case .missing(let reason, let didRealNet):
+                    performedRealNetworkRequest = !isOfflineSource && didRealNet
+                    if noOnlineFallback {
+                        throw OfflineTileMissingError(
+                            reason: reason ?? "当前区域缺少本地离线瓦片，已降级为矢量路线（未联网）"
+                        )
+                    }
+                    // 仅允许在线源在未过期且未禁止回退时尝试静态图回退
+                    guard lock.withLock({ generation == expectedGeneration }) else {
+                        throw CancellationError()
+                    }
+                    guard !apiKey.isEmpty else {
+                        throw AmapNavigationError.invalidResponse
+                    }
+                    performedRealNetworkRequest = true
+                    let data = try await client.fetchStaticMapPNG(
+                        key: apiKey,
+                        centerGcj02: cell.center,
+                        zoom: cell.zoom,
+                        sizePx: sizePx
+                    )
+                    try Task.checkCancellation()
+                    let decoded: CGImage?
+                    switch styleMode {
+                    case .darkCockpit:
+                        decoded = Self.decodeAndDarkStyle(pngData: data)
+                    case .originalDaylight:
+                        decoded = Self.decodeOriginalDaylight(pngData: data)
+                    }
+                    guard let img = decoded else {
+                        throw AmapNavigationError.invalidResponse
+                    }
+                    styled = img
+                    fromCustomFetcher = false
                 }
+            } else if let customFetcher = boundConfig.customTileFetcher {
+                // 旧版简单闭包无法区分内部缓存命中与真实联网，来源不明一律按 performedRealNetworkRequest = false 处理
+                if let customImg = await customFetcher(cell, sizePx, styleMode) {
+                    styled = customImg
+                    fromCustomFetcher = true
+                } else if noOnlineFallback {
+                    throw OfflineTileMissingError(reason: "当前区域缺少本地离线瓦片，已降级为矢量路线（未联网）")
+                } else {
+                    guard lock.withLock({ generation == expectedGeneration }) else {
+                        throw CancellationError()
+                    }
+                    guard !apiKey.isEmpty else {
+                        throw AmapNavigationError.invalidResponse
+                    }
+                    performedRealNetworkRequest = true
+                    let data = try await client.fetchStaticMapPNG(
+                        key: apiKey,
+                        centerGcj02: cell.center,
+                        zoom: cell.zoom,
+                        sizePx: sizePx
+                    )
+                    try Task.checkCancellation()
+                    let decoded: CGImage?
+                    switch styleMode {
+                    case .darkCockpit:
+                        decoded = Self.decodeAndDarkStyle(pngData: data)
+                    case .originalDaylight:
+                        decoded = Self.decodeOriginalDaylight(pngData: data)
+                    }
+                    guard let img = decoded else {
+                        throw AmapNavigationError.invalidResponse
+                    }
+                    styled = img
+                    fromCustomFetcher = false
+                }
+            } else {
+                guard !noOnlineFallback, !apiKey.isEmpty else {
+                    throw noOnlineFallback
+                        ? OfflineTileMissingError(reason: "尚未配置本地离线底图源（未联网）") as Error
+                        : AmapNavigationError.invalidResponse
+                }
+                performedRealNetworkRequest = true
                 let data = try await client.fetchStaticMapPNG(
                     key: apiKey,
                     centerGcj02: cell.center,
@@ -336,10 +602,25 @@ public final class DarkMapTileProcessor {
                 styled = img
                 fromCustomFetcher = false
             }
-            lock.withLock {
+
+            let outcomeCallback: (@Sendable (Bool, Double, String?, Bool, UInt64, Bool) -> Void)? = lock.withLock {
                 releaseInFlightLocked(key: key, requestID: requestID)
-                guard generation == expectedGeneration else { return }
+                guard generation == expectedGeneration else { return nil }
                 failedCooldownUntil.removeValue(forKey: key)
+                if !isOfflineSource {
+                    consecutiveFailures = 0
+                }
+                lastSuccessUptime = requestUptime
+                lastFailureCategory = nil
+                // 仅实时请求（!isPrefetch）才更新实时缺图/部分缺图状态；邻格预取成功绝不误清实时缺图提示
+                if isOfflineSource && !isPrefetch {
+                    lastPartialCoverageMissingSubTiles = partialMissingSubTiles
+                    if partialMissingSubTiles > 0 {
+                        lastOfflineMissingReason = "离线包边缘缺 \(partialMissingSubTiles) 块子瓦片，已保留中心底图（未联网）"
+                    } else {
+                        lastOfflineMissingReason = nil
+                    }
+                }
                 let tok = nextToken
                 nextToken += 1
                 let actualTilePx = fromCustomFetcher
@@ -352,23 +633,47 @@ public final class DarkMapTileProcessor {
                 if !isPrefetch || activeTile == nil {
                     activeTile = entry
                 }
+                return onFetchOutcome
             }
+            outcomeCallback?(true, requestUptime, nil, isOfflineSource, requestPathEpoch, performedRealNetworkRequest)
         } catch is CancellationError {
             lock.withLock {
                 releaseInFlightLocked(key: key, requestID: requestID)
             }
         } catch {
             let cooldown = max(0.0, failureCooldownSeconds)
-            let shouldLog: Bool = lock.withLock {
+            let category: String = isOfflineSource
+                ? "offline_tile_missing"
+                : ((error as? AmapNavigationError)?.diagnosticCategory ?? "tile_error")
+            let missingMsg = (error as? OfflineTileMissingError)?.reason
+                ?? "当前区域缺少本地离线瓦片，已降级为矢量路线（未联网）"
+            let (shouldLog, outcomeCallback): (Bool, (@Sendable (Bool, Double, String?, Bool, UInt64, Bool) -> Void)?) = lock.withLock {
                 releaseInFlightLocked(key: key, requestID: requestID)
-                guard generation == expectedGeneration else { return false }
+                guard generation == expectedGeneration else { return (false, nil) }
                 failedCooldownUntil[key] = requestUptime + cooldown
                 trimFailedCooldownsLocked(now: requestUptime)
-                return true
+                if isOfflineSource {
+                    if isPrefetch {
+                        prefetchOfflineMissingCount += 1
+                    } else {
+                        offlineMissingCount += 1
+                        lastOfflineMissingReason = missingMsg
+                        lastPartialCoverageMissingSubTiles = 0
+                    }
+                } else {
+                    consecutiveFailures += 1
+                }
+                lastFailureUptime = requestUptime
+                lastFailureCategory = category
+                return (true, onFetchOutcome)
             }
+            outcomeCallback?(false, requestUptime, category, isOfflineSource, requestPathEpoch, performedRealNetworkRequest)
             if shouldLog {
-                let category = (error as? AmapNavigationError)?.diagnosticCategory ?? "tile_error"
-                onLog?("暗黑街道底图加载降级（cell=\(key), code=\(category)）")
+                if isOfflineSource {
+                    onLog?("本地离线底图\(isPrefetch ? "邻格预取" : "")缺瓦片降级（cell=\(key)，未联网）")
+                } else {
+                    onLog?("暗黑街道底图加载降级（cell=\(key), code=\(category)）")
+                }
             }
         }
     }

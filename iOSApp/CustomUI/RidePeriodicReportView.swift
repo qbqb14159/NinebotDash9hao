@@ -48,7 +48,7 @@ struct RidePeriodicReportView: View {
     /// REPORT-06: Lightweight revision-driven fingerprint (O(1) on main thread, never hashes full track arrays per redraw).
     /// Reacts to any trip import/overwrite/content/track/speed/date mutation via `tripsContentRevision` and metadata edits via `metadataRevision`.
     private var reportInputFingerprint: String {
-        "\(selectedKind.rawValue)|\(selectedPeriodKey.id)|\(selectedTagFilter)|\(maskFootprintStartEnd)|\(extStore.electricityCostEnabled)|\(extStore.electricityPricePerKwh)|\(extStore.chargingEfficiency)|\(customStore.tripsContentRevision)|\(extStore.metadataRevision)|\(customStore.recordedTrips.count)"
+        "\(selectedKind.rawValue)|\(selectedPeriodKey.id)|\(selectedTagFilter)|\(maskFootprintStartEnd)|\(customStore.privacyZonesRevision)|\(extStore.electricityCostEnabled)|\(extStore.electricityPricePerKwh)|\(extStore.chargingEfficiency)|\(customStore.tripsContentRevision)|\(extStore.metadataRevision)|\(customStore.recordedTrips.count)"
     }
 
     var body: some View {
@@ -98,6 +98,7 @@ struct RidePeriodicReportView: View {
                 RidePeriodicSharePosterView(
                     report: report,
                     matchedTrips: matchedTripsSnapshot,
+                    customStore: customStore,
                     initialMaskStartEnd: maskFootprintStartEnd,
                     electricityCostEnabled: extStore.electricityCostEnabled
                 )
@@ -128,6 +129,12 @@ struct RidePeriodicReportView: View {
         let eff = extStore.chargingEfficiency
         let costEnabled = extStore.electricityCostEnabled
         let mask = maskFootprintStartEnd
+        let policyRes = PrivacyZoneStore.shared.makePolicy(maskStartEndRegion: mask, startEndRadiusMeters: 300.0)
+        let resolvedPolicy: PrivacyMaskingPolicy? = {
+            if case .success(let p) = policyRes { return p }
+            return nil
+        }()
+        let allowFootprint = (resolvedPolicy != nil)
 
         let result = await Task.detached(priority: .userInitiated) { () -> ([RidePeriodicReportIndexItem], RidePeriodicReport, [RecordedTrip]) in
             let index = RidePeriodicReportEngine.availablePeriods(
@@ -141,8 +148,9 @@ struct RidePeriodicReportView: View {
                 electricityPricePerKwh: price,
                 chargingEfficiency: eff,
                 enableElectricityCost: costEnabled,
-                includeFootprint: true,
-                maskFootprintStartEnd: mask
+                includeFootprint: allowFootprint,
+                maskFootprintStartEnd: mask,
+                privacyPolicy: resolvedPolicy
             )
             let idSet = Set(rep.matchedTripIds)
             let matched = trips.filter { idSet.contains($0.id) }
@@ -587,20 +595,33 @@ struct RidePeriodicReportView: View {
             Toggle("隐藏起终点 300m 敏感区域", isOn: $maskFootprintStartEnd)
                 .font(.caption)
 
-            if !fp.tracks.isEmpty {
-                PeriodicFootprintVectorCanvas(footprint: fp, isDarkCanvas: false)
-                    .frame(height: 170)
-                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            if !PrivacyZoneStore.shared.storageState.isHealthy {
+                Label("隐私区域存储异常，已隐藏足迹轨迹防止泄露", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .padding(.vertical, 8)
             } else {
-                Text(
-                    fp.privacyMaskedHiddenCount > 0
-                        ? "本周期内 \(fp.privacyMaskedHiddenCount) 条短途轨迹已受 300m 隐私脱敏保护隐藏。"
-                        : "本周期暂无可展示的有效 GPS 轨迹。"
-                )
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.vertical, 24)
+                let enabledZoneCount = PrivacyZoneStore.shared.enabledZones().count
+                if enabledZoneCount > 0 || fp.privacyMaskedHiddenCount > 0 {
+                    Text("已叠加 \(enabledZoneCount) 个自定义隐私区域\(fp.privacyMaskedHiddenCount > 0 ? "，已完整隐藏 \(fp.privacyMaskedHiddenCount) 条敏感/短途轨迹" : "")")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+                if !fp.tracks.isEmpty {
+                    PeriodicFootprintVectorCanvas(footprint: fp, isDarkCanvas: false)
+                        .frame(height: 170)
+                        .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                } else {
+                    Text(
+                        fp.privacyMaskedHiddenCount > 0
+                            ? "本周期内 \(fp.privacyMaskedHiddenCount) 条轨迹已受隐私区域 / 300m 脱敏保护完全隐藏。"
+                            : "本周期暂无可展示的有效 GPS 轨迹。"
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .center)
+                    .padding(.vertical, 24)
+                }
             }
         }
         .padding(14)

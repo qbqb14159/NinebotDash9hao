@@ -82,6 +82,27 @@ public enum GeoCoordMath {
         )
     }
 
+    /// Converts GCJ-02 coordinates back to WGS-84 using iterative fixed-point inversion (< 0.5m accuracy in mainland China).
+    /// Coordinates outside mainland China are returned unchanged.
+    public static func gcj02ToWgs84(_ point: NavigationGeoPoint) -> NavigationGeoPoint {
+        if isOutOfChina(lat: point.latitude, lng: point.longitude) {
+            return point
+        }
+        var wgsLat = point.latitude
+        var wgsLng = point.longitude
+        for _ in 0..<8 {
+            let projected = wgs84ToGcj02(NavigationGeoPoint(latitude: wgsLat, longitude: wgsLng))
+            let dLat = projected.latitude - point.latitude
+            let dLng = projected.longitude - point.longitude
+            wgsLat -= dLat
+            wgsLng -= dLng
+            if abs(dLat) < 1e-8 && abs(dLng) < 1e-8 {
+                break
+            }
+        }
+        return NavigationGeoPoint(latitude: wgsLat, longitude: wgsLng)
+    }
+
     /// Haversine surface distance in meters between two coordinates.
     public static func haversineMeters(_ a: NavigationGeoPoint, _ b: NavigationGeoPoint) -> Double {
         let lat1 = a.latitude * .pi / 180.0

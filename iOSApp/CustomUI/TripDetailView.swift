@@ -65,6 +65,8 @@ struct TripDetailView: View {
 
     @State private var showPlaybackSheet = false
     @State private var showPosterSheet = false
+    @State private var showSplitSheet = false
+    @State private var pendingSplitTimestamp: TimeInterval? = nil
     @State private var showSaveRouteAlert = false
     @State private var routeNameDraft = ""
 
@@ -82,10 +84,14 @@ struct TripDetailView: View {
     @State private var expandQuality = false
     @State private var expandOdometerCalibration = true
     @State private var expandTagsSnapshot = false
+    @State private var expandRangeAnalysis = false
+    @State private var manualMarkers: [TripManualMarker] = []
     @State private var pendingSuggestedOdoMultiplier: Double? = nil
 
     @State private var shareItem: CustomShareableURL?
     @State private var exportErrorMessage: String?
+    @State private var maskShareExportStartEnd: Bool = true
+    @State private var showPrivacyZonesSheet: Bool = false
     @State private var confirmDelete = false
 
     init(trip: RecordedTrip, customStore: CustomFeatureStore) {
@@ -114,7 +120,7 @@ struct TripDetailView: View {
 
     private var analyticsTaskKey: String {
         let meta = tripMeta
-        return "\(currentTrip.id)-\(splitPreset.rawValue)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.electricityCostEnabled)-\(customStore.effectiveOdometerMultiplier)-\(meta.batteryDeviceUUID ?? "")-\(meta.batterySnapshotLabel ?? "")-\(meta.batteryCapacityAh ?? -1)-\(meta.batteryNominalVoltageV ?? -1)-\(meta.batteryNominalWh ?? -1)-\(meta.odometerSnapshot?.rawVehicleOdoKm ?? -1)-\(meta.odometerSnapshot?.appliedMultiplier ?? -1)"
+        return "\(currentTrip.id)-\(splitPreset.rawValue)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.electricityCostEnabled)-\(customStore.effectiveOdometerMultiplier)-\(customStore.manualMarkersRevision)-\(meta.batteryDeviceUUID ?? "")-\(meta.batterySnapshotLabel ?? "")-\(meta.batteryCapacityAh ?? -1)-\(meta.batteryNominalVoltageV ?? -1)-\(meta.batteryNominalWh ?? -1)-\(meta.odometerSnapshot?.rawVehicleOdoKm ?? -1)-\(meta.odometerSnapshot?.appliedMultiplier ?? -1)"
     }
 
     var body: some View {
@@ -124,8 +130,33 @@ struct TripDetailView: View {
                 heatmapCard
                 coreRideStatsCard
                 interactiveChartCard
+                TripRangeAnalysisView(
+                    trip: currentTrip,
+                    highlightRange: $highlightRange,
+                    selectedTimestamp: $selectedTimestamp,
+                    isExpanded: $expandRangeAnalysis
+                )
+                TripDetailManualMarkersCard(
+                    trip: currentTrip,
+                    markers: manualMarkers,
+                    selectedTimestamp: $selectedTimestamp,
+                    onMarkersChanged: {
+                        manualMarkers = TripManualMarkerStore.shared.markers(forTripId: currentTrip.id)
+                        customStore.bumpManualMarkersRevision()
+                    },
+                    onApplyRangeFromMarkers: { range in
+                        highlightRange = range
+                        selectedTimestamp = range.lowerBound
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            expandRangeAnalysis = true
+                        }
+                    }
+                )
 
                 if let bundle = analytics {
+                    TripArrivalReviewCardView(
+                        reviews: customStore.arrivalReviews.filter { $0.tripId == currentTrip.id }
+                    )
                     odometerCalibrationSection(bundle.odometerCalibration)
                     behaviorSection(bundle.behavior)
                     powerEnergySection(bundle.powerEnergy)
@@ -159,6 +190,13 @@ struct TripDetailView: View {
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
                 Button {
+                    pendingSplitTimestamp = nil
+                    showSplitSheet = true
+                } label: {
+                    Image(systemName: "scissors")
+                }
+                .disabled(currentTrip.trackPoints.count < 2)
+                Button {
                     showPosterSheet = true
                 } label: {
                     Image(systemName: "photo.on.rectangle.angled")
@@ -179,15 +217,49 @@ struct TripDetailView: View {
             vehicleDraft = meta.vehicleSnapshotName ?? ""
             batteryDraft = meta.batterySnapshotLabel ?? ""
             modTagDraft = meta.modTag ?? ""
+            manualMarkers = TripManualMarkerStore.shared.markers(forTripId: currentTrip.id)
+        }
+        .onChange(of: customStore.manualMarkersRevision) { _ in
+            manualMarkers = TripManualMarkerStore.shared.markers(forTripId: currentTrip.id)
         }
         .sheet(isPresented: $showPlaybackSheet) {
-            TripPlaybackView(trip: currentTrip, timelineEvents: analytics?.timeline ?? [])
+            TripPlaybackView(
+                trip: currentTrip,
+                timelineEvents: analytics?.timeline ?? [],
+                onRequestSplitAtTimestamp: { ts in
+                    pendingSplitTimestamp = ts
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        showSplitSheet = true
+                    }
+                }
+            )
+        }
+        .sheet(isPresented: $showSplitSheet) {
+            TripSplitEditorSheet(
+                trip: currentTrip,
+                customStore: customStore,
+                extStore: extStore,
+                initialSplitTimestamp: pendingSplitTimestamp,
+                onSplitCompleted: { _, _ in
+                    dismiss()
+                }
+            )
         }
         .sheet(isPresented: $showPosterSheet) {
-            TripSharePosterView(trip: currentTrip, metadata: tripMeta)
+            TripSharePosterView(trip: currentTrip, metadata: tripMeta, customStore: customStore)
         }
         .sheet(item: $shareItem) { item in
             CustomActivityShareSheet(items: [item.url])
+        }
+        .sheet(isPresented: $showPrivacyZonesSheet) {
+            NavigationStack {
+                PrivacyZonesView(customStore: customStore)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { showPrivacyZonesSheet = false }
+                        }
+                    }
+            }
         }
         .alert("设为常用路线", isPresented: $showSaveRouteAlert) {
             TextField("路线名称（如：早高峰通勤）", text: $routeNameDraft)
@@ -230,6 +302,7 @@ struct TripDetailView: View {
         let nominalPackWh: Double? = histCap?.nominalWh
         let odoSnap = meta.odometerSnapshot
         let currentOdoMult = customStore.effectiveOdometerMultiplier
+        let tripMarkers = TripManualMarkerStore.shared.markers(forTripId: targetTrip.id)
 
         let bundle = await Task.detached(priority: .userInitiated) { () -> TripV3AnalyticsBundle in
             let beh = RideBehaviorAnalyzer.analyze(trip: targetTrip)
@@ -238,7 +311,12 @@ struct TripDetailView: View {
             let spl = RideSplitAnalyzer.analyze(trip: targetTrip, config: splitCfg)
             let pro = RideProAnalyzer.analyze(trip: targetTrip, nominalPackWh: nominalPackWh)
             let dq = RideDataQualityAnalyzer.analyze(trip: targetTrip, powerReport: pwr, batteryReport: bat)
-            let tl = RideEventTimelineBuilder.build(trip: targetTrip, behavior: beh, power: pwr, battery: bat, pro: pro)
+            let baseTl = RideEventTimelineBuilder.build(trip: targetTrip, behavior: beh, power: pwr, battery: bat, pro: pro)
+            let tl = RideEventTimelineBuilder.mergeManualMarkers(
+                events: baseTl,
+                markers: tripMarkers,
+                tripStartTimestamp: targetTrip.trackPoints.first?.timestamp ?? targetTrip.summary.startedAt
+            )
             let odo = OdometerCalibrationAnalyzer.analyze(
                 trip: targetTrip,
                 snapshot: odoSnap,
@@ -461,7 +539,8 @@ struct TripDetailView: View {
                     peakPowerWatts: max(1200.0, summary.peakPowerWatts),
                     cursorCoordinate: selectedCoordinate,
                     highlightRange: highlightRange,
-                    stopEvents: analytics?.behavior.stopEvents ?? []
+                    stopEvents: analytics?.behavior.stopEvents ?? [],
+                    manualMarkers: manualMarkers
                 )
                 .frame(height: 260)
                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
@@ -964,21 +1043,45 @@ struct TripDetailView: View {
     }
 
     private var exportActionCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            CustomCardHeader(title: "导出数据（支持视频 HUD / 跨端备份）", systemImage: "square.and.arrow.up", tint: .indigo)
+        let _ = customStore.privacyZonesRevision
+        let storageHealthy = PrivacyZoneStore.shared.storageState.isHealthy
+        let enabledZoneCount = PrivacyZoneStore.shared.enabledZones().count
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                CustomCardHeader(title: "脱敏分享与完整备份", systemImage: "square.and.arrow.up", tint: .indigo)
+                Spacer()
+                Button("隐私区域") {
+                    showPrivacyZonesSheet = true
+                }
+                .font(.caption.weight(.semibold))
+            }
+
+            Toggle("GPX / CSV 分享隐藏起终点 300m", isOn: $maskShareExportStartEnd)
+                .font(.caption)
+
+            if !storageHealthy {
+                Label("隐私区域存储异常：GPX / CSV 脱敏分享已锁定阻止，严禁回退原轨迹", systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            } else {
+                Text("脱敏分享（GPX / CSV）将自动应用\(maskShareExportStartEnd ? "起终点 300m + " : "")\(enabledZoneCount) 个已启用隐私区域；完整备份（JSON）保留原始数据用于迁移恢复。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+
             HStack(spacing: 8) {
                 Button { exportTrip(format: .gpx) } label: {
-                    Label("GPX", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
+                    Label("脱敏 GPX", systemImage: "point.topleft.down.to.point.bottomright.curvepath")
                         .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
                 }.buttonStyle(.borderedProminent)
 
                 Button { exportTrip(format: .csv) } label: {
-                    Label("CSV", systemImage: "tablecells")
+                    Label("脱敏 CSV", systemImage: "tablecells")
                         .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
                 }.buttonStyle(.bordered)
 
                 Button { exportTrip(format: .json) } label: {
-                    Label("JSON", systemImage: "doc.text")
+                    Label("完整备份", systemImage: "archivebox")
                         .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
                 }.buttonStyle(.bordered)
             }
@@ -994,10 +1097,42 @@ struct TripDetailView: View {
     private func exportTrip(format: ExportFormat) {
         do {
             let url: URL
+            let exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("NinebotDashTripExport", isDirectory: true)
+            try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+            let shortId = String(currentTrip.id.prefix(8))
             switch format {
-            case .gpx: url = try TripRecorderStore.shared.exportGPXFile(for: currentTrip)
-            case .csv: url = try TripRecorderStore.shared.exportCSVFile(for: currentTrip)
-            case .json: url = try TripArchiveTransfer.exportSingleTripFile(currentTrip)
+            case .gpx:
+                switch TripExportFormatter.exportMaskedGPXResult(
+                    trip: currentTrip,
+                    privacyZoneStore: PrivacyZoneStore.shared,
+                    maskStartEndRegion: maskShareExportStartEnd,
+                    startEndRadiusMeters: 300.0
+                ) {
+                case .success(let gpxText):
+                    let outURL = exportDir.appendingPathComponent("ride_\(shortId)_masked.gpx")
+                    try Data(gpxText.utf8).write(to: outURL, options: .atomic)
+                    url = outURL
+                case .failure(let err):
+                    exportErrorMessage = "GPX 脱敏导出已终止：\(err.localizedDescription)"
+                    return
+                }
+            case .csv:
+                switch TripExportFormatter.exportMaskedCSVResult(
+                    trip: currentTrip,
+                    privacyZoneStore: PrivacyZoneStore.shared,
+                    maskStartEndRegion: maskShareExportStartEnd,
+                    startEndRadiusMeters: 300.0
+                ) {
+                case .success(let csvText):
+                    let outURL = exportDir.appendingPathComponent("ride_\(shortId)_masked.csv")
+                    try Data(csvText.utf8).write(to: outURL, options: .atomic)
+                    url = outURL
+                case .failure(let err):
+                    exportErrorMessage = "CSV 脱敏导出已终止：\(err.localizedDescription)"
+                    return
+                }
+            case .json:
+                url = try TripArchiveTransfer.exportSingleTripFile(currentTrip)
             }
             shareItem = CustomShareableURL(url: url)
         } catch {
@@ -1088,6 +1223,7 @@ private struct TripHeatmapMapView: UIViewRepresentable {
     let cursorCoordinate: CLLocationCoordinate2D?
     let highlightRange: ClosedRange<TimeInterval>?
     let stopEvents: [RideStopEvent]
+    let manualMarkers: [TripManualMarker]
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -1102,11 +1238,13 @@ private struct TripHeatmapMapView: UIViewRepresentable {
     }
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
+        let markerSignature = manualMarkers.map { "\($0.id):\($0.kind.rawValue)" }
         let needsRefit = context.coordinator.lastPointCount != points.count
-        let routeChanged = needsRefit || context.coordinator.lastMode != mode || context.coordinator.lastHighlight != highlightRange
+        let routeChanged = needsRefit || context.coordinator.lastMode != mode || context.coordinator.lastHighlight != highlightRange || context.coordinator.lastManualMarkerSignature != markerSignature
         context.coordinator.lastPointCount = points.count
         context.coordinator.lastMode = mode
         context.coordinator.lastHighlight = highlightRange
+        context.coordinator.lastManualMarkerSignature = markerSignature
 
         if routeChanged {
             mapView.removeOverlays(mapView.overlays)
@@ -1145,6 +1283,15 @@ private struct TripHeatmapMapView: UIViewRepresentable {
                     ))
                 }
             }
+            for marker in manualMarkers {
+                if marker.hasValidCoordinate, let lat = marker.latitude, let lon = marker.longitude {
+                    let d = TripGeoMath.toDisplayCoordinate(latitude: lat, longitude: lon)
+                    mapView.addAnnotation(TripEndpointAnnotation(
+                        coordinate: CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude),
+                        title: marker.displayTitle, kind: .manualMarker
+                    ))
+                }
+            }
 
             if needsRefit {
                 let rect = overlay.boundingMapRect
@@ -1176,6 +1323,7 @@ private struct TripHeatmapMapView: UIViewRepresentable {
         var lastPointCount: Int = 0
         var lastMode: TripHeatmapMode?
         var lastHighlight: ClosedRange<TimeInterval>?
+        var lastManualMarkerSignature: [String] = []
         var cursorAnnotation: TripCursorAnnotation?
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -1214,6 +1362,10 @@ private struct TripHeatmapMapView: UIViewRepresentable {
                 view.markerTintColor = .systemOrange
                 view.glyphImage = UIImage(systemName: "pause.fill")
                 view.displayPriority = .defaultLow
+            case .manualMarker:
+                view.markerTintColor = .systemPink
+                view.glyphImage = UIImage(systemName: "mappin")
+                view.displayPriority = .defaultHigh
             }
             return view
         }
@@ -1227,7 +1379,7 @@ private final class TripCursorAnnotation: NSObject, MKAnnotation {
 }
 
 private final class TripEndpointAnnotation: NSObject, MKAnnotation {
-    enum Kind: String { case start, end, stop }
+    enum Kind: String { case start, end, stop, manualMarker }
     let coordinate: CLLocationCoordinate2D
     let title: String?
     let kind: Kind

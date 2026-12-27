@@ -378,7 +378,10 @@ private final class RenderPipeline {
                     altitudeMeters: baseSnap.altitudeMeters,
                     fixUptimeSec: fresh.coord.fixUptime,
                     sampleTimestampSec: fresh.sampleTimestampSec,
-                    isValidFix: true
+                    isValidFix: true,
+                    horizontalAccuracyMeters: (fresh.coord.accuracyMeters.isFinite && fresh.coord.accuracyMeters >= 0)
+                        ? fresh.coord.accuracyMeters
+                        : nil
                 )
             }
 
@@ -918,6 +921,11 @@ private final class RenderPipeline {
                     styleMode: tileStyle,
                     fullScreenCoverage: fullScreenMap,
                     effectiveScale: query.effectiveScale
+                )
+                CustomFeatureStore.shared.advanceOfflineCorridorWarmupIfNeeded(
+                    currentPositionGcj02: query.gcjPoint,
+                    fullScreenCoverage: fullScreenMap,
+                    isLightAppearance: curThemeDesc.isLightAppearance
                 )
                 resolvedTileImage = tile?.image
                 guard let tile else { return nil }
@@ -4351,11 +4359,27 @@ final class DashboardController: ObservableObject {
     }
 
     private func startDashboardWiFiMonitor() {
-        wifiMonitor.pathUpdateHandler = { [weak self] _ in
+        wifiMonitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = (path.status == .satisfied)
+            let usesWifi = path.usesInterfaceType(.wifi)
+            let usesCellular = path.usesInterfaceType(.cellular)
+            let isExpensive = path.isExpensive
+            let isConstrained = path.isConstrained
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.refreshLocalIP()
                 self.evaluateDashboardWiFiAutoTrigger(reason: "Wi-Fi 网络变化")
+                CustomFeatureStore.shared.updateMapNetworkPathSnapshot(
+                    pathSatisfied: satisfied,
+                    usesWifi: usesWifi,
+                    usesCellular: usesCellular,
+                    isExpensive: isExpensive,
+                    isConstrained: isConstrained,
+                    wifiIPv4: LocalNetworkAddress.wifiIPv4(),
+                    configuredDashboardTargetIP: self.targetIP,
+                    isDashboardStreamActive: self.isStreamingToNinebot,
+                    isVehicleBLEConnected: self.bleClient.state.isConnected
+                )
             }
         }
         wifiMonitor.start(queue: wifiMonitorQueue)
@@ -5886,12 +5910,24 @@ final class DashboardController: ObservableObject {
 
         pipeline.resetDecoupledNavigationSession()
         navEngine.startRoute(route, at: ProcessInfo.processInfo.systemUptime, isReroute: false)
+        CustomFeatureStore.shared.triggerOfflineCorridorWarmupIfApplicable(
+            route: route,
+            currentPositionGcj02: currentRiderGcj02(),
+            fullScreenCoverage: activeThemeDescriptor.capabilities.usesFullScreenMap,
+            isLightAppearance: activeThemeDescriptor.isLightAppearance,
+            isReroute: false
+        )
         navHUDState = navEngine.currentActiveNavigationHUDState() ?? NavigationHUDState(status: .navigating, travelMode: route.travelMode, destinationName: route.destinationName)
         syncBackgroundLocationState()
         GlobalNavigationEnergyOverlay.beginNavigationSession(
             sessionID: committedSessionID,
             destinationName: route.destinationName,
             initialTotalDistanceMeters: route.totalDistanceMeters
+        )
+        beginArrivalReviewTracking(
+            navSessionId: String(committedSessionID),
+            destinationName: route.destinationName,
+            plannedTotalMeters: route.totalDistanceMeters
         )
         voiceNav.setSessionActive(true)
         voiceNav.beginSession(
@@ -5992,10 +6028,22 @@ final class DashboardController: ObservableObject {
                 self.activeDestinationPOI = self.navRouteCoordinator.activeDestination
                 pipeline.resetDecoupledNavigationSession()
                 navEngine.startRoute(route, at: ProcessInfo.processInfo.systemUptime, isReroute: false)
+                CustomFeatureStore.shared.triggerOfflineCorridorWarmupIfApplicable(
+                    route: route,
+                    currentPositionGcj02: self.currentRiderGcj02(),
+                    fullScreenCoverage: self.activeThemeDescriptor.capabilities.usesFullScreenMap,
+                    isLightAppearance: self.activeThemeDescriptor.isLightAppearance,
+                    isReroute: false
+                )
                 GlobalNavigationEnergyOverlay.beginNavigationSession(
                     sessionID: committedSessionID,
                     destinationName: route.destinationName,
                     initialTotalDistanceMeters: route.totalDistanceMeters
+                )
+                self.beginArrivalReviewTracking(
+                    navSessionId: String(committedSessionID),
+                    destinationName: route.destinationName,
+                    plannedTotalMeters: route.totalDistanceMeters
                 )
                 voiceNav.setSessionActive(true)
                 voiceNav.beginSession(
@@ -6067,9 +6115,11 @@ final class DashboardController: ObservableObject {
         navEngine.stopNavigation()
         pipeline.resetDecoupledNavigationSession()
         GlobalNavigationEnergyOverlay.endNavigationSession()
+        NavigationArrivalReviewCoordinator.shared.cancelNavigation()
         voiceNav.endSession()
         voiceNav.setSessionActive(false)
         tileProcessor.clearCache()
+        CustomFeatureStore.shared.stopOfflineCorridorWarmup()
         pipeline.resetFrameGate()
         navHUDState = NavigationHUDState(travelMode: navTravelMode)
         isPlanningNavRoute = false
@@ -6080,6 +6130,7 @@ final class DashboardController: ObservableObject {
     }
 
     private func handleNavigationArrived(destinationName: String) {
+        CustomFeatureStore.shared.stopOfflineCorridorWarmup()
         let label = destinationName.isEmpty ? "目的地" : "「\(destinationName)」"
         appendLog("已到达终点\(label)，已自动停止导航", category: "NAV")
         // Do not clobber a brand-new route planning session started before this MainActor task ran.
@@ -6092,15 +6143,59 @@ final class DashboardController: ObservableObject {
         activeDestinationPOI = nil
         pipeline.resetDecoupledNavigationSession()
         GlobalNavigationEnergyOverlay.endNavigationSession()
+        completeArrivalReviewTracking()
         voiceNav.announceArrival(destination: destinationName)
         voiceNav.endSession(keepSpeaking: true)
         tileProcessor.clearCache()
+        CustomFeatureStore.shared.stopOfflineCorridorWarmup()
         pipeline.resetFrameGate()
         navHUDState = NavigationHUDState(travelMode: navTravelMode)
         isPlanningNavRoute = false
         isReroutingInFlight = false
         syncBackgroundLocationState()
         navInfoMessage = "已到达\(label)，导航已自动结束"
+    }
+
+    private func beginArrivalReviewTracking(
+        navSessionId: String,
+        destinationName: String,
+        plannedTotalMeters: Double
+    ) {
+        let hub = CustomRideSessionHub.shared
+        let snap = hub.currentOverlaySnapshot()
+        let activeUUID = hub.activeBatteryDeviceUUID
+        let profile = CustomFeatureStore.shared.activeBatteryProfile
+        NavigationArrivalReviewCoordinator.shared.beginNavigation(
+            navSessionId: navSessionId,
+            rideSessionId: hub.currentSessionId,
+            destinationName: destinationName,
+            plannedRouteDistanceKm: max(0.0, plannedTotalMeters / 1000.0),
+            currentRideDistanceKm: snap.sessionDistanceKm,
+            currentConsumedWh: snap.consumedWh,
+            currentRegenWh: snap.regenWh,
+            vehicleSnapshotName: nil,
+            batteryDeviceUUID: activeUUID,
+            batterySnapshotLabel: nil,
+            batteryCapacityAh: profile.capacityAh,
+            batteryNominalVoltageV: profile.nominalVoltageV,
+            isDemoMode: isDemoMode
+        )
+    }
+
+    private func completeArrivalReviewTracking() {
+        let hub = CustomRideSessionHub.shared
+        let snap = hub.currentOverlaySnapshot()
+        let batteryInput = hub.currentBatteryEnergyInput(
+            snapshot: latestSnapshot,
+            isDemoOrPreview: isDemoMode
+        )
+        _ = NavigationArrivalReviewCoordinator.shared.completeArrival(
+            batteryInput: batteryInput,
+            currentRideDistanceKm: snap.sessionDistanceKm,
+            currentConsumedWh: snap.consumedWh,
+            currentRegenWh: snap.regenWh
+        )
+        CustomFeatureStore.shared.reloadRecordedTrips()
     }
 
     func clearRecentNavDestinations() {
@@ -6143,10 +6238,18 @@ final class DashboardController: ObservableObject {
                       !self.isDemoMode,
                       self.navEngine.currentRoute != nil else { return }
                 navEngine.startRoute(route, at: ProcessInfo.processInfo.systemUptime, isReroute: true)
+                CustomFeatureStore.shared.triggerOfflineCorridorWarmupIfApplicable(
+                    route: route,
+                    currentPositionGcj02: self.currentRiderGcj02(),
+                    fullScreenCoverage: self.activeThemeDescriptor.capabilities.usesFullScreenMap,
+                    isLightAppearance: self.activeThemeDescriptor.isLightAppearance,
+                    isReroute: true
+                )
                 GlobalNavigationEnergyOverlay.markRerouted(
                     sessionID: sessionID,
                     newRouteTotalDistanceMeters: route.totalDistanceMeters
                 )
+                NavigationArrivalReviewCoordinator.shared.markRerouted(navSessionId: String(sessionID))
                 voiceNav.setSessionActive(true)
                 voiceNav.beginSession(destination: route.destinationName,
                                       totalMeters: route.totalDistanceMeters,

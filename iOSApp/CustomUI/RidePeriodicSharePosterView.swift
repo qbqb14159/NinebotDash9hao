@@ -14,6 +14,7 @@ struct RidePeriodicSharePosterView: View {
     let report: RidePeriodicReport
     /// REPORT-01: Strictly immutable snapshot of trips matching `report.matchedTripIds` (never scans unfiltered trips).
     let matchedTrips: [RecordedTrip]
+    @ObservedObject var customStore: CustomFeatureStore
     let electricityCostEnabled: Bool
 
     @Environment(\.dismiss) private var dismiss
@@ -21,29 +22,58 @@ struct RidePeriodicSharePosterView: View {
     @State private var maskStartEndRegion: Bool
     @State private var hideBatteryDetails: Bool = false
     @State private var hideElectricityCost: Bool
+    @State private var showPrivacyZonesSheet: Bool = false
     @State private var shareURL: CustomShareableURL?
     @State private var renderError: String?
 
     init(
         report: RidePeriodicReport,
         matchedTrips: [RecordedTrip],
+        customStore: CustomFeatureStore = .shared,
         initialMaskStartEnd: Bool = true,
         electricityCostEnabled: Bool = true
     ) {
         self.report = report
         let allowedIds = Set(report.matchedTripIds)
         self.matchedTrips = matchedTrips.filter { allowedIds.contains($0.id) }
+        self.customStore = customStore
         self.electricityCostEnabled = electricityCostEnabled
         self._maskStartEndRegion = State(initialValue: initialMaskStartEnd)
         self._hideElectricityCost = State(initialValue: !electricityCostEnabled)
     }
 
-    private var activeFootprint: RidePeriodicFootprintSummary {
-        // Strictly recompute privacy masking over `matchedTrips` snapshot only.
-        RidePeriodicReportEngine.buildFootprint(
-            trips: matchedTrips,
-            maskStartEnd: maskStartEndRegion
+    private var privacyPolicyResult: Result<PrivacyMaskingPolicy, PrivacyZoneStoreError> {
+        let _ = customStore.privacyZonesRevision
+        return PrivacyZoneStore.shared.makePolicy(
+            maskStartEndRegion: maskStartEndRegion,
+            startEndRadiusMeters: 300.0
         )
+    }
+
+    private var activeCustomZoneCount: Int {
+        if case .success(let p) = privacyPolicyResult { return p.enabledCustomZones.count }
+        return 0
+    }
+
+    private var activeFootprint: RidePeriodicFootprintSummary {
+        // Strictly recompute privacy masking over `matchedTrips` snapshot only (fail-closed if storage unhealthy).
+        switch privacyPolicyResult {
+        case .success(let policy):
+            return RidePeriodicReportEngine.buildFootprint(
+                trips: matchedTrips,
+                privacyPolicy: policy
+            )
+        case .failure:
+            return RidePeriodicFootprintSummary(
+                tracks: [],
+                includedTripCount: 0,
+                privacyMaskedHiddenCount: matchedTrips.count,
+                minLatitude: nil,
+                maxLatitude: nil,
+                minLongitude: nil,
+                maxLongitude: nil
+            )
+        }
     }
 
     var body: some View {
@@ -64,6 +94,21 @@ struct RidePeriodicSharePosterView: View {
                         .pickerStyle(.segmented)
 
                         Toggle("隐藏起终点 300m 敏感区域", isOn: $maskStartEndRegion)
+                        HStack {
+                            Label(
+                                activeCustomZoneCount > 0
+                                    ? "自定义隐私区域（已启用 \(activeCustomZoneCount) 个）"
+                                    : "自定义隐私区域（未设置）",
+                                systemImage: "lock.shield"
+                            )
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("管理") {
+                                showPrivacyZonesSheet = true
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
                         Toggle("隐藏电池设备与配置明细", isOn: $hideBatteryDetails)
                         if electricityCostEnabled {
                             Toggle("隐藏估算电费金额", isOn: $hideElectricityCost)
@@ -91,6 +136,16 @@ struct RidePeriodicSharePosterView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("关闭") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showPrivacyZonesSheet) {
+                NavigationStack {
+                    PrivacyZonesView(customStore: customStore)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("完成") { showPrivacyZonesSheet = false }
+                            }
+                        }
                 }
             }
             .sheet(item: $shareURL) { item in
@@ -127,8 +182,8 @@ struct RidePeriodicSharePosterView: View {
                         .foregroundStyle(secondaryText)
                 }
                 Spacer()
-                if maskStartEndRegion {
-                    Text("起终点已脱敏")
+                if maskStartEndRegion || activeCustomZoneCount > 0 {
+                    Text(activeCustomZoneCount > 0 ? "隐私区域已脱敏" : "起终点已脱敏")
                         .font(.caption2)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -142,10 +197,11 @@ struct RidePeriodicSharePosterView: View {
                 if !fp.tracks.isEmpty {
                     PeriodicFootprintVectorCanvas(footprint: fp, isDarkCanvas: useDarkStyle)
                 } else {
+                    let isHidden = (maskStartEndRegion || activeCustomZoneCount > 0 || fp.privacyMaskedHiddenCount > 0)
                     VStack(spacing: 4) {
-                        Image(systemName: maskStartEndRegion ? "eye.slash.fill" : "map")
+                        Image(systemName: isHidden ? "eye.slash.fill" : "map")
                             .foregroundStyle(secondaryText)
-                        Text(maskStartEndRegion ? "短途轨迹已脱敏隐藏" : "无 GPS 足迹数据")
+                        Text(isHidden ? "轨迹已受隐私脱敏保护隐藏" : "无 GPS 足迹数据")
                             .font(.caption2)
                             .foregroundStyle(secondaryText)
                     }

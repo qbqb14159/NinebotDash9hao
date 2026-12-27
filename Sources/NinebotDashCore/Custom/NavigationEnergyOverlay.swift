@@ -236,6 +236,7 @@ public struct NavigationRouteSessionCoordinator: Sendable, Equatable {
 public final class NavigationEnergyOverlayState: @unchecked Sendable {
     private let lock = NSLock()
     private var smoother = NavigationEnergyPredictionSmoother()
+    private var targetSocSmoother = NavigationTargetSocSmoother()
     private var lastDiagLogUptime: TimeInterval = -.infinity
     private var lastDiagReason: NavigationEnergyUnavailableReason? = nil
 
@@ -244,6 +245,7 @@ public final class NavigationEnergyOverlayState: @unchecked Sendable {
     public func reset() {
         lock.withLock {
             smoother.reset()
+            targetSocSmoother.reset()
             lastDiagLogUptime = -.infinity
             lastDiagReason = nil
         }
@@ -358,6 +360,20 @@ public final class NavigationEnergyOverlayState: @unchecked Sendable {
         if let diagMessage {
             GlobalNavigationEnergyOverlay.onDiagnosticLog?(diagMessage)
         }
+        if !snapshot.isSimulated && snapshot.telemetrySource != .demo && !batteryInput.isDemoOrPreview {
+            let activeNavId = GlobalNavigationEnergyOverlay.navSessionID
+            if activeNavId > 0 {
+                NavigationArrivalReviewCoordinator.shared.observePredictionAndTelemetry(
+                    navSessionId: String(activeNavId),
+                    prediction: prediction,
+                    batteryInput: batteryInput,
+                    currentRideDistanceKm: snapshot.tripDistanceKm,
+                    currentSpeedKmh: snapshot.speedKmh,
+                    bmsConnected: batteryInput.bmsConnected,
+                    isDemoMode: false
+                )
+            }
+        }
         return prediction
     }
 
@@ -367,17 +383,86 @@ public final class NavigationEnergyOverlayState: @unchecked Sendable {
         batteryInput: LiveBatteryEnergyInput,
         energyMetrics: CustomEnergyMetrics,
         isLightTheme: Bool,
-        monotonicUptime: TimeInterval
+        monotonicUptime: TimeInterval,
+        allowTargetSocOverlay: Bool = true
     ) {
-        guard let prediction = evaluatePrediction(
+        let primaryPrediction = evaluatePrediction(
             snapshot: snapshot,
             batteryInput: batteryInput,
             energyMetrics: energyMetrics,
             monotonicUptime: monotonicUptime
-        ) else {
+        )
+        var primaryRect: DashRect? = nil
+        if let prediction = primaryPrediction {
+            let (label, _) = Self.compactPillText(for: prediction)
+            primaryRect = Self.pillRect(for: canvas.screen, textLength: label.count)
+            Self.draw(canvas: canvas, prediction: prediction, isLightTheme: isLightTheme)
+        }
+
+        guard allowTargetSocOverlay, GlobalNavigationTargetSocOverlay.isEnabled else { return }
+        guard let nav = snapshot.navigation,
+              !nav.isDemoRoute,
+              nav.status == .navigating || nav.status == .rerouting || nav.status == .arrived else {
             return
         }
-        Self.draw(canvas: canvas, prediction: prediction, isLightTheme: isLightTheme)
+
+        let forwardPred: NavigationEnergyPrediction
+        if let existing = primaryPrediction {
+            forwardPred = existing
+        } else {
+            let initialDistM = GlobalNavigationEnergyOverlay.initialRouteTotalDistanceMeters
+            let hasRerouted = GlobalNavigationEnergyOverlay.hasRerouted
+            let totalDistM = GlobalNavigationEnergyOverlay.activeRouteTotalDistanceMeters
+            let target = NavigationRouteEnergyTarget(
+                isNavigating: true,
+                isArrived: nav.status == .arrived,
+                isRerouting: nav.status == .rerouting,
+                isDemoRoute: nav.isDemoRoute,
+                remainingDistanceMeters: nav.remainingDistanceMeters,
+                remainingDurationSeconds: nav.remainingDurationSeconds > 0 ? nav.remainingDurationSeconds : nil,
+                routeTotalDistanceMeters: totalDistM,
+                initialRouteTotalDistanceMeters: initialDistM,
+                hasRerouted: hasRerouted,
+                trafficLightsCount: nil,
+                travelMode: nav.travelMode,
+                usedLongDistanceFallback: false
+            )
+            forwardPred = NavigationEnergyPredictor.predict(
+                battery: batteryInput,
+                liveEnergy: LiveEnergyConsumptionInput(metrics: energyMetrics),
+                baseline: GlobalNavigationEnergyOverlay.cachedBaseline,
+                target: target
+            )
+        }
+
+        let resolvedSourceKey = NavigationEnergyPredictor.resolvedBatterySourceCacheKey(batteryInput)
+        let routeKey = "\(GlobalNavigationEnergyOverlay.navSessionID)|\(nav.destinationName)|\(resolvedSourceKey)"
+        let targetSoc = GlobalNavigationTargetSocOverlay.targetArrivalSocPercent
+        let ecoReport = GlobalNavigationTargetSocOverlay.cachedEcoSpeedReport
+        let combinedRev = GlobalNavigationTargetSocOverlay.combinedContextRevision
+        let evaluation = lock.withLock {
+            targetSocSmoother.update(
+                contextRevision: combinedRev,
+                routeKey: routeKey,
+                uptimeSec: monotonicUptime,
+                isRerouting: nav.status == .rerouting,
+                battery: batteryInput,
+                liveEnergy: LiveEnergyConsumptionInput(metrics: energyMetrics),
+                baseline: GlobalNavigationEnergyOverlay.cachedBaseline,
+                prediction: forwardPred,
+                targetArrivalSocPercent: targetSoc,
+                remainingDistanceMeters: nav.remainingDistanceMeters,
+                roadSpeedLimitKmh: nil,
+                ecoSpeedReport: ecoReport
+            )
+        }
+        GlobalNavigationTargetSocOverlay.latestEvaluation = evaluation
+        Self.drawTargetSocPill(
+            canvas: canvas,
+            evaluation: evaluation,
+            isLightTheme: isLightTheme,
+            below: primaryRect
+        )
     }
 
     public static func compactPillText(for prediction: NavigationEnergyPrediction) -> (text: String, tone: PillTone) {
@@ -493,4 +578,185 @@ public final class NavigationEnergyOverlayState: @unchecked Sendable {
         )
         canvas.restore()
     }
+
+    /// Computes compact target-SOC pill rect stacked safely below the primary arrival-SOC pill (or top-right if primary is off).
+    public static func targetSocPillRect(
+        for screen: DashScreenProfile,
+        textLength: Int,
+        below primaryRect: DashRect?
+    ) -> DashRect {
+        let w = max(320.0, screen.width)
+        let h = max(240.0, screen.height)
+        let estimatedW = min(216.0, max(136.0, Double(textLength) * 7.8 + 26.0))
+        let pillH = 22.0
+        let marginRight = 14.0
+        let x = max(12.0, w - estimatedW - marginRight)
+        var y: Double
+        if let primaryRect {
+            y = primaryRect.maxY + 5.0
+        } else {
+            y = max(8.0, screen.topInset + 8.0)
+            if let keepout = screen.floatingKeepout,
+               screen.floatingAnchor == .topRight,
+               y < keepout.maxY + 6.0 {
+                y = keepout.maxY + 6.0
+            }
+        }
+        let maxY = max(y, h - pillH - max(12.0, screen.bottomInset + 8.0))
+        return DashRect(x: x, y: min(y, maxY), width: estimatedW, height: pillH)
+    }
+
+    public static func drawTargetSocPill(
+        canvas: DashCanvas,
+        evaluation: NavigationTargetSocEvaluation,
+        isLightTheme: Bool,
+        below primaryRect: DashRect?
+    ) {
+        guard let (label, tone) = GlobalNavigationTargetSocOverlay.compactPillText(for: evaluation) else { return }
+        let rect = targetSocPillRect(for: canvas.screen, textLength: label.count, below: primaryRect)
+
+        let surfaceFill = isLightTheme
+            ? DashColor(r: 255, g: 255, b: 255, a: 0.90)
+            : DashColor(r: 12, g: 16, b: 24, a: 0.84)
+        let surfaceStroke = isLightTheme
+            ? DashColor(r: 185, g: 196, b: 212, a: 0.90)
+            : DashColor(r: 86, g: 106, b: 136, a: 0.65)
+        let accentColor: DashColor = {
+            switch tone {
+            case .safe:
+                return isLightTheme
+                    ? DashColor(r: 16, g: 148, b: 86, a: 1.0)
+                    : DashColor(r: 52, g: 211, b: 153, a: 1.0)
+            case .warning:
+                return isLightTheme
+                    ? DashColor(r: 217, g: 119, b: 6, a: 1.0)
+                    : DashColor(r: 251, g: 191, b: 36, a: 1.0)
+            case .danger:
+                return isLightTheme
+                    ? DashColor(r: 220, g: 38, b: 38, a: 1.0)
+                    : DashColor(r: 248, g: 113, b: 113, a: 1.0)
+            case .muted:
+                return isLightTheme
+                    ? DashColor(r: 92, g: 104, b: 120, a: 1.0)
+                    : DashColor(r: 168, g: 182, b: 204, a: 0.92)
+            }
+        }()
+        let textColor = isLightTheme
+            ? DashColor(r: 22, g: 28, b: 38, a: 1.0)
+            : DashColor(r: 238, g: 244, b: 252, a: 1.0)
+
+        canvas.save()
+        canvas.drawSolidCard(rect: rect, fill: surfaceFill, stroke: surfaceStroke, radius: 11.0)
+        canvas.fillCircle(cx: rect.minX + 10.0, cy: rect.midY, radius: 3.0, color: accentColor)
+        canvas.drawText(
+            text: label,
+            x: rect.minX + 18.0,
+            y: rect.midY,
+            size: 10.0,
+            weight: .semibold,
+            color: tone == .danger ? accentColor : textColor,
+            align: .left,
+            monoDigits: true
+        )
+        canvas.restore()
+    }
 }
+
+// MARK: - Target Arrival SOC Reverse Solver Global Overlay Hook
+
+/// Thread-safe global toggle, target SOC preference, and read-only cache for the
+/// navigation target-SOC reverse solver overlay.
+/// Strictly decoupled from `GlobalNavigationEnergyOverlay` so enabling/disabling or
+/// changing target SOC never interferes with forward arrival-SOC prediction or review.
+public enum GlobalNavigationTargetSocOverlay {
+    private static let lock = NSLock()
+    private static var _isEnabled: Bool = false
+    private static var _targetArrivalSocPercent: Double = 20.0
+    private static var _cachedEcoSpeedReport: EcoSpeedAnalyticsReport? = nil
+    private static var _latestEvaluation: NavigationTargetSocEvaluation? = nil
+    private static var _configRevision: UInt64 = 0
+
+    public static var isEnabled: Bool {
+        get { lock.withLock { _isEnabled } }
+        set {
+            lock.withLock {
+                if _isEnabled != newValue {
+                    _isEnabled = newValue
+                    _configRevision &+= 1
+                    if !newValue {
+                        _latestEvaluation = nil
+                    }
+                }
+            }
+        }
+    }
+
+    /// Desired arrival SOC percentage (clamped to `[minTargetSocPercent, maxTargetSocPercent]`, default 20%).
+    public static var targetArrivalSocPercent: Double {
+        get { lock.withLock { _targetArrivalSocPercent } }
+        set {
+            let cfg = NavigationTargetSocConfig.default
+            let raw = newValue.isFinite ? newValue : 20.0
+            let clamped = min(cfg.maxTargetSocPercent, max(cfg.minTargetSocPercent, raw))
+            lock.withLock {
+                if abs(_targetArrivalSocPercent - clamped) > 1e-6 {
+                    _targetArrivalSocPercent = clamped
+                    _configRevision &+= 1
+                }
+            }
+        }
+    }
+
+    /// Optional read-only eco-speed analytics report cached for cruise-speed suggestions.
+    public static var cachedEcoSpeedReport: EcoSpeedAnalyticsReport? {
+        get { lock.withLock { _cachedEcoSpeedReport } }
+        set {
+            lock.withLock {
+                _cachedEcoSpeedReport = newValue
+                _configRevision &+= 1
+            }
+        }
+    }
+
+    /// Latest solved target-SOC budget evaluation for UI/HUD read-only consumption.
+    public static var latestEvaluation: NavigationTargetSocEvaluation? {
+        get { lock.withLock { _latestEvaluation } }
+        set { lock.withLock { _latestEvaluation = newValue } }
+    }
+
+    /// Combined invalidation revision uniting `GlobalNavigationEnergyOverlay.contextRevision`
+    /// with target-SOC settings/eco-report revisions.
+    public static var combinedContextRevision: UInt64 {
+        let localRev = lock.withLock { _configRevision }
+        return GlobalNavigationEnergyOverlay.contextRevision &+ localRev
+    }
+
+    public static func bumpConfigRevision() {
+        lock.withLock { _configRevision &+= 1 }
+    }
+
+    public static func resetSessionCache() {
+        lock.withLock {
+            _latestEvaluation = nil
+            _configRevision &+= 1
+        }
+    }
+
+    /// Compact cast-HUD pill text (minimalist so it never obscures speed, turn guidance, or existing overlays).
+    public static func compactPillText(for evaluation: NavigationTargetSocEvaluation) -> (text: String, tone: NavigationEnergyOverlayState.PillTone)? {
+        guard let text = evaluation.compactDashboardHint else { return nil }
+        let tone: NavigationEnergyOverlayState.PillTone
+        switch evaluation.status {
+        case .normal:
+            tone = .safe
+        case .nearBudget:
+            tone = .warning
+        case .overBudget, .unreachable:
+            tone = .danger
+        case .insufficientData:
+            tone = .muted
+        }
+        return (text, tone)
+    }
+}
+

@@ -99,7 +99,7 @@ public enum RideDataQualityAnalyzer {
 
 public struct RideTimelineEvent: Codable, Sendable, Equatable, Identifiable {
     public enum Category: String, Codable, Sendable, Equatable {
-        case start, end, stop, peakSpeed, peakPower, peakRegen, minVoltage, maxCellDelta, harshAccel, harshBrake
+        case start, end, stop, peakSpeed, peakPower, peakRegen, minVoltage, maxCellDelta, harshAccel, harshBrake, manualMarker
     }
     public let id: String
     public let category: Category
@@ -206,6 +206,42 @@ public enum RideEventTimelineBuilder {
         ))
 
         return events.sorted { $0.timestamp < $1.timestamp }
+    }
+
+    /// Merges manual markers into an existing timeline without changing the `build(...)` signature.
+    public static func mergeManualMarkers(
+        events: [RideTimelineEvent],
+        markers: [TripManualMarker],
+        tripStartTimestamp: TimeInterval
+    ) -> [RideTimelineEvent] {
+        guard !markers.isEmpty else { return events }
+        var combined = events
+        combined.reserveCapacity(events.count + markers.count)
+        for marker in markers {
+            var parts: [String] = []
+            if let note = marker.note, !note.isEmpty { parts.append(note) }
+            if let spd = marker.speedKmh { parts.append(String(format: "%.1f km/h", spd)) }
+            if let pwr = marker.powerWatts { parts.append(String(format: "%.0f W", pwr)) }
+            if let soc = marker.socPercent { parts.append("\(soc)%") }
+            let detail = parts.isEmpty ? marker.kind.displayName : parts.joined(separator: " · ")
+            let elapsed = marker.elapsedSec ?? max(0.0, marker.createdAt - tripStartTimestamp)
+            combined.append(RideTimelineEvent(
+                id: "manual-marker-\(marker.id)",
+                category: .manualMarker,
+                title: marker.kind.displayName,
+                detail: detail,
+                timestamp: marker.createdAt,
+                elapsedSec: elapsed,
+                latitude: marker.latitude,
+                longitude: marker.longitude
+            ))
+        }
+        return combined.sorted {
+            if abs($0.timestamp - $1.timestamp) > 1e-6 {
+                return $0.timestamp < $1.timestamp
+            }
+            return $0.id < $1.id
+        }
     }
 }
 
@@ -392,6 +428,33 @@ protocol CustomPreferenceStore {
 
 extension UserDefaults: CustomPreferenceStore {}
 
+public enum RideTripSidecarStorageState: Equatable, Sendable {
+    case healthy
+    case corrupted(String)
+
+    public var isHealthy: Bool {
+        if case .healthy = self { return true }
+        return false
+    }
+}
+
+public enum RideTripSidecarStoreError: Error, LocalizedError, Equatable, Sendable {
+    case corruptedStorage(String)
+    case encodingFailed(String)
+    case concurrentModification(tripId: String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .corruptedStorage(let detail):
+            return "行程扩展元数据存储已损坏：\(detail)"
+        case .encodingFailed(let detail):
+            return "行程扩展元数据编码失败：\(detail)"
+        case .concurrentModification(let tripId):
+            return "行程扩展元数据已被外部并发修改，已拒绝覆盖（\(tripId)）"
+        }
+    }
+}
+
 /// Core testable persistence layer for V3 trip sidecar metadata (zero RecordedTrip V1/V2 schema mutation).
 public final class RideTripSidecarStore: @unchecked Sendable {
     public static let defaultStorageKey = "custom.rideV3.tripMetadata.v1"
@@ -400,6 +463,11 @@ public final class RideTripSidecarStore: @unchecked Sendable {
     private let storageKey: String
     private let lock = NSLock()
     private var cache: [String: RideTripSidecarMetadata] = [:]
+    private var _storageState: RideTripSidecarStorageState = .healthy
+
+    public var storageState: RideTripSidecarStorageState {
+        lock.withLock { _storageState }
+    }
 
     public convenience init(userDefaults: UserDefaults = .standard, storageKey: String = RideTripSidecarStore.defaultStorageKey) {
         self.init(userDefaults: userDefaults as CustomPreferenceStore, storageKey: storageKey)
@@ -408,14 +476,28 @@ public final class RideTripSidecarStore: @unchecked Sendable {
     init(userDefaults: CustomPreferenceStore, storageKey: String = RideTripSidecarStore.defaultStorageKey) {
         self.userDefaults = userDefaults
         self.storageKey = storageKey
-        if let data = userDefaults.data(forKey: storageKey),
-           let decoded = try? JSONDecoder().decode([String: RideTripSidecarMetadata].self, from: data) {
-            self.cache = decoded
+        if let data = userDefaults.data(forKey: storageKey) {
+            do {
+                self.cache = try JSONDecoder().decode([String: RideTripSidecarMetadata].self, from: data)
+                self._storageState = .healthy
+            } catch {
+                self.cache = [:]
+                self._storageState = .corrupted(error.localizedDescription)
+            }
         }
     }
 
     public func allMetadata() -> [String: RideTripSidecarMetadata] {
         lock.withLock { cache }
+    }
+
+    public func allMetadataThrowing() throws -> [String: RideTripSidecarMetadata] {
+        try lock.withLock {
+            if case .corrupted(let detail) = _storageState {
+                throw RideTripSidecarStoreError.corruptedStorage(detail)
+            }
+            return cache
+        }
     }
 
     public func metadata(for tripId: String) -> RideTripSidecarMetadata {
@@ -434,6 +516,145 @@ public final class RideTripSidecarStore: @unchecked Sendable {
             return current
         }
         return updated
+    }
+
+    /// Replaces or removes the sidecar metadata for `tripId` (used by transactional trip merge/split & undo).
+    public func replaceMetadata(_ metadata: RideTripSidecarMetadata?, for tripId: String) {
+        try? replaceMetadataThrowing(metadata, for: tripId)
+    }
+
+    /// Throwing variant for transactional backup restore & rollback (never swallows storage corruption or encode failure).
+    public func replaceMetadataThrowing(_ metadata: RideTripSidecarMetadata?, for tripId: String) throws {
+        try lock.withLock {
+            if case .corrupted(let detail) = _storageState {
+                throw RideTripSidecarStoreError.corruptedStorage(detail)
+            }
+            var updated = cache
+            if let metadata {
+                updated[tripId] = metadata
+            } else {
+                updated.removeValue(forKey: tripId)
+            }
+            let encoded: Data
+            do {
+                encoded = try JSONEncoder().encode(updated)
+            } catch {
+                throw RideTripSidecarStoreError.encodingFailed(error.localizedDescription)
+            }
+            userDefaults.set(encoded, forKey: storageKey)
+            cache = updated
+        }
+    }
+
+    /// Deterministic throwing SHA-256 digest of a `RideTripSidecarMetadata` value (never silently degrades to empty bytes).
+    public static func persistenceDigestHexThrowing(_ metadata: RideTripSidecarMetadata) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        do {
+            let data = try encoder.encode(metadata)
+            return TripRecorderStore.sha256Hex(data)
+        } catch {
+            throw RideTripSidecarStoreError.encodingFailed(error.localizedDescription)
+        }
+    }
+
+    public static func persistenceDigestHex(_ metadata: RideTripSidecarMetadata) -> String {
+        (try? persistenceDigestHexThrowing(metadata)) ?? ""
+    }
+
+    /// Atomic forward CAS write under `lock`: writes `metadata` ONLY if the current stored state
+    /// still matches `expectedPreviousDigest` (`nil` = must still be absent; `some(h)` = must still exist with digest `h`).
+    /// Protects user edits/creations occurring between pre-mutation snapshot and forward write.
+    public func saveMetadataForwardIfMatchingPreviousDigestThrowing(
+        _ metadata: RideTripSidecarMetadata,
+        for tripId: String,
+        expectedPreviousDigest: String?
+    ) throws {
+        try lock.withLock {
+            if case .corrupted(let detail) = _storageState {
+                throw RideTripSidecarStoreError.corruptedStorage(detail)
+            }
+            let current = cache[tripId]
+            if let expectedPrev = expectedPreviousDigest {
+                guard let current else {
+                    throw RideTripSidecarStoreError.concurrentModification(tripId: tripId)
+                }
+                let actualDigest = try Self.persistenceDigestHexThrowing(current)
+                guard actualDigest == expectedPrev else {
+                    throw RideTripSidecarStoreError.concurrentModification(tripId: tripId)
+                }
+            } else {
+                guard current == nil else {
+                    throw RideTripSidecarStoreError.concurrentModification(tripId: tripId)
+                }
+            }
+            var updated = cache
+            updated[tripId] = metadata
+            let encoded: Data
+            do {
+                encoded = try JSONEncoder().encode(updated)
+            } catch {
+                throw RideTripSidecarStoreError.encodingFailed(error.localizedDescription)
+            }
+            userDefaults.set(encoded, forKey: storageKey)
+            cache = updated
+        }
+    }
+
+    /// Atomic conditional replace/delete for transactional rollback:
+    /// applies `replacement` ONLY when the current on-disk/in-memory entry matches `expectedCurrentDigest`
+    /// (or is already equal to `replacement`, making retries idempotent).
+    /// Returns `true` if applied or already at target state; `false` if modified externally (preserved untouched).
+    @discardableResult
+    public func replaceMetadataIfMatchingDigestThrowing(
+        _ replacement: RideTripSidecarMetadata?,
+        for tripId: String,
+        expectedCurrentDigest: String
+    ) throws -> Bool {
+        try lock.withLock {
+            if case .corrupted(let detail) = _storageState {
+                throw RideTripSidecarStoreError.corruptedStorage(detail)
+            }
+            let current = cache[tripId]
+            if let replacement {
+                let replacementDigest = try Self.persistenceDigestHexThrowing(replacement)
+                guard let current else {
+                    // Externally deleted — do not resurrect.
+                    return false
+                }
+                let currentDigest = try Self.persistenceDigestHexThrowing(current)
+                if currentDigest == replacementDigest {
+                    return true
+                }
+                guard currentDigest == expectedCurrentDigest else {
+                    return false
+                }
+            } else {
+                guard let current else {
+                    // Already absent (idempotent).
+                    return true
+                }
+                let currentDigest = try Self.persistenceDigestHexThrowing(current)
+                guard currentDigest == expectedCurrentDigest else {
+                    return false
+                }
+            }
+            var updated = cache
+            if let replacement {
+                updated[tripId] = replacement
+            } else {
+                updated.removeValue(forKey: tripId)
+            }
+            let encoded: Data
+            do {
+                encoded = try JSONEncoder().encode(updated)
+            } catch {
+                throw RideTripSidecarStoreError.encodingFailed(error.localizedDescription)
+            }
+            userDefaults.set(encoded, forKey: storageKey)
+            cache = updated
+            return true
+        }
     }
 
     /// Binds a confirmed historical battery snapshot to `tripId` ONLY if the trip has no existing battery snapshot.
@@ -1157,6 +1378,234 @@ public enum RideSharePrivacyHelper {
             return true
         }
         return false
+    }
+
+    /// Unified WGS-84 masking engine combining optional start/end masking and enabled custom `PrivacyZone` circles.
+    /// - Breaks cleanly whenever a point falls inside any circle OR a chord crosses through any circle.
+    /// - Never connects across hidden regions and never falls back to unmasked coordinates when entire route is hidden.
+    /// - Never exposes zone names or coordinates in the returned result.
+    public static func maskedTrackSegments(
+        from points: [TripTrackPoint],
+        policy: PrivacyMaskingPolicy
+    ) -> PrivacyMaskedTrackResult {
+        let validSegments = TripGeoMath.splitIntoValidCoordinateSegments(points)
+        let totalValidCount = validSegments.reduce(0) { $0 + $1.count }
+        guard let first = validSegments.first?.first,
+              let last = validSegments.last?.last,
+              totalValidCount >= 2 else {
+            return PrivacyMaskedTrackResult(
+                segments: [],
+                hiddenPointCount: 0,
+                visiblePointCount: 0,
+                isEntireRouteHidden: false,
+                triggeredCustomZoneCount: 0,
+                startEndMasked: false
+            )
+        }
+
+        let enabledZones = policy.enabledCustomZones
+        let applyStartEnd = policy.maskStartEndRegion && policy.startEndRadiusMeters > 0.0
+        guard applyStartEnd || !enabledZones.isEmpty else {
+            let kept = validSegments.filter { $0.count >= 2 }
+            let visCount = kept.reduce(0) { $0 + $1.count }
+            return PrivacyMaskedTrackResult(
+                segments: kept,
+                hiddenPointCount: max(0, totalValidCount - visCount),
+                visiblePointCount: visCount,
+                isEntireRouteHidden: false,
+                triggeredCustomZoneCount: 0,
+                startEndMasked: false
+            )
+        }
+
+        let startCenter = (first.latitude, first.longitude)
+        let endCenter = (last.latitude, last.longitude)
+        let startEndRadius = policy.startEndRadiusMeters
+        var triggeredZoneIds = Set<String>()
+        var didTriggerStartEnd = false
+
+        func pointIsMasked(_ pt: (Double, Double)) -> Bool {
+            var masked = false
+            if applyStartEnd {
+                let thr = startEndRadius + boundarySafetyEpsilonMeters
+                if TripGeoMath.haversineMeters(lat1: pt.0, lon1: pt.1, lat2: startCenter.0, lon2: startCenter.1) <= thr
+                    || TripGeoMath.haversineMeters(lat1: pt.0, lon1: pt.1, lat2: endCenter.0, lon2: endCenter.1) <= thr {
+                    didTriggerStartEnd = true
+                    masked = true
+                }
+            }
+            for zone in enabledZones {
+                let thr = zone.radiusMeters + boundarySafetyEpsilonMeters
+                let d = TripGeoMath.haversineMeters(
+                    lat1: pt.0, lon1: pt.1,
+                    lat2: zone.centerLatitudeWGS84, lon2: zone.centerLongitudeWGS84
+                )
+                if d <= thr {
+                    triggeredZoneIds.insert(zone.id)
+                    masked = true
+                }
+            }
+            return masked
+        }
+
+        func chordCrossesAnyCircle(a: (Double, Double), b: (Double, Double)) -> Bool {
+            var crossed = false
+            if applyStartEnd {
+                if segmentViolatesPrivacyCircle(segStart: a, segEnd: b, center: startCenter, maskRadiusMeters: startEndRadius)
+                    || segmentViolatesPrivacyCircle(segStart: a, segEnd: b, center: endCenter, maskRadiusMeters: startEndRadius) {
+                    didTriggerStartEnd = true
+                    crossed = true
+                }
+            }
+            for zone in enabledZones {
+                if segmentViolatesPrivacyCircle(
+                    segStart: a,
+                    segEnd: b,
+                    center: (zone.centerLatitudeWGS84, zone.centerLongitudeWGS84),
+                    maskRadiusMeters: zone.radiusMeters
+                ) {
+                    triggeredZoneIds.insert(zone.id)
+                    crossed = true
+                }
+            }
+            return crossed
+        }
+
+        var resultSegments: [[TripTrackPoint]] = []
+        var currentSegment: [TripTrackPoint] = []
+
+        func flushCurrent() {
+            if currentSegment.count >= 2 {
+                resultSegments.append(currentSegment)
+            }
+            currentSegment.removeAll(keepingCapacity: true)
+        }
+
+        for validSeg in validSegments {
+            for pt in validSeg {
+                let coord = (pt.latitude, pt.longitude)
+                if pointIsMasked(coord) {
+                    flushCurrent()
+                    continue
+                }
+                if let prev = currentSegment.last {
+                    let prevCoord = (prev.latitude, prev.longitude)
+                    if chordCrossesAnyCircle(a: prevCoord, b: coord) {
+                        flushCurrent()
+                    }
+                }
+                currentSegment.append(pt)
+            }
+            flushCurrent()
+        }
+
+        let visibleCount = resultSegments.reduce(0) { $0 + $1.count }
+        let hiddenCount = max(0, totalValidCount - visibleCount)
+        return PrivacyMaskedTrackResult(
+            segments: resultSegments,
+            hiddenPointCount: hiddenCount,
+            visiblePointCount: visibleCount,
+            isEntireRouteHidden: resultSegments.isEmpty && totalValidCount >= 2,
+            triggeredCustomZoneCount: triggeredZoneIds.count,
+            startEndMasked: applyStartEnd && didTriggerStartEnd
+        )
+    }
+
+    /// Returns `true` if the given WGS-84 coordinate falls inside any active custom privacy zone
+    /// or (when `policy.maskStartEndRegion == true` and `referencePoints` has valid GPS coordinates)
+    /// inside the start/end privacy circles of `referencePoints`.
+    public static func isCoordinateMasked(
+        latitude: Double,
+        longitude: Double,
+        referencePoints: [TripTrackPoint] = [],
+        policy: PrivacyMaskingPolicy
+    ) -> Bool {
+        guard TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude) else { return false }
+        if policy.maskStartEndRegion && policy.startEndRadiusMeters > 0.0 {
+            let validSegs = TripGeoMath.splitIntoValidCoordinateSegments(referencePoints)
+            if let first = validSegs.first?.first, let last = validSegs.last?.last {
+                let thr = policy.startEndRadiusMeters + boundarySafetyEpsilonMeters
+                if TripGeoMath.haversineMeters(lat1: latitude, lon1: longitude, lat2: first.latitude, lon2: first.longitude) <= thr
+                    || TripGeoMath.haversineMeters(lat1: latitude, lon1: longitude, lat2: last.latitude, lon2: last.longitude) <= thr {
+                    return true
+                }
+            }
+        }
+        for zone in policy.enabledCustomZones {
+            let thr = zone.radiusMeters + boundarySafetyEpsilonMeters
+            let d = TripGeoMath.haversineMeters(
+                lat1: latitude, lon1: longitude,
+                lat2: zone.centerLatitudeWGS84, lon2: zone.centerLongitudeWGS84
+            )
+            if d <= thr {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Filters manual markers so markers inside any active privacy circle (or outside visible bounds when GPS-less and masked) are omitted.
+    public static func filterVisibleManualMarkers(
+        _ markers: [TripManualMarker],
+        referencePoints: [TripTrackPoint],
+        policy: PrivacyMaskingPolicy
+    ) -> [TripManualMarker] {
+        guard policy.isMaskingActive else { return markers }
+        let trackResult = maskedTrackSegments(from: referencePoints, policy: policy)
+        if trackResult.isEntireRouteHidden {
+            return []
+        }
+        return markers.filter { marker in
+            if let lat = marker.latitude, let lon = marker.longitude,
+               TripGeoMath.isValidCoordinate(latitude: lat, longitude: lon) {
+                return !isCoordinateMasked(latitude: lat, longitude: lon, referencePoints: referencePoints, policy: policy)
+            }
+            if let visStart = trackResult.visibleStartTimestamp, let visEnd = trackResult.visibleEndTimestamp {
+                return marker.createdAt >= visStart && marker.createdAt <= visEnd
+            }
+            return false
+        }
+    }
+
+    /// Generic event filter for synchronizing ride events / POIs with `PrivacyMaskingPolicy`.
+    public static func filterVisibleEvents<T>(
+        _ events: [T],
+        coordinate: (T) -> (Double, Double)?,
+        timestamp: (T) -> TimeInterval? = { _ in nil },
+        referencePoints: [TripTrackPoint],
+        policy: PrivacyMaskingPolicy
+    ) -> [T] {
+        guard policy.isMaskingActive else { return events }
+        let trackResult = maskedTrackSegments(from: referencePoints, policy: policy)
+        if trackResult.isEntireRouteHidden {
+            return []
+        }
+        return events.filter { item in
+            if let coord = coordinate(item),
+               TripGeoMath.isValidCoordinate(latitude: coord.0, longitude: coord.1) {
+                return !isCoordinateMasked(latitude: coord.0, longitude: coord.1, referencePoints: referencePoints, policy: policy)
+            }
+            if let ts = timestamp(item),
+               let visStart = trackResult.visibleStartTimestamp,
+               let visEnd = trackResult.visibleEndTimestamp {
+                return ts >= visStart && ts <= visEnd
+            }
+            return true
+        }
+    }
+
+    /// Returns `true` if a persisted `ParkingLocationRecord` falls inside any active privacy zone (or masked start/end circle).
+    public static func isParkingLocationMasked(
+        _ record: ParkingLocationRecord,
+        referencePoints: [TripTrackPoint] = [],
+        policy: PrivacyMaskingPolicy
+    ) -> Bool {
+        isCoordinateMasked(
+            latitude: record.latitudeWGS84,
+            longitude: record.longitudeWGS84,
+            referencePoints: referencePoints,
+            policy: policy
+        )
     }
 
     /// Map snapshot bounding region computed from unwrapped longitudes (REPORT-11).

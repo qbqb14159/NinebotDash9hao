@@ -104,40 +104,39 @@ public enum TripArchiveTransfer {
 
     public static func exportBackupBundleJSON(
         from store: TripRecorderStore,
+        sidecarStore: RideTripSidecarStore? = nil,
+        manualMarkerStore: TripManualMarkerStore? = nil,
+        vehicleProfileStore: VehicleProfileRegistryStore? = nil,
+        vehicleProfiles: [String: String]? = nil,
         includeTombstones: Bool = true,
         sourcePlatform: String = "ios",
-        exportedAt: TimeInterval = Date().timeIntervalSince1970
+        exportedAt: TimeInterval = Date().timeIntervalSince1970,
+        bundleVersion: Int = ExtendedTripBackupBundle.maxSupportedBundleVersion
     ) throws -> Data {
-        let trips = store.loadAll()
-        let tombstones: [String]
-        if includeTombstones {
-            switch TripFolderSyncEngine.readTombstonesOutcome(in: store.directoryURL, fileSystem: store.underlyingFileSystem) {
-            case .loaded(let set):
-                tombstones = Array(set).sorted()
-            case .ioFailure(let err):
-                throw err
-            }
-        } else {
-            tombstones = []
-        }
-        let bundle = TripBackupBundle(
-            bundleVersion: TripBackupBundle.currentBundleVersion,
-            exportedAt: exportedAt,
+        try BackupRestorePreviewEngine.exportExtendedBackupBundleJSON(
+            from: store,
+            sidecarStore: sidecarStore,
+            manualMarkerStore: manualMarkerStore,
+            vehicleProfileStore: vehicleProfileStore,
+            vehicleProfiles: vehicleProfiles,
+            includeTombstones: includeTombstones,
             sourcePlatform: sourcePlatform,
-            trips: trips,
-            deletedSessionIds: tombstones
+            exportedAt: exportedAt,
+            bundleVersion: bundleVersion
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        return try encoder.encode(bundle)
     }
 
     public static func exportBackupBundleFile(
         from store: TripRecorderStore,
+        sidecarStore: RideTripSidecarStore? = nil,
+        manualMarkerStore: TripManualMarkerStore? = nil,
+        vehicleProfileStore: VehicleProfileRegistryStore? = nil,
+        vehicleProfiles: [String: String]? = nil,
         includeTombstones: Bool = true,
         sourcePlatform: String = "ios",
         in directory: URL? = nil,
         exportedAt: TimeInterval = Date().timeIntervalSince1970,
+        bundleVersion: Int = ExtendedTripBackupBundle.maxSupportedBundleVersion,
         fileSystem: TripFileSystem = DefaultTripFileSystem()
     ) throws -> URL {
         let dir = directory ?? URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
@@ -151,9 +150,14 @@ public enum TripArchiveTransfer {
         let fileURL = dir.appendingPathComponent("NinebotDash_Backup_\(stamp).ndtrips.json")
         let data = try exportBackupBundleJSON(
             from: store,
+            sidecarStore: sidecarStore,
+            manualMarkerStore: manualMarkerStore,
+            vehicleProfileStore: vehicleProfileStore,
+            vehicleProfiles: vehicleProfiles,
             includeTombstones: includeTombstones,
             sourcePlatform: sourcePlatform,
-            exportedAt: exportedAt
+            exportedAt: exportedAt,
+            bundleVersion: bundleVersion
         )
         try fileSystem.writeAtomic(data, to: fileURL, fileProtection: false)
         return fileURL
@@ -577,7 +581,7 @@ public enum GPXDeterministicFingerprint {
 
 // MARK: - GPX 1.1 Parser
 
-private enum GPXParseError: LocalizedError {
+internal enum GPXParseError: LocalizedError {
     case invalidXML
     case noValidTrackPoints
 
@@ -589,7 +593,7 @@ private enum GPXParseError: LocalizedError {
     }
 }
 
-private final class GPXTripParser: NSObject, XMLParserDelegate {
+internal final class GPXTripParser: NSObject, XMLParserDelegate {
     private struct RawPoint {
         var lat: Double
         var lon: Double

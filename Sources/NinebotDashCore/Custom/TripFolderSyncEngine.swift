@@ -3371,8 +3371,24 @@ public enum TripFolderSyncEngine {
         outboxStore: TripSyncOutboxStore? = nil,
         syncScopeId: String? = nil,
         now: TimeInterval = Date().timeIntervalSince1970,
-        shouldAbort: (@Sendable () -> Bool)? = nil
+        shouldAbort: (@Sendable () -> Bool)? = nil,
+        syncGate: BackupRestoreSyncGate = .shared
     ) -> TripFolderSyncReport {
+        let syncToken: UUID
+        switch syncGate.beginCloudSync() {
+        case .success(let token):
+            syncToken = token
+        case .failure(let blockErr):
+            return TripFolderSyncReport(
+                failedCount: 1,
+                errors: [blockErr.userFacingMessage],
+                syncedAt: now
+            )
+        }
+        defer {
+            syncGate.endCloudSync(syncToken)
+        }
+
         let localFS = localStore.underlyingFileSystem
         let effectiveScopeId = syncScopeId ?? TripSyncOutboxStore.scopeId(for: folderURL)
         let effectiveOutbox = outboxStore ?? TripSyncOutboxStore(
@@ -3839,8 +3855,24 @@ public enum TripFolderSyncEngine {
         outboxStore: TripSyncOutboxStore,
         syncScopeId: String,
         now: TimeInterval = Date().timeIntervalSince1970,
-        shouldAbort: (@Sendable () -> Bool)? = nil
+        shouldAbort: (@Sendable () -> Bool)? = nil,
+        syncGate: BackupRestoreSyncGate = .shared
     ) -> TripFolderSyncReport {
+        let syncToken: UUID
+        switch syncGate.beginCloudSync() {
+        case .success(let token):
+            syncToken = token
+        case .failure(let blockErr):
+            return TripFolderSyncReport(
+                failedCount: 1,
+                errors: [blockErr.userFacingMessage],
+                syncedAt: now
+            )
+        }
+        defer {
+            syncGate.endCloudSync(syncToken)
+        }
+
         var pushedCount = 0
         var deletedRemoteCount = 0
         var skippedCount = 0

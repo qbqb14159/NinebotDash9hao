@@ -164,6 +164,7 @@ public struct LiveTrackCoordinateSample: Equatable, Sendable {
     public let fixUptimeSec: TimeInterval
     public let sampleTimestampSec: TimeInterval?
     public let isValidFix: Bool
+    public let horizontalAccuracyMeters: Double?
 
     public init(
         latitude: Double,
@@ -171,7 +172,8 @@ public struct LiveTrackCoordinateSample: Equatable, Sendable {
         altitudeMeters: Double = 0,
         fixUptimeSec: TimeInterval,
         sampleTimestampSec: TimeInterval? = nil,
-        isValidFix: Bool = true
+        isValidFix: Bool = true,
+        horizontalAccuracyMeters: Double? = nil
     ) {
         self.latitude = latitude
         self.longitude = longitude
@@ -179,6 +181,11 @@ public struct LiveTrackCoordinateSample: Equatable, Sendable {
         self.fixUptimeSec = fixUptimeSec
         self.sampleTimestampSec = sampleTimestampSec
         self.isValidFix = isValidFix
+        if let acc = horizontalAccuracyMeters, acc.isFinite, acc >= 0.0 {
+            self.horizontalAccuracyMeters = acc
+        } else {
+            self.horizontalAccuracyMeters = nil
+        }
     }
 }
 
@@ -389,6 +396,8 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
     public let bmsConsumedAhDelta: Double?
     public let note: String?
     public let updatedAt: Double?
+    /// Stable vehicle identity (e.g. BLE peripheral UUID) for per-vehicle parking & analytics separation.
+    public let vehicleDeviceId: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -423,7 +432,8 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
         ambientTempC: Double? = nil,
         bmsConsumedAhDelta: Double? = nil,
         note: String? = nil,
-        updatedAt: Double? = nil
+        updatedAt: Double? = nil,
+        vehicleDeviceId: String? = nil
     ) {
         self.id = id
         self.startedAt = startedAt
@@ -458,6 +468,8 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
         self.bmsConsumedAhDelta = bmsConsumedAhDelta
         self.note = note
         self.updatedAt = updatedAt
+        let cleanVeh = vehicleDeviceId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.vehicleDeviceId = (cleanVeh?.isEmpty == false) ? cleanVeh : nil
     }
 
     public func withUpdatedNote(_ newNote: String?, updatedAt: Double) -> CustomTripArchiveSummary {
@@ -494,7 +506,8 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
             ambientTempC: ambientTempC,
             bmsConsumedAhDelta: bmsConsumedAhDelta,
             note: newNote,
-            updatedAt: updatedAt
+            updatedAt: updatedAt,
+            vehicleDeviceId: vehicleDeviceId
         )
     }
 }
@@ -1182,7 +1195,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         altitudeMeters: Double = 0,
         fixUptimeSec: TimeInterval? = nil,
         sampleTimestampSec: TimeInterval? = nil,
-        isValidFix: Bool = true
+        isValidFix: Bool = true,
+        horizontalAccuracyMeters: Double? = nil
     ) {
         lock.withLock {
             if isValidFix,
@@ -1194,11 +1208,31 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                     altitudeMeters: altitudeMeters.isFinite ? altitudeMeters : 0,
                     fixUptimeSec: fixUptimeSec ?? ProcessInfo.processInfo.systemUptime,
                     sampleTimestampSec: sampleTimestampSec,
-                    isValidFix: true
+                    isValidFix: true,
+                    horizontalAccuracyMeters: horizontalAccuracyMeters
                 )
             } else {
                 latestCoordinate = nil
             }
+        }
+    }
+
+    /// Read-only query for the latest fresh valid WGS-84 GPS coordinate (returns `nil` if absent or stale).
+    public func currentLiveCoordinate(
+        atMonotonicUptime monotonicUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) -> (latitude: Double, longitude: Double)? {
+        lock.withLock {
+            guard let coord = latestCoordinate,
+                  coord.isValidFix,
+                  TripGeoMath.isValidCoordinate(latitude: coord.latitude, longitude: coord.longitude) else {
+                return nil
+            }
+            let age = monotonicUptime - coord.fixUptimeSec
+            let maxAge = max(0.5, _config.maxGPSAgeForDistanceSec)
+            guard age.isFinite, age >= -1.0, age <= maxAge else {
+                return nil
+            }
+            return (coord.latitude, coord.longitude)
         }
     }
 
@@ -2136,7 +2170,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
                                 currentA: tpCurrent,
                                 socPercent: tpSoc,
                                 gearRaw: tpGear,
-                                allowCoordinateLess: false
+                                allowCoordinateLess: false,
+                                horizontalAccuracyMeters: coord.horizontalAccuracyMeters
                             )
                             if didAppend {
                                 didPersistValidGPSPoint = true
@@ -2410,8 +2445,10 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         if let sid = discardedSessionId, let dcb = discardedCallback {
             dcb(sid)
         }
-        if let trip = archivedToNotify, let cb = archivedCallback {
-            cb(trip)
+        if let trip = archivedToNotify {
+            // Manual marker formal binding is deferred until `TripDraftCoordinator` confirms
+            // formal disk persistence succeeds; freeze/in-memory archive retains only `rideSessionId`.
+            archivedCallback?(trip)
         }
         if let rec = recordedToNotify, let rcb = recordedCallback {
             rcb(rec)
@@ -2454,6 +2491,9 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             dcb(sid)
         }
         if let packet {
+            // Freeze != formal archive success: keep markers attached via `rideSessionId` until
+            // `TripDraftCoordinator` confirms formal save succeeds (or turns them into manageable
+            // unassigned markers if the user discards the draft).
             summaryCallback?(packet.summary)
         }
         return packet
@@ -2501,6 +2541,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             dcb(sid)
         }
         if let recorded {
+            // Formal binding happens strictly after formal persistence confirms success.
             summaryCallback?(recorded.summary)
             recordedCallback?(recorded)
         }
@@ -3224,7 +3265,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
         currentA: Double? = nil,
         socPercent: Int? = nil,
         gearRaw: Int? = nil,
-        allowCoordinateLess: Bool = false
+        allowCoordinateLess: Bool = false,
+        horizontalAccuracyMeters: Double? = nil
     ) -> Bool {
         let hasValidCoord = TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude)
         if !allowCoordinateLess {
@@ -3273,7 +3315,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             voltageV: voltageV.flatMap { $0.isFinite ? $0 : nil },
             currentA: currentA.flatMap { $0.isFinite ? $0 : nil },
             socPercent: socPercent,
-            gearRaw: gearRaw
+            gearRaw: gearRaw,
+            horizontalAccuracyMeters: allowCoordinateLess ? nil : horizontalAccuracyMeters
         )
         let seq = nextTrackSequence
         nextTrackSequence += 1
@@ -3709,7 +3752,8 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             ambientTempC: sessionAmbientTempC,
             bmsConsumedAhDelta: ahDelta,
             note: nil,
-            updatedAt: effectiveEndTs
+            updatedAt: effectiveEndTs,
+            vehicleDeviceId: sessionDeviceId ?? _vehicleBleDeviceId ?? _bmsDeviceId
         )
     }
 

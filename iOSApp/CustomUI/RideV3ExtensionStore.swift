@@ -22,7 +22,7 @@ final class RideV3ExtensionStore: ObservableObject {
         static let electricityCostEnabled = "custom.rideV3.electricityCostEnabled.v1"
     }
 
-    private let sidecarStore: RideTripSidecarStore
+    let sidecarStore: RideTripSidecarStore
     @Published var metadataByTripId: [String: RideTripSidecarMetadata] = [:]
     @Published private(set) var metadataRevision: UInt64 = 0
     @Published var manualRoutes: [RideManualRouteDefinition] = []
@@ -109,9 +109,15 @@ final class RideV3ExtensionStore: ObservableObject {
         metadataByTripId[tripId] ?? sidecarStore.metadata(for: tripId)
     }
 
+    func reloadMetadataFromSidecarStore() {
+        metadataByTripId = sidecarStore.allMetadata()
+        metadataRevision &+= 1
+    }
+
     func updateMetadata(for tripId: String, mutate: (inout RideTripSidecarMetadata) -> Void) {
         let updated = sidecarStore.updateMetadata(for: tripId, mutate: mutate)
         metadataByTripId[tripId] = updated
+        syncStandaloneVehicleProfileIfPresent(from: updated)
         metadataRevision &+= 1
     }
 
@@ -125,6 +131,9 @@ final class RideV3ExtensionStore: ObservableObject {
         let didBind = coordinator.consumeAndBindIfEligible(sessionId: sessionId, into: sidecarStore)
         if didBind {
             metadataByTripId = sidecarStore.allMetadata()
+            if let meta = metadataByTripId[sessionId] {
+                syncStandaloneVehicleProfileIfPresent(from: meta)
+            }
             metadataRevision &+= 1
         }
         return didBind
@@ -146,9 +155,27 @@ final class RideV3ExtensionStore: ObservableObject {
         )
         if didBind {
             metadataByTripId = sidecarStore.allMetadata()
+            if let meta = metadataByTripId[tripId] {
+                syncStandaloneVehicleProfileIfPresent(from: meta)
+            }
             metadataRevision &+= 1
         }
         return didBind
+    }
+
+    private func syncStandaloneVehicleProfileIfPresent(from meta: RideTripSidecarMetadata) {
+        guard let rawUUID = meta.batteryDeviceUUID?.trimmingCharacters(in: .whitespacesAndNewlines), !rawUUID.isEmpty else {
+            return
+        }
+        let parts = [
+            meta.vehicleSnapshotName?.trimmingCharacters(in: .whitespacesAndNewlines),
+            meta.batterySnapshotLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        ].compactMap { ($0?.isEmpty == false) ? $0 : nil }
+        guard !parts.isEmpty else { return }
+        let label = parts.joined(separator: " · ")
+        if VehicleProfileRegistryStore.shared.displayName(for: rawUUID) == nil {
+            VehicleProfileRegistryStore.shared.upsert(vehicleKey: rawUUID, displayName: label)
+        }
     }
 
     func toggleTag(_ tag: String, for tripId: String) {
@@ -175,6 +202,55 @@ final class RideV3ExtensionStore: ObservableObject {
 
     var allKnownBatteryLabels: [String] {
         Array(Set(metadataByTripId.values.compactMap(\.batterySnapshotLabel).filter { !$0.isEmpty })).sorted()
+    }
+
+    /// 汇总项目内已记录的车辆标识映射（deviceUUID -> 车辆/电池显示名称），供完整备份包导出与停车寻车展示复用。
+    /// 优先合并独立持久化 `VehicleProfileRegistryStore`（支持跨重启与恢复独立档案），再补全 sidecar 衍生名称。
+    func buildVehicleProfilesMap() -> [String: String] {
+        var result: [String: String] = [:]
+        for meta in metadataByTripId.values {
+            guard let rawUUID = meta.batteryDeviceUUID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawUUID.isEmpty else {
+                continue
+            }
+            let key = rawUUID.uppercased()
+            let parts = [
+                meta.vehicleSnapshotName?.trimmingCharacters(in: .whitespacesAndNewlines),
+                meta.batterySnapshotLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+            ].compactMap { ($0?.isEmpty == false) ? $0 : nil }
+            guard !parts.isEmpty else { continue }
+            let label = parts.joined(separator: " · ")
+            if let existing = result[key] {
+                if label.count > existing.count {
+                    result[key] = label
+                }
+            } else {
+                result[key] = label
+            }
+        }
+        for (key, displayName) in VehicleProfileRegistryStore.shared.allDisplayNamesMap() {
+            result[key] = displayName
+        }
+        return result
+    }
+
+    /// 将停车记录/备份中的 `vehicleKey` 映射为人类可读的车辆名称，缺失时提供友好兜底。
+    func vehicleDisplayName(forVehicleKey key: String) -> String {
+        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == ParkingLocationStore.defaultVehicleKey {
+            return "默认车辆"
+        }
+        let normalized = trimmed.uppercased()
+        if let persisted = VehicleProfileRegistryStore.shared.displayName(for: normalized), !persisted.isEmpty {
+            return persisted
+        }
+        if let mapped = buildVehicleProfilesMap()[normalized], !mapped.isEmpty {
+            return mapped
+        }
+        if trimmed.count > 12 {
+            return "车辆 \(trimmed.prefix(8))"
+        }
+        return trimmed
     }
 
     func addManualRoute(name: String, representativeTripId: String) {

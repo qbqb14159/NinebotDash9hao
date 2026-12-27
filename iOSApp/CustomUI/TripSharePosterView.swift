@@ -15,6 +15,7 @@ struct TripSharePosterView: View {
     let trip: RecordedTrip
     let metadata: RideTripSidecarMetadata
     @Environment(\.dismiss) private var dismiss
+    @ObservedObject var customStore: CustomFeatureStore = .shared
 
     @State private var showMapBackdrop = true
     @State private var maskStartEndRegion = true
@@ -25,15 +26,41 @@ struct TripSharePosterView: View {
     @State private var mapSnapshotImage: UIImage?
     @State private var mapSnapshotSegments: [[CGPoint]] = []
     @State private var showMapFailedExportConfirm = false
+    @State private var showPrivacyZonesSheet = false
     @State private var shareURL: CustomShareableURL?
     @State private var renderError: String?
 
-    private var maskedTrackSegments: [[(Double, Double)]] {
-        RideSharePrivacyHelper.maskedSegments(
-            from: trip.trackPoints,
+    private var resolvedPrivacyPolicy: Result<PrivacyMaskingPolicy, PrivacyZoneStoreError> {
+        _ = customStore.privacyZonesRevision
+        return PrivacyZoneStore.shared.makePolicy(
             maskStartEndRegion: maskStartEndRegion,
-            maskRadiusMeters: 300.0
+            startEndRadiusMeters: 300.0
         )
+    }
+
+    private var isPrivacyStorageUnhealthy: Bool {
+        if case .failure = resolvedPrivacyPolicy { return true }
+        return false
+    }
+
+    private var enabledCustomZoneCount: Int {
+        if case .success(let policy) = resolvedPrivacyPolicy {
+            return policy.enabledCustomZones.count
+        }
+        return 0
+    }
+
+    private var maskedTrackResult: PrivacyMaskedTrackResult? {
+        switch resolvedPrivacyPolicy {
+        case .success(let policy):
+            return RideSharePrivacyHelper.maskedTrackSegments(from: trip.trackPoints, policy: policy)
+        case .failure:
+            return nil
+        }
+    }
+
+    private var maskedTrackSegments: [[(Double, Double)]] {
+        maskedTrackResult?.coordinateSegments ?? []
     }
 
     private var totalMaskedCoordCount: Int {
@@ -71,6 +98,31 @@ struct TripSharePosterView: View {
                         Toggle("隐藏起终点 300m 敏感区域", isOn: $maskStartEndRegion)
                         Toggle("隐藏精确出发时间（仅保留日期）", isOn: $hideExactTimestamp)
                         Toggle("隐藏车辆配置与备注信息", isOn: $hideDeviceAndNote)
+                        Divider()
+                        HStack(spacing: 8) {
+                            Image(systemName: isPrivacyStorageUnhealthy ? "exclamationmark.shield.fill" : "shield.lefthalf.filled")
+                                .foregroundStyle(isPrivacyStorageUnhealthy ? .orange : .cyan)
+                            VStack(alignment: .leading, spacing: 2) {
+                                if isPrivacyStorageUnhealthy {
+                                    Text("隐私区域配置异常（已自动隐藏轨迹，防止误泄露）")
+                                        .font(.caption.weight(.medium))
+                                        .foregroundStyle(.orange)
+                                } else if enabledCustomZoneCount > 0 {
+                                    Text("已叠加 \(enabledCustomZoneCount) 个自定义隐私区域（不暴露区域名称与坐标）")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else {
+                                    Text("未启用自定义隐私区域，仅按起终点设置脱敏")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            Spacer()
+                            Button("管理") {
+                                showPrivacyZonesSheet = true
+                            }
+                            .font(.caption.weight(.semibold))
+                        }
                     }
                     .font(.subheadline)
                     .padding(14)
@@ -109,6 +161,20 @@ struct TripSharePosterView: View {
             .sheet(item: $shareURL) { item in
                 CustomActivityShareSheet(items: [item.url])
             }
+            .sheet(isPresented: $showPrivacyZonesSheet) {
+                NavigationStack {
+                    PrivacyZonesView(customStore: customStore)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarTrailing) {
+                                Button("完成") { showPrivacyZonesSheet = false }
+                            }
+                        }
+                }
+            }
+            .onChange(of: customStore.privacyZonesRevision) { _ in
+                mapSnapshotImage = nil
+                mapSnapshotSegments = []
+            }
             .alert("地图底图未加载成功", isPresented: $showMapFailedExportConfirm) {
                 Button("重试加载底图") {
                     retryNonce &+= 1
@@ -126,7 +192,7 @@ struct TripSharePosterView: View {
             } message: {
                 Text(renderError ?? "")
             }
-            .task(id: "\(showMapBackdrop)_\(maskStartEndRegion)_\(trip.id)_\(retryNonce)") {
+            .task(id: "\(showMapBackdrop)_\(maskStartEndRegion)_\(trip.id)_\(retryNonce)_\(customStore.privacyZonesRevision)") {
                 await refreshMapSnapshot()
             }
         }
@@ -152,8 +218,8 @@ struct TripSharePosterView: View {
                         .foregroundStyle(.white.opacity(0.7))
                 }
                 Spacer()
-                if maskStartEndRegion {
-                    Text("起终点已脱敏")
+                if maskStartEndRegion || enabledCustomZoneCount > 0 || isPrivacyStorageUnhealthy {
+                    Text(enabledCustomZoneCount > 0 ? "隐私区域已脱敏" : "起终点已脱敏")
                         .font(.caption2)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -193,10 +259,17 @@ struct TripSharePosterView: View {
                     }
                 } else {
                     VStack(spacing: 6) {
-                        Image(systemName: maskStartEndRegion ? "eye.slash.fill" : "location.slash")
+                        let isPrivacyHidden = isPrivacyStorageUnhealthy || (maskedTrackResult?.isEntireRouteHidden ?? false) || maskStartEndRegion || enabledCustomZoneCount > 0
+                        Image(systemName: isPrivacyHidden ? "eye.slash.fill" : "location.slash")
                             .font(.title3)
                             .foregroundStyle(.white.opacity(0.6))
-                        Text(maskStartEndRegion ? "短途轨迹已完全隐藏（起终点 300m 脱敏保护）" : "无有效 GPS 轨迹")
+                        Text(
+                            isPrivacyStorageUnhealthy
+                                ? "隐私配置异常，轨迹已安全隐藏"
+                                : (isPrivacyHidden
+                                    ? "轨迹已完全隐藏（隐私区域脱敏保护）"
+                                    : "无有效 GPS 轨迹")
+                        )
                             .font(.caption2)
                             .foregroundStyle(.white.opacity(0.65))
                             .multilineTextAlignment(.center)
@@ -367,11 +440,19 @@ struct TripSharePosterView: View {
                 seg.map { (Double($0.x), Double($0.y)) }
             }
             let projectedPrivacyCircles: [RideSharePrivacyHelper.ProjectedPrivacyCircle]
-            if maskStartEndRegion {
-                let maskRadiusMeters = 300.0
-                let latOffsetDeg = (maskRadiusMeters / 6_371_000.0) * (180.0 / .pi)
-                projectedPrivacyCircles = RideSharePrivacyHelper.privacyCenters(from: trip.trackPoints).map { rawCenterCoord in
-                    let d = TripGeoMath.toDisplayCoordinate(latitude: rawCenterCoord.0, longitude: rawCenterCoord.1)
+            switch resolvedPrivacyPolicy {
+            case .failure:
+                if backdropState.completeFailure(requestID: requestID, message: "隐私区域存储异常，已安全禁用地图底图") {
+                    mapSnapshotImage = nil
+                    mapSnapshotSegments = []
+                }
+                return
+            case .success(let policy):
+                var circles: [RideSharePrivacyHelper.ProjectedPrivacyCircle] = []
+                func appendCircle(rawLat: Double, rawLon: Double, radiusMeters: Double) {
+                    guard radiusMeters > 0 else { return }
+                    let latOffsetDeg = (radiusMeters / 6_371_000.0) * (180.0 / .pi)
+                    let d = TripGeoMath.toDisplayCoordinate(latitude: rawLat, longitude: rawLon)
                     let centerCoord = (d.latitude, d.longitude)
                     let pCenter = snapshot.point(for: CLLocationCoordinate2D(latitude: centerCoord.0, longitude: centerCoord.1))
                     let northLat = min(89.999, centerCoord.0 + latOffsetDeg)
@@ -379,14 +460,21 @@ struct TripSharePosterView: View {
                     let refLat = abs(northLat - centerCoord.0) >= abs(centerCoord.0 - southLat) ? northLat : southLat
                     let pEdge = snapshot.point(for: CLLocationCoordinate2D(latitude: refLat, longitude: centerCoord.1))
                     let radiusPts = hypot(Double(pEdge.x - pCenter.x), Double(pEdge.y - pCenter.y))
-                    return RideSharePrivacyHelper.ProjectedPrivacyCircle(
+                    circles.append(RideSharePrivacyHelper.ProjectedPrivacyCircle(
                         centerX: Double(pCenter.x),
                         centerY: Double(pCenter.y),
                         radiusPoints: radiusPts
-                    )
+                    ))
                 }
-            } else {
-                projectedPrivacyCircles = []
+                if policy.maskStartEndRegion {
+                    for rawCenterCoord in RideSharePrivacyHelper.privacyCenters(from: trip.trackPoints) {
+                        appendCircle(rawLat: rawCenterCoord.0, rawLon: rawCenterCoord.1, radiusMeters: policy.startEndRadiusMeters)
+                    }
+                }
+                for zone in policy.enabledCustomZones {
+                    appendCircle(rawLat: zone.centerLatitude, rawLon: zone.centerLongitude, radiusMeters: zone.radiusMeters)
+                }
+                projectedPrivacyCircles = circles
             }
             guard RideSharePrivacyHelper.validateProjectedMapSegments(
                 geoSegments: displaySegments,

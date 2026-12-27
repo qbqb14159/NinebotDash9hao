@@ -34,9 +34,17 @@ struct TripHistoryView: View {
     @State private var shareItem: CustomShareableURL?
     @State private var transferAlertTitle: String = ""
     @State private var transferAlertMessage: String?
+    @State private var isMergeSelectionMode: Bool = false
+    @State private var selectedMergeTripIds: Set<String> = []
+    @State private var showMergePreviewSheet: Bool = false
+    @State private var showUndoEditsSheet: Bool = false
+    @State private var showUnassignedMarkersSheet: Bool = false
+    @State private var showParkingLocationSheet: Bool = false
+    @State private var showPrivacyZonesSheet: Bool = false
+    @State private var pendingBackupPreviewURL: CustomShareableURL? = nil
 
     private var importAllowedTypes: [UTType] {
-        var types: [UTType] = [.json, .xml]
+        var types: [UTType] = [.json, .xml, .commaSeparatedText]
         if let gpx = UTType(filenameExtension: "gpx") {
             types.append(gpx)
         }
@@ -106,7 +114,41 @@ struct TripHistoryView: View {
                     Button {
                         showFileImporter = true
                     } label: {
-                        Label("导入记录 (JSON / 备份包 / GPX)", systemImage: "square.and.arrow.down")
+                        Label("导入与恢复预览 (JSON / GPX / CSV)", systemImage: "square.and.arrow.down")
+                    }
+
+                    Divider()
+
+                    Button {
+                        showParkingLocationSheet = true
+                    } label: {
+                        Label("停车位置与寻车", systemImage: "parkingsign.circle")
+                    }
+
+                    Button {
+                        showPrivacyZonesSheet = true
+                    } label: {
+                        Label("隐私区域管理", systemImage: "shield.lefthalf.filled")
+                    }
+
+                    Divider()
+
+                    Button {
+                        isMergeSelectionMode.toggle()
+                        if !isMergeSelectionMode {
+                            selectedMergeTripIds.removeAll()
+                        }
+                    } label: {
+                        Label(isMergeSelectionMode ? "退出合并多选" : "合并多条行程", systemImage: "arrow.triangle.merge")
+                    }
+                    .disabled(customStore.recordedTrips.count < 2)
+
+                    if !customStore.undoableEdits.isEmpty {
+                        Button {
+                            showUndoEditsSheet = true
+                        } label: {
+                            Label("撤销行程编辑 (\(customStore.undoableEdits.count))", systemImage: "arrow.uturn.backward.circle")
+                        }
                     }
 
                     Divider()
@@ -159,6 +201,55 @@ struct TripHistoryView: View {
         .sheet(item: $shareItem) { item in
             CustomActivityShareSheet(items: [item.url])
         }
+        .sheet(isPresented: $showMergePreviewSheet) {
+            let chosen = customStore.recordedTrips.filter { selectedMergeTripIds.contains($0.id) }
+            TripMergePreviewSheet(
+                selectedTrips: chosen,
+                customStore: customStore,
+                extStore: extStore,
+                onMerged: { _ in
+                    selectedMergeTripIds.removeAll()
+                    isMergeSelectionMode = false
+                }
+            )
+        }
+        .sheet(isPresented: $showUndoEditsSheet) {
+            TripUndoableEditsSheet(customStore: customStore, extStore: extStore)
+        }
+        .sheet(isPresented: $showUnassignedMarkersSheet) {
+            UnassignedManualMarkersSheetView(customStore: customStore)
+        }
+        .sheet(isPresented: $showParkingLocationSheet) {
+            NavigationStack {
+                ParkingLocationView(customStore: customStore)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { showParkingLocationSheet = false }
+                        }
+                    }
+            }
+        }
+        .sheet(isPresented: $showPrivacyZonesSheet) {
+            NavigationStack {
+                PrivacyZonesView(customStore: customStore)
+                    .toolbar {
+                        ToolbarItem(placement: .topBarTrailing) {
+                            Button("完成") { showPrivacyZonesSheet = false }
+                        }
+                    }
+            }
+        }
+        .sheet(item: $pendingBackupPreviewURL) { item in
+            BackupRestorePreviewView(
+                fileURL: item.url,
+                customStore: customStore,
+                extStore: extStore,
+                activeSyncScopeId: TripCloudFolderManager.sharedBindingState.currentScopeId(),
+                onRestoreCompleted: {
+                    customStore.reloadRecordedTrips()
+                }
+            )
+        }
         .fileImporter(
             isPresented: $showFileImporter,
             allowedContentTypes: importAllowedTypes,
@@ -167,16 +258,8 @@ struct TripHistoryView: View {
             switch result {
             case .success(let urls):
                 guard let url = urls.first else { return }
-                customStore.importTripsFromURL(url) { report in
-                    transferAlertTitle = report.failedCount > 0 && report.importedCount == 0 && report.updatedCount == 0
-                        ? "导入失败"
-                        : "导入完成"
-                    if !report.errors.isEmpty {
-                        transferAlertMessage = "\(report.summaryText)\n\n详情：\(report.errors.prefix(3).joined(separator: "；"))"
-                    } else {
-                        transferAlertMessage = report.summaryText
-                    }
-                }
+                // Mandatory preview-before-restore: never import directly without BackupRestorePreviewView.
+                pendingBackupPreviewURL = CustomShareableURL(url: url)
             case .failure(let error):
                 transferAlertTitle = "选择文件失败"
                 transferAlertMessage = error.localizedDescription
@@ -250,10 +333,19 @@ struct TripHistoryView: View {
     @ViewBuilder
     private var historyTabContent: some View {
         summaryOverviewCard
+        quickUtilityEntriesRow
         cloudSyncCard
 
         if let errorText = customStore.tripPersistenceErrorBanner {
             persistenceErrorBanner(errorText)
+        }
+
+        let _ = customStore.manualMarkersRevision
+        let unassignedCount = TripManualMarkerStore.shared.unassignedMarkers().count
+        if unassignedCount > 0 {
+            UnassignedManualMarkersBanner(count: unassignedCount) {
+                showUnassignedMarkersSheet = true
+            }
         }
 
         if !customStore.pendingFailedTrips.isEmpty {
@@ -283,27 +375,67 @@ struct TripHistoryView: View {
             }
         }
 
+        if isMergeSelectionMode {
+            HStack(spacing: 10) {
+                Text("已选 \(selectedMergeTripIds.count) 条行程")
+                    .font(.caption.weight(.semibold))
+                Spacer()
+                Button("取消") {
+                    selectedMergeTripIds.removeAll()
+                    isMergeSelectionMode = false
+                }
+                .font(.caption)
+                Button("预览合并") {
+                    showMergePreviewSheet = true
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(selectedMergeTripIds.count < 2)
+            }
+            .padding(12)
+            .customNativeCard()
+        }
+
         if filteredTrips.isEmpty {
             emptyStateCard
         } else {
             LazyVStack(spacing: 12) {
                 ForEach(filteredTrips) { trip in
-                    NavigationLink {
-                        TripDetailView(trip: trip, customStore: customStore)
-                    } label: {
-                        tripRowCard(trip)
-                    }
-                    .buttonStyle(.plain)
-                    .contextMenu {
+                    if isMergeSelectionMode {
+                        let isSelected = selectedMergeTripIds.contains(trip.id)
                         Button {
-                            exportSingleTripJSON(trip)
+                            if isSelected {
+                                selectedMergeTripIds.remove(trip.id)
+                            } else {
+                                selectedMergeTripIds.insert(trip.id)
+                            }
                         } label: {
-                            Label("导出单条 JSON", systemImage: "square.and.arrow.up")
+                            HStack(spacing: 10) {
+                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                                    .font(.title3)
+                                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                                tripRowCard(trip)
+                            }
                         }
-                        Button(role: .destructive) {
-                            tripPendingDelete = trip
+                        .buttonStyle(.plain)
+                    } else {
+                        NavigationLink {
+                            TripDetailView(trip: trip, customStore: customStore)
                         } label: {
-                            Label("删除行程", systemImage: "trash")
+                            tripRowCard(trip)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            Button {
+                                exportSingleTripJSON(trip)
+                            } label: {
+                                Label("导出单条 JSON", systemImage: "square.and.arrow.up")
+                            }
+                            Button(role: .destructive) {
+                                tripPendingDelete = trip
+                            } label: {
+                                Label("删除行程", systemImage: "trash")
+                            }
                         }
                     }
                 }
@@ -428,7 +560,14 @@ struct TripHistoryView: View {
 
     private func exportAllBackupBundle() {
         do {
-            let url = try TripArchiveTransfer.exportBackupBundleFile(from: TripRecorderStore.shared)
+            let vehicleProfiles = extStore.buildVehicleProfilesMap()
+            let url = try TripArchiveTransfer.exportBackupBundleFile(
+                from: TripRecorderStore.shared,
+                sidecarStore: extStore.sidecarStore,
+                manualMarkerStore: TripManualMarkerStore.shared,
+                vehicleProfiles: vehicleProfiles.isEmpty ? nil : vehicleProfiles,
+                vehicleProfileStore: VehicleProfileRegistryStore.shared
+            )
             shareItem = CustomShareableURL(url: url)
         } catch {
             transferAlertTitle = "导出备份失败"
@@ -459,6 +598,15 @@ struct TripHistoryView: View {
                 .font(.caption)
                 .foregroundStyle(.primary)
             Spacer()
+            if customStore.isCloudSyncBlockedByIncompleteRestore {
+                Button("重试恢复") {
+                    customStore.retryBackupRestoreStartupRecovery()
+                }
+                .font(.caption2.weight(.semibold))
+                .buttonStyle(.borderedProminent)
+                .tint(.red)
+                .controlSize(.mini)
+            }
             Button {
                 customStore.dismissPersistenceError()
             } label: {
@@ -560,6 +708,76 @@ struct TripHistoryView: View {
         }
         .padding(14)
         .customNativeCard()
+    }
+
+    private var quickUtilityEntriesRow: some View {
+        let _ = customStore.parkingLocationRevision
+        let _ = customStore.privacyZonesRevision
+        let parkedCount = ParkingLocationStore.shared.allParkingLocations().count
+        let privacyHealth = PrivacyZoneStore.shared.storageState
+        let enabledPrivacyCount = PrivacyZoneStore.shared.enabledZones().count
+
+        return HStack(spacing: 10) {
+            Button {
+                showParkingLocationSheet = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: "parkingsign.circle.fill")
+                        .font(.title3)
+                        .foregroundStyle(.blue)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("停车位置与寻车")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(parkedCount > 0 ? "已记录 \(parkedCount) 辆车位置" : "暂无停车记录")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity)
+                .customNativeCard()
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                showPrivacyZonesSheet = true
+            } label: {
+                HStack(spacing: 10) {
+                    Image(systemName: privacyHealth.isHealthy ? "shield.lefthalf.filled" : "exclamationmark.shield.fill")
+                        .font(.title3)
+                        .foregroundStyle(privacyHealth.isHealthy ? .cyan : .orange)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("隐私区域管理")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                        Text(
+                            privacyHealth.isHealthy
+                                ? (enabledPrivacyCount > 0 ? "已启用 \(enabledPrivacyCount) 个区域" : "未添加自定义区域")
+                                : "存储异常（已安全保护）"
+                        )
+                            .font(.caption2)
+                            .foregroundStyle(privacyHealth.isHealthy ? .secondary : .orange)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(12)
+                .frame(maxWidth: .infinity)
+                .customNativeCard()
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     private var summaryOverviewCard: some View {

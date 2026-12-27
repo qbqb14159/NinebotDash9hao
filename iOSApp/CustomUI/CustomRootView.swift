@@ -153,6 +153,9 @@ struct CustomCockpitHomeView: View {
     @State private var showDeviceConnections = false
     @State private var confirmResetTrip = false
     @State private var draftPendingDiscard: RecoverableTripDraft?
+    @State private var markerToastMessage: String? = nil
+    @State private var markerToastSuccess: Bool = true
+    @State private var markerToastTask: Task<Void, Never>? = nil
 
     private var previewAspectRatio: CGFloat {
         CGFloat(controller.dashboardModel.width) / CGFloat(max(1, controller.dashboardModel.height))
@@ -265,6 +268,12 @@ struct CustomCockpitHomeView: View {
                                 .fontWeight(.semibold)
                         }
                     }
+                }
+            }
+            .overlay(alignment: .top) {
+                if let toast = markerToastMessage {
+                    TripManualMarkerToastBanner(message: toast, isSuccess: markerToastSuccess)
+                        .padding(.top, 8)
                 }
             }
             .onChange(of: dismissModalsToken) { _ in
@@ -510,16 +519,42 @@ struct CustomCockpitHomeView: View {
         .buttonStyle(.plain)
     }
 
+    private func showMarkerToast(_ message: String, isSuccess: Bool) {
+        markerToastTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            markerToastMessage = message
+            markerToastSuccess = isSuccess
+        }
+        markerToastTask = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    markerToastMessage = nil
+                }
+            }
+        }
+    }
+
     private var hudPreviewCard: some View {
         VStack(spacing: 10) {
-            CustomCardHeader(
-                title: "实时仪表预览",
-                systemImage: "display",
-                trailingText: controller.isStreamingToNinebot
-                    ? String(format: "%.0f FPS · %.0f kbps", controller.streamStats.currentFps, controller.streamStats.currentKbps)
-                    : controller.dashboardModel.displayName,
-                tint: controller.isStreamingToNinebot ? .green : .blue
-            )
+            HStack(spacing: 8) {
+                CustomCardHeader(
+                    title: "实时仪表预览",
+                    systemImage: "display",
+                    trailingText: controller.isStreamingToNinebot
+                        ? String(format: "%.0f FPS · %.0f kbps", controller.streamStats.currentFps, controller.streamStats.currentKbps)
+                        : controller.dashboardModel.displayName,
+                    tint: controller.isStreamingToNinebot ? .green : .blue
+                )
+                LiveRideManualMarkerControl(
+                    controller: controller,
+                    customStore: customStore,
+                    compactGlassStyle: false
+                ) { msg, ok in
+                    showMarkerToast(msg, isSuccess: ok)
+                }
+            }
 
             ZStack(alignment: .topLeading) {
                 CustomDashboardPreviewCanvas(
@@ -668,7 +703,7 @@ struct CustomCockpitHomeView: View {
             metricTile(title: "当前车速", value: speedText, unit: "km/h", icon: "speedometer", tint: .blue)
             metricTile(title: "实时功率", value: powerText, unit: "", icon: "bolt.fill", tint: .orange)
             metricTile(title: "测速来源", value: sourceTitle, unit: "", icon: "location.fill", tint: .teal)
-            metricTile(title: "底图源", value: customStore.mapTileProvider == .appleMaps ? "Apple 地图" : (customStore.mapTileProvider == .amapHD ? "高清高德 2x" : "高德静态图"), unit: "", icon: "map.fill", tint: .indigo)
+            metricTile(title: "底图源", value: customStore.mapTileProvider.shortTitle, unit: "", icon: "map.fill", tint: .indigo)
         }
     }
 
@@ -826,30 +861,71 @@ struct CustomCockpitHomeView: View {
 struct CustomNavigationTabView: View {
     @ObservedObject var controller: DashboardController
     @ObservedObject var customStore: CustomFeatureStore
+    @State private var showOfflineMapSheet = false
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 10) {
-                Image(systemName: "map.fill")
-                    .foregroundStyle(.blue)
-                    .font(.caption.weight(.semibold))
-                Text("底图源")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-                Picker("底图源", selection: $customStore.mapTileProvider) {
-                    Text("高清高德").tag(MapTileProviderMode.amapHD)
-                    Text("Apple 地图").tag(MapTileProviderMode.appleMaps)
-                    Text("原版静态").tag(MapTileProviderMode.amapStatic)
+            VStack(spacing: 6) {
+                HStack(spacing: 8) {
+                    Image(systemName: "map.fill")
+                        .foregroundStyle(.blue)
+                        .font(.caption.weight(.semibold))
+                    Picker("底图源", selection: $customStore.mapTileProvider) {
+                        Text("高清高德").tag(MapTileProviderMode.amapHD)
+                        Text("Apple").tag(MapTileProviderMode.appleMaps)
+                        Text("静态图").tag(MapTileProviderMode.amapStatic)
+                        Text("本地离线").tag(MapTileProviderMode.localMBTiles)
+                    }
+                    .pickerStyle(.segmented)
                 }
-                .pickerStyle(.segmented)
+
+                HStack(spacing: 8) {
+                    let net = customStore.mapNetworkConnectivityState
+                    let cap = MapTileProviderOfflineCapability.capability(for: customStore.mapTileProvider)
+                    Label(net.shortLabel, systemImage: net.isDashboardHotspot ? "wifi.exclamationmark" : (net.isOfflineOrDegraded ? "wifi.slash" : "wifi"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(net.isDashboardHotspot || net.isOfflineOrDegraded ? .orange : .secondary)
+                        .lineLimit(1)
+
+                    Text("·")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+
+                    Text(cap.supportsPersistentOfflineCache ? (customStore.selectedMBTilesPackId != nil ? "离线包就绪" : "未导入离线包") : "仅在线临时缓存")
+                        .font(.caption2)
+                        .foregroundStyle(cap.supportsPersistentOfflineCache && customStore.selectedMBTilesPackId != nil ? .green : .secondary)
+                        .lineLimit(1)
+
+                    Spacer()
+
+                    Button {
+                        showOfflineMapSheet = true
+                    } label: {
+                        Label("离线与状态", systemImage: "tray.and.arrow.down")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
             .background(Color(uiColor: .secondarySystemGroupedBackground))
+            .sheet(isPresented: $showOfflineMapSheet) {
+                NavigationStack {
+                    OfflineMapCacheView(customStore: customStore)
+                        .toolbar {
+                            ToolbarItem(placement: .navigationBarTrailing) {
+                                Button("完成") { showOfflineMapSheet = false }
+                            }
+                        }
+                }
+            }
 
             Divider()
 
             NavigationEnergyCardView(controller: controller, customStore: customStore)
+            NavigationTargetSocCardView(controller: controller, customStore: customStore)
 
             Divider()
 
@@ -1098,9 +1174,23 @@ struct CustomSettingsTabView: View {
                     Toggle(isOn: $customStore.powerWaveformOverlayEnabled) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("实时功率波形与能耗浮窗")
-                            Text("在所有主题右下安全区叠加近 15 秒功率波形、滑动 Wh/km 与动态续航，0 改动主题源码")
+                            Text("叠加近 15 秒功率波形、滑动 Wh/km 与动态续航；支持在全屏仪表中拖动调位（按主题分别记忆），0 改动主题源码")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    if customStore.powerWaveformOverlayEnabled, !customStore.powerWaveformPositionsByTheme.isEmpty {
+                        Button(role: .destructive) {
+                            customStore.resetAllPowerWaveformPositions()
+                        } label: {
+                            HStack {
+                                Text("重置全部主题浮窗位置")
+                                Spacer()
+                                Text("已自定义 \(customStore.powerWaveformPositionsByTheme.count) 个主题")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                     }
 
@@ -1108,6 +1198,24 @@ struct CustomSettingsTabView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("投屏显示导航到达电量")
                             Text("导航激活时在右上安全区紧凑显示到达预计电量与往返余量，平时 0 占位、0 改动主题源码")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $customStore.targetArrivalSocEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("导航页目标剩余电量反推")
+                            Text("根据保底到达电量反推允许平均能耗 Wh/km 与经济巡航参考区间")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    Toggle(isOn: $customStore.targetArrivalSocCastOverlayEnabled) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("投屏显示目标电量预算提示")
+                            Text("导航激活时在右上安全区叠加一行紧凑能耗预算胶囊，真实仪表回放自动隔离")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
@@ -1370,10 +1478,21 @@ struct CustomSettingsTabView: View {
                             Text(mode.title).tag(mode)
                         }
                     }
+                    NavigationLink {
+                        OfflineMapCacheView(customStore: customStore)
+                    } label: {
+                        HStack {
+                            Label("离线底图包与网络状态", systemImage: "map.circle")
+                            Spacer()
+                            Text(customStore.mbtilesPacks.isEmpty ? "未导入" : "\(customStore.mbtilesPacks.count) 个包")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 } header: {
                     Text("导航底图")
                 } footer: {
-                    Text("「高清高德瓦片 (2x)」采用 512px 视网膜瓦片拼接且免静态图配额；「Apple 地图」使用 iOS 原生 MapKit 抗锯齿底图。")
+                    Text("高德与 Apple 在线底图受官方条款限制不支持持久化离线下载；需断网显示底图时请切换「本地离线包 (MBTiles)」并自行导入合法栅格包。")
                 }
 
                 Section("投屏与原车蓝牙") {

@@ -17,13 +17,18 @@ struct PhoneFullScreenDashboardView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.displayScale) private var displayScale
     @ObservedObject var controller: DashboardController
+    @ObservedObject private var customStore = CustomFeatureStore.shared
 
     @State private var showControls = true
     @State private var isTouchLocked = false
     @State private var showLockHint = false
     @State private var showNavigationSheet = false
+    @State private var isDraggingWaveformOverlay = false
     @State private var autoHideTask: Task<Void, Never>?
     @State private var lockHintTask: Task<Void, Never>?
+    @State private var markerToastMessage: String? = nil
+    @State private var markerToastSuccess: Bool = true
+    @State private var markerToastTask: Task<Void, Never>?
 
     private var orderedThemes: [AnyThemeDescriptor] {
         let all = controller.allThemeDescriptors
@@ -68,6 +73,10 @@ struct PhoneFullScreenDashboardView: View {
             ZStack {
                 Color.black.ignoresSafeArea()
 
+                let activeScreenProfile: DashScreenProfile = controller.isStreamingToNinebot
+                    ? controller.dashboardModel.screenProfile
+                    : makeProfile(size: geo.size, safeInsets: geo.safeAreaInsets)
+
                 FullScreenDashboardCanvas(store: controller.previewStore)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea()
@@ -75,10 +84,34 @@ struct PhoneFullScreenDashboardView: View {
                     .onTapGesture {
                         handleCanvasTap()
                     }
+                    .overlay {
+                        PowerWaveformDragOverlay(
+                            screenProfile: activeScreenProfile,
+                            themeId: controller.activeThemeDescriptor.id,
+                            showControls: showControls,
+                            isTouchLocked: isTouchLocked
+                        ) { dragging in
+                            isDraggingWaveformOverlay = dragging
+                            if dragging {
+                                autoHideTask?.cancel()
+                            } else if showControls && !isTouchLocked {
+                                scheduleAutoHide()
+                            }
+                        }
+                        .ignoresSafeArea()
+                    }
 
                 if showControls && !isTouchLocked {
                     controlsOverlay
                         .transition(.opacity)
+                }
+
+                if let toast = markerToastMessage {
+                    VStack {
+                        TripManualMarkerToastBanner(message: toast, isSuccess: markerToastSuccess)
+                            .padding(.top, 14)
+                        Spacer()
+                    }
                 }
 
                 if isTouchLocked && showLockHint {
@@ -115,6 +148,7 @@ struct PhoneFullScreenDashboardView: View {
             .onDisappear {
                 autoHideTask?.cancel()
                 lockHintTask?.cancel()
+                markerToastTask?.cancel()
                 controller.setPhoneDashboardActive(false)
                 OrientationController.unlockToDefault()
             }
@@ -184,7 +218,7 @@ struct PhoneFullScreenDashboardView: View {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                guard !showNavigationSheet else { return }
+                guard !showNavigationSheet && !isDraggingWaveformOverlay else { return }
                 withAnimation(.easeOut(duration: 0.25)) {
                     showControls = false
                 }
@@ -214,6 +248,23 @@ struct PhoneFullScreenDashboardView: View {
         UISelectionFeedbackGenerator().selectionChanged()
         controller.selectThemeSelection(list[next].selection)
         scheduleAutoHide()
+    }
+
+    private func showMarkerToast(_ message: String, isSuccess: Bool) {
+        markerToastTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.2)) {
+            markerToastMessage = message
+            markerToastSuccess = isSuccess
+        }
+        markerToastTask = Task {
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.2)) {
+                    markerToastMessage = nil
+                }
+            }
+        }
     }
 
     private var controlsOverlay: some View {
@@ -274,6 +325,15 @@ struct PhoneFullScreenDashboardView: View {
                         .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 0.8))
                     }
                     .buttonStyle(.plain)
+                }
+
+                LiveRideManualMarkerControl(
+                    controller: controller,
+                    customStore: customStore,
+                    compactGlassStyle: true
+                ) { msg, ok in
+                    showMarkerToast(msg, isSuccess: ok)
+                    scheduleAutoHide()
                 }
 
                 Button {

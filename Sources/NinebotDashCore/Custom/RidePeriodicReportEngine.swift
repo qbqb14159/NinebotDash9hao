@@ -409,6 +409,7 @@ public enum RidePeriodicReportEngine {
         enableElectricityCost: Bool = true,
         includeFootprint: Bool = true,
         maskFootprintStartEnd: Bool = true,
+        privacyPolicy: PrivacyMaskingPolicy? = nil,
         referenceDate: Date = Date(),
         timeZone: TimeZone = .current
     ) -> RidePeriodicReport {
@@ -528,8 +529,13 @@ public enum RidePeriodicReportEngine {
             calendar: cal
         )
 
+        let effectivePrivacyPolicy = privacyPolicy ?? PrivacyMaskingPolicy(
+            maskStartEndRegion: maskFootprintStartEnd,
+            startEndRadiusMeters: 300.0,
+            customZones: []
+        )
         let footprint: RidePeriodicFootprintSummary = includeFootprint
-            ? buildFootprint(trips: curTrips, maskStartEnd: maskFootprintStartEnd)
+            ? buildFootprint(trips: curTrips, privacyPolicy: effectivePrivacyPolicy)
             : RidePeriodicFootprintSummary(
                 tracks: [],
                 includedTripCount: 0,
@@ -1068,6 +1074,20 @@ public enum RidePeriodicReportEngine {
         trips: [RecordedTrip],
         maskStartEnd: Bool
     ) -> RidePeriodicFootprintSummary {
+        buildFootprint(
+            trips: trips,
+            privacyPolicy: PrivacyMaskingPolicy(
+                maskStartEndRegion: maskStartEnd,
+                startEndRadiusMeters: 300.0,
+                customZones: []
+            )
+        )
+    }
+
+    public static func buildFootprint(
+        trips: [RecordedTrip],
+        privacyPolicy: PrivacyMaskingPolicy
+    ) -> RidePeriodicFootprintSummary {
         // Select up to `maxFootprintTracks` trips with valid GPS, prioritizing longer rides
         let gpsCandidates = trips
             .filter { $0.trackPoints.count >= 2 }
@@ -1092,25 +1112,26 @@ public enum RidePeriodicReportEngine {
             }
             guard rawValid.count >= 2 else { continue }
 
-            let maskedSegments = RideSharePrivacyHelper.maskedSegments(
+            let maskedResult = RideSharePrivacyHelper.maskedTrackSegments(
                 from: trip.trackPoints,
-                maskStartEndRegion: maskStartEnd,
-                maskRadiusMeters: 300.0
+                policy: privacyPolicy
             )
+            let maskedSegments = maskedResult.coordinateSegments
             guard !maskedSegments.isEmpty else {
-                if maskStartEnd { hiddenByPrivacy += 1 }
+                if privacyPolicy.isMaskingActive { hiddenByPrivacy += 1 }
                 continue
             }
 
-            // REPORT-07 / REPORT-08: Downsample each disconnected visible segment independently
-            // while enforcing the 300m start/end privacy circles on every emitted chord so
-            // >60-point downsampling can never create a shortcut cutting through a masked region.
-            let privacyCircles: [(Double, Double)] = maskStartEnd
-                ? [
-                    (rawValid.first!.latitude, rawValid.first!.longitude),
-                    (rawValid.last!.latitude, rawValid.last!.longitude)
-                ]
-                : []
+            // REPORT-07 / REPORT-08 + Custom Privacy Zones: Downsample each disconnected visible segment
+            // independently while enforcing every active start/end & custom privacy circle on every emitted chord.
+            var privacyCircles: [(center: (Double, Double), radiusMeters: Double)] = []
+            if privacyPolicy.maskStartEndRegion && privacyPolicy.startEndRadiusMeters > 0.0 {
+                privacyCircles.append(((rawValid.first!.latitude, rawValid.first!.longitude), privacyPolicy.startEndRadiusMeters))
+                privacyCircles.append(((rawValid.last!.latitude, rawValid.last!.longitude), privacyPolicy.startEndRadiusMeters))
+            }
+            for zone in privacyPolicy.enabledCustomZones {
+                privacyCircles.append(((zone.centerLatitudeWGS84, zone.centerLongitudeWGS84), zone.radiusMeters))
+            }
             let totalRawPoints = maskedSegments.reduce(0) { $0 + $1.count }
             var remainingBudget = maxPointsPerFootprintTrack
             var sampledSegments: [[RideFootprintCoord]] = []
@@ -1132,8 +1153,7 @@ public enum RidePeriodicReportEngine {
                 let safePieces = downsamplePrivacySafeSegment(
                     seg,
                     maxPoints: proportionalBudget,
-                    privacyCircles: privacyCircles,
-                    maskRadiusMeters: 300.0
+                    privacyCircles: privacyCircles
                 )
                 for piece in safePieces where piece.count >= 2 {
                     for pt in piece {
@@ -1147,7 +1167,7 @@ public enum RidePeriodicReportEngine {
                 }
             }
             guard !sampledSegments.isEmpty else {
-                if maskStartEnd { hiddenByPrivacy += 1 }
+                if privacyPolicy.isMaskingActive { hiddenByPrivacy += 1 }
                 continue
             }
             tracks.append(RidePeriodicFootprintTrack(tripId: trip.id, segments: sampledSegments))
@@ -1173,8 +1193,7 @@ public enum RidePeriodicReportEngine {
     private static func downsamplePrivacySafeSegment(
         _ coords: [(Double, Double)],
         maxPoints: Int,
-        privacyCircles: [(Double, Double)],
-        maskRadiusMeters: Double
+        privacyCircles: [(center: (Double, Double), radiusMeters: Double)]
     ) -> [[RideFootprintCoord]] {
         guard coords.count >= 2, maxPoints >= 2 else { return [] }
 
@@ -1207,12 +1226,12 @@ public enum RidePeriodicReportEngine {
         func chordViolatesPrivacy(_ aIdx: Int, _ bIdx: Int) -> Bool {
             let a = coords[aIdx]
             let b = coords[bIdx]
-            for center in privacyCircles {
+            for circle in privacyCircles {
                 if RideSharePrivacyHelper.segmentViolatesPrivacyCircle(
                     segStart: a,
                     segEnd: b,
-                    center: center,
-                    maskRadiusMeters: maskRadiusMeters
+                    center: circle.center,
+                    maskRadiusMeters: circle.radiusMeters
                 ) {
                     return true
                 }

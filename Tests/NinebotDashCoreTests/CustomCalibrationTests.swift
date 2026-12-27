@@ -409,6 +409,73 @@ final class CustomCalibrationTests: XCTestCase {
         XCTAssertNotNil(renderer.renderPixelBuffer(snapshot: snap, theme: theme, screenProfile: .fiveInch))
     }
 
+    func testPowerWaveformPerThemePositionRoundTripAndClamping() {
+        let prevPositions = GlobalPowerWaveformOverlay.allPositions()
+        defer { GlobalPowerWaveformOverlay.replaceAllPositions(prevPositions) }
+        GlobalPowerWaveformOverlay.replaceAllPositions([:])
+
+        let phoneScreen = DashScreenProfile.phoneFullScreen(
+            aspectRatio: 19.5 / 9.0,
+            leftSafeFraction: 0.05,
+            rightSafeFraction: 0.05,
+            topSafeFraction: 0.02,
+            bottomSafeFraction: 0.04
+        )
+        let defaultRect = PowerWaveformOverlayState.cardRect(for: phoneScreen, themeId: "minimal_bright")
+
+        // Setting position for theme A does not affect theme B
+        let topLeftPos = PowerWaveformNormalizedPosition(x: 0.0, y: 0.0)
+        GlobalPowerWaveformOverlay.setPosition(topLeftPos, forThemeId: "minimal_bright")
+        let movedRectA = PowerWaveformOverlayState.cardRect(for: phoneScreen, themeId: "minimal_bright")
+        let unaffectedRectB = PowerWaveformOverlayState.cardRect(for: phoneScreen, themeId: "cyber_neon")
+        XCTAssertNotEqual(movedRectA.minX, defaultRect.minX)
+        XCTAssertNotEqual(movedRectA.minY, defaultRect.minY)
+        XCTAssertEqual(unaffectedRectB, defaultRect)
+
+        // Round-trip from origin -> normalized -> cardRect matches within 1pt rounding
+        let targetOriginX = phoneScreen.width * 0.35
+        let targetOriginY = phoneScreen.height * 0.25
+        let normalized = PowerWaveformOverlayState.normalizedPosition(
+            forCardOriginX: targetOriginX,
+            originY: targetOriginY,
+            on: phoneScreen
+        )
+        let roundTripped = PowerWaveformOverlayState.cardRect(
+            for: phoneScreen,
+            customPosition: normalized
+        )
+        XCTAssertEqual(roundTripped.minX, targetOriginX, accuracy: 1.0)
+        XCTAssertEqual(roundTripped.minY, targetOriginY, accuracy: 1.0)
+
+        // Out-of-bounds and NaN values clamp cleanly inside movable safe bounds
+        let clampedOut = PowerWaveformNormalizedPosition(x: -5.0, y: 9.0)
+        XCTAssertEqual(clampedOut.x, 0.0, accuracy: 1e-9)
+        XCTAssertEqual(clampedOut.y, 1.0, accuracy: 1e-9)
+        let clampedNaN = PowerWaveformNormalizedPosition(x: .nan, y: .infinity)
+        XCTAssertEqual(clampedNaN.x, 0.5, accuracy: 1e-9)
+        XCTAssertEqual(clampedNaN.y, 0.5, accuracy: 1e-9)
+
+        // Casting to 5" scooter screen with floatingKeepout pushes card clear of keepout if placed on top of it
+        let fiveInch = DashScreenProfile.fiveInch
+        if let keepout = fiveInch.floatingKeepout {
+            let overKeepout = PowerWaveformOverlayState.normalizedPosition(
+                forCardOriginX: keepout.minX,
+                originY: keepout.minY,
+                on: fiveInch
+            )
+            let castRect = PowerWaveformOverlayState.cardRect(for: fiveInch, customPosition: overKeepout)
+            XCTAssertGreaterThanOrEqual(castRect.minY, keepout.maxY + 7.5)
+        }
+
+        // Clearing theme position falls back to default rect
+        GlobalPowerWaveformOverlay.setPosition(nil, forThemeId: "minimal_bright")
+        XCTAssertNil(GlobalPowerWaveformOverlay.position(forThemeId: "minimal_bright"))
+        XCTAssertEqual(
+            PowerWaveformOverlayState.cardRect(for: phoneScreen, themeId: "minimal_bright"),
+            defaultRect
+        )
+    }
+
     func testLocalBackdropTextContrastResolvesDarkLightAndBusyRegions() {
         let whiteInput = DashColor(r: 255, g: 255, b: 255, a: 0.9)
         let darkBg = LocalBackdropStats(meanLuma: 0.14, minLuma: 0.10, maxLuma: 0.18, sampleCount: 9)

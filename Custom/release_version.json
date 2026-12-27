@@ -3,10 +3,10 @@
   "upstream_tag": "v1.7.2",
   "upstream_version": "1.7.2",
   "upstream_build": 35,
-  "release_tag": "v1.7.2-custom.10",
-  "custom_revision": 10,
-  "effective_build": 53,
-  "highest_effective_build": 53,
+  "release_tag": "v1.7.2-custom.11",
+  "custom_revision": 11,
+  "effective_build": 54,
+  "highest_effective_build": 54,
   "history": [
     {
       "upstream_tag": "v1.7.1",
@@ -94,6 +94,14 @@
       "custom_revision": 10,
       "upstream_build": 35,
       "effective_build": 53,
+      "kind": "local"
+    },
+    {
+      "upstream_tag": "v1.7.2",
+      "release_tag": "v1.7.2-custom.11",
+      "custom_revision": 11,
+      "upstream_build": 35,
+      "effective_build": 54,
       "kind": "local"
     }
   ]

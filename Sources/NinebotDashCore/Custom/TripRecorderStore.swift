@@ -21,6 +21,8 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
     public let currentA: Double?
     public let socPercent: Int?
     public let gearRaw: Int?
+    /// Optional WGS-84 horizontal accuracy in meters captured from live GNSS fixes (Schema v2+, nil when unavailable).
+    public let horizontalAccuracyMeters: Double?
 
     public var hasValidCoordinate: Bool {
         TripGeoMath.isValidCoordinate(latitude: latitude, longitude: longitude)
@@ -38,6 +40,11 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
         altitudeMeters.isFinite && abs(altitudeMeters) > 0.01
     }
 
+    public var hasValidHorizontalAccuracy: Bool {
+        guard let acc = horizontalAccuracyMeters else { return false }
+        return acc.isFinite && acc >= 0.0
+    }
+
     public init(
         timestamp: TimeInterval,
         latitude: Double,
@@ -49,7 +56,8 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
         voltageV: Double? = nil,
         currentA: Double? = nil,
         socPercent: Int? = nil,
-        gearRaw: Int? = nil
+        gearRaw: Int? = nil,
+        horizontalAccuracyMeters: Double? = nil
     ) {
         self.timestamp = timestamp
         self.latitude = latitude
@@ -62,6 +70,88 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
         self.currentA = currentA
         self.socPercent = socPercent
         self.gearRaw = gearRaw
+        if let acc = horizontalAccuracyMeters, acc.isFinite, acc >= 0.0 {
+            self.horizontalAccuracyMeters = acc
+        } else {
+            self.horizontalAccuracyMeters = nil
+        }
+    }
+}
+
+/// Explicit trajectory segment descriptor preserved across trip merge & split operations.
+/// Prevents cross-segment distance integration, interpolation, or false map polylines even when
+/// two segments have a short time gap.
+public struct TripSegmentDescriptor: Codable, Equatable, Sendable, Identifiable {
+    public let id: String
+    public let sourceTripId: String?
+    public let startedAt: TimeInterval
+    public let endedAt: TimeInterval
+    public let pointStartIndex: Int
+    public let pointCount: Int
+    public let distanceKm: Double
+    public let movingDurationSec: TimeInterval
+    public let stopGapBeforeSec: TimeInterval?
+
+    public init(
+        id: String = UUID().uuidString,
+        sourceTripId: String? = nil,
+        startedAt: TimeInterval,
+        endedAt: TimeInterval,
+        pointStartIndex: Int,
+        pointCount: Int,
+        distanceKm: Double,
+        movingDurationSec: TimeInterval,
+        stopGapBeforeSec: TimeInterval? = nil
+    ) {
+        self.id = id
+        self.sourceTripId = sourceTripId
+        self.startedAt = startedAt
+        self.endedAt = endedAt
+        self.pointStartIndex = pointStartIndex
+        self.pointCount = pointCount
+        self.distanceKm = distanceKm
+        self.movingDurationSec = movingDurationSec
+        self.stopGapBeforeSec = stopGapBeforeSec
+    }
+}
+
+public enum TripEditKind: String, Codable, Equatable, Sendable {
+    case merged
+    case splitPart
+    case restoredOriginal
+}
+
+/// Optional provenance metadata attached to edited trips (omitted on unedited trips for full backward compatibility).
+public struct TripEditLineage: Codable, Equatable, Sendable {
+    public let editId: String
+    public let kind: TripEditKind
+    public let editedAt: TimeInterval
+    public let sourceTripIds: [String]
+    public let siblingResultIds: [String]
+    public let splitTimestamp: TimeInterval?
+    public let partIndex: Int?
+    /// When an original trip is restored via undo using a fresh UUID (to stay immune to remote cloud tombstones),
+    /// records the original trip ID it was restored from.
+    public let restoredFromTripId: String?
+
+    public init(
+        editId: String,
+        kind: TripEditKind,
+        editedAt: TimeInterval,
+        sourceTripIds: [String],
+        siblingResultIds: [String],
+        splitTimestamp: TimeInterval? = nil,
+        partIndex: Int? = nil,
+        restoredFromTripId: String? = nil
+    ) {
+        self.editId = editId
+        self.kind = kind
+        self.editedAt = editedAt
+        self.sourceTripIds = sourceTripIds
+        self.siblingResultIds = siblingResultIds
+        self.splitTimestamp = splitTimestamp
+        self.partIndex = partIndex
+        self.restoredFromTripId = restoredFromTripId
     }
 }
 
@@ -72,17 +162,25 @@ public struct RecordedTrip: Codable, Equatable, Sendable, Identifiable {
     public let schemaVersion: Int
     public let summary: CustomTripArchiveSummary
     public let trackPoints: [TripTrackPoint]
+    /// Optional explicit segment boundaries (populated for merged/split trips; nil for standard single-session trips).
+    public let segments: [TripSegmentDescriptor]?
+    /// Optional edit lineage for undo & provenance display (nil for unedited trips).
+    public let editLineage: TripEditLineage?
 
     public var id: String { summary.id }
 
     public init(
         schemaVersion: Int = RecordedTrip.currentSchemaVersion,
         summary: CustomTripArchiveSummary,
-        trackPoints: [TripTrackPoint]
+        trackPoints: [TripTrackPoint],
+        segments: [TripSegmentDescriptor]? = nil,
+        editLineage: TripEditLineage? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.summary = summary
         self.trackPoints = trackPoints
+        self.segments = segments
+        self.editLineage = editLineage
     }
 
     public func updatingNote(
@@ -94,7 +192,9 @@ public struct RecordedTrip: Codable, Equatable, Sendable, Identifiable {
         return RecordedTrip(
             schemaVersion: max(schemaVersion, RecordedTrip.currentSchemaVersion),
             summary: summary.withUpdatedNote(normalizedNote, updatedAt: updatedAt),
-            trackPoints: trackPoints
+            trackPoints: trackPoints,
+            segments: segments,
+            editLineage: editLineage
         )
     }
 }
@@ -352,6 +452,186 @@ public enum TripExportFormatter {
             (s.note ?? "").replacingOccurrences(of: ",", with: " ").replacingOccurrences(of: "\n", with: " ")
         ]
         return header + "\n" + cols.joined(separator: ",") + "\n"
+    }
+
+    // MARK: - Fail-Closed Privacy-Masked Exports
+
+    /// Fail-closed masked GPX 1.1 export.
+    /// - Refuses to fall back to unmasked export if `storageState` is not `.healthy`.
+    /// - Emits disconnected `<trkseg>` blocks for each visible segment (never bridging across hidden regions).
+    /// - Uses visible-segment start timestamp in `<metadata>` and never includes privacy zone names/coordinates.
+    public static func exportMaskedGPXResult(
+        trip: RecordedTrip,
+        policy: PrivacyMaskingPolicy,
+        storageState: PrivacyZoneStorageState = .healthy,
+        title: String? = nil
+    ) -> Result<String, PrivacyMaskedExportError> {
+        guard storageState.isHealthy else {
+            return .failure(.storageUnavailable(storageState))
+        }
+        let validSegments = TripGeoMath.splitIntoValidCoordinateSegments(trip.trackPoints)
+        guard validSegments.reduce(0, { $0 + $1.count }) >= 2 else {
+            return .failure(.noValidTrackPoints)
+        }
+        let masked = RideSharePrivacyHelper.maskedTrackSegments(from: trip.trackPoints, policy: policy)
+        guard !masked.isEntireRouteHidden, !masked.segments.isEmpty else {
+            return .failure(.entireRouteHidden)
+        }
+
+        let name = xmlEscape(title ?? "九号骑行记录（已脱敏） \(fmt(trip.summary.distanceKm, digits: 2)) km")
+        let avgWhText = trip.summary.avgWhPerKm.map { "\(fmt($0, digits: 1)) Wh/km" } ?? "--"
+        let desc = xmlEscape(
+            "里程 \(fmt(trip.summary.distanceKm, digits: 2)) km · 均速 \(fmt(trip.summary.avgSpeedKmh, digits: 1)) km/h · 极速 \(fmt(trip.summary.maxSpeedKmh, digits: 1)) km/h · 能耗 \(avgWhText)"
+        )
+        let metaTime = masked.visibleStartTimestamp ?? trip.summary.startedAt
+
+        var lines: [String] = []
+        lines.reserveCapacity(masked.visiblePointCount * 8 + 20)
+        lines.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>")
+        lines.append("<gpx version=\"1.1\" creator=\"NinebotDash9hao\" xmlns=\"http://www.topografix.com/GPX/1/1\" xmlns:nd=\"https://github.com/qbqb14159/NinebotDash9hao/gpx/1\">")
+        lines.append("  <metadata>")
+        lines.append("    <name>\(name)</name>")
+        lines.append("    <desc>\(desc)</desc>")
+        lines.append("    <time>\(iso8601UTC(metaTime))</time>")
+        lines.append("    <extensions>")
+        lines.append("      <nd:privacy_masked>true</nd:privacy_masked>")
+        lines.append("      <nd:visible_segments>\(masked.segments.count)</nd:visible_segments>")
+        lines.append("    </extensions>")
+        lines.append("  </metadata>")
+        lines.append("  <trk>")
+        lines.append("    <name>\(name)</name>")
+        for segment in masked.segments {
+            lines.append("    <trkseg>")
+            for pt in segment {
+                lines.append("      <trkpt lat=\"\(fmt(pt.latitude, digits: 6))\" lon=\"\(fmt(pt.longitude, digits: 6))\">")
+                if pt.altitudeMeters.isFinite {
+                    lines.append("        <ele>\(fmt(pt.altitudeMeters, digits: 1))</ele>")
+                }
+                lines.append("        <time>\(iso8601UTC(pt.timestamp))</time>")
+                lines.append("        <extensions>")
+                if pt.hasValidSpeed {
+                    lines.append("          <nd:speed_kmh>\(fmt(pt.speedKmh, digits: 2))</nd:speed_kmh>")
+                }
+                if let power = pt.powerWatts, power.isFinite {
+                    lines.append("          <nd:power_w>\(fmt(power, digits: 1))</nd:power_w>")
+                }
+                if let delta = pt.cellDeltaMv, delta >= 0 {
+                    lines.append("          <nd:cell_delta_mv>\(delta)</nd:cell_delta_mv>")
+                }
+                if let v = pt.voltageV, v.isFinite {
+                    lines.append("          <nd:voltage_v>\(fmt(v, digits: 2))</nd:voltage_v>")
+                }
+                if let a = pt.currentA, a.isFinite {
+                    lines.append("          <nd:current_a>\(fmt(a, digits: 2))</nd:current_a>")
+                }
+                if let soc = pt.socPercent {
+                    lines.append("          <nd:soc_pct>\(soc)</nd:soc_pct>")
+                }
+                if let gear = pt.gearRaw {
+                    lines.append("          <nd:gear_raw>\(gear)</nd:gear_raw>")
+                }
+                lines.append("        </extensions>")
+                lines.append("      </trkpt>")
+            }
+            lines.append("    </trkseg>")
+        }
+        lines.append("  </trk>")
+        lines.append("</gpx>")
+        return .success(lines.joined(separator: "\n") + "\n")
+    }
+
+    public static func exportMaskedGPXResult(
+        trip: RecordedTrip,
+        privacyZoneStore: PrivacyZoneStore,
+        maskStartEndRegion: Bool = true,
+        startEndRadiusMeters: Double = 300.0,
+        title: String? = nil
+    ) -> Result<String, PrivacyMaskedExportError> {
+        let state = privacyZoneStore.storageState
+        guard state.isHealthy else {
+            return .failure(.storageUnavailable(state))
+        }
+        let policy = PrivacyMaskingPolicy(
+            maskStartEndRegion: maskStartEndRegion,
+            startEndRadiusMeters: startEndRadiusMeters,
+            customZones: privacyZoneStore.enabledZones()
+        )
+        return exportMaskedGPXResult(trip: trip, policy: policy, storageState: state, title: title)
+    }
+
+    /// Fail-closed masked CSV export with explicit `segment_index` column and only visible points.
+    public static func exportMaskedCSVResult(
+        trip: RecordedTrip,
+        policy: PrivacyMaskingPolicy,
+        storageState: PrivacyZoneStorageState = .healthy,
+        includeExtendedV2Columns: Bool = false
+    ) -> Result<String, PrivacyMaskedExportError> {
+        guard storageState.isHealthy else {
+            return .failure(.storageUnavailable(storageState))
+        }
+        let validSegments = TripGeoMath.splitIntoValidCoordinateSegments(trip.trackPoints)
+        guard validSegments.reduce(0, { $0 + $1.count }) >= 2 else {
+            return .failure(.noValidTrackPoints)
+        }
+        let masked = RideSharePrivacyHelper.maskedTrackSegments(from: trip.trackPoints, policy: policy)
+        guard !masked.isEntireRouteHidden, !masked.segments.isEmpty else {
+            return .failure(.entireRouteHidden)
+        }
+
+        var lines: [String] = []
+        lines.reserveCapacity(masked.visiblePointCount + 1)
+        if includeExtendedV2Columns {
+            lines.append("segment_index,timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv,voltage_v,current_a,soc_pct,gear_raw")
+        } else {
+            lines.append("segment_index,timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv")
+        }
+
+        for (segIdx, segment) in masked.segments.enumerated() {
+            for pt in segment {
+                let iso = iso8601UTC(pt.timestamp)
+                let unix = fmt(pt.timestamp, digits: 3)
+                let lat = fmt(pt.latitude, digits: 6)
+                let lon = fmt(pt.longitude, digits: 6)
+                let alt = pt.altitudeMeters.isFinite ? fmt(pt.altitudeMeters, digits: 1) : ""
+                let spd = pt.hasValidSpeed ? fmt(pt.speedKmh, digits: 2) : ""
+                let pwr = pt.powerWatts.flatMap { $0.isFinite ? fmt($0, digits: 1) : nil } ?? ""
+                let dmv = pt.cellDeltaMv.map { String(max(0, $0)) } ?? ""
+                if includeExtendedV2Columns {
+                    let volt = pt.voltageV.flatMap { $0.isFinite ? fmt($0, digits: 2) : nil } ?? ""
+                    let curr = pt.currentA.flatMap { $0.isFinite ? fmt($0, digits: 2) : nil } ?? ""
+                    let soc = pt.socPercent.map { String($0) } ?? ""
+                    let gear = pt.gearRaw.map { String($0) } ?? ""
+                    lines.append("\(segIdx),\(iso),\(unix),\(lat),\(lon),\(alt),\(spd),\(pwr),\(dmv),\(volt),\(curr),\(soc),\(gear)")
+                } else {
+                    lines.append("\(segIdx),\(iso),\(unix),\(lat),\(lon),\(alt),\(spd),\(pwr),\(dmv)")
+                }
+            }
+        }
+        return .success(lines.joined(separator: "\n") + "\n")
+    }
+
+    public static func exportMaskedCSVResult(
+        trip: RecordedTrip,
+        privacyZoneStore: PrivacyZoneStore,
+        maskStartEndRegion: Bool = true,
+        startEndRadiusMeters: Double = 300.0,
+        includeExtendedV2Columns: Bool = false
+    ) -> Result<String, PrivacyMaskedExportError> {
+        let state = privacyZoneStore.storageState
+        guard state.isHealthy else {
+            return .failure(.storageUnavailable(state))
+        }
+        let policy = PrivacyMaskingPolicy(
+            maskStartEndRegion: maskStartEndRegion,
+            startEndRadiusMeters: startEndRadiusMeters,
+            customZones: privacyZoneStore.enabledZones()
+        )
+        return exportMaskedCSVResult(
+            trip: trip,
+            policy: policy,
+            storageState: state,
+            includeExtendedV2Columns: includeExtendedV2Columns
+        )
     }
 }
 
@@ -616,6 +896,35 @@ public enum SyncConditionalWriteOutcome: Equatable, Sendable {
     case skippedLocalCorrupted(reason: String)
 }
 
+/// Structured error returned by atomic conditional save methods (`saveIfNotExists` / `saveIfMatchingHash`).
+public enum TripConditionalSaveError: Error, LocalizedError, Equatable, Sendable {
+    case alreadyExists(existingHash: String)
+    case hashMismatch(expectedHash: String, actualHash: String)
+    case notFound
+    case corrupted(reason: String)
+    case ioFailure(TripPersistenceError)
+    case belowMinimumDistance
+
+    public var userFacingMessage: String {
+        switch self {
+        case .alreadyExists:
+            return "原子写入拦截：本地已存在同 ID 正式行程，已拒绝静默覆盖"
+        case .hashMismatch:
+            return "原子写入拦截：本地行程内容已发生变化，哈希校验不匹配"
+        case .notFound:
+            return "原子写入拦截：目标本地行程已不存在"
+        case .corrupted(let reason):
+            return "原子写入拦截：本地行程文件已损坏（\(reason)），禁止静默覆盖"
+        case .ioFailure(let err):
+            return err.userFacingMessage
+        case .belowMinimumDistance:
+            return "行程里程低于最小归档阈值"
+        }
+    }
+
+    public var errorDescription: String? { userFacingMessage }
+}
+
 /// Per-trip JSON file store for the Riding Blackbox (#6).
 /// Stores each trip in an isolated file under `Documents/CustomTrips/` to prevent single-file corruption.
 public final class TripRecorderStore: @unchecked Sendable {
@@ -628,6 +937,7 @@ public final class TripRecorderStore: @unchecked Sendable {
     private let fileSystem: TripFileSystem
     private var _mutationRevision: UInt64 = 0
     private var _sessionMutationRevision: [String: UInt64] = [:]
+    private var _pendingDuplicateCleanupURLs: Set<URL> = []
     public var onTripSaved: ((RecordedTrip) -> Void)?
     public var onTripDeleted: ((String) -> Void)?
 
@@ -739,6 +1049,81 @@ public final class TripRecorderStore: @unchecked Sendable {
         return savedURL
     }
 
+    /// Computes lowercase 64-char SHA-256 hex digest using the module's zero-dependency `StreamingSHA256`.
+    public static func sha256Hex(_ data: Data) -> String {
+        var hasher = StreamingSHA256()
+        hasher.update(Array(data))
+        return hasher.finalizeHex()
+    }
+
+    /// Full local persistence digest covering ALL persisted fields of `RecordedTrip`
+    /// (`schemaVersion`, `summary`, `trackPoints` including `horizontalAccuracyMeters`, `segments`, `editLineage`, etc.)
+    /// via deterministic sorted-keys JSON + SHA-256.
+    /// Throws on encoding failure (NEVER falls back to cloud `NDTRIP-CANON-V2`).
+    public static func localPersistenceDigestHexThrowing(_ trip: RecordedTrip) throws -> String {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        do {
+            let encoded = try encoder.encode(trip)
+            return sha256Hex(encoded)
+        } catch {
+            throw TripPersistenceError.encodingFailed(underlyingMessage: "完整本地摘要编码失败: \(error.localizedDescription)")
+        }
+    }
+
+    /// Convenience wrapper for callers that already validated `trip` is finite and encodable.
+    public static func localPersistenceDigestHex(_ trip: RecordedTrip) -> String {
+        (try? localPersistenceDigestHexThrowing(trip)) ?? ""
+    }
+
+    /// Unified authoritative formal-file arbitration shared by single lookup (`findValidFormalTrip`),
+    /// directory scan (`scanFormalTripFiles`), and list (`loadAll`).
+    /// Canonical v2 filename (`trip_id_<prefix>_<hash16>.json`) ALWAYS takes strict precedence over
+    /// legacy (`trip_<ts>_<prefix8>.json`) or non-standard duplicate files for the same `trip.id`,
+    /// regardless of `trackPoints.count`, preventing stale legacy duplicates from hijacking newer writes.
+    private static func isCanonicalV2File(_ url: URL, forTripId tripId: String) -> Bool {
+        extractV2SessionIdHash16(from: url) == sessionIdHash16(tripId)
+    }
+
+    private static func isPreferredFormalEntry(
+        candidateTrip: RecordedTrip,
+        candidateURL: URL,
+        over existingTrip: RecordedTrip,
+        existingURL: URL
+    ) -> Bool {
+        let candidateIsV2 = isCanonicalV2File(candidateURL, forTripId: candidateTrip.id)
+        let existingIsV2 = isCanonicalV2File(existingURL, forTripId: existingTrip.id)
+        if candidateIsV2 != existingIsV2 {
+            return candidateIsV2
+        }
+        if candidateTrip.trackPoints.count != existingTrip.trackPoints.count {
+            return candidateTrip.trackPoints.count > existingTrip.trackPoints.count
+        }
+        return candidateTrip.summary.endedAt > existingTrip.summary.endedAt
+    }
+
+    /// Returns file paths of currently verified legacy/duplicate formal files shadowed by a valid
+    /// canonical v2 formal file for the exact same full `trip.id`.
+    /// Cached paths are hints only and are NEVER reported or deleted unless re-verified on disk.
+    public func pendingDuplicateCleanupPaths() -> [String] {
+        lock.withLock {
+            let verified = discoverShadowedLegacyDuplicatesLocked()
+            let verifiedSet = Set(verified)
+            _pendingDuplicateCleanupURLs = _pendingDuplicateCleanupURLs.intersection(verifiedSet)
+            return verifiedSet.map(\.path).sorted()
+        }
+    }
+
+    /// Retries removal of all tracked and disk-discovered legacy/duplicate formal files that are
+    /// shadowed by a valid canonical v2 formal file for the exact same full `trip.id`.
+    /// Returns the number of duplicate files removed.
+    @discardableResult
+    public func retryPendingDuplicateCleanups() -> Int {
+        lock.withLock {
+            retryPendingDuplicateCleanupsLocked()
+        }
+    }
+
     private func saveLocked(_ trip: RecordedTrip) throws -> URL {
         do {
             try fileSystem.createDirectory(at: storageDirectory, fileProtection: true)
@@ -747,12 +1132,300 @@ public final class TripRecorderStore: @unchecked Sendable {
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let data = try encoder.encode(trip)
             try fileSystem.writeAtomic(data, to: fileURL, fileProtection: true)
+            // After the canonical v2 file is durably written, clean up any legacy / alternate-timestamp
+            // duplicate formal files belonging strictly to the SAME full `trip.id` (tracking any failures for retry).
+            cleanupDuplicateFormalFilesLocked(forTripId: trip.id, keeping: fileURL)
+            if !_pendingDuplicateCleanupURLs.isEmpty {
+                _ = retryPendingDuplicateCleanupsLocked()
+            }
             _mutationRevision &+= 1
             _sessionMutationRevision[trip.id] = _mutationRevision
             return fileURL
         } catch {
             throw TripPersistenceError.classify(error)
         }
+    }
+
+    private func cleanupDuplicateFormalFilesLocked(forTripId tripId: String, keeping canonicalURL: URL) {
+        guard let urls = try? fileSystem.contentsOfDirectory(at: storageDirectory) else { return }
+        let targetPrefix = String(tripId.prefix(8))
+        let targetHash16 = Self.sessionIdHash16(tripId)
+        for url in urls where url.pathExtension.lowercased() == "json" {
+            if url.lastPathComponent == canonicalURL.lastPathComponent { continue }
+            if let v2Hash = Self.extractV2SessionIdHash16(from: url) {
+                if v2Hash != targetHash16 { continue }
+            } else if let legacyPrefix = Self.extractStandardSessionIdPrefix(from: url) {
+                if legacyPrefix != targetPrefix && !url.lastPathComponent.contains(tripId) { continue }
+            }
+            guard let data = try? fileSystem.readData(from: url) else { continue }
+            let matchesTarget: Bool
+            if let header = Self.decodeSummaryHeader(from: data) {
+                matchesTarget = (header.id == tripId)
+            } else if let decoded = Self.decodeValidTrip(from: data) {
+                matchesTarget = (decoded.id == tripId)
+            } else {
+                matchesTarget = false
+            }
+            if matchesTarget {
+                do {
+                    try fileSystem.removeItem(at: url)
+                    _pendingDuplicateCleanupURLs.remove(url)
+                } catch {
+                    if TripPersistenceError.isFileNotFoundError(error) {
+                        _pendingDuplicateCleanupURLs.remove(url)
+                    } else {
+                        _pendingDuplicateCleanupURLs.insert(url)
+                    }
+                }
+            }
+        }
+    }
+
+    private func discoverShadowedLegacyDuplicatesLocked() -> [URL] {
+        guard let urls = try? fileSystem.contentsOfDirectory(at: storageDirectory) else { return [] }
+        var validV2TripIds = Set<String>()
+        var legacyCandidates: [URL] = []
+        for url in urls where url.pathExtension.lowercased() == "json" {
+            if Self.extractV2SessionIdHash16(from: url) != nil {
+                if let data = try? fileSystem.readData(from: url),
+                   let trip = Self.decodeValidTrip(from: data),
+                   Self.isCanonicalV2File(url, forTripId: trip.id) {
+                    validV2TripIds.insert(trip.id)
+                }
+            } else {
+                legacyCandidates.append(url)
+            }
+        }
+        guard !validV2TripIds.isEmpty else { return [] }
+        var shadowed: [URL] = []
+        for url in legacyCandidates {
+            guard let data = try? fileSystem.readData(from: url) else { continue }
+            let id: String?
+            if let header = Self.decodeSummaryHeader(from: data) {
+                id = header.id
+            } else if let decoded = Self.decodeValidTrip(from: data) {
+                id = decoded.id
+            } else {
+                id = nil
+            }
+            if let id, validV2TripIds.contains(id) {
+                shadowed.append(url)
+            }
+        }
+        return shadowed
+    }
+
+    private func retryPendingDuplicateCleanupsLocked() -> Int {
+        // Re-verify on disk which non-v2 files are CURRENTLY shadowed by a valid canonical v2 file
+        // with the exact same full `trip.id`. Cached `_pendingDuplicateCleanupURLs` are hints only
+        // and are NEVER deleted blindly (preventing accidental deletion if v2 was lost or path reused).
+        let verifiedShadowed = discoverShadowedLegacyDuplicatesLocked()
+        let verifiedSet = Set(verifiedShadowed)
+        _pendingDuplicateCleanupURLs = _pendingDuplicateCleanupURLs.intersection(verifiedSet)
+
+        var removedCount = 0
+        for url in verifiedShadowed {
+            do {
+                try fileSystem.removeItem(at: url)
+                _pendingDuplicateCleanupURLs.remove(url)
+                removedCount += 1
+            } catch {
+                if TripPersistenceError.isFileNotFoundError(error) {
+                    _pendingDuplicateCleanupURLs.remove(url)
+                } else {
+                    _pendingDuplicateCleanupURLs.insert(url)
+                }
+            }
+        }
+        return removedCount
+    }
+
+    /// Atomic conditional save: writes `trip` ONLY if no valid/corrupted/unreadable formal record
+    /// for `trip.id` exists on disk under `lock`. Eliminates TOCTOU overwrite windows for `.importAsNewOnly`.
+    public func saveIfNotExists(
+        _ trip: RecordedTrip,
+        bypassMinimumDistance: Bool = true,
+        notifySyncHooks: Bool = true
+    ) -> Result<URL, TripConditionalSaveError> {
+        guard bypassMinimumDistance || trip.summary.distanceKm >= minimumDistanceKm else {
+            return .failure(.belowMinimumDistance)
+        }
+        let outcome: Result<URL, TripConditionalSaveError> = lock.withLock {
+            switch findValidFormalTripLocked(sessionId: trip.id) {
+            case .valid(let existing):
+                return .failure(.alreadyExists(existingHash: TripFolderSyncEngine.canonicalContentHashHex(existing)))
+            case .corrupted(let reason):
+                return .failure(.corrupted(reason: reason))
+            case .ioFailure(let err):
+                return .failure(.ioFailure(err))
+            case .notFound:
+                do {
+                    let url = try saveLocked(trip)
+                    return .success(url)
+                } catch {
+                    return .failure(.ioFailure(TripPersistenceError.classify(error)))
+                }
+            }
+        }
+        if case .success = outcome, notifySyncHooks {
+            onTripSaved?(trip)
+        }
+        return outcome
+    }
+
+    /// Atomic conditional overwrite: writes `trip` ONLY if a valid formal record for `trip.id`
+    /// currently exists on disk and its canonical content hash equals `expectedCanonicalHash` under `lock`.
+    public func saveIfMatchingHash(
+        _ trip: RecordedTrip,
+        expectedCanonicalHash: String,
+        bypassMinimumDistance: Bool = true,
+        notifySyncHooks: Bool = true
+    ) -> Result<URL, TripConditionalSaveError> {
+        guard bypassMinimumDistance || trip.summary.distanceKm >= minimumDistanceKm else {
+            return .failure(.belowMinimumDistance)
+        }
+        let outcome: Result<URL, TripConditionalSaveError> = lock.withLock {
+            switch findValidFormalTripLocked(sessionId: trip.id) {
+            case .valid(let existing):
+                let actualHash = TripFolderSyncEngine.canonicalContentHashHex(existing)
+                guard actualHash == expectedCanonicalHash else {
+                    return .failure(.hashMismatch(expectedHash: expectedCanonicalHash, actualHash: actualHash))
+                }
+                do {
+                    let url = try saveLocked(trip)
+                    return .success(url)
+                } catch {
+                    return .failure(.ioFailure(TripPersistenceError.classify(error)))
+                }
+            case .notFound:
+                return .failure(.notFound)
+            case .corrupted(let reason):
+                return .failure(.corrupted(reason: reason))
+            case .ioFailure(let err):
+                return .failure(.ioFailure(err))
+            }
+        }
+        if case .success = outcome, notifySyncHooks {
+            onTripSaved?(trip)
+        }
+        return outcome
+    }
+
+    /// Atomic conditional delete: deletes `tripId` ONLY if a valid formal record currently exists
+    /// on disk and its canonical content hash equals `expectedCanonicalHash` under `lock`.
+    /// Returns `.success(true)` if deleted, `.success(false)` if already absent (idempotent),
+    /// or `.failure(.hashMismatch)` if modified by another writer (preventing accidental deletion).
+    public func deleteIfMatchingHash(
+        tripId: String,
+        expectedCanonicalHash: String,
+        notifySyncHooks: Bool = false
+    ) -> Result<Bool, TripConditionalSaveError> {
+        let outcome: Result<Bool, TripConditionalSaveError> = lock.withLock {
+            switch findValidFormalTripLocked(sessionId: tripId) {
+            case .notFound:
+                return .success(false)
+            case .corrupted(let reason):
+                return .failure(.corrupted(reason: reason))
+            case .ioFailure(let err):
+                return .failure(.ioFailure(err))
+            case .valid(let existing):
+                let actualHash = TripFolderSyncEngine.canonicalContentHashHex(existing)
+                guard actualHash == expectedCanonicalHash else {
+                    return .failure(.hashMismatch(expectedHash: expectedCanonicalHash, actualHash: actualHash))
+                }
+                do {
+                    try deleteLocked(tripId: tripId)
+                    return .success(true)
+                } catch {
+                    return .failure(.ioFailure(TripPersistenceError.classify(error)))
+                }
+            }
+        }
+        if case .success(true) = outcome, notifySyncHooks {
+            onTripDeleted?(tripId)
+        }
+        return outcome
+    }
+
+    /// Atomic conditional overwrite using the full local persistence digest (covers `segments`,
+    /// `editLineage`, `horizontalAccuracyMeters`, and all persisted fields).
+    public func saveIfMatchingLocalDigest(
+        _ trip: RecordedTrip,
+        expectedLocalDigest: String,
+        bypassMinimumDistance: Bool = true,
+        notifySyncHooks: Bool = true
+    ) -> Result<URL, TripConditionalSaveError> {
+        guard bypassMinimumDistance || trip.summary.distanceKm >= minimumDistanceKm else {
+            return .failure(.belowMinimumDistance)
+        }
+        let outcome: Result<URL, TripConditionalSaveError> = lock.withLock {
+            switch findValidFormalTripLocked(sessionId: trip.id) {
+            case .valid(let existing):
+                let actualDigest: String
+                do {
+                    actualDigest = try Self.localPersistenceDigestHexThrowing(existing)
+                } catch {
+                    return .failure(.ioFailure(TripPersistenceError.classify(error)))
+                }
+                guard actualDigest == expectedLocalDigest else {
+                    return .failure(.hashMismatch(expectedHash: expectedLocalDigest, actualHash: actualDigest))
+                }
+                do {
+                    let url = try saveLocked(trip)
+                    return .success(url)
+                } catch {
+                    return .failure(.ioFailure(TripPersistenceError.classify(error)))
+                }
+            case .notFound:
+                return .failure(.notFound)
+            case .corrupted(let reason):
+                return .failure(.corrupted(reason: reason))
+            case .ioFailure(let err):
+                return .failure(.ioFailure(err))
+            }
+        }
+        if case .success = outcome, notifySyncHooks {
+            onTripSaved?(trip)
+        }
+        return outcome
+    }
+
+    /// Atomic conditional delete using the full local persistence digest.
+    public func deleteIfMatchingLocalDigest(
+        tripId: String,
+        expectedLocalDigest: String,
+        notifySyncHooks: Bool = false
+    ) -> Result<Bool, TripConditionalSaveError> {
+        let outcome: Result<Bool, TripConditionalSaveError> = lock.withLock {
+            switch findValidFormalTripLocked(sessionId: tripId) {
+            case .notFound:
+                return .success(false)
+            case .corrupted(let reason):
+                return .failure(.corrupted(reason: reason))
+            case .ioFailure(let err):
+                return .failure(.ioFailure(err))
+            case .valid(let existing):
+                let actualDigest: String
+                do {
+                    actualDigest = try Self.localPersistenceDigestHexThrowing(existing)
+                } catch {
+                    return .failure(.ioFailure(TripPersistenceError.classify(error)))
+                }
+                guard actualDigest == expectedLocalDigest else {
+                    return .failure(.hashMismatch(expectedHash: expectedLocalDigest, actualHash: actualDigest))
+                }
+                do {
+                    try deleteLocked(tripId: tripId)
+                    return .success(true)
+                } catch {
+                    return .failure(.ioFailure(TripPersistenceError.classify(error)))
+                }
+            }
+        }
+        if case .success(true) = outcome, notifySyncHooks {
+            onTripDeleted?(tripId)
+        }
+        return outcome
     }
 
     /// Atomic CAS conditional write used by `TripFolderSyncEngine` when pulling/updating a remote trip locally.
@@ -878,9 +1551,12 @@ public final class TripRecorderStore: @unchecked Sendable {
                 }
                 if let trip = Self.decodeValidTrip(from: data) {
                     if let existing = validMap[trip.id] {
-                        if trip.trackPoints.count > existing.trip.trackPoints.count
-                            || (trip.trackPoints.count == existing.trip.trackPoints.count
-                                && trip.summary.endedAt > existing.trip.summary.endedAt) {
+                        if Self.isPreferredFormalEntry(
+                            candidateTrip: trip,
+                            candidateURL: url,
+                            over: existing.trip,
+                            existingURL: existing.url
+                        ) {
                             validMap[trip.id] = FormalTripScanResult.ValidEntry(trip: trip, url: url)
                         }
                     } else {
@@ -944,13 +1620,19 @@ public final class TripRecorderStore: @unchecked Sendable {
             }
 
             let targetPrefix = String(sessionId.prefix(8))
+            let targetHash16 = Self.sessionIdHash16(sessionId)
             var directCandidates: [URL] = []
             var legacyNonStandardCandidates: [URL] = []
 
             for url in urls where url.pathExtension.lowercased() == "json" {
                 let fileName = url.lastPathComponent
-                if let prefixHint = Self.extractStandardSessionIdPrefix(from: url) {
-                    // Standard named file: only inspect if prefix matches target sessionId (or filename embeds full id).
+                if let v2Hash = Self.extractV2SessionIdHash16(from: url) {
+                    // Canonical v2 filename: exact 16-hex SHA-256 match on full sessionId.
+                    if v2Hash == targetHash16 {
+                        directCandidates.append(url)
+                    }
+                } else if let prefixHint = Self.extractStandardSessionIdPrefix(from: url) {
+                    // Legacy standard named file: only inspect if prefix matches target sessionId (or filename embeds full id).
                     if prefixHint == targetPrefix || fileName.contains(sessionId) {
                         directCandidates.append(url)
                     }
@@ -961,7 +1643,7 @@ public final class TripRecorderStore: @unchecked Sendable {
                 }
             }
 
-            var bestMatch: RecordedTrip? = nil
+            var bestMatch: (trip: RecordedTrip, url: URL)? = nil
             var candidateIOFailure: TripPersistenceError? = nil
             var directCorruptedReason: String? = nil
 
@@ -991,13 +1673,16 @@ public final class TripRecorderStore: @unchecked Sendable {
                     // Full decode & integrity validation only for exact full `sessionId` match.
                     if let fullTrip = Self.decodeValidTrip(from: data, expectedSessionId: sessionId) {
                         if let existing = bestMatch {
-                            if fullTrip.trackPoints.count > existing.trackPoints.count
-                                || (fullTrip.trackPoints.count == existing.trackPoints.count
-                                    && fullTrip.summary.endedAt > existing.summary.endedAt) {
-                                bestMatch = fullTrip
+                            if Self.isPreferredFormalEntry(
+                                candidateTrip: fullTrip,
+                                candidateURL: url,
+                                over: existing.trip,
+                                existingURL: existing.url
+                            ) {
+                                bestMatch = (fullTrip, url)
                             }
                         } else {
-                            bestMatch = fullTrip
+                            bestMatch = (fullTrip, url)
                         }
                     } else if isDirectCandidate && directCorruptedReason == nil {
                         directCorruptedReason = "正式行程文件（\(url.lastPathComponent)）完整校验失败"
@@ -1008,7 +1693,7 @@ public final class TripRecorderStore: @unchecked Sendable {
             }
 
             if let bestMatch {
-                return .valid(bestMatch)
+                return .valid(bestMatch.trip)
             }
             if let candidateIOFailure {
                 return .ioFailure(candidateIOFailure)
@@ -1087,12 +1772,17 @@ public final class TripRecorderStore: @unchecked Sendable {
             }
 
             let targetPrefix = String(tripId.prefix(8))
+            let targetHash16 = Self.sessionIdHash16(tripId)
             var directCandidates: [URL] = []
             var legacyNonStandardCandidates: [URL] = []
 
             for url in urls where url.pathExtension.lowercased() == "json" {
                 let fileName = url.lastPathComponent
-                if let prefixHint = Self.extractStandardSessionIdPrefix(from: url) {
+                if let v2Hash = Self.extractV2SessionIdHash16(from: url) {
+                    if v2Hash == targetHash16 {
+                        directCandidates.append(url)
+                    }
+                } else if let prefixHint = Self.extractStandardSessionIdPrefix(from: url) {
                     if prefixHint == targetPrefix || fileName.contains(tripId) {
                         directCandidates.append(url)
                     }
@@ -1105,7 +1795,8 @@ public final class TripRecorderStore: @unchecked Sendable {
                 + legacyNonStandardCandidates.map { ($0, false) }
 
             var candidateIOFailure: TripPersistenceError? = nil
-            var deletedCount = 0
+            var matchingLegacyURLs: [URL] = []
+            var matchingCanonicalV2URLs: [URL] = []
 
             for (url, _) in orderedCandidates {
                 let data: Data
@@ -1131,20 +1822,39 @@ public final class TripRecorderStore: @unchecked Sendable {
                 }
 
                 if matchesTarget {
-                    do {
-                        try fileSystem.removeItem(at: url)
-                        deletedCount += 1
-                    } catch {
-                        if !TripPersistenceError.isFileNotFoundError(error) {
-                            throw TripPersistenceError.classify(error)
-                        }
+                    if Self.isCanonicalV2File(url, forTripId: tripId) {
+                        matchingCanonicalV2URLs.append(url)
+                    } else {
+                        matchingLegacyURLs.append(url)
                     }
                 }
             }
 
+            // Fail-Closed BEFORE deleting anything: if any candidate file failed to read (e.g. EIO/EACCES),
+            // abort immediately without deleting the canonical v2 file so an unreadable stale legacy copy
+            // can NEVER resurrect once it becomes readable again.
             if let candidateIOFailure {
                 throw candidateIOFailure
             }
+
+            // Delete legacy/duplicate copies FIRST, then delete canonical v2 LAST.
+            // If removing a stale legacy copy fails, the canonical v2 remains intact so a stale
+            // legacy file can NEVER resurrect as the authoritative version.
+            var deletedCount = 0
+            for url in matchingLegacyURLs + matchingCanonicalV2URLs {
+                do {
+                    try fileSystem.removeItem(at: url)
+                    _pendingDuplicateCleanupURLs.remove(url)
+                    deletedCount += 1
+                } catch {
+                    if TripPersistenceError.isFileNotFoundError(error) {
+                        _pendingDuplicateCleanupURLs.remove(url)
+                    } else {
+                        throw TripPersistenceError.classify(error)
+                    }
+                }
+            }
+
             _mutationRevision &+= 1
             _sessionMutationRevision[tripId] = _mutationRevision
             _ = deletedCount
@@ -1232,18 +1942,51 @@ public final class TripRecorderStore: @unchecked Sendable {
     }
 
     private func fileURLForTripLocked(_ summary: CustomTripArchiveSummary) -> URL {
-        let prefix = String(summary.id.prefix(8))
-        return storageDirectory.appendingPathComponent("trip_\(Int(summary.startedAt))_\(prefix).json")
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-"))
+        let safePrefix = String(
+            summary.id.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined().prefix(8)
+        )
+        let prefix = safePrefix.isEmpty ? "trip" : safePrefix
+        let hash16 = Self.sessionIdHash16(summary.id)
+        return storageDirectory.appendingPathComponent("trip_id_\(prefix)_\(hash16).json")
+    }
+
+    private static func sessionIdHash16(_ sessionId: String) -> String {
+        String(sha256Hex(Data(sessionId.utf8)).prefix(16))
     }
 
     private static func extractSessionIdPrefixHint(from url: URL) -> String? {
         extractStandardSessionIdPrefix(from: url)
     }
 
-    /// Returns the `<prefix>` component only when the filename strictly matches standard
-    /// `trip_<digits>_<prefix>.json` naming. Returns `nil` for legacy/non-standard `.json` files.
+    /// Extracts the 16-hex SHA-256 session-id hash from canonical v2 filenames `trip_id_<prefix>_<hash16>.json`.
+    public static func extractV2SessionIdHash16(from url: URL) -> String? {
+        let base = url.deletingPathExtension().lastPathComponent
+        guard base.hasPrefix("trip_id_") else { return nil }
+        let rest = base.dropFirst("trip_id_".count)
+        guard let lastUnderscore = rest.lastIndex(of: "_") else { return nil }
+        let hashPart = rest[rest.index(after: lastUnderscore)...]
+        guard hashPart.count == 16,
+              hashPart.allSatisfy({ $0.isHexDigit }) else {
+            return nil
+        }
+        return String(hashPart).lowercased()
+    }
+
+    /// Returns the `<prefix>` component when the filename matches canonical v2 `trip_id_<prefix>_<hash16>.json`
+    /// or legacy `trip_<digits>_<prefix>.json` naming. Returns `nil` for non-standard `.json` files.
     public static func extractStandardSessionIdPrefix(from url: URL) -> String? {
         let base = url.deletingPathExtension().lastPathComponent
+        if base.hasPrefix("trip_id_") {
+            let rest = base.dropFirst("trip_id_".count)
+            guard let lastUnderscore = rest.lastIndex(of: "_") else { return nil }
+            let prefixPart = rest[..<lastUnderscore]
+            let hashPart = rest[rest.index(after: lastUnderscore)...]
+            guard !prefixPart.isEmpty, hashPart.count == 16, hashPart.allSatisfy({ $0.isHexDigit }) else {
+                return nil
+            }
+            return String(prefixPart)
+        }
         let parts = base.split(separator: "_", omittingEmptySubsequences: false)
         guard parts.count == 3,
               parts[0] == "trip",

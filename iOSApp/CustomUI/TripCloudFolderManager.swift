@@ -239,6 +239,11 @@ final class TripCloudFolderManager: ObservableObject {
 
     /// Triggers a full bidirectional idempotent sync between `TripRecorderStore.shared` and the bound folder.
     func syncNow(completion: ((TripFolderSyncReport?) -> Void)? = nil) {
+        if case .failure(let blockErr) = BackupRestoreSyncGate.shared.canRunCloudSync() {
+            lastSyncError = blockErr.userFacingMessage
+            completion?(nil)
+            return
+        }
         guard isBound, !isSyncing else {
             completion?(nil)
             return
@@ -441,6 +446,10 @@ final class TripCloudFolderManager: ObservableObject {
     }
 
     private func drainOutboxInBackground(expectedEpoch: UInt64? = nil) {
+        if case .failure(let blockErr) = BackupRestoreSyncGate.shared.canRunCloudSync() {
+            lastSyncError = blockErr.userFacingMessage
+            return
+        }
         let targetEpoch = expectedEpoch ?? bindingState.currentEpoch()
         guard isBound,
               bindingState.currentEpoch() == targetEpoch,

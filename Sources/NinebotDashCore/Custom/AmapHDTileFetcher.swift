@@ -5,11 +5,12 @@ import CoreGraphics
 import Foundation
 import ImageIO
 
-/// 底图数据源偏好（iOS 支持高清高德 / Apple 地图 / 原版高德静态图切换）
+/// 底图数据源偏好（iOS 支持高清高德 / Apple 地图 / 原版高德静态图 / 本地 MBTiles 离线包切换）
 public enum MapTileProviderMode: String, CaseIterable, Identifiable, Sendable {
     case amapHD
     case appleMaps
     case amapStatic
+    case localMBTiles
 
     public var id: String { rawValue }
 
@@ -18,6 +19,16 @@ public enum MapTileProviderMode: String, CaseIterable, Identifiable, Sendable {
         case .amapHD: return "高清高德瓦片 (2x)"
         case .appleMaps: return "Apple 地图 (MapKit)"
         case .amapStatic: return "高德静态图 (原版)"
+        case .localMBTiles: return "本地离线包 (MBTiles)"
+        }
+    }
+
+    public var shortTitle: String {
+        switch self {
+        case .amapHD: return "高清高德"
+        case .appleMaps: return "Apple 地图"
+        case .amapStatic: return "原版静态"
+        case .localMBTiles: return "本地离线"
         }
     }
 }
@@ -84,12 +95,12 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
         return coords
     }
 
-    /// 拉取并拼接覆盖 `cell` 的高清 2x 瓦片图（逻辑覆盖 `sizePx` 个 Web Mercator 像素，输出像素为 `sizePx * 2`）。
-    public func fetchHDTile(
+    /// 拉取并拼接覆盖 `cell` 的高清 2x 瓦片图，并同时返回是否真正发起了网络请求（内部子瓦片全命中内存缓存时为 false）。
+    public func fetchHDTileWithNetworkFact(
         cell: GeoCoordMath.QuantizedTileCell,
         sizePx: Int,
         styleMode: MapTileStyleMode
-    ) async -> CGImage? {
+    ) async -> (image: CGImage?, performedNetworkRequest: Bool) {
         let z = cell.zoom
         let centerX = cell.centerWorldPx.x
         let centerY = cell.centerWorldPx.y
@@ -98,27 +109,32 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
         let minWorldY = centerY - halfLogic
 
         let coords = Self.coveredTileCoordinates(centerWorldPx: cell.centerWorldPx, zoom: z, sizePx: sizePx)
-        guard !coords.isEmpty else { return nil }
+        guard !coords.isEmpty else { return (nil, false) }
 
-        // 并发拉取所需瓦片
-        let fetched: [(Int, Int, CGImage)] = await withTaskGroup(of: (Int, Int, CGImage)?.self) { group in
+        // 并发拉取所需瓦片并追踪是否至少有一片真正发起网络请求
+        let fetched: [(Int, Int, CGImage?, Bool)] = await withTaskGroup(of: (Int, Int, CGImage?, Bool).self) { group in
             for (tx, ty) in coords {
                 group.addTask { [weak self] in
-                    guard let self, let img = await self.fetchSingleScale2Tile(x: tx, y: ty, z: z, styleMode: styleMode) else {
-                        return nil
-                    }
-                    return (tx, ty, img)
+                    guard let self else { return (tx, ty, nil, false) }
+                    let (img, didNet) = await self.fetchSingleScale2TileWithNetworkFact(x: tx, y: ty, z: z, styleMode: styleMode)
+                    return (tx, ty, img, didNet)
                 }
             }
-            var list: [(Int, Int, CGImage)] = []
+            var list: [(Int, Int, CGImage?, Bool)] = []
             for await item in group {
-                if let item { list.append(item) }
+                list.append(item)
             }
             return list
         }
 
+        let anyNetworkRequest = fetched.contains { $0.3 }
+        let succeededTiles: [(Int, Int, CGImage)] = fetched.compactMap { item in
+            guard let img = item.2 else { return nil }
+            return (item.0, item.1, img)
+        }
+
         // 必须全部覆盖瓦片成功才返回，禁止将缺片/纯色洞底图当作完整成功结果缓存
-        guard fetched.count == coords.count else { return nil }
+        guard succeededTiles.count == coords.count else { return (nil, anyNetworkRequest) }
 
         // 输出 2x 高清画布（如 512 -> 1024px，1024 -> 2048px）
         let renderScale = 2.0
@@ -133,7 +149,7 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return nil
+            return (nil, anyNetworkRequest)
         }
 
         if styleMode == .darkCockpit {
@@ -145,7 +161,7 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
         ctx.interpolationQuality = .high
 
         // CoreGraphics 原点在左下，Web Mercator Y 轴向下 -> 翻转 Y 对齐
-        for (tx, ty, tileImg) in fetched {
+        for (tx, ty, tileImg) in succeededTiles {
             let worldLeft = Double(tx) * 256.0
             let worldTop = Double(ty) * 256.0
             let drawX = (worldLeft - minWorldX) * renderScale
@@ -155,7 +171,16 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
             ctx.draw(tileImg, in: CGRect(x: drawX, y: cgY, width: tileDrawSize, height: tileDrawSize))
         }
 
-        return ctx.makeImage()
+        return (ctx.makeImage(), anyNetworkRequest)
+    }
+
+    /// 拉取并拼接覆盖 `cell` 的高清 2x 瓦片图（逻辑覆盖 `sizePx` 个 Web Mercator 像素，输出像素为 `sizePx * 2`）。
+    public func fetchHDTile(
+        cell: GeoCoordMath.QuantizedTileCell,
+        sizePx: Int,
+        styleMode: MapTileStyleMode
+    ) async -> CGImage? {
+        await fetchHDTileWithNetworkFact(cell: cell, sizePx: sizePx, styleMode: styleMode).image
     }
 
     private let tileErrorAggregator = CustomDiagnosticAggregator(
@@ -165,21 +190,31 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
         windowSec: 30.0
     )
 
-    private func fetchSingleScale2Tile(x: Int, y: Int, z: Int, styleMode: MapTileStyleMode) async -> CGImage? {
+    private func fetchSingleScale2TileWithNetworkFact(
+        x: Int,
+        y: Int,
+        z: Int,
+        styleMode: MapTileStyleMode
+    ) async -> (image: CGImage?, performedNetworkRequest: Bool) {
         let key = "\(styleMode.rawValue)_\(z)_\(x)_\(y)"
         if let hit = lookupTile(key) {
-            return hit
+            // 内部内存缓存命中：未发起真实网络请求
+            return (hit, false)
+        }
+        if Task.isCancelled {
+            return (nil, false)
         }
         if let loader = subTileLoader {
+            // 注入自定义加载器时视为非内存缓存的外部拉取
             guard let img = await loader(x, y, z, styleMode) else {
-                return nil
+                return (nil, true)
             }
             storeTile(key, image: img)
-            return img
+            return (img, true)
         }
         let shard = ((abs(x) + abs(y)) % 4) + 1
         guard let url = URL(string: "https://webrd0\(shard).is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=\(x)&y=\(y)&z=\(z)") else {
-            return nil
+            return (nil, false)
         }
         var req = URLRequest(url: url)
         req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
@@ -188,12 +223,12 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
             let statusCode = (resp as? HTTPURLResponse)?.statusCode ?? -1
             guard statusCode == 200 else {
                 tileErrorAggregator.recordError(category: "http_\(statusCode)")
-                return nil
+                return (nil, true)
             }
             guard let src = CGImageSourceCreateWithData(data as CFData, nil),
                   let raw = CGImageSourceCreateImageAtIndex(src, 0, nil) else {
                 tileErrorAggregator.recordError(category: "image_decode_failed")
-                return nil
+                return (nil, true)
             }
             let styled: CGImage
             switch styleMode {
@@ -203,11 +238,11 @@ public final class AmapHDTileFetcher: @unchecked Sendable {
                 styled = raw
             }
             storeTile(key, image: styled)
-            return styled
+            return (styled, true)
         } catch {
             let nsErr = error as NSError
             tileErrorAggregator.recordError(category: "\(nsErr.domain)_\(nsErr.code)")
-            return nil
+            return (nil, true)
         }
     }
 

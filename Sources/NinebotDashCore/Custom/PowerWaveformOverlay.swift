@@ -3,16 +3,75 @@
 
 import Foundation
 
-/// Thread-safe global toggle for the universal real-time power waveform overlay.
-/// Renders on top of every theme (current and future upstream themes) without
-/// modifying any upstream theme source files.
+/// Normalized card position `[0.0 ... 1.0]` within the card's movable safe bounds on any
+/// `DashScreenProfile`. `(0, 0)` = top-left movable corner, `(1, 1)` = bottom-right movable corner.
+public struct PowerWaveformNormalizedPosition: Codable, Equatable, Sendable {
+    public let x: Double
+    public let y: Double
+
+    public init(x: Double, y: Double) {
+        self.x = Self.clampUnit(x)
+        self.y = Self.clampUnit(y)
+    }
+
+    public static func clampUnit(_ value: Double) -> Double {
+        guard value.isFinite else { return 0.5 }
+        return min(1.0, max(0.0, value))
+    }
+}
+
+/// Thread-safe global toggle and per-theme normalized position store for the universal
+/// real-time power waveform overlay. Renders on top of every theme (current and future
+/// upstream themes) without modifying any upstream theme source files.
 public enum GlobalPowerWaveformOverlay {
     private static let lock = NSLock()
     private static var _isEnabled: Bool = false
+    private static var _positionsByTheme: [String: PowerWaveformNormalizedPosition] = [:]
 
     public static var isEnabled: Bool {
         get { lock.withLock { _isEnabled } }
         set { lock.withLock { _isEnabled = newValue } }
+    }
+
+    private static func normalizedThemeKey(_ themeId: String?) -> String? {
+        guard let raw = themeId?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            return nil
+        }
+        return raw
+    }
+
+    public static func position(forThemeId themeId: String?) -> PowerWaveformNormalizedPosition? {
+        guard let key = normalizedThemeKey(themeId) else { return nil }
+        return lock.withLock { _positionsByTheme[key] }
+    }
+
+    public static func setPosition(_ position: PowerWaveformNormalizedPosition?, forThemeId themeId: String) {
+        guard let key = normalizedThemeKey(themeId) else { return }
+        lock.withLock {
+            if let position {
+                _positionsByTheme[key] = PowerWaveformNormalizedPosition(x: position.x, y: position.y)
+            } else {
+                _positionsByTheme.removeValue(forKey: key)
+            }
+        }
+    }
+
+    public static func replaceAllPositions(_ positions: [String: PowerWaveformNormalizedPosition]) {
+        lock.withLock {
+            var sanitized: [String: PowerWaveformNormalizedPosition] = [:]
+            sanitized.reserveCapacity(positions.count)
+            for (rawKey, pos) in positions {
+                if let key = normalizedThemeKey(rawKey) {
+                    sanitized[key] = PowerWaveformNormalizedPosition(x: pos.x, y: pos.y)
+                }
+            }
+            _positionsByTheme = sanitized
+        }
+    }
+
+    public static func allPositions() -> [String: PowerWaveformNormalizedPosition] {
+        lock.withLock { _positionsByTheme }
     }
 }
 
@@ -40,6 +99,27 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
 
     public var sampleCount: Int {
         lock.withLock { samples.count }
+    }
+
+    public var currentSamples: [Double] {
+        lock.withLock { samples }
+    }
+
+    /// Deterministically replaces the rolling waveform window (used by offline replay scrubbing/seeking
+    /// so historical waveform never carries stale samples across seeks, reversals, or telemetry gaps).
+    public func replaceWindow(samples newSamples: [Double], latestTimestamp: TimeInterval?) {
+        let cleaned = newSamples.filter { $0.isFinite }
+        let trimmed: [Double]
+        if cleaned.count > Self.maxSamples {
+            trimmed = Array(cleaned.suffix(Self.maxSamples))
+        } else {
+            trimmed = cleaned
+        }
+        lock.withLock {
+            self.samples = trimmed
+            self.lastSampleTimestamp = trimmed.isEmpty ? nil : latestTimestamp
+            self.lastValidPowerTimestamp = trimmed.isEmpty ? nil : latestTimestamp
+        }
     }
 
     /// Ingests the current frame's power reading with 4 Hz throttling and returns
@@ -74,13 +154,71 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
         }
     }
 
-    /// Computes the responsive card rectangle (matches 604,282,230,100 on 848x480 5" screen)
-    /// while staying clear of the top status bar and Ninebot floating keepout box.
-    public static func cardRect(for screen: DashScreenProfile) -> DashRect {
+    /// Computes the responsive card dimensions for the target screen profile.
+    public static func cardSize(for screen: DashScreenProfile) -> (width: Double, height: Double) {
         let w = max(320.0, screen.width)
         let h = max(240.0, screen.height)
         let cardW = min(230.0, max(168.0, (w * 0.2712).rounded()))
         let cardH = min(100.0, max(78.0, (h * 0.2083).rounded()))
+        return (cardW, cardH)
+    }
+
+    /// Computes the valid movable bounds for the card's top-left origin `(x, y)` on `screen`.
+    public static func movableOriginBounds(for screen: DashScreenProfile) -> DashRect {
+        let w = max(320.0, screen.width)
+        let h = max(240.0, screen.height)
+        let size = cardSize(for: screen)
+        let minX = max(12.0, screen.leftInset + 8.0)
+        let maxX = max(minX, w - size.width - max(12.0, screen.rightInset + 8.0))
+        let minY = max(10.0, screen.topInset + 8.0)
+        let maxY = max(minY, h - size.height - max(12.0, screen.bottomInset + 8.0))
+        return DashRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
+    /// Converts a card top-left origin `(originX, originY)` on `screen` into a clamped normalized position.
+    public static func normalizedPosition(
+        forCardOriginX originX: Double,
+        originY: Double,
+        on screen: DashScreenProfile
+    ) -> PowerWaveformNormalizedPosition {
+        let bounds = movableOriginBounds(for: screen)
+        let nx = bounds.width > 0.5 ? (originX - bounds.minX) / bounds.width : 0.0
+        let ny = bounds.height > 0.5 ? (originY - bounds.minY) / bounds.height : 0.0
+        return PowerWaveformNormalizedPosition(x: nx, y: ny)
+    }
+
+    /// Computes the responsive card rectangle (matches 604,282,230,100 on 848x480 5" screen by default)
+    /// while supporting per-theme normalized placement and staying clear of safe insets and vehicle keepout boxes.
+    public static func cardRect(
+        for screen: DashScreenProfile,
+        themeId: String? = nil,
+        customPosition: PowerWaveformNormalizedPosition? = nil
+    ) -> DashRect {
+        let w = max(320.0, screen.width)
+        let h = max(240.0, screen.height)
+        let size = cardSize(for: screen)
+        let cardW = size.width
+        let cardH = size.height
+
+        if let pos = customPosition ?? GlobalPowerWaveformOverlay.position(forThemeId: themeId) {
+            let bounds = movableOriginBounds(for: screen)
+            let x = (bounds.minX + pos.x * bounds.width).rounded()
+            var y = (bounds.minY + pos.y * bounds.height).rounded()
+            if let keepout = screen.floatingKeepout {
+                let candidate = DashRect(x: x, y: y, width: cardW, height: cardH)
+                let overlaps = candidate.minX < keepout.maxX && candidate.maxX > keepout.minX
+                    && candidate.minY < keepout.maxY && candidate.maxY > keepout.minY
+                if overlaps {
+                    let pushedDownY = keepout.maxY + 8.0
+                    if pushedDownY <= bounds.maxY {
+                        y = pushedDownY.rounded()
+                    }
+                }
+            }
+            y = min(bounds.maxY, max(bounds.minY, y))
+            return DashRect(x: x, y: y, width: cardW, height: cardH)
+        }
+
         let marginRight = 14.0
         let x = max(12.0, w - cardW - marginRight)
         var y = (h * 0.5875).rounded()
@@ -94,18 +232,24 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
         return DashRect(x: x, y: y, width: cardW, height: cardH)
     }
 
-    /// Records the latest power sample and draws the overlay when `GlobalPowerWaveformOverlay.isEnabled`.
+    /// Records the latest power sample and draws the overlay when enabled.
     public func recordAndDrawIfEnabled(
         canvas: DashCanvas,
         snapshot: TelemetrySnapshot,
         energyMetrics: CustomEnergyMetrics? = nil,
-        isLightTheme: Bool
+        isLightTheme: Bool,
+        themeId: String? = nil,
+        enabledOverride: Bool? = nil,
+        skipIngest: Bool = false
     ) {
-        guard GlobalPowerWaveformOverlay.isEnabled else { return }
-        let history = ingest(
-            powerWatts: snapshot.vehiclePowerWatts,
-            at: snapshot.timestamp.timeIntervalSince1970
-        )
+        let enabled = enabledOverride ?? GlobalPowerWaveformOverlay.isEnabled
+        guard enabled else { return }
+        let history: [Double] = skipIngest
+            ? currentSamples
+            : ingest(
+                powerWatts: snapshot.vehiclePowerWatts,
+                at: snapshot.timestamp.timeIntervalSince1970
+            )
         Self.draw(
             canvas: canvas,
             samples: history,
@@ -113,7 +257,8 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
             peakPowerWatts: snapshot.peakPowerWatts,
             peakRegenWatts: snapshot.peakRegenWatts,
             energyMetrics: energyMetrics,
-            isLightTheme: isLightTheme
+            isLightTheme: isLightTheme,
+            themeId: themeId
         )
     }
 
@@ -124,9 +269,10 @@ public final class PowerWaveformOverlayState: @unchecked Sendable {
         peakPowerWatts: Double,
         peakRegenWatts: Double,
         energyMetrics: CustomEnergyMetrics? = nil,
-        isLightTheme: Bool
+        isLightTheme: Bool,
+        themeId: String? = nil
     ) {
-        let rect = cardRect(for: canvas.screen)
+        let rect = cardRect(for: canvas.screen, themeId: themeId)
 
         // Palette tuned for crisp legibility in both daytime white mode and dark cockpit themes
         let surfaceFill = isLightTheme

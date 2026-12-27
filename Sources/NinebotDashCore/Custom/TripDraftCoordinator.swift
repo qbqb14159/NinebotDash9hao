@@ -111,7 +111,8 @@ public struct TripDraftMeta: Codable, Equatable, Sendable {
             maxCellDeltaMv: maxCellDeltaMv,
             maxCellTempC: maxCellTempC,
             maxMosTempC: maxMosTempC,
-            archiveReason: reason
+            archiveReason: reason,
+            vehicleDeviceId: deviceId
         )
     }
 }
@@ -358,16 +359,26 @@ public final class TripDraftCoordinator: @unchecked Sendable {
     private var _onStateChanged: ((TripPersistenceCoordinatorState) -> Void)?
     private var _onTripSaved: ((RecordedTrip) -> Void)?
     private var _cloudDeletionHooks: CloudDeletionTransactionHooks?
+    /// Optional manual marker store (defaults to `.shared`; injectable in tests) so formal binding
+    /// executes strictly AFTER formal persistence confirms success, and discarded drafts detach
+    /// their markers into manageable unassigned records.
+    public var manualMarkerStore: TripManualMarkerStore? = TripManualMarkerStore.shared
+    /// Optional parking location store (defaults to `nil` so legacy callers/tests are unaffected; App layer may inject `.shared`).
+    public var parkingLocationStore: ParkingLocationStore? = nil
 
     public init(
         sessionHub: CustomRideSessionHub,
         recorderStore: TripRecorderStore,
-        config: TripDraftCoordinatorConfig = TripDraftCoordinatorConfig()
+        config: TripDraftCoordinatorConfig = TripDraftCoordinatorConfig(),
+        manualMarkerStore: TripManualMarkerStore? = TripManualMarkerStore.shared,
+        parkingLocationStore: ParkingLocationStore? = nil
     ) {
         self.sessionHub = sessionHub
         self.recorderStore = recorderStore
         self.fileSystem = recorderStore.underlyingFileSystem
         self.config = config
+        self.manualMarkerStore = manualMarkerStore
+        self.parkingLocationStore = parkingLocationStore
     }
 
     public var draftsRootURL: URL {
@@ -1531,6 +1542,7 @@ public final class TripDraftCoordinator: @unchecked Sendable {
             }
 
             let auxErr = tryRemoveAuxiliaryArtifactsStrictOnIOQueue(sessionId: deletedSid)
+            let markerDetachErr = detachManualMarkersForDiscardedSessionOnIOQueue(deletedSid)
 
             // R5-01: If this valid marker carries an attributed `(scopeId, transactionId, stage == "local_delete_intent")`,
             // advance any matching `.preparing` outbox entry in `marker.scopeId` to `.committed` BEFORE removing
@@ -1552,10 +1564,10 @@ public final class TripDraftCoordinator: @unchecked Sendable {
                 }
             }
 
-            if formalDeleteError == nil && auxErr == nil && outboxPromoteError == nil {
+            if formalDeleteError == nil && auxErr == nil && markerDetachErr == nil && outboxPromoteError == nil {
                 removeDeletionTombstoneOnIOQueue(sessionId: deletedSid)
                 cleanedRedundantIds.append(deletedSid)
-            } else if let cleanupErr = formalDeleteError ?? auxErr ?? outboxPromoteError {
+            } else if let cleanupErr = formalDeleteError ?? auxErr ?? markerDetachErr ?? outboxPromoteError {
                 let msg = "已提交删除的行程补清未完成（已保留防恢复删除标记，后续重启或重试将继续补清）：\(deletionErrorDetail(cleanupErr))"
                 recoveryErrors.append(msg)
                 recoveryIOErrorMessage = recoveryIOErrorMessage ?? msg
@@ -2229,6 +2241,21 @@ public final class TripDraftCoordinator: @unchecked Sendable {
                 return .failure(auxError)
             }
 
+            let markerDetachError = detachManualMarkersForDiscardedSessionOnIOQueue(sessionId)
+            if let markerDetachError {
+                let tombstonePersisted = deletionMarkerPreservedOnIOQueue(
+                    sessionId: sessionId,
+                    step2Succeeded: localMarkerCommittedForCurrentTx || preserveCrossScopeMarker
+                )
+                if tombstonePersisted {
+                    lastErrorMessage = "本地行程已放弃，但手动打点转为未归属失败（已保留防恢复删除标记，后续重启或重试将继续补偿）：\(deletionErrorDetail(markerDetachError))"
+                } else {
+                    lastErrorMessage = "放弃整趟行程未完全提交（删除标记未落盘，手动打点转为未归属失败，请排查磁盘空间或权限后重试）：\(deletionErrorDetail(markerDetachError))"
+                }
+                emitStateOnIOQueue()
+                return .failure(markerDetachError)
+            }
+
             if let cloudCommitError {
                 // R5-01: Preserve Deleted/<sid>.deleted when cloud commit failed so next sync/recovery can upgrade PREPARING.
                 lastErrorMessage = "本地行程已放弃，云端删除确认待补偿（已保留本地删除事务证据）：\(deletionErrorDetail(cloudCommitError))"
@@ -2301,6 +2328,23 @@ public final class TripDraftCoordinator: @unchecked Sendable {
             break
         }
 
+        let needsMarkerDetach = pendingRetryRecordsBySessionId[sessionId] == nil
+            && hasAssociatedManualMarkersOnIOQueue(sessionId)
+        var draftDiscardTombstoneCommitted = false
+        if needsMarkerDetach {
+            if let tombstoneErr = writeDeletionTombstoneOnIOQueue(
+                sessionId: sessionId,
+                scopeId: nil,
+                transactionId: nil,
+                stage: "local_delete_intent"
+            ) {
+                lastErrorMessage = "放弃草稿未提交（删除补偿标记写入失败，原始草稿已保留）：\(deletionErrorDetail(tombstoneErr))"
+                emitStateOnIOQueue()
+                return .failure(tombstoneErr)
+            }
+            draftDiscardTombstoneCommitted = true
+        }
+
         let draftDir = draftDirectoryURL(for: sessionId)
         if fileSystem.fileExists(at: draftDir) {
             do {
@@ -2308,7 +2352,11 @@ public final class TripDraftCoordinator: @unchecked Sendable {
             } catch {
                 if !TripPersistenceError.isFileNotFoundError(error) {
                     let err = TripPersistenceError.classify(error)
-                    lastErrorMessage = "放弃草稿失败：\(err.userFacingMessage)"
+                    if draftDiscardTombstoneCommitted {
+                        lastErrorMessage = "放弃草稿失败（已保留防恢复删除标记，后续重启或重试将继续补清）：\(err.userFacingMessage)"
+                    } else {
+                        lastErrorMessage = "放弃草稿失败：\(err.userFacingMessage)"
+                    }
                     emitStateOnIOQueue()
                     return .failure(err)
                 }
@@ -2316,6 +2364,33 @@ public final class TripDraftCoordinator: @unchecked Sendable {
         }
         recoverableDraftsBySessionId.removeValue(forKey: sessionId)
         clearDraftMemoryCachesOnIOQueue(sessionId: sessionId)
+        if pendingRetryRecordsBySessionId[sessionId] == nil {
+            if let markerDetachError = detachManualMarkersForDiscardedSessionOnIOQueue(sessionId) {
+                if !draftDiscardTombstoneCommitted {
+                    let tombstoneErr = writeDeletionTombstoneOnIOQueue(
+                        sessionId: sessionId,
+                        scopeId: nil,
+                        transactionId: nil,
+                        stage: "local_delete_intent"
+                    )
+                    draftDiscardTombstoneCommitted = (tombstoneErr == nil)
+                }
+                let tombstonePersisted = deletionMarkerPreservedOnIOQueue(
+                    sessionId: sessionId,
+                    step2Succeeded: draftDiscardTombstoneCommitted
+                )
+                if tombstonePersisted {
+                    lastErrorMessage = "草稿已放弃，但手动打点转为未归属失败（已保留防恢复删除标记，后续重启或重试将继续补偿）：\(deletionErrorDetail(markerDetachError))"
+                } else {
+                    lastErrorMessage = "放弃草稿未完全提交（删除补偿标记未落盘，手动打点转为未归属失败）：\(deletionErrorDetail(markerDetachError))"
+                }
+                emitStateOnIOQueue()
+                return .failure(markerDetachError)
+            }
+            if draftDiscardTombstoneCommitted {
+                removeDeletionTombstoneOnIOQueue(sessionId: sessionId)
+            }
+        }
         if pendingRetryRecordsBySessionId.isEmpty {
             lastErrorMessage = nil
         }
@@ -2584,7 +2659,69 @@ public final class TripDraftCoordinator: @unchecked Sendable {
         callback?(state)
     }
 
+    private func hasAssociatedManualMarkersOnIOQueue(_ sessionId: String) -> Bool {
+        guard let markerStore = manualMarkerStore else { return false }
+        return !markerStore.markers(forRideSessionId: sessionId).isEmpty
+            || !markerStore.markers(forTripId: sessionId).isEmpty
+    }
+
+    @discardableResult
+    private func detachManualMarkersForDiscardedSessionOnIOQueue(_ sessionId: String) -> TripPersistenceError? {
+        guard let markerStore = manualMarkerStore else { return nil }
+        if case .failure(let err) = markerStore.detachMarkersForDiscardedSessionResult(sessionId) {
+            CustomDiagnosticLogStore.shared.log(
+                level: .warn,
+                module: .rideHub,
+                event: "manual_marker_detach_discarded_failed",
+                message: "Detaching manual markers for discarded draft failed: \(err.localizedDescription)",
+                sessionId: sessionId
+            )
+            return .ioFailed(underlyingMessage: "手动打点解绑失败：\(err.localizedDescription)")
+        }
+        return nil
+    }
+
     private func emitTripSavedOnIOQueue(_ trip: RecordedTrip) {
+        if let markerStore = manualMarkerStore {
+            if case .failure(let err) = markerStore.bindRideSessionResult(trip.id, toTripId: trip.id) {
+                CustomDiagnosticLogStore.shared.log(
+                    level: .warn,
+                    module: .rideHub,
+                    event: "manual_marker_bind_after_save_failed",
+                    message: "Manual marker bind after formal save failed: \(err.localizedDescription)",
+                    sessionId: trip.id
+                )
+            }
+        }
+        if let parkingStore = parkingLocationStore {
+            let mappedReason: ParkingCaptureTrigger?
+            switch trip.summary.archiveReason {
+            case "vehicle_powered_off":
+                mappedReason = .ignitionPowerOff
+            case "manual", "ride_archived":
+                mappedReason = .rideArchived
+            default:
+                // Ignore drafts, imports, sync, brief stops, disconnects, and background transitions.
+                mappedReason = nil
+            }
+            if let mappedReason {
+                let stableVehicleKey = trip.summary.vehicleDeviceId ?? ParkingLocationStore.defaultVehicleKey
+                let candidate = ParkingCaptureCandidate.fromRecordedTrip(
+                    trip,
+                    vehicleKey: stableVehicleKey,
+                    trigger: mappedReason
+                )
+                if case .failure(let err) = parkingStore.recordAutoParking(candidate: candidate) {
+                    CustomDiagnosticLogStore.shared.log(
+                        level: .debug,
+                        module: .rideHub,
+                        event: "parking_location_record_skipped",
+                        message: "Auto parking capture skipped after archive: \(err.localizedDescription)",
+                        sessionId: trip.id
+                    )
+                }
+            }
+        }
         let callback = callbackLock.withLock { _onTripSaved }
         callback?(trip)
     }

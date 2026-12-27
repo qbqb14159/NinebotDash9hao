@@ -23,7 +23,11 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         static let mapTileProvider = "custom.mapTileProvider"
         static let dashboardLightMode = "custom.dashboardLightModeEnabled"
         static let powerWaveformOverlay = "custom.powerWaveformOverlayEnabled"
+        static let powerWaveformPositionsByTheme = "custom.powerWaveformPositionsByTheme.v1"
         static let navigationEnergyOverlay = "custom.navigationEnergyOverlayEnabled"
+        static let targetArrivalSocEnabled = "custom.targetArrivalSocEnabled"
+        static let targetArrivalSocPercent = "custom.targetArrivalSocPercent"
+        static let targetArrivalSocCastOverlayEnabled = "custom.targetArrivalSocCastOverlayEnabled"
         static let safetyGuardianEnabled = "custom.safetyGuardianEnabled"
         static let safetyCellDeltaMv = "custom.safetyCellDeltaThresholdMv"
         static let safetyCellTempC = "custom.safetyCellTempThresholdC"
@@ -50,6 +54,13 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
     private let calibrator = HallGPSSpeedCalibrator()
     private let amapHDFetcher = AmapHDTileFetcher()
     private let appleMapProvider = AppleMapTileProvider()
+    private let mbtilesStore = LocalMBTilesStore.shared
+    private let offlineCorridorEngine = OfflineRouteCorridorWarmupEngine.shared
+    private let offlineWarmupCoordinator = OfflineWarmupSessionCoordinator(engine: OfflineRouteCorridorWarmupEngine.shared)
+    private let networkReachabilityTracker = MapNetworkReachabilityTracker()
+    private let mbtilesImportCancelLock = NSLock()
+    private var mbtilesImportCancelledFlag = false
+    private var mbtilesImportTask: Task<Void, Never>?
     private weak var boundTileProcessor: DarkMapTileProcessor?
     private weak var boundController: DashboardController?
     private var controllerCancellables: Set<AnyCancellable> = []
@@ -148,9 +159,31 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             UserDefaults.standard.set(mapTileProvider.rawValue, forKey: Keys.mapTileProvider)
             lock.withLock { _mapProvider = mapTileProvider }
             applyTileProcessorBinding()
-            boundTileProcessor?.clearCache()
+            let sel = mbtilesStore.selectedPack()
+            offlineWarmupCoordinator.syncProviderAndPack(
+                providerMode: mapTileProvider,
+                selectedPack: sel,
+                selectedPackFileURL: sel.map { mbtilesStore.managedFileURL(for: $0) },
+                clearEngineCache: false
+            )
+            refreshMapTileRuntimeStatus()
         }
     }
+
+    // MARK: - F08: 本地 MBTiles 离线底图与网络/热点真实状态
+    @Published private(set) var mbtilesPacks: [LocalMBTilesPack] = []
+    @Published private(set) var selectedMBTilesPackId: String? = nil
+    @Published private(set) var mbtilesStorageState: LocalMBTilesStorageState = .healthy
+    @Published private(set) var mbtilesTotalUsedBytes: Int64 = 0
+    @Published private(set) var mbtilesPendingCleanupFiles: [String] = []
+    @Published private(set) var mbtilesReclaimableBytes: Int64 = 0
+    @Published private(set) var mbtilesImportInProgress: Bool = false
+    @Published private(set) var mbtilesImportProgress: Double = 0.0
+    @Published private(set) var mbtilesImportError: String? = nil
+    @Published private(set) var mbtilesLastFailedSourceURL: URL? = nil
+    @Published private(set) var offlineCorridorWarmupStatus: OfflineCorridorWarmupStatus = OfflineCorridorWarmupStatus()
+    @Published private(set) var mapNetworkConnectivityState: MapNetworkConnectivityState = .offline
+    @Published private(set) var mapTileRuntimeStatus: MapTileProcessorRuntimeStatus = MapTileProcessorRuntimeStatus()
 
     @Published var dashboardLightModeEnabled: Bool {
         didSet {
@@ -166,6 +199,43 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @Published private(set) var powerWaveformPositionsByTheme: [String: PowerWaveformNormalizedPosition] = [:]
+
+    func powerWaveformPosition(forThemeId themeId: String) -> PowerWaveformNormalizedPosition? {
+        let key = themeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return nil }
+        return powerWaveformPositionsByTheme[key]
+    }
+
+    func setPowerWaveformPosition(
+        _ position: PowerWaveformNormalizedPosition?,
+        forThemeId themeId: String,
+        persist: Bool = true
+    ) {
+        let key = themeId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty else { return }
+        GlobalPowerWaveformOverlay.setPosition(position, forThemeId: key)
+        guard persist else { return }
+        var updated = powerWaveformPositionsByTheme
+        if let position {
+            updated[key] = position
+        } else {
+            updated.removeValue(forKey: key)
+        }
+        powerWaveformPositionsByTheme = updated
+        if updated.isEmpty {
+            UserDefaults.standard.removeObject(forKey: Keys.powerWaveformPositionsByTheme)
+        } else if let encoded = try? JSONEncoder().encode(updated) {
+            UserDefaults.standard.set(encoded, forKey: Keys.powerWaveformPositionsByTheme)
+        }
+    }
+
+    func resetAllPowerWaveformPositions() {
+        powerWaveformPositionsByTheme = [:]
+        GlobalPowerWaveformOverlay.replaceAllPositions([:])
+        UserDefaults.standard.removeObject(forKey: Keys.powerWaveformPositionsByTheme)
+    }
+
     @Published var navigationEnergyOverlayEnabled: Bool {
         didSet {
             UserDefaults.standard.set(navigationEnergyOverlayEnabled, forKey: Keys.navigationEnergyOverlay)
@@ -173,7 +243,68 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
     }
 
+    @Published var targetArrivalSocEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(targetArrivalSocEnabled, forKey: Keys.targetArrivalSocEnabled)
+        }
+    }
+
+    @Published var targetArrivalSocPercent: Int {
+        didSet {
+            let clamped = min(80, max(10, targetArrivalSocPercent))
+            if clamped != targetArrivalSocPercent {
+                targetArrivalSocPercent = clamped
+                return
+            }
+            UserDefaults.standard.set(clamped, forKey: Keys.targetArrivalSocPercent)
+            GlobalNavigationTargetSocOverlay.targetArrivalSocPercent = Double(clamped)
+        }
+    }
+
+    @Published var targetArrivalSocCastOverlayEnabled: Bool {
+        didSet {
+            UserDefaults.standard.set(targetArrivalSocCastOverlayEnabled, forKey: Keys.targetArrivalSocCastOverlayEnabled)
+            GlobalNavigationTargetSocOverlay.isEnabled = targetArrivalSocCastOverlayEnabled
+        }
+    }
+
     @Published private(set) var cachedNavEnergyBaseline: HistoricalEnergyBaseline = HistoricalEnergyBaseline()
+    @Published private(set) var cachedEcoSpeedReport: EcoSpeedAnalyticsReport? = nil
+    let ecoSpeedAnalyticsCache = EcoSpeedAnalyticsCache()
+    @Published private(set) var manualMarkersRevision: UInt64 = 0
+
+    func bumpManualMarkersRevision() {
+        if Thread.isMainThread {
+            manualMarkersRevision &+= 1
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.manualMarkersRevision &+= 1
+            }
+        }
+    }
+
+    @Published private(set) var parkingLocationRevision: UInt64 = 0
+    @Published private(set) var privacyZonesRevision: UInt64 = 0
+
+    func bumpParkingLocationRevision() {
+        if Thread.isMainThread {
+            parkingLocationRevision &+= 1
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.parkingLocationRevision &+= 1
+            }
+        }
+    }
+
+    func bumpPrivacyZonesRevision() {
+        if Thread.isMainThread {
+            privacyZonesRevision &+= 1
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                self?.privacyZonesRevision &+= 1
+            }
+        }
+    }
 
     @Published var safetyGuardianEnabled: Bool {
         didSet {
@@ -274,9 +405,25 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
     @Published var lastAutoArchivedTrip: CustomTripArchiveSummary?
     @Published var recordedTrips: [RecordedTrip] = []
     @Published private(set) var tripsContentRevision: UInt64 = 0
+    @Published private(set) var undoableEdits: [TripEditTransactionRecord] = []
+    @Published private(set) var arrivalReviews: [NavigationArrivalReviewRecord] = []
+
+    lazy var tripEditCoordinator: TripEditTransactionCoordinator = {
+        TripEditTransactionCoordinator(
+            recorderStore: TripRecorderStore.shared,
+            draftCoordinator: TripDraftCoordinator.shared,
+            sidecarStore: RideV3ExtensionStore.shared.sidecarStore,
+            outboxStore: TripSyncOutboxStore(storageDirectory: TripRecorderStore.shared.directoryURL, fileSystem: TripRecorderStore.shared.underlyingFileSystem),
+            activeScopeIdProvider: { TripCloudFolderManager.sharedBindingState.currentScopeId() },
+            activeSessionIdProvider: { CustomRideSessionHub.shared.currentSessionId },
+            reviewHooks: NavigationArrivalReviewStore.shared.makeTripEditBindingHooks(),
+            manualMarkerHooks: TripManualMarkerStore.shared.makeTripEditBindingHooks()
+        )
+    }()
     @Published var recoverableTripDrafts: [RecoverableTripDraft] = []
     @Published var pendingFailedTrips: [PendingRetryTripRecord] = []
     @Published var tripPersistenceErrorBanner: String? = nil
+    @Published private(set) var isCloudSyncBlockedByIncompleteRestore: Bool = false
     @Published var pendingCalibrationSuggestion: HallGPSSpeedCalibrator.CalibrationSuggestion?
     private var wasStreamingToNinebot: Bool = false
     private let tripIOQueue = DispatchQueue(label: "com.ninebotdash9hao.trip.store.io", qos: .userInitiated)
@@ -324,6 +471,15 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         let savedNavEnergyOverlay = ud.object(forKey: Keys.navigationEnergyOverlay) != nil
             ? ud.bool(forKey: Keys.navigationEnergyOverlay)
             : true
+        let savedTargetSocEnabled = ud.object(forKey: Keys.targetArrivalSocEnabled) != nil
+            ? ud.bool(forKey: Keys.targetArrivalSocEnabled)
+            : true
+        let savedTargetSocPercent = ud.object(forKey: Keys.targetArrivalSocPercent) != nil
+            ? min(80, max(10, ud.integer(forKey: Keys.targetArrivalSocPercent)))
+            : 20
+        let savedTargetSocCastOverlay = ud.object(forKey: Keys.targetArrivalSocCastOverlayEnabled) != nil
+            ? ud.bool(forKey: Keys.targetArrivalSocCastOverlayEnabled)
+            : false
         let savedOdoFollowHall = ud.object(forKey: Keys.odometerFollowHall) != nil
             ? ud.bool(forKey: Keys.odometerFollowHall)
             : true
@@ -349,8 +505,21 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         GlobalDashboardLightMode.isEnabled = savedLightMode
         self.powerWaveformOverlayEnabled = savedPowerWaveform
         GlobalPowerWaveformOverlay.isEnabled = savedPowerWaveform
+        if let posData = ud.data(forKey: Keys.powerWaveformPositionsByTheme),
+           let decodedPositions = try? JSONDecoder().decode([String: PowerWaveformNormalizedPosition].self, from: posData) {
+            self.powerWaveformPositionsByTheme = decodedPositions
+            GlobalPowerWaveformOverlay.replaceAllPositions(decodedPositions)
+        } else {
+            self.powerWaveformPositionsByTheme = [:]
+            GlobalPowerWaveformOverlay.replaceAllPositions([:])
+        }
         self.navigationEnergyOverlayEnabled = savedNavEnergyOverlay
         GlobalNavigationEnergyOverlay.isEnabled = savedNavEnergyOverlay
+        self.targetArrivalSocEnabled = savedTargetSocEnabled
+        self.targetArrivalSocPercent = savedTargetSocPercent
+        GlobalNavigationTargetSocOverlay.targetArrivalSocPercent = Double(savedTargetSocPercent)
+        self.targetArrivalSocCastOverlayEnabled = savedTargetSocCastOverlay
+        GlobalNavigationTargetSocOverlay.isEnabled = savedTargetSocCastOverlay
         CustomRideSessionHub.shared.updateOdometerCalibrationSetting(
             effectiveMultiplier: OdometerCalibrationConfig(
                 followHallSpeedMultiplier: savedOdoFollowHall,
@@ -406,6 +575,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
 
     private func setupTripDraftCoordinator() {
         let coordinator = TripDraftCoordinator.shared
+        coordinator.parkingLocationStore = ParkingLocationStore.shared
         coordinator.setOnStateChanged { [weak self] state in
             DispatchQueue.main.async {
                 guard let self else { return }
@@ -418,16 +588,110 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.consumeCapturedBatterySnapshotIfEligible(forTripId: savedTrip.id)
+                NavigationArrivalReviewStore.shared.bindRideSession(savedTrip.id, toTripId: savedTrip.id)
                 self.lastAutoArchivedTrip = savedTrip.summary
+                self.bumpParkingLocationRevision()
                 self.reloadRecordedTrips()
             }
         }
         coordinator.startMonitoring()
         coordinator.performStartupRecoveryAsync { [weak self] _ in
-            self?.reloadRecordedTrips()
+            guard let self else { return }
+            self.tripIOQueue.async {
+                let restoreRecovery = BackupRestorePreviewEngine.performStartupRecovery(
+                    in: TripRecorderStore.shared,
+                    sidecarStore: RideV3ExtensionStore.shared.sidecarStore,
+                    manualMarkerStore: TripManualMarkerStore.shared,
+                    vehicleProfileStore: VehicleProfileRegistryStore.shared,
+                    syncGate: BackupRestoreSyncGate.shared
+                )
+                _ = self.tripEditCoordinator.recoverInterruptedTransactions()
+                _ = NavigationArrivalReviewCoordinator.shared.recoverAfterAppRestart()
+                let loaded = TripRecorderStore.shared.loadAll()
+                let archivedIds = Set(loaded.map(\.id))
+                let recoverRes = TripManualMarkerStore.shared.recoverUnboundLiveMarkersResult(archivedTripIds: archivedIds)
+                DispatchQueue.main.async {
+                    RideV3ExtensionStore.shared.reloadMetadataFromSidecarStore()
+                    self.applyReloadedTrips(loaded)
+                    let hasBlockingIncomplete = !restoreRecovery.blockingIncompleteTxIds.isEmpty
+                    self.isCloudSyncBlockedByIncompleteRestore = hasBlockingIncomplete
+                    if hasBlockingIncomplete {
+                        let detail = restoreRecovery.errors.joined(separator: "；")
+                        let fallbackMsg = "检测到 \(restoreRecovery.blockingIncompleteTxIds.count) 笔中断的备份恢复事务尚未完全回滚，已暂停云同步以防止未提交数据外泄，请点击重试恢复"
+                        self.tripPersistenceErrorBanner = detail.isEmpty ? fallbackMsg : "启动备份恢复清理异常（云同步已暂停）：\(detail)"
+                    } else if !restoreRecovery.errors.isEmpty {
+                        let detail = restoreRecovery.errors.joined(separator: "；")
+                        self.tripPersistenceErrorBanner = "启动备份恢复清理提示：\(detail)"
+                    }
+                    switch recoverRes {
+                    case .success(let boundCount):
+                        if boundCount > 0 || !restoreRecovery.recoveredTxIds.isEmpty {
+                            self.bumpManualMarkersRevision()
+                        }
+                    case .failure(let err):
+                        if self.tripPersistenceErrorBanner?.isEmpty != false {
+                            self.tripPersistenceErrorBanner = "启动补绑手动打点失败：\(err.localizedDescription)"
+                        }
+                    }
+                    if !hasBlockingIncomplete {
+                        Task { @MainActor in
+                            TripCloudFolderManager.shared.start()
+                        }
+                    }
+                }
+            }
         }
-        Task { @MainActor in
-            TripCloudFolderManager.shared.start()
+        reloadMBTilesStoreState()
+        let initialPack = mbtilesStore.selectedPack()
+        offlineWarmupCoordinator.syncProviderAndPack(
+            providerMode: mapTileProvider,
+            selectedPack: initialPack,
+            selectedPackFileURL: initialPack.map { mbtilesStore.managedFileURL(for: $0) },
+            clearEngineCache: false
+        )
+        offlineCorridorEngine.onStatusChange = { [weak self] st in
+            Task { @MainActor [weak self] in
+                self?.offlineCorridorWarmupStatus = st
+            }
+        }
+    }
+
+    /// Marks cloud sync as blocked after a runtime backup restore rollback failed to finish,
+    /// preserving `private(set)` encapsulation on `isCloudSyncBlockedByIncompleteRestore`.
+    func markBackupRestoreRollbackIncomplete(detail: String) {
+        isCloudSyncBlockedByIncompleteRestore = true
+        tripPersistenceErrorBanner = "备份恢复回滚未完成（云同步已暂停）：\(detail)"
+    }
+
+    /// Re-runs backup restore startup recovery on demand; once all blocking incomplete transactions are cleared,
+    /// lifts the sync gate and starts `TripCloudFolderManager.shared`.
+    func retryBackupRestoreStartupRecovery() {
+        tripIOQueue.async { [weak self] in
+            guard let self else { return }
+            let restoreRecovery = BackupRestorePreviewEngine.performStartupRecovery(
+                in: TripRecorderStore.shared,
+                sidecarStore: RideV3ExtensionStore.shared.sidecarStore,
+                manualMarkerStore: TripManualMarkerStore.shared,
+                vehicleProfileStore: VehicleProfileRegistryStore.shared,
+                syncGate: BackupRestoreSyncGate.shared
+            )
+            let loaded = TripRecorderStore.shared.loadAll()
+            DispatchQueue.main.async {
+                RideV3ExtensionStore.shared.reloadMetadataFromSidecarStore()
+                self.applyReloadedTrips(loaded)
+                let hasBlockingIncomplete = !restoreRecovery.blockingIncompleteTxIds.isEmpty
+                self.isCloudSyncBlockedByIncompleteRestore = hasBlockingIncomplete
+                if hasBlockingIncomplete {
+                    let detail = restoreRecovery.errors.joined(separator: "；")
+                    let fallbackMsg = "仍有 \(restoreRecovery.blockingIncompleteTxIds.count) 笔中断的备份恢复事务未能完成回滚，云同步保持暂停"
+                    self.tripPersistenceErrorBanner = detail.isEmpty ? fallbackMsg : "重试恢复清理仍未完成（云同步已暂停）：\(detail)"
+                } else {
+                    self.tripPersistenceErrorBanner = nil
+                    Task { @MainActor in
+                        TripCloudFolderManager.shared.start()
+                    }
+                }
+            }
         }
     }
 
@@ -537,6 +801,17 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                     monotonicUptime: monotonicUptime,
                     connectionGeneration: envelope.connectionGeneration,
                     deviceId: onlineUUID
+                )
+            }
+            .store(in: &controllerCancellables)
+
+        controller.$isStreamingToNinebot
+            .combineLatest(controller.$bleState)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] isStreaming, bleState in
+                self?.refreshDashboardLinkForNetworkState(
+                    isDashboardStreamActive: isStreaming,
+                    isVehicleBLEConnected: bleState.isConnected
                 )
             }
             .store(in: &controllerCancellables)
@@ -734,11 +1009,23 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 }
             }
         }
+        TripManualMarkerStore.shared.bindRideSessionAsync(tripId, toTripId: tripId) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if case .failure(let err) = result {
+                    self.tripPersistenceErrorBanner = "骑行归档绑定手动打点失败（已保留待重试）：\(err.localizedDescription)"
+                }
+                self.bumpManualMarkersRevision()
+            }
+        }
     }
 
     func applyReloadedTrips(_ loaded: [RecordedTrip]) {
         recordedTrips = loaded
         tripsContentRevision &+= 1
+        manualMarkersRevision &+= 1
+        undoableEdits = tripEditCoordinator.listUndoableEdits()
+        arrivalReviews = NavigationArrivalReviewStore.shared.loadAll()
         refreshNavEnergyBaseline(from: loaded)
     }
 
@@ -763,17 +1050,31 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 let empty = HistoricalEnergyBaseline()
                 self.cachedNavEnergyBaseline = empty
                 GlobalNavigationEnergyOverlay.cachedBaseline = empty
+                self.cachedEcoSpeedReport = nil
+                GlobalNavigationTargetSocOverlay.cachedEcoSpeedReport = nil
             }
+            let storeRev = TripRecorderStore.shared.currentMutationRevision
+            let cache = self.ecoSpeedAnalyticsCache
             self.tripIOQueue.async { [weak self] in
                 let baseline = NavigationEnergyPredictor.buildHistoricalBaseline(
                     trips: sourceTrips,
                     metadataByTripId: meta,
                     activeDeviceUUID: activeUUID
                 )
+                let ecoReport = cache.analyze(
+                    trips: sourceTrips,
+                    metadataByTripId: meta,
+                    timeRange: .last90Days,
+                    profileFilter: activeUUID,
+                    fallbackPackCapacityWh: nil,
+                    storeMutationRevision: storeRev
+                )
                 DispatchQueue.main.async {
                     guard let self, self.navEnergyBaselineGeneration == gen else { return }
                     self.cachedNavEnergyBaseline = baseline
                     GlobalNavigationEnergyOverlay.cachedBaseline = baseline
+                    self.cachedEcoSpeedReport = ecoReport
+                    GlobalNavigationTargetSocOverlay.cachedEcoSpeedReport = ecoReport
                 }
             }
         }
@@ -989,10 +1290,28 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         return delta.isFinite ? delta : 0.0
     }
 
-    /// 绑定上游 `DarkMapTileProcessor`，注入高清高德 / Apple Maps 切换器
+    /// 绑定上游 `DarkMapTileProcessor`，使用原子换代配置注入高清高德 / Apple Maps / 本地 MBTiles 与被动请求观测
     func bind(tileProcessor: DarkMapTileProcessor) {
         boundTileProcessor = tileProcessor
+        let tracker = networkReachabilityTracker
+        tileProcessor.networkPathEpochProvider = { tracker.currentPathEpoch }
+        tileProcessor.onFetchOutcome = { [weak self] succeeded, uptime, errorCategory, isOfflineSource, requestPathEpoch, performedRealNetworkRequest in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !isOfflineSource {
+                    self.mapNetworkConnectivityState = self.networkReachabilityTracker.recordNetworkRequestOutcome(
+                        succeeded: succeeded,
+                        uptimeSec: uptime,
+                        errorCategory: errorCategory,
+                        requestPathEpoch: requestPathEpoch,
+                        performedRealNetworkRequest: performedRealNetworkRequest
+                    )
+                }
+                self.refreshMapTileRuntimeStatus()
+            }
+        }
         applyTileProcessorBinding()
+        refreshMapTileRuntimeStatus()
     }
 
     private func applyTileProcessorBinding() {
@@ -1000,25 +1319,360 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         let mode = lock.withLock { _mapProvider }
         switch mode {
         case .amapStatic:
-            processor.allowKeylessCustomTile = false
-            processor.customTileFetcher = nil
+            processor.setProviderConfiguration(
+                DarkMapTileProcessor.TileProviderConfiguration(
+                    customTileFetcher: nil,
+                    richCustomTileFetcher: nil,
+                    allowKeylessCustomTile: false,
+                    disallowOnlineStaticFallback: false,
+                    isOfflineSource: false
+                )
+            )
         case .amapHD:
-            processor.allowKeylessCustomTile = true
             let hd = amapHDFetcher
-            processor.customTileFetcher = { cell, sizePx, styleMode in
-                await hd.fetchHDTile(cell: cell, sizePx: sizePx, styleMode: styleMode)
-            }
+            processor.setProviderConfiguration(
+                DarkMapTileProcessor.TileProviderConfiguration(
+                    customTileFetcher: nil,
+                    richCustomTileFetcher: { cell, sizePx, styleMode in
+                        let (img, didNet) = await hd.fetchHDTileWithNetworkFact(cell: cell, sizePx: sizePx, styleMode: styleMode)
+                        if let img {
+                            return .hit(image: img, partialMissingSubTiles: 0, performedRealNetworkRequest: didNet)
+                        }
+                        return .missing(reason: nil, performedRealNetworkRequest: didNet)
+                    },
+                    allowKeylessCustomTile: true,
+                    disallowOnlineStaticFallback: false,
+                    isOfflineSource: false
+                )
+            )
         case .appleMaps:
-            processor.allowKeylessCustomTile = true
             let apple = appleMapProvider
             let hdFallback = amapHDFetcher
-            processor.customTileFetcher = { cell, sizePx, styleMode in
-                if let img = await apple.fetchAppleTile(cell: cell, sizePx: sizePx, styleMode: styleMode) {
-                    return img
+            processor.setProviderConfiguration(
+                DarkMapTileProcessor.TileProviderConfiguration(
+                    customTileFetcher: nil,
+                    richCustomTileFetcher: { cell, sizePx, styleMode in
+                        if let img = await apple.fetchAppleTile(cell: cell, sizePx: sizePx, styleMode: styleMode) {
+                            // Apple MapKit 系统快照可能来自系统缓存，不能证明本次必然联网
+                            return .hit(image: img, partialMissingSubTiles: 0, performedRealNetworkRequest: false)
+                        }
+                        // 回退高德 HD 前必须先检查取消，防止切到离线源后追加发起网络请求
+                        guard !Task.isCancelled else {
+                            return .missing(reason: nil, performedRealNetworkRequest: false)
+                        }
+                        let (hdImg, didNet) = await hdFallback.fetchHDTileWithNetworkFact(cell: cell, sizePx: sizePx, styleMode: styleMode)
+                        if let hdImg {
+                            return .hit(image: hdImg, partialMissingSubTiles: 0, performedRealNetworkRequest: didNet)
+                        }
+                        return .missing(reason: nil, performedRealNetworkRequest: didNet)
+                    },
+                    allowKeylessCustomTile: true,
+                    disallowOnlineStaticFallback: false,
+                    isOfflineSource: false
+                )
+            )
+        case .localMBTiles:
+            // 本地离线底图源：原子配置 disallowOnlineStaticFallback = true + isOfflineSource = true，
+            // 通过 richCustomTileFetcher 返回缺图原因与部分缺图计数，严禁静默回退联网或重复计数。
+            let store = mbtilesStore
+            let engine = offlineCorridorEngine
+            processor.setProviderConfiguration(
+                DarkMapTileProcessor.TileProviderConfiguration(
+                    customTileFetcher: nil,
+                    richCustomTileFetcher: { cell, sizePx, styleMode in
+                        guard let pack = store.selectedPack() else {
+                            return .missing(reason: "尚未导入或选中本地 MBTiles 离线包，已降级为矢量路线（未联网）", performedRealNetworkRequest: false)
+                        }
+                        let fileURL = store.managedFileURL(for: pack)
+                        let res = engine.resolveRealtimeTile(
+                            pack: pack,
+                            packFileURL: fileURL,
+                            cell: cell,
+                            sizePx: sizePx,
+                            styleMode: styleMode
+                        )
+                        switch res {
+                        case .hit(let img, _, _, let partialMissing):
+                            return .hit(image: img, partialMissingSubTiles: partialMissing, performedRealNetworkRequest: false)
+                        case .missing(let reason):
+                            return .missing(reason: reason, performedRealNetworkRequest: false)
+                        }
+                    },
+                    allowKeylessCustomTile: true,
+                    disallowOnlineStaticFallback: true,
+                    isOfflineSource: true
+                )
+            )
+        }
+    }
+
+    // MARK: - F08 网络/热点分类（路径换代隔离）与本地 MBTiles 生命周期
+
+    func refreshMapTileRuntimeStatus() {
+        if let processor = boundTileProcessor {
+            mapTileRuntimeStatus = processor.runtimeStatus
+        }
+        mapNetworkConnectivityState = networkReachabilityTracker.currentState(at: ProcessInfo.processInfo.systemUptime)
+    }
+
+    func updateMapNetworkPathSnapshot(
+        pathSatisfied: Bool,
+        usesWifi: Bool,
+        usesCellular: Bool,
+        isExpensive: Bool,
+        isConstrained: Bool,
+        wifiIPv4: String?,
+        configuredDashboardTargetIP: String?,
+        isDashboardStreamActive: Bool,
+        isVehicleBLEConnected: Bool
+    ) {
+        mapNetworkConnectivityState = networkReachabilityTracker.updatePath(
+            pathSatisfied: pathSatisfied,
+            usesWifi: usesWifi,
+            usesCellular: usesCellular,
+            isExpensive: isExpensive,
+            isConstrained: isConstrained,
+            wifiIPv4: wifiIPv4,
+            configuredDashboardTargetIP: configuredDashboardTargetIP,
+            isDashboardStreamActive: isDashboardStreamActive,
+            isVehicleBLEConnected: isVehicleBLEConnected,
+            nowUptimeSec: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    func refreshDashboardLinkForNetworkState(
+        isDashboardStreamActive: Bool,
+        isVehicleBLEConnected: Bool
+    ) {
+        mapNetworkConnectivityState = networkReachabilityTracker.updateDashboardLinkState(
+            isDashboardStreamActive: isDashboardStreamActive,
+            isVehicleBLEConnected: isVehicleBLEConnected,
+            nowUptimeSec: ProcessInfo.processInfo.systemUptime
+        )
+    }
+
+    /// 仅当处于 `.localMBTiles` 模式时在后台预热沿途有界窗口；无论当前底图源为何均由 coordinator 串行记录活跃路线。
+    func triggerOfflineCorridorWarmupIfApplicable(
+        route: NavigationRoute,
+        currentPositionGcj02: NavigationGeoPoint? = nil,
+        fullScreenCoverage: Bool,
+        isLightAppearance: Bool,
+        isReroute: Bool
+    ) {
+        let sel = mbtilesStore.selectedPack()
+        offlineWarmupCoordinator.syncProviderAndPack(
+            providerMode: mapTileProvider,
+            selectedPack: sel,
+            selectedPackFileURL: sel.map { mbtilesStore.managedFileURL(for: $0) },
+            clearEngineCache: false
+        )
+        _ = offlineWarmupCoordinator.handleRouteStartOrReroute(
+            route: route,
+            currentPositionGcj02: currentPositionGcj02,
+            fullScreenCoverage: fullScreenCoverage,
+            isLightAppearance: isLightAppearance,
+            isReroute: isReroute
+        )
+    }
+
+    /// 供 `NinebotDash.render` 逐帧调用：O(1) 合并投递最新样本，绝不等待、绝不无锁读写主线程状态。
+    func advanceOfflineCorridorWarmupIfNeeded(
+        currentPositionGcj02: NavigationGeoPoint,
+        fullScreenCoverage: Bool,
+        isLightAppearance: Bool
+    ) {
+        offlineWarmupCoordinator.submitRenderProgressSample(
+            currentPositionGcj02: currentPositionGcj02,
+            fullScreenCoverage: fullScreenCoverage,
+            isLightAppearance: isLightAppearance
+        )
+    }
+
+    /// 导航结束或到达终点时调用：递增导航代次并清空活跃路线与预热会话。
+    func stopOfflineCorridorWarmup() {
+        offlineWarmupCoordinator.handleNavigationStopped()
+    }
+
+    /// 用户主动在 UI 取消本路线预热：当前导航（含偏航与骑行推进）绝不复活，直到下一次新导航。
+    func cancelOfflineCorridorWarmupByUser() {
+        offlineWarmupCoordinator.handleUserCancelledWarmup()
+    }
+
+    func reloadMBTilesStoreState() {
+        mbtilesPacks = mbtilesStore.allPacks()
+        selectedMBTilesPackId = mbtilesStore.selectedPack()?.id
+        mbtilesStorageState = mbtilesStore.storageState
+        mbtilesTotalUsedBytes = mbtilesStore.totalUsedBytes()
+        mbtilesPendingCleanupFiles = mbtilesStore.pendingCleanupFiles()
+        mbtilesReclaimableBytes = mbtilesStore.reclaimablePendingCleanupBytes()
+        offlineCorridorWarmupStatus = offlineCorridorEngine.status
+    }
+
+    func retryMBTilesPendingCleanups() {
+        switch mbtilesStore.retryPendingCleanups() {
+        case .success:
+            mbtilesImportError = nil
+        case .failure(let err):
+            mbtilesImportError = err.localizedDescription
+        }
+        reloadMBTilesStoreState()
+    }
+
+    var mbtilesQuotaBytes: Int64 {
+        mbtilesStore.maxTotalStorageBytes
+    }
+
+    func importLocalMBTiles(from sourceURL: URL) {
+        guard !mbtilesImportInProgress else { return }
+        mbtilesImportInProgress = true
+        mbtilesImportProgress = 0.0
+        mbtilesImportError = nil
+        mbtilesLastFailedSourceURL = nil
+        mbtilesImportCancelLock.withLock { mbtilesImportCancelledFlag = false }
+
+        let store = mbtilesStore
+        mbtilesImportTask = Task.detached(priority: .utility) { [weak self] in
+            let needsSecurityScope = sourceURL.startAccessingSecurityScopedResource()
+            defer {
+                if needsSecurityScope {
+                    sourceURL.stopAccessingSecurityScopedResource()
                 }
-                return await hdFallback.fetchHDTile(cell: cell, sizePx: sizePx, styleMode: styleMode)
+            }
+            let result = store.importPack(
+                from: sourceURL,
+                progress: { [weak self] pct in
+                    Task { @MainActor [weak self] in
+                        self?.mbtilesImportProgress = pct
+                    }
+                },
+                isCancelled: { [weak self] in
+                    guard let self else { return true }
+                    return self.mbtilesImportCancelLock.withLock { self.mbtilesImportCancelledFlag }
+                }
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.mbtilesImportInProgress = false
+                self.mbtilesImportTask = nil
+                switch result {
+                case .success:
+                    self.mbtilesImportProgress = 1.0
+                    self.mbtilesImportError = nil
+                    self.mbtilesLastFailedSourceURL = nil
+                    self.reloadMBTilesStoreState()
+                    let sel = self.mbtilesStore.selectedPack()
+                    self.boundTileProcessor?.clearCache()
+                    self.offlineWarmupCoordinator.syncProviderAndPack(
+                        providerMode: self.mapTileProvider,
+                        selectedPack: sel,
+                        selectedPackFileURL: sel.map { self.mbtilesStore.managedFileURL(for: $0) },
+                        clearEngineCache: true
+                    )
+                    self.refreshMapTileRuntimeStatus()
+                case .failure(let err):
+                    self.mbtilesImportProgress = 0.0
+                    self.mbtilesImportError = err.localizedDescription
+                    if case .cancelled = err {
+                        self.mbtilesLastFailedSourceURL = nil
+                    } else {
+                        self.mbtilesLastFailedSourceURL = sourceURL
+                    }
+                    self.reloadMBTilesStoreState()
+                }
             }
         }
+    }
+
+    func cancelMBTilesImport() {
+        mbtilesImportCancelLock.withLock { mbtilesImportCancelledFlag = true }
+        mbtilesImportTask?.cancel()
+    }
+
+    func retryLastFailedMBTilesImport() {
+        guard let url = mbtilesLastFailedSourceURL else { return }
+        importLocalMBTiles(from: url)
+    }
+
+    func selectMBTilesPack(id: String?) {
+        switch mbtilesStore.selectPack(id: id) {
+        case .success:
+            mbtilesImportError = nil
+            reloadMBTilesStoreState()
+            let sel = mbtilesStore.selectedPack()
+            boundTileProcessor?.clearCache()
+            offlineWarmupCoordinator.syncProviderAndPack(
+                providerMode: mapTileProvider,
+                selectedPack: sel,
+                selectedPackFileURL: sel.map { mbtilesStore.managedFileURL(for: $0) },
+                clearEngineCache: true
+            )
+            refreshMapTileRuntimeStatus()
+        case .failure(let err):
+            mbtilesImportError = err.localizedDescription
+        }
+    }
+
+    func updateMBTilesPackCRS(packId: String, crs: MBTilesCoordinateSystem) {
+        switch mbtilesStore.updateCoordinateSystem(packId: packId, crs: crs) {
+        case .success:
+            mbtilesImportError = nil
+            reloadMBTilesStoreState()
+            let sel = mbtilesStore.selectedPack()
+            boundTileProcessor?.clearCache()
+            offlineWarmupCoordinator.syncProviderAndPack(
+                providerMode: mapTileProvider,
+                selectedPack: sel,
+                selectedPackFileURL: sel.map { mbtilesStore.managedFileURL(for: $0) },
+                clearEngineCache: true
+            )
+            refreshMapTileRuntimeStatus()
+        case .failure(let err):
+            mbtilesImportError = err.localizedDescription
+        }
+    }
+
+    func deleteMBTilesPack(id: String) {
+        switch mbtilesStore.deletePack(id: id) {
+        case .success:
+            mbtilesImportError = nil
+        case .failure(let err):
+            mbtilesImportError = err.localizedDescription
+        }
+        reloadMBTilesStoreState()
+        let sel = mbtilesStore.selectedPack()
+        let affectedActive = offlineWarmupCoordinator.handlePackDeleted(
+            deletedPackId: id,
+            newSelectedPack: sel,
+            newSelectedPackFileURL: sel.map { mbtilesStore.managedFileURL(for: $0) }
+        )
+        if affectedActive {
+            boundTileProcessor?.clearCache()
+        }
+        refreshMapTileRuntimeStatus()
+    }
+
+    func clearAllMBTilesPacks() {
+        switch mbtilesStore.clearAllPacks() {
+        case .success:
+            mbtilesImportError = nil
+        case .failure(let err):
+            mbtilesImportError = err.localizedDescription
+        }
+        reloadMBTilesStoreState()
+        offlineWarmupCoordinator.syncProviderAndPack(
+            providerMode: mapTileProvider,
+            selectedPack: nil,
+            selectedPackFileURL: nil,
+            clearEngineCache: true
+        )
+        boundTileProcessor?.clearCache()
+        refreshMapTileRuntimeStatus()
+    }
+
+    func clearSessionMapTileCache() {
+        boundTileProcessor?.clearCache()
+        offlineCorridorEngine.clearCacheAndCancel()
+        refreshMapTileRuntimeStatus()
     }
 
     /// 使用唯一真源解析当前目标设备，并在目标变化时自动刷新表单（未配置则清零为未确认默认，防止串写）。
