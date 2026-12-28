@@ -491,13 +491,13 @@ fun BatterySettingsSheet(
                                 }
                                 val extra = buildList {
                                     t.temperaturesC.maxOrNull()?.let {
-                                        val label = if (t.detectedKind == BMSKind.LANBAO || t.detectedKind == BMSKind.LUXING) "温度" else "电芯"
+                                        val label = if (t.detectedKind == BMSKind.LANBAO || t.detectedKind == BMSKind.LUXING || t.detectedKind == BMSKind.LSD) "温度" else "电芯"
                                         add(String.format(Locale.US, "%s %.1f°C", label, it))
                                     }
                                     t.mosfetTempC?.let { add(String.format(Locale.US, "MOS %.1f°C", it)) }
                                     if (t.faultSummary != null) {
                                         add("告警：${t.faultSummary}")
-                                    } else if (t.detectedKind != BMSKind.LANBAO && t.detectedKind != BMSKind.LUXING) {
+                                    } else if (t.detectedKind != BMSKind.LANBAO && t.detectedKind != BMSKind.LUXING && t.detectedKind != BMSKind.LSD) {
                                         add("保护状态正常")
                                     }
                                 }

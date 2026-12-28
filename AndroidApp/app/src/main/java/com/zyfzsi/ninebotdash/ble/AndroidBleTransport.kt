@@ -2194,6 +2194,8 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
 
     @SuppressLint("MissingPermission")
     private fun cleanupControllerGatt(closeGatt: Boolean) {
+        controllerMtuNegotiation?.cancel()
+        controllerMtuNegotiation = null
         controllerServiceDiscoveryWatchdogFuture?.cancel(false)
         controllerServiceDiscoveryWatchdogFuture = null
         controllerSavedMacFallbackFuture?.cancel(false)
@@ -2248,7 +2250,6 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     if (skipMtu) {
                         // Many FarDriver HM-10/BT05 modules stall on requestMtu(247); discover directly.
                         controllerChannelAdapter.onLog?.invoke("外接控制器物理建链成功（跳过 MTU 协商直连模式），开始发现 GATT 服务…")
-                        startControllerServiceDiscoveryOnce(gatt)
                     } else {
                         val useLowPowerPriority = lowPowerConnectionPriority
                         val priority = if (useLowPowerPriority) {
@@ -2258,17 +2259,32 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                         }
                         controllerChannelAdapter.onLog?.invoke(
                             if (useLowPowerPriority) {
-                                "外接控制器物理建链成功（后台待机模式），请求平衡优先级并发现服务…"
+                                "外接控制器物理建链成功（后台待机模式），请求平衡优先级与 MTU=247…"
                             } else {
-                                "外接控制器物理建链成功，请求高优先级并发现服务…"
+                                "外接控制器物理建链成功，请求高优先级与 MTU=247…"
                             }
                         )
                         val accepted = runCatching { gatt.requestConnectionPriority(priority) }.getOrDefault(false)
                         if (accepted) {
                             controllerGattLowPowerPriorityApplied = useLowPowerPriority
                         }
-                        startControllerServiceDiscoveryOnce(gatt)
                     }
+                    controllerMtuNegotiation?.cancel()
+                    val negotiation = ControllerMtuNegotiation(
+                        requestMtu = { mtu -> gatt.requestMtu(mtu) },
+                        scheduleTimeout = { delayMs, action ->
+                            val future = worker.schedule({ action() }, delayMs, TimeUnit.MILLISECONDS)
+                            val cancellation: () -> Unit = {
+                                future.cancel(false)
+                                Unit
+                            }
+                            cancellation
+                        },
+                        discoverServices = { startControllerServiceDiscoveryOnce(gatt) },
+                        onLog = { controllerChannelAdapter.onLog?.invoke(it) }
+                    )
+                    controllerMtuNegotiation = negotiation
+                    negotiation.start(skipRequest = skipMtu)
                 }
             } else {
                 worker.execute {
@@ -2277,6 +2293,15 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
                     val reason = if (status == BluetoothGatt.GATT_SUCCESS) "控制器蓝牙已断开" else "控制器建链失败 (status=$status)"
                     controllerChannelAdapter.onDisconnected?.invoke(attemptToken, reason)
                 }
+            }
+        }
+
+        @SuppressLint("MissingPermission")
+        override fun onMtuChanged(gatt: BluetoothGatt, mtu: Int, status: Int) {
+            if (gatt != controllerGatt) return
+            worker.execute {
+                if (gatt != controllerGatt) return@execute
+                controllerMtuNegotiation?.onMtuChanged(mtu, status == BluetoothGatt.GATT_SUCCESS)
             }
         }
 

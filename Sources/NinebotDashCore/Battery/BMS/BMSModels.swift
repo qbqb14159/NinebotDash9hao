@@ -18,6 +18,7 @@ public enum BMSKind: String, CaseIterable, Codable, Sendable, Identifiable {
     case yanyang = "yanyang"
     case lanbao = "lanbao"
     case luxing = "luxing"
+    case lsd = "lsd"
 
     public var id: String { rawValue }
 
@@ -32,6 +33,7 @@ public enum BMSKind: String, CaseIterable, Codable, Sendable, Identifiable {
         case .yanyang: return "彦阳 BMS (YYBMS)"
         case .lanbao: return "蓝宝计量板 (Lanbao)"
         case .luxing: return "陆行电量计 (LuXing)"
+        case .lsd: return "里德计量器 (e管家)"
         }
     }
 
@@ -46,12 +48,13 @@ public enum BMSKind: String, CaseIterable, Codable, Sendable, Identifiable {
         case .yanyang: return "彦阳"
         case .lanbao: return "蓝宝"
         case .luxing: return "陆行"
+        case .lsd: return "里德"
         }
     }
 
     public var subtitle: String {
         switch self {
-        case .auto: return "建链后自动探测极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝 / 陆行协议（改蓝牙名亦可识别）"
+        case .auto: return "建链后自动探测极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝 / 陆行 / 里德计量器协议（改蓝牙名亦可识别）"
         case .jikong: return "支持极空 JK02 24S 与 32S 主动均衡板（自动识别固件版本偏移）"
         case .jbd: return "支持嘉佰达 / 小象 / LLT Power / Overkill 保护板（兼容 0.01A/0.1A 量纲）"
         case .ant: return "自动读取新旧蚂蚁协议，支持 FFE0/FFE1、FFE2/FFE3、FFE4/FFE5 与 FFF0/FFF3-FFF4 备用通道"
@@ -60,11 +63,12 @@ public enum BMSKind: String, CaseIterable, Codable, Sendable, Identifiable {
         case .yanyang: return "支持武汉彦阳 YYBMS / Heltec 智能保护板（BLE Modbus RTU 只读协议）"
         case .lanbao: return "支持蓝宝（BLUEBABE）FA50 双表蓝牙计量模块（兼容中继 BMS 单体/压差，支持自定义匹配码）"
         case .luxing: return "支持陆行（EM2APP / EM02）蓝牙电量计（Modbus RTU 只读协议，兼容中继 BMS 单体与温度）"
+        case .lsd: return "支持里德（LDEMO / LM2xxx）LSD 帧蓝牙计量器，适配极核 AE5 等车型（e管家 FF00 只读协议，兼容实时电压 / 电流 / SOC / 容量 / 温度）"
         }
     }
 
     public static var concreteKinds: [BMSKind] {
-        [.jikong, .jbd, .ant, .daly, .tianpower, .yanyang, .lanbao, .luxing]
+        [.jikong, .jbd, .ant, .daly, .tianpower, .yanyang, .lanbao, .luxing, .lsd]
     }
 }
 
