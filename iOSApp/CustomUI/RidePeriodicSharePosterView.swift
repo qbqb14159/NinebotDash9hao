@@ -247,7 +247,7 @@ struct RidePeriodicSharePosterView: View {
                 } else {
                     posterTile("累计爬升", String(format: "+%.0f m", s.totalElevationGainMeters), primaryText, secondaryText, tileBg)
                 }
-                posterTile("最高极速", s.maxSpeedKmh.map { String(format: "%.1f km/h", $0) } ?? "--", primaryText, secondaryText, tileBg)
+                posterTile("最高车速", s.maxSpeedKmh.map { String(format: "%.1f km/h", $0) } ?? "--", primaryText, secondaryText, tileBg)
             }
 
             // Mini Trend Bar Chart

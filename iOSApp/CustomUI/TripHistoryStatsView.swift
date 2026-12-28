@@ -143,13 +143,13 @@ struct TripHistoryStatsView: View {
                     .padding(.vertical, 30)
             }
         }
-        .task(id: "\(customStore.recordedTrips.count)-\(selectedPeriodIndex)-\(selectedTagFilter)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.manualRoutes.count)") {
+        .task(id: "\(customStore.tripsContentRevision)-\(extStore.metadataRevision)-\(selectedPeriodIndex)-\(selectedTagFilter)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.manualRoutes.count)") {
             await recompute()
         }
     }
 
     private func recompute() async {
-        let trips = customStore.recordedTrips
+        let trips = customStore.historyTrips
         let period = selectedPeriod
         let filter = RideHistoryFilter(vehicleOrTag: selectedTagFilter.isEmpty ? nil : selectedTagFilter)
         let meta = extStore.metadataByTripId
@@ -168,6 +168,7 @@ struct TripHistoryStatsView: View {
             return (stats, routes)
         }.value
 
+        guard !Task.isCancelled else { return }
         self.report = result.0
         self.commonRoutes = result.1
     }
@@ -428,12 +429,49 @@ struct TripHistoryStatsView: View {
 
 // MARK: - Phase 7: Vehicle & Extensions Tab (Battery Health Trend, Mod Compare, Maintenance, Electricity Tariff)
 
+struct TripCellDeltaPeak: Sendable {
+    let event: RideCellDeltaEvent
+    var category: String { event == .sustained ? "持续高压差" : "压差尖峰" }
+    let millivolts: Int
+    let sample: TripTrackPoint?
+
+    var details: String {
+        guard let sample else { return "未记录峰值采样，时间和位置未知" }
+        let time = Date(timeIntervalSince1970: sample.timestamp).formatted(date: .numeric, time: .standard)
+        return sample.hasValidCoordinate ? time : "\(time) · 该点无定位"
+    }
+}
+
+private struct CellDeltaAlert: Identifiable, Sendable {
+    let trip: RecordedTrip
+    let peak: TripCellDeltaPeak
+    var id: String { trip.id }
+
+    static func alerts(for trips: [RecordedTrip], health: RideBatteryLongTermHealthSummary) -> [Self] {
+        guard health.weakCellAlertCount + health.cellDeltaSpikeCount > 0 else { return [] }
+        var peaks: [String: (Int, RideCellDeltaEvent)] = [:]
+        for point in health.points {
+            if let peak = point.maxCellDeltaMv, let event = point.cellDeltaEvent {
+                peaks[point.tripId] = (peak, event)
+            }
+        }
+        return trips.compactMap { trip -> Self? in
+            guard let (peak, event) = peaks[trip.id] else { return nil }
+            // The archive can retain a peak not present in the saved track.
+            let sample = trip.trackPoints.first {
+                $0.cellDeltaMv == peak && $0.timestamp.isFinite && $0.timestamp > 0
+            }
+            return Self(trip: trip, peak: TripCellDeltaPeak(event: event, millivolts: peak, sample: sample))
+        }.sorted { $0.trip.summary.startedAt > $1.trip.summary.startedAt }
+    }
+}
+
 struct TripVehicleExtensionsView: View {
     @ObservedObject var customStore: CustomFeatureStore
     @ObservedObject var extStore: RideV3ExtensionStore
 
     @State private var selectedBatteryFilter: String = ""
-    @State private var healthSummary: RideBatteryLongTermHealthSummary?
+    @State private var batteryHealth: (filter: String, summary: RideBatteryLongTermHealthSummary, alerts: [CellDeltaAlert])?
     @State private var newMaintTitle = ""
     @State private var newMaintInterval = "1000"
     @State private var showAddMaint = false
@@ -443,37 +481,29 @@ struct TripVehicleExtensionsView: View {
     }
 
     private var healthTaskKey: String {
-        let metaSig = extStore.metadataByTripId.keys.sorted().map { id -> String in
-            let m = extStore.metadataByTripId[id]
-            let lbl = m?.batterySnapshotLabel ?? ""
-            let uuid = m?.batteryDeviceUUID ?? ""
-            let wh = m?.batteryNominalWh.map { String(format: "%.1f", $0) } ?? ""
-            let ah = m?.batteryCapacityAh.map { String(format: "%.1f", $0) } ?? ""
-            let v = m?.batteryNominalVoltageV.map { String(format: "%.1f", $0) } ?? ""
-            return "\(id):\(lbl):\(uuid):\(wh):\(ah):\(v)"
-        }.joined(separator: "|")
-        return "\(customStore.recordedTrips.count)-\(selectedBatteryFilter)-\(metaSig.hashValue)"
+        "\(customStore.tripsContentRevision)-\(selectedBatteryFilter)-\(extStore.metadataRevision)"
     }
 
     private func recomputeBatteryHealth() async {
         let trips = customStore.recordedTrips
         let meta = extStore.metadataByTripId
-        let filter = selectedBatteryFilter.isEmpty ? nil : selectedBatteryFilter
+        let filter = selectedBatteryFilter
         let computed = await Task.detached(priority: .userInitiated) {
-            RideProAnalyzer.analyzeBatteryLongTermHealth(
+            let summary = RideProAnalyzer.analyzeBatteryLongTermHealth(
                 trips: trips,
                 nominalPackWh: nil,
                 metadataByTripId: meta,
-                selectedBatteryLabel: filter
+                selectedBatteryLabel: filter.isEmpty ? nil : filter
             )
+            return (filter: filter, summary: summary, alerts: CellDeltaAlert.alerts(for: trips, health: summary))
         }.value
         guard !Task.isCancelled else { return }
-        self.healthSummary = computed
+        batteryHealth = computed
     }
 
     private var modComparisonGroups: [(tag: String, count: Int, avgWhPerKm: Double?, maxSpeed: Double)] {
         var grouped: [String: [RecordedTrip]] = [:]
-        for t in customStore.recordedTrips {
+        for t in customStore.historyTrips {
             if let mod = extStore.metadata(for: t.id).modTag, !mod.isEmpty {
                 grouped[mod, default: []].append(t)
             }
@@ -530,11 +560,12 @@ struct TripVehicleExtensionsView: View {
 
     private var batteryHealthTrendCard: some View {
         let knownBatteries = extStore.allKnownBatteryLabels
+        let health = batteryHealth?.filter == selectedBatteryFilter ? batteryHealth : nil
         return VStack(alignment: .leading, spacing: 10) {
             CustomCardHeader(
                 title: "电池长期健康趋势",
                 systemImage: "battery.100.bolt",
-                trailingText: healthSummary.map { "\($0.tripCount) 趟样本" } ?? "计算中…",
+                trailingText: health.map { "\($0.summary.tripCount) 趟样本" } ?? "计算中…",
                 tint: .orange
             )
 
@@ -568,22 +599,13 @@ struct TripVehicleExtensionsView: View {
                 }
             }
 
-            if let h = healthSummary {
-                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
+            if let health {
+                let h = health.summary
+                LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("等效满循环").font(.caption2).foregroundStyle(.secondary)
                         Text(h.equivalentFullCycles.map { String(format: "%.1f 次", $0) } ?? "需确认容量")
                             .font(.caption.weight(.bold).monospacedDigit())
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(8)
-                    .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("压差 ≥50mV").font(.caption2).foregroundStyle(.secondary)
-                        Text("\(h.weakCellAlertCount) 趟")
-                            .font(.caption.weight(.bold).monospacedDigit())
-                            .foregroundStyle(h.weakCellAlertCount > 0 ? .orange : .green)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
@@ -598,8 +620,12 @@ struct TripVehicleExtensionsView: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(8)
                     .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+                    deltaLink(.spike, count: h.cellDeltaSpikeCount, alerts: health.alerts, filter: health.filter)
+                    deltaLink(.sustained, count: h.weakCellAlertCount, alerts: health.alerts, filter: health.filter)
                 }
 
+                Text("压差 ≥50 mV：连续至少 3 次读数、跨度至少 4 秒才计入持续高压差。其余计入尖峰，同一趟只计一次。")
+                    .font(.caption2).foregroundStyle(.secondary)
                 Text(h.note)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -612,6 +638,52 @@ struct TripVehicleExtensionsView: View {
         }
         .padding(14)
         .customNativeCard()
+    }
+
+    private func deltaLink(_ event: RideCellDeltaEvent, count: Int, alerts: [CellDeltaAlert], filter: String) -> some View {
+        let title = event == .sustained ? "持续高压差" : "压差尖峰"
+        return NavigationLink {
+            cellDeltaAlertList(alerts.filter { $0.peak.event == event }, filter: filter, title: title)
+        } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title).font(.caption2).foregroundStyle(.secondary)
+                    Text("\(count) 趟")
+                        .font(.caption.weight(.bold).monospacedDigit())
+                        .foregroundStyle(count == 0 ? Color.secondary : (event == .sustained ? .orange : .blue))
+                }
+                Spacer()
+                Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+            }
+            .padding(8)
+            .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 8))
+        }.buttonStyle(.plain)
+    }
+
+    private func cellDeltaAlertList(_ alerts: [CellDeltaAlert], filter: String, title: String) -> some View {
+        List {
+            Section(filter.isEmpty ? "全部电池" : filter) {
+                if alerts.isEmpty {
+                    Text("当前筛选下没有\(title)记录").foregroundStyle(.secondary)
+                }
+                ForEach(alerts) { alert in
+                    NavigationLink {
+                        TripDetailView(trip: alert.trip, customStore: customStore, cellDeltaPeak: alert.peak)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("\(TripHistoryView.formatDateHeader(alert.trip.summary.startedAt)) 出发")
+                                .font(.subheadline.weight(.semibold))
+                            Text("峰值 \(alert.peak.millivolts) mV")
+                                .font(.subheadline.bold().monospacedDigit())
+                                .foregroundStyle(.orange)
+                            Text(alert.peak.details).font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+        }
+        .navigationTitle(title)
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var modComparisonCard: some View {

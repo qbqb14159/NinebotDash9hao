@@ -103,7 +103,7 @@ struct TripSharePosterView: View {
                                 Text(failMsg)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
-                                    .lineLimit(2)
+                                    .fixedSize(horizontal: false, vertical: true)
                                 Spacer()
                                 Button("重试") {
                                     retryNonce &+= 1
@@ -317,7 +317,7 @@ struct TripSharePosterView: View {
 
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 10) {
                 posterMetric("平均车速", String(format: "%.1f km/h", s.avgSpeedKmh))
-                posterMetric("最高极速", String(format: "%.1f km/h", s.maxSpeedKmh))
+                posterMetric("最高车速", String(format: "%.1f km/h", s.maxSpeedKmh))
                 posterMetric("平均能耗", s.avgWhPerKm.map { String(format: "%.1f Wh/km", $0) } ?? "--")
                 posterMetric("峰值功率", "\(Int(s.peakPowerWatts.rounded())) W")
                 posterMetric("累计爬升", s.elevationGainMeters.map { String(format: "+%.0f m", $0) } ?? "--")
@@ -441,17 +441,20 @@ struct TripSharePosterView: View {
             span: MKCoordinateSpan(latitudeDelta: latDelta, longitudeDelta: lonDelta)
         )
         options.size = snapshotSize
-        options.scale = 3.0
         options.traitCollection = UITraitCollection(userInterfaceStyle: .dark)
         options.pointOfInterestFilter = .excludingAll
         options.showsBuildings = false
 
-        let snapshotter = MKMapSnapshotter(options: options)
         do {
-            let snapshot: MKMapSnapshotter.Snapshot = try await withTaskCancellationHandler {
-                try await snapshotter.start()
-            } onCancel: {
-                snapshotter.cancel()
+            let snapshot = try await PosterMapLoader.load { scale in
+                guard key == snapshotKey else { throw CancellationError() }
+                options.scale = scale
+                let snapshotter = MKMapSnapshotter(options: options)
+                return try await withTaskCancellationHandler {
+                    try await snapshotter.start()
+                } onCancel: {
+                    snapshotter.cancel()
+                }
             }
             guard !Task.isCancelled, key == snapshotKey else {
                 backdropState.handleCancellation(requestID: requestID)
@@ -522,11 +525,45 @@ struct TripSharePosterView: View {
         } catch {
             if Task.isCancelled || key != snapshotKey {
                 backdropState.handleCancellation(requestID: requestID)
-            } else if backdropState.completeFailure(requestID: requestID, message: error.localizedDescription) {
+            } else if backdropState.completeFailure(requestID: requestID, message: PosterMapLoader.message(for: error)) {
                 mapSnapshotImage = nil
                 mapSnapshotSegments = []
             }
         }
+    }
+}
+
+@MainActor
+private enum PosterMapLoader {
+    static func load<T>(_ snapshot: @MainActor (CGFloat) async throws -> T) async throws -> T {
+        try Task.checkCancellation()
+        do {
+            return try await snapshot(3)
+        } catch {
+            let serverFailure = (error as? MKError)?.code == .serverFailure
+            let networkCode = (error as? URLError)?.code
+            guard serverFailure || networkCode == .timedOut || networkCode == .networkConnectionLost else {
+                throw error
+            }
+            // Keep the same point canvas and privacy projection, but request fewer pixels.
+            try await Task.sleep(nanoseconds: 1_000_000_000)
+            try Task.checkCancellation()
+            return try await snapshot(2)
+        }
+    }
+
+    static func message(for error: Error) -> String {
+        if let mapError = error as? MKError {
+            switch mapError.code {
+            case .serverFailure: return "Apple 地图暂时无法提供底图，请稍后重试"
+            case .loadingThrottled: return "Apple 地图请求频繁，请稍后重试"
+            default: break
+            }
+        }
+        if error is URLError {
+            return "无法连接 Apple 地图，请检查网络后重试"
+        }
+        return "海报底图加载失败，请重试或仅导出轨迹"
     }
 }
 

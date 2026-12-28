@@ -652,7 +652,11 @@ object TripRangeSelectionEngine {
         val summary = recomputed.summary
 
         // 2. Build transient in-memory sub-trip (original trip strictly untouched)
-        val subTrip = RideAnalyticsTrip(summary = summary, trackPoints = slicedPoints)
+        val subTrip = RideAnalyticsTrip(
+            summary = summary,
+            trackPoints = slicedPoints,
+            segmentStartIndices = if (segmentRanges.size > 1) segmentRanges.mapTo(mutableSetOf()) { it.first } else emptySet()
+        )
 
         // 3. Reuse existing ride analyzers
         val batteryReport = RideBatteryAnalyzer.analyze(subTrip, config = batteryConfig)
@@ -1010,13 +1014,15 @@ object TripRangeSelectionEngine {
                 }
             }
         } else {
-            segSourceIds = listOf(trip.id)
+            var segment = 0
             for (i in raw.indices) {
+                if (i > 0 && i in trip.segmentStartIndices) segment += 1
                 val pt = raw[i]
                 if (pt.timestamp.isFinite()) {
-                    rawWithSeg.add(RawItem(i, pt, 0))
+                    rawWithSeg.add(RawItem(i, pt, segment))
                 }
             }
+            segSourceIds = List(segment + 1) { trip.id }
         }
 
         rawWithSeg.sortWith(compareBy<RawItem> { it.point.timestamp }.thenBy { it.index })
@@ -1035,7 +1041,7 @@ object TripRangeSelectionEngine {
             points = points,
             segmentIds = segIdsList.toIntArray(),
             segmentSourceIds = segSourceIds,
-            hasExplicitMultipleSegments = segs != null
+            hasExplicitMultipleSegments = segSourceIds.size > 1
         )
     }
 
@@ -1070,6 +1076,9 @@ object TripRangeSelectionEngine {
             currentA = lerpOpt(a.currentA, b.currentA),
             socPercent = soc,
             cellDeltaMv = cellDelta,
+            cellDeltaSampleTimestamp = a.cellDeltaSampleTimestamp?.takeIf {
+                cellDelta != null && it == b.cellDeltaSampleTimestamp
+            },
             gearRaw = a.gearRaw ?: b.gearRaw
         )
     }

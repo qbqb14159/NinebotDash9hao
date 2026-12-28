@@ -17,6 +17,62 @@ import org.junit.Test
 class YanyangDriverCodexRegressionTest {
 
     @Test
+    fun cellsUseOnlyMovingIdleSlotsAndRespectPackAndDueGroups() {
+        val scheduler = YanyangPollScheduler()
+        YanyangPollGroup.values().forEach { scheduler.recordSuccess(it, 0.0) }
+        scheduler.recordSuccess(YanyangPollGroup.PACK, 1.8)
+        assertTrue(scheduler.nextPollPlan(1.99, true).delaySec > 0.0)
+        assertTrue(scheduler.nextPollPlan(2.0, false).delaySec > 0.0)
+        assertEquals(YanyangPollGroup.CELLS, scheduler.nextPollPlan(2.0, true).group)
+        assertEquals(0.0, scheduler.nextPollPlan(2.0, true).delaySec, 0.0)
+        assertEquals(YanyangPollGroup.PACK, scheduler.nextPollPlan(2.26, true).group)
+        assertEquals(YanyangPollGroup.PACK, scheduler.nextPollPlan(2.5, true).group)
+
+        scheduler.recordSuccess(YanyangPollGroup.PACK, 4.0)
+        assertEquals(YanyangPollGroup.SOC_TEMP_CAP, scheduler.nextPollPlan(4.0, true).group)
+        scheduler.recordSuccess(YanyangPollGroup.SOC_TEMP_CAP, 9.9)
+        scheduler.recordSuccess(YanyangPollGroup.CELLS, 7.0)
+        scheduler.recordSuccess(YanyangPollGroup.PACK, 9.9)
+        assertEquals(YanyangPollGroup.STATUS_FAULT, scheduler.nextPollPlan(10.0, true).group)
+        scheduler.recordSuccess(YanyangPollGroup.STATUS_FAULT, 10.0)
+        assertEquals(YanyangPollGroup.BALANCING, scheduler.nextPollPlan(10.0, true).group)
+        scheduler.recordSuccess(YanyangPollGroup.BALANCING, 10.0)
+        scheduler.recordSuccess(YanyangPollGroup.PACK, 17.0)
+        scheduler.recordSuccess(YanyangPollGroup.SOC_TEMP_CAP, 17.0)
+        assertEquals(YanyangPollGroup.CELLS, scheduler.nextPollPlan(17.0, false).group)
+    }
+
+    @Test
+    fun cellsBackOffInStagesAndOnlyRealCellSuccessesRestoreFasterPolling() {
+        val scheduler = YanyangPollScheduler()
+        fun cellsDue(now: Double): Boolean {
+            for (group in YanyangPollGroup.values()) {
+                if (group != YanyangPollGroup.CELLS) scheduler.recordSuccess(group, now)
+            }
+            val plan = scheduler.nextPollPlan(now, true)
+            return plan.group == YanyangPollGroup.CELLS && plan.delaySec == 0.0
+        }
+
+        scheduler.recordAttempt(YanyangPollGroup.CELLS, 0.0)
+        scheduler.recordTimeout(1.5)
+        assertFalse(cellsDue(4.9))
+        assertTrue(cellsDue(5.0))
+        scheduler.recordAttempt(YanyangPollGroup.CELLS, 5.0)
+        scheduler.backOffCellPolling()
+        assertFalse(cellsDue(10.0))
+        assertTrue(cellsDue(15.0))
+        scheduler.recordSuccess(YanyangPollGroup.CELLS, 15.1)
+        assertFalse(cellsDue(21.0))
+        scheduler.recordSuccess(YanyangPollGroup.CELLS, 25.2)
+        assertFalse(cellsDue(28.0))
+        assertTrue(cellsDue(30.3))
+        scheduler.recordSuccess(YanyangPollGroup.CELLS, 30.4)
+        assertFalse(cellsDue(33.0))
+        scheduler.recordSuccess(YanyangPollGroup.CELLS, 35.5)
+        assertTrue(cellsDue(37.5))
+    }
+
+    @Test
     fun p2_01_schedulerDegradedBackoffEnforcesTwoSecondSpacingBetweenAttempts() {
         val scheduler = YanyangPollScheduler()
         scheduler.recordSuccess(YanyangPollGroup.PACK, nowSec = 10.0)

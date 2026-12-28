@@ -66,13 +66,16 @@ data class RideInternalResistanceEstimate(
     val unavailableReason: RideMetricUnavailableReason?
 )
 
+enum class RideCellDeltaCategory { NONE, SPIKE, SUSTAINED }
+
 data class RideProAnalyticsReport(
     val medianSampleIntervalSec: Double?,
     val accelerationSplits: List<RideAccelerationSplit>,
     val harshEvents: List<RideHarshEvent>,
     val powerSpeedCurve: List<RidePowerSpeedBin>,
     val cruiseRange: RideCruiseRangeAnalysis,
-    val internalResistance: RideInternalResistanceEstimate
+    val internalResistance: RideInternalResistanceEstimate,
+    val cellDeltaCategory: RideCellDeltaCategory
 )
 
 data class RideBatteryLongTermHealthPoint(
@@ -90,12 +93,57 @@ data class RideBatteryLongTermHealthSummary(
     val tripCount: Int,
     val equivalentFullCycles: Double?,
     val weakCellAlertCount: Int,
+    val cellDeltaSpikeCount: Int,
     val highTempAlertCount: Int,
     val points: List<RideBatteryLongTermHealthPoint>,
     val note: String
 )
 
 object RideProAnalyzer {
+    private const val CELL_DELTA_THRESHOLD_MV = 50
+    private const val MAX_CELL_SAMPLE_GAP_SEC = 12.0
+
+    // Preserve recording order: sorting or sanitizing speed here could hide a break in the evidence.
+    private fun assessCellDelta(trip: RideAnalyticsTrip, thresholdMv: Int): RideCellDeltaCategory {
+        val peak = trip.summary.maxCellDeltaMv
+        if (peak == null || peak < thresholdMv) return RideCellDeltaCategory.NONE
+        var count = 0
+        var firstSample = 0.0
+        var lastSample = 0.0
+        var lastObservation = 0.0
+        var previousTrackTime = 0.0
+        var lastDelta = 0
+        var timestamped = false
+        val segmented = trip.segmentStartIndices.isNotEmpty()
+        for ((index, point) in trip.trackPoints.withIndex()) {
+            val delta = point.cellDeltaMv
+            val trackTime = point.timestamp
+            val frameTime = point.cellDeltaSampleTimestamp
+            val sample = frameTime ?: trackTime
+            if (delta == null || delta < thresholdMv || !trackTime.isFinite() || !sample.isFinite()) {
+                count = 0
+                continue
+            }
+            if (count > 0 && ((segmented && index in trip.segmentStartIndices) ||
+                    trackTime < previousTrackTime || timestamped != (frameTime != null) || sample < lastSample)) {
+                count = 0
+            }
+            previousTrackTime = trackTime
+            // A cached frame is not a new measurement. Legacy tracks have only changes as evidence.
+            if (count > 0 && (sample == lastSample || (frameTime == null && delta == lastDelta))) continue
+            if (trackTime - lastObservation > MAX_CELL_SAMPLE_GAP_SEC || sample - lastSample > MAX_CELL_SAMPLE_GAP_SEC) {
+                count = 0
+            }
+            if (count == 0) firstSample = sample
+            count++
+            lastSample = sample
+            lastObservation = trackTime
+            lastDelta = delta
+            timestamped = frameTime != null
+            if (count >= 3 && sample - firstSample >= 4.0) return RideCellDeltaCategory.SUSTAINED
+        }
+        return RideCellDeltaCategory.SPIKE
+    }
 
     fun analyze(
         trip: RideAnalyticsTrip,
@@ -117,7 +165,8 @@ object RideProAnalyzer {
             harshEvents = detectHarshEvents(pts),
             powerSpeedCurve = computePowerSpeedCurve(pts),
             cruiseRange = computeCruiseRange(trip, pts, nominalPackWh),
-            internalResistance = estimateInternalResistance(pts)
+            internalResistance = estimateInternalResistance(pts),
+            cellDeltaCategory = assessCellDelta(trip, CELL_DELTA_THRESHOLD_MV)
         )
     }
 
@@ -126,7 +175,7 @@ object RideProAnalyzer {
         nominalPackWh: Double? = null,
         metadataByTripId: Map<String, RideTripSidecarMetadata> = emptyMap(),
         selectedBatteryLabel: String? = null,
-        weakCellThresholdMv: Int = 50,
+        weakCellThresholdMv: Int = CELL_DELTA_THRESHOLD_MV,
         highTempThresholdC: Double = 55.0
     ): RideBatteryLongTermHealthSummary {
         @Suppress("UNUSED_VARIABLE")
@@ -153,6 +202,7 @@ object RideProAnalyzer {
         var totalDischargedWh = 0.0
         var accumulatedCycleFraction = 0.0
         var weakCount = 0
+        var spikeCount = 0
         var highTempCount = 0
         val points = mutableListOf<RideBatteryLongTermHealthPoint>()
 
@@ -181,7 +231,11 @@ object RideProAnalyzer {
                 hasMissingHistoricalCapacity = true
             }
 
-            if (s.maxCellDeltaMv != null && s.maxCellDeltaMv >= weakCellThresholdMv) weakCount += 1
+            when (assessCellDelta(trip, weakCellThresholdMv)) {
+                RideCellDeltaCategory.SUSTAINED -> weakCount++
+                RideCellDeltaCategory.SPIKE -> spikeCount++
+                RideCellDeltaCategory.NONE -> Unit
+            }
             if (s.maxCellTempC != null && s.maxCellTempC >= highTempThresholdC) highTempCount += 1
             val rEst = estimateInternalResistance(sanitizePoints(trip.trackPoints)).estimatedResistanceMilliOhm
             points.add(
@@ -245,6 +299,7 @@ object RideProAnalyzer {
             tripCount = filtered.size,
             equivalentFullCycles = cycles,
             weakCellAlertCount = weakCount,
+            cellDeltaSpikeCount = spikeCount,
             highTempAlertCount = highTempCount,
             points = points,
             note = note

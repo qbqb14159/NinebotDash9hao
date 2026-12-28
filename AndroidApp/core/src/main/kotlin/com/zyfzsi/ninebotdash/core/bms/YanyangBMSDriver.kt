@@ -336,7 +336,7 @@ class YanyangBMSDriver : BMSDriver {
                 if (count != null && count in 3..32) {
                     QueryKind.Cells(count)
                 } else {
-                    pollScheduler.recordSuccess(YanyangPollGroup.CELLS, uptimeSec)
+                    pollScheduler.recordAttempt(YanyangPollGroup.CELLS, uptimeSec)
                     QueryKind.Pack
                 }
             }
@@ -490,6 +490,7 @@ class YanyangBMSDriver : BMSDriver {
 
     private fun handleModbusException(code: Int): BMSDecodeResult {
         val active = pendingQuery ?: return BMSDecodeResult()
+        pollScheduler.backOffCellPolling()
         pendingQuery = null
         pendingQuerySentUptimeSec = null
         var diag: String? = null
@@ -833,7 +834,8 @@ class YanyangBMSDriver : BMSDriver {
             telemetry.copy(
                 cellCount = telemetry.cellCount ?: cells.size,
                 cellVoltagesVolts = cells,
-                deltaCellMillivolts = null
+                deltaCellMillivolts = null,
+                cellDeltaSampleTimestamp = nowWallMs / 1000.0
             ),
             nowWallMs,
             uptimeSec

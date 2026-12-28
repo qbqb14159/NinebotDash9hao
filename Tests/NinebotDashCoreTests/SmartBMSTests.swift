@@ -1098,6 +1098,90 @@ final class SmartBMSTests: XCTestCase {
         return makeYanyangModbusReply(payload: p)
     }
 
+    func testYanyangReadOnlyIdleCellDispatchAndExceptionBackoff() {
+        let driver = YanyangBMSDriver()
+        let pack = Self.makeYanyangPackReply(cellCount: 20, voltageMv: 76_000, rawCurrentCentiADischargePos: 400)
+        let cells = YanyangBMSDriver.makeCellsCommand(cellCount: 20)
+        let soc = Self.makeYanyangSocTempCapReply(balTempC: 30, mosTempC: 30, temp1C: 26, temp2C: 28,
+                                                designDeciAh: 400, actualDeciAh: 336, soc: 84)
+        var telemetry = BMSTelemetry()
+        var lastSent = 0.0
+        func poll(_ time: TimeInterval) -> [Data] {
+            let frames = driver.nextPollFrames(uptime: time, connectedAtUptime: 0,
+                                               lastValidFrameUptime: telemetry.lastUpdatedUptime,
+                                               lastPollUptime: lastSent, pollIntervalSec: 1)
+            if !frames.isEmpty { lastSent = time }
+            return frames
+        }
+        func reply(_ frame: Data, delay: TimeInterval = 0.1) {
+            let time = lastSent + delay
+            _ = driver.ingestNotification(frame, into: &telemetry, now: Date(timeIntervalSince1970: time), uptime: time)
+        }
+        XCTAssertEqual(driver.initialHandshakeFrames(), [YanyangBMSDriver.packCommand])
+        reply(pack)
+        XCTAssertEqual(poll(0.5), [YanyangBMSDriver.socTempCapCommand])
+        reply(soc)
+        XCTAssertEqual(poll(1), [cells])
+        reply(Self.makeYanyangCellsReply(cellsMv: [UInt16](repeating: 3800, count: 20)))
+        XCTAssertEqual(poll(1.5), [YanyangBMSDriver.statusFaultCommand])
+        reply(Self.makeYanyangStatusFaultReply(runState1: 0, warnings: 0))
+        XCTAssertEqual(poll(2), [YanyangBMSDriver.balancingCommand])
+        reply(Self.makeYanyangModbusReply(payload: [0, 0, 0, 0]))
+        XCTAssertEqual(poll(2.5), [YanyangBMSDriver.hwTypeCommand])
+        var model = [UInt8](repeating: 0, count: 26)
+        model.replaceSubrange(0..<13, with: "YY-BCU20S100A".utf8)
+        reply(Self.makeYanyangModbusReply(payload: model))
+        XCTAssertEqual(poll(3), [YanyangBMSDriver.packCommand])
+        XCTAssertTrue(poll(3.2).isEmpty)
+        reply(pack, delay: 0.25)
+        XCTAssertEqual(poll(3.5), [cells])
+        reply(Self.makeYanyangModbusException(code: 0x02))
+        XCTAssertEqual(poll(4), [YanyangBMSDriver.packCommand])
+        reply(pack)
+        XCTAssertEqual(poll(4.65), [YanyangBMSDriver.socTempCapCommand])
+        reply(soc)
+        XCTAssertEqual(poll(5.5), [YanyangBMSDriver.packCommand])
+        reply(pack)
+        XCTAssertTrue(poll(5.9).isEmpty)
+        XCTAssertEqual(poll(8.3), [YanyangBMSDriver.packCommand])
+        reply(pack)
+        XCTAssertEqual(poll(8.6), [cells])
+    }
+
+    func testYanyangCellTimestampRequiresCompleteFreshFrame() {
+        let driver = YanyangBMSDriver()
+        var telemetry = BMSTelemetry()
+        let base = 1_800_000_000.25
+        func feed(_ data: Data, at time: TimeInterval) {
+            _ = driver.ingestNotification(data, into: &telemetry,
+                                          now: Date(timeIntervalSince1970: base + time), uptime: time)
+        }
+        let pack = Self.makeYanyangPackReply(cellCount: 20, voltageMv: 76_000, rawCurrentCentiADischargePos: 400)
+        var values = [UInt16](repeating: 3800, count: 20)
+        values[0] = 3860
+        let cells = Self.makeYanyangCellsReply(cellsMv: values)
+        feed(pack, at: 1)
+        XCTAssertNil(telemetry.cellDeltaSampleTimestamp)
+        feed(cells.prefix(20), at: 2)
+        XCTAssertNil(telemetry.cellDeltaSampleTimestamp)
+        feed(cells.dropFirst(20), at: 3)
+        XCTAssertEqual(telemetry.cellDeltaSampleTimestamp, base + 3)
+        XCTAssertEqual(telemetry.powerUpdatedUptime, 1)
+        feed(pack, at: 4)
+        values[0] = 0
+        feed(Self.makeYanyangCellsReply(cellsMv: values), at: 5)
+        var corrupt = cells
+        corrupt[3] ^= 1
+        feed(corrupt, at: 6)
+        XCTAssertEqual(telemetry.cellDeltaSampleTimestamp, base + 3)
+        XCTAssertEqual(telemetry.deltaCellMillivolts, 60)
+        feed(cells, at: 7)
+        XCTAssertEqual(telemetry.cellDeltaSampleTimestamp, base + 7)
+        XCTAssertEqual(telemetry.powerUpdatedUptime, 4)
+        telemetry.clearLiveReadings()
+        XCTAssertNil(telemetry.cellDeltaSampleTimestamp)
+    }
+
     func testYanyangDecodingPollingAndExceptionFallback() {
         // 1. Profile & advertisement inference (FFE2 write priority, zero interference with JK/ANT)
         XCTAssertEqual(YanyangBMSDriver.bleProfileStatic.preferredWriteUUIDs.first, "FFE2")

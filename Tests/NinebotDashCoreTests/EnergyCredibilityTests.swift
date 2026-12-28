@@ -75,6 +75,89 @@ final class EnergyCredibilityTests: XCTestCase {
         XCTAssertEqual(scheduler.effectivePackIntervalSec(isMoving: true), 0.6, accuracy: 0.001)
     }
 
+    func testYanyangIdleCellSlotsRespectPackAndDueMetadata() {
+        var scheduler = YanyangPollScheduler()
+        for group in YanyangPollGroup.allCases { scheduler.recordSuccess(group: group, now: 0) }
+        scheduler.recordSuccess(group: .pack, now: 1.75)
+        XCTAssertGreaterThan(scheduler.nextPollPlan(now: 1.99, isMoving: true).delaySec, 0)
+        XCTAssertEqual(scheduler.nextPollPlan(now: 2, isMoving: true).group, .cells)
+        XCTAssertGreaterThan(scheduler.nextPollPlan(now: 2, isMoving: false).delaySec, 0)
+        XCTAssertEqual(scheduler.nextPollPlan(now: 2.21, isMoving: true).group, .pack)
+        scheduler.recordSuccess(group: .pack, now: 3.8)
+        XCTAssertEqual(scheduler.nextPollPlan(now: 4, isMoving: true).group, .socTempCap)
+        scheduler.recordSuccess(group: .pack, now: 10)
+        scheduler.recordSuccess(group: .socTempCap, now: 10)
+        scheduler.recordSuccess(group: .cells, now: 7)
+        XCTAssertEqual(scheduler.nextPollPlan(now: 10.1, isMoving: true).group, .statusFault)
+        scheduler.recordSuccess(group: .statusFault, now: 10.1)
+        XCTAssertEqual(scheduler.nextPollPlan(now: 10.2, isMoving: true).group, .balancing)
+    }
+
+    func testYanyangCellBackoffCountsFailedRequestsAndRecoversOnlyOnCells() {
+        var scheduler = YanyangPollScheduler()
+        func canPollCells(at time: TimeInterval) -> Bool {
+            for group in YanyangPollGroup.allCases where group != .cells {
+                scheduler.recordSuccess(group: group, now: time)
+            }
+            let plan = scheduler.nextPollPlan(now: time, isMoving: true)
+            return plan.group == .cells && plan.delaySec == 0
+        }
+        scheduler.recordAttempt(group: .cells, now: 0)
+        scheduler.recordProtocolError()
+        scheduler.recordTimeout(now: 1.5)
+        XCTAssertFalse(canPollCells(at: 3))
+        XCTAssertTrue(canPollCells(at: 5))
+        scheduler.recordAttempt(group: .cells, now: 5)
+        scheduler.recordTimeout(now: 6.5)
+        XCTAssertFalse(canPollCells(at: 11))
+        XCTAssertTrue(canPollCells(at: 15))
+        scheduler.recordSuccess(group: .cells, now: 15)
+        XCTAssertFalse(canPollCells(at: 21))
+        scheduler.recordSuccess(group: .cells, now: 25)
+        XCTAssertFalse(canPollCells(at: 28))
+        XCTAssertTrue(canPollCells(at: 30))
+        scheduler.recordSuccess(group: .cells, now: 30)
+        XCTAssertFalse(canPollCells(at: 33))
+        scheduler.recordSuccess(group: .cells, now: 35)
+        XCTAssertTrue(canPollCells(at: 37))
+
+        scheduler.recordTimeout(now: 38)
+        scheduler.reset()
+        scheduler.recordSuccess(group: .cells, now: 40)
+        XCTAssertTrue(canPollCells(at: 42))
+    }
+
+    func testCellDeltaCachedTrackSamplesAndLegacyJSON() throws {
+        let hub = CustomRideSessionHub(config: CustomRideSessionConfig(bmsMaxAgeSec: 5))
+        var snapshot = TelemetrySnapshot()
+        snapshot.telemetrySource = .vehicleBLE
+        snapshot.bleConnected = true
+        snapshot.speedKmh = 30
+        var telemetry = BMSTelemetry()
+        telemetry.packVoltageVolts = 72
+        telemetry.deltaCellMillivolts = 60
+        let base = 1_800_000_000.25
+        for tick in 0...3 {
+            let uptime = 100 + Double(tick)
+            let wall = base + Double(tick)
+            telemetry.lastUpdatedUptime = uptime
+            telemetry.powerUpdatedUptime = uptime
+            if tick == 0 || tick == 2 { telemetry.cellDeltaSampleTimestamp = wall }
+            if tick == 3 { telemetry.cellDeltaSampleTimestamp = nil }
+            hub.updateBMSTelemetry(telemetry, connected: true, at: wall, monotonicUptime: uptime)
+            _ = hub.ingestTelemetry(LiveRideTelemetryInput(
+                snapshot: snapshot, monotonicUptimeSec: uptime, wallTimestampSec: wall, isStreaming: true
+            ))
+        }
+        let points = try XCTUnwrap(hub.captureActiveDraftSnapshot()).unflushedTrackPoints.map(\.point)
+        let data = try JSONEncoder().encode(points)
+        let restored = try JSONDecoder().decode([TripTrackPoint].self, from: data)
+        XCTAssertEqual(restored.map(\.cellDeltaMv), [60, 60, 60, 60])
+        XCTAssertEqual(restored.map(\.cellDeltaSampleTimestamp), [base, base, base + 2, nil])
+        let legacy = Data(#"{"timestamp":1,"latitude":0,"longitude":0,"altitudeMeters":0,"speedKmh":10,"cellDeltaMv":60}"#.utf8)
+        XCTAssertNil(try JSONDecoder().decode(TripTrackPoint.self, from: legacy).cellDeltaSampleTimestamp)
+    }
+
     func testTrapezoidalEnergyIntegrationCases() {
         // 1. Constant discharge: 1800W for 2s -> 1.0 Wh
         let steady = EnergyCredibilityPolicy.trapezoidalEnergyWh(prevPowerW: 1800.0, currentPowerW: 1800.0, dtSec: 2.0)

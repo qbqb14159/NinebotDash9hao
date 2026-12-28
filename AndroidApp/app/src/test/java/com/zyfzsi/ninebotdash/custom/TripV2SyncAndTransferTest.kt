@@ -167,6 +167,7 @@ class TripV2SyncAndTransferTest {
         assertEquals(1, decoded.trackPoints.size)
         assertNull(decoded.trackPoints[0].voltageV)
         assertNull(decoded.trackPoints[0].gearRaw)
+        assertNull(decoded.trackPoints[0].cellDeltaSampleTimestamp)
     }
 
     // MARK: - 2. Schema v2 Collection, JSON Round-Trip, Note Update & GPX/CSV Exports
@@ -184,6 +185,7 @@ class TripV2SyncAndTransferTest {
             remainingCapacityAh = 45.0,
             dischargePowerWatts = 2223.2,
             deltaCellMillivolts = 25,
+            cellDeltaSampleTimestamp = 1710000099.875,
             temperaturesC = listOf(31.0, 33.0),
             mosfetTempC = 44.0,
             lastUpdatedUptimeSec = 100.0,
@@ -277,6 +279,9 @@ class TripV2SyncAndTransferTest {
             val reloaded = store.loadAll().first()
             assertEquals("夜骑滨江测试", reloaded.summary.note)
             assertEquals(90, reloaded.summary.startSocPercent)
+            val corePoints = reloaded.toCoreTrip().trackPoints
+            assertEquals(1710000099.875, corePoints.first().cellDeltaSampleTimestamp)
+            assertEquals(1710000099.875, corePoints.last { it.cellDeltaMv != null }.cellDeltaSampleTimestamp)
             assertEquals(2.30, reloaded.summary.minFrontTireBar ?: 0.0, 0.01)
 
             // Default CSV stays 8-column compatible; extended CSV is 12-column; GPX has v2 extensions
@@ -414,7 +419,11 @@ class TripV2SyncAndTransferTest {
             val dstStore = TripRecorderStore(storageDir = targetDir, minimumDistanceKm = 0.05)
 
             val t1 = makeSampleTrip(id = "trip-xplat-1", startedAt = 1710100000.0, endedAt = 1710100500.0, note = "来自 Android")
-            val t2 = makeSampleTrip(id = "trip-xplat-2", startedAt = 1710200000.0, endedAt = 1710200500.0, note = "第二趟")
+            val original = makeSampleTrip(id = "trip-xplat-2", startedAt = 1710200000.0, endedAt = 1710200500.0, note = "第二趟")
+            val t2 = original.copy(
+                trackPoints = original.trackPoints.map { it.copy(cellDeltaSampleTimestamp = it.timestamp - 0.125) },
+                segments = TripSegmentDescriptor.buildFromSegmentIds(original.trackPoints, listOf(0, 1))
+            )
             srcStore.save(t1)
             srcStore.save(t2)
 
@@ -450,7 +459,12 @@ class TripV2SyncAndTransferTest {
             val rForce = TripArchiveTransfer.importData(bundleBytes, fileName = "backup.ndtrips.json", store = dstStore, allowOverwrite = true)
             assertEquals(1, rForce.updatedCount)
             assertEquals(1, rForce.importedCount)
-            assertEquals(2, dstStore.loadAll().size)
+            val restored = dstStore.loadAll()
+            assertEquals(2, restored.size)
+            val coreTrip = restored.single { it.id == t2.id }.toCoreTrip()
+            assertEquals(setOf(0, 1), coreTrip.segmentStartIndices)
+            assertEquals(1710199999.875, coreTrip.trackPoints.first().cellDeltaSampleTimestamp)
+            assertEquals(1710200499.875, coreTrip.trackPoints.last().cellDeltaSampleTimestamp)
 
             // Corrupted payload is safely isolated
             val rBad = TripArchiveTransfer.importData("not-json-or-xml".toByteArray(Charsets.UTF_8), fileName = "bad.bin", store = dstStore)

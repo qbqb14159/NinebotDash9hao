@@ -240,6 +240,7 @@ data class RidePeriodicBatteryUsageSummary(
     val maxCellTempC: Double?,
     val maxMosTempC: Double?,
     val weakCellAlertCount: Int,
+    val cellDeltaSpikeCount: Int,
     val highTempAlertCount: Int,
     val equivalentFullCycles: Double?,
     val cycleNote: String
@@ -879,6 +880,7 @@ object RidePeriodicReportEngine {
             maxCellTempC = overallMaxCellTemp,
             maxMosTempC = overallMaxMosTemp,
             weakCellAlertCount = longTerm.weakCellAlertCount,
+            cellDeltaSpikeCount = longTerm.cellDeltaSpikeCount,
             highTempAlertCount = longTerm.highTempAlertCount,
             equivalentFullCycles = longTerm.equivalentFullCycles,
             cycleNote = longTerm.note

@@ -456,7 +456,7 @@ public enum RideHistoryAnalyzer {
         }
         if let fastest = trips.max(by: { $0.summary.maxSpeedKmh < $1.summary.maxSpeedKmh }), fastest.summary.maxSpeedKmh > 0 {
             records.append(RidePersonalRecord(
-                id: "highest_speed", title: "历史最高极速",
+                id: "highest_speed", title: "历史最高车速",
                 valueText: String(format: "%.1f km/h", fastest.summary.maxSpeedKmh),
                 numericValue: fastest.summary.maxSpeedKmh, unit: "km/h",
                 tripId: fastest.id, achievedAt: fastest.summary.startedAt
@@ -476,7 +476,7 @@ public enum RideHistoryAnalyzer {
         }
         if let bestEff = energyQualified.min(by: { $0.1 < $1.1 }) {
             records.append(RidePersonalRecord(
-                id: "lowest_wh_per_km", title: "最低百米/公里能耗 (≥1km)",
+                id: "lowest_wh_per_km", title: "最低每公里能耗（行程 ≥1 km）",
                 valueText: String(format: "%.1f Wh/km", bestEff.1),
                 numericValue: bestEff.1, unit: "Wh/km",
                 tripId: bestEff.0.id, achievedAt: bestEff.0.summary.startedAt

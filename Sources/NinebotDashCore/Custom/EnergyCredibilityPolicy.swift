@@ -152,6 +152,9 @@ public struct YanyangPollScheduler: Sendable, Equatable {
     private var lastSuccessAt: [YanyangPollGroup: TimeInterval] = [:]
     private var lastAttemptAt: [YanyangPollGroup: TimeInterval] = [:]
     private var consecutivePackPollsSinceSecondary: Int = 0
+    private var cellBackoffLevel = 0
+    private var cellRecoverySuccesses = 0
+    private var currentAttemptHadError = false
     public private(set) var consecutiveTimeouts: Int = 0
     public private(set) var consecutiveSuccessesSinceFallback: Int = 0
     public private(set) var isFallbackDegraded: Bool = false
@@ -252,6 +255,16 @@ public struct YanyangPollScheduler: Sendable, Equatable {
             }
         }
 
+        // Only borrow an otherwise idle slot. The ordinary 10 s schedule and fairness
+        // guard above still govern all due work, including cells in degraded mode.
+        if isMoving, !isFallbackDegraded, consecutiveTimeouts == 0, cellBackoffLevel < 2,
+           let pack = lastSuccessAt[.pack], pack == lastGateTime(for: .pack),
+           now <= pack + packInterval - 0.15,
+           let cells = lastGateTime(for: .cells),
+           now >= cells + (cellBackoffLevel == 0 ? 2.0 : 5.0) {
+            return YanyangPollPlan(group: .cells, delaySec: 0, isFallbackDegraded: false)
+        }
+
         return YanyangPollPlan(
             group: earliestGroup,
             delaySec: earliestDelay,
@@ -260,6 +273,7 @@ public struct YanyangPollScheduler: Sendable, Equatable {
     }
 
     public mutating func recordAttempt(group: YanyangPollGroup, now: TimeInterval) {
+        currentAttemptHadError = false
         lastAttemptAt[group] = now
         if group == .pack {
             consecutivePackPollsSinceSecondary += 1
@@ -270,6 +284,13 @@ public struct YanyangPollScheduler: Sendable, Equatable {
 
     public mutating func recordSuccess(group: YanyangPollGroup, now: TimeInterval) {
         lastSuccessAt[group] = now
+        if group == .cells, cellBackoffLevel > 0 {
+            cellRecoverySuccesses += 1
+            if cellRecoverySuccesses >= EnergyCredibilityPolicy.yanyangRecoverySuccessThreshold {
+                cellBackoffLevel -= 1
+                cellRecoverySuccesses = 0
+            }
+        }
         consecutiveTimeouts = 0
         if isFallbackDegraded {
             consecutiveSuccessesSinceFallback += 1
@@ -280,8 +301,22 @@ public struct YanyangPollScheduler: Sendable, Equatable {
         }
     }
 
+    // CRC resync can see several bad headers before the same request times out.
+    // Charge only one backoff step, without treating protocol errors as pack timeouts.
+    mutating func recordProtocolError() {
+        guard !currentAttemptHadError else { return }
+        currentAttemptHadError = true
+        backOffCells()
+    }
+
+    private mutating func backOffCells() {
+        cellBackoffLevel = min(2, cellBackoffLevel + 1)
+        cellRecoverySuccesses = 0
+    }
+
     public mutating func recordTimeout(now: TimeInterval) {
-        _ = now
+        if !currentAttemptHadError { backOffCells() }
+        currentAttemptHadError = false
         consecutiveTimeouts += 1
         consecutiveSuccessesSinceFallback = 0
         if consecutiveTimeouts >= EnergyCredibilityPolicy.yanyangConsecutiveTimeoutFallbackThreshold {
@@ -290,11 +325,6 @@ public struct YanyangPollScheduler: Sendable, Equatable {
     }
 
     public mutating func reset() {
-        lastSuccessAt.removeAll(keepingCapacity: false)
-        lastAttemptAt.removeAll(keepingCapacity: false)
-        consecutivePackPollsSinceSecondary = 0
-        consecutiveTimeouts = 0
-        consecutiveSuccessesSinceFallback = 0
-        isFallbackDegraded = false
+        self = Self()
     }
 }

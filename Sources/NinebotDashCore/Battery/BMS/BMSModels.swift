@@ -205,6 +205,8 @@ public struct BMSTelemetry: Sendable, Equatable {
     public var minCellVolts: Double?
     public var maxCellVolts: Double?
     public var deltaCellMillivolts: Int?
+    /// Unix seconds of the last measured cell frame, not the last telemetry refresh.
+    public var cellDeltaSampleTimestamp: TimeInterval?
 
     public var temperaturesC: [Double] = []
     public var mosfetTempC: Double?
@@ -325,6 +327,7 @@ public struct BMSTelemetry: Sendable, Equatable {
         minCellVolts = nil
         maxCellVolts = nil
         deltaCellMillivolts = nil
+        cellDeltaSampleTimestamp = nil
         temperaturesC.removeAll()
         mosfetTempC = nil
         chargeMosfetOn = nil

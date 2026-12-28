@@ -381,7 +381,7 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
     public let endedAt: TimeInterval
     public let distanceKm: Double
     public let durationSec: TimeInterval
-    public let maxSpeedKmh: Double
+    public fileprivate(set) var maxSpeedKmh: Double
     public let avgSpeedKmh: Double
     public let peakPowerWatts: Double
     public let peakRegenWatts: Double
@@ -395,8 +395,8 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
     // Schema v2 optional dimensions (100% backward-compatible with v1 JSON)
     public let movingDurationSec: Double?
     public let movingAvgSpeedKmh: Double?
-    public let elevationGainMeters: Double?
-    public let elevationLossMeters: Double?
+    public fileprivate(set) var elevationGainMeters: Double?
+    public fileprivate(set) var elevationLossMeters: Double?
     public let startSocPercent: Int?
     public let endSocPercent: Int?
     public let startVoltageV: Double?
@@ -522,6 +522,111 @@ public struct CustomTripArchiveSummary: Codable, Equatable, Sendable, Identifiab
             note: newNote,
             updatedAt: updatedAt,
             vehicleDeviceId: vehicleDeviceId
+        )
+    }
+}
+
+public extension RecordedTrip {
+    /// Repairs only derived history values. Keep the original telemetry and edit provenance intact.
+    func recalculatingHistoryMetrics() -> RecordedTrip {
+        guard trackPoints.count >= 2 else { return self }
+        let segmentStarts = Set((segments ?? []).lazy.map(\.pointStartIndex))
+        var elevation = RideElevationAccumulator()
+        var hasElevationInterval = false
+        var lastAltitude: Double?
+        var peak = 0.0
+        var hasSpeedWindow = false
+        var rejectedSpeed = false
+        let speedJumpKmh = 15.0
+
+        // Use the same continuity window for both metrics. Never sort through pauses or edits.
+        func isContinuous(at index: Int) -> Bool {
+            guard index > 0, index < trackPoints.count else { return false }
+            let dt = trackPoints[index].timestamp - trackPoints[index - 1].timestamp
+            return dt > 0 && dt <= RideElevationAccumulator.defaultMaxContinuousGapSec
+                && !segmentStarts.contains(index)
+        }
+
+        var runStart = 0
+        var followsPrevious = false
+        let excursion = 2 * RideElevationAccumulator.defaultElevationHysteresisMeters
+        for index in trackPoints.indices {
+            let point = trackPoints[index]
+            if !followsPrevious {
+                runStart = index
+                elevation.breakContinuity()
+                lastAltitude = nil
+            }
+            followsPrevious = isContinuous(at: index + 1)
+            guard point.timestamp.isFinite else { continue }
+
+            // At a run boundary require two witnesses on the same side. Never borrow
+            // evidence across an edit, pause or non-increasing timestamp.
+            let atStart = index == runStart
+            let atEnd = !followsPrevious
+            let first: TripTrackPoint?
+            let second: TripTrackPoint?
+            if atStart {
+                first = atEnd ? nil : trackPoints[index + 1]
+                second = !atEnd && isContinuous(at: index + 2) ? trackPoints[index + 2] : nil
+            } else {
+                first = trackPoints[index - 1]
+                if atEnd {
+                    second = index - runStart >= 2 ? trackPoints[index - 2] : nil
+                } else {
+                    second = trackPoints[index + 1]
+                }
+            }
+            var speed = point.validSpeedKmh
+            if let current = speed, let a = first?.validSpeedKmh, let b = second?.validSpeedKmh {
+                hasSpeedWindow = true
+                if current - max(a, b) > speedJumpKmh {
+                    rejectedSpeed = true
+                    speed = max(a, b)
+                }
+            }
+            if let speed { peak = max(peak, speed) }
+
+            var altitude = point.altitudeMeters
+            guard RideElevationAccumulator.isValidAltitude(altitude) else {
+                elevation.breakContinuity()
+                lastAltitude = nil
+                continue
+            }
+            // Ignore a one-fix excursion in either direction. At a boundary require
+            // the two supporting elevations to agree within the hysteresis band.
+            if let a = atStart ? first?.altitudeMeters : lastAltitude, let b = second?.altitudeMeters,
+               RideElevationAccumulator.isValidAltitude(a), RideElevationAccumulator.isValidAltitude(b),
+               abs(altitude - a) >= excursion, abs(altitude - b) >= excursion,
+               (altitude - a) * (altitude - b) > 0,
+               !(atStart || atEnd) || abs(a - b) <= RideElevationAccumulator.defaultElevationHysteresisMeters {
+                altitude = a
+            }
+            if let before = lastAltitude {
+                if abs(altitude - before) > 2 * excursion {
+                    elevation.breakContinuity()
+                } else {
+                    hasElevationInterval = true
+                }
+            }
+            elevation.ingest(altitudeMeters: altitude, speedKmh: speed, timestamp: point.timestamp)
+            lastAltitude = altitude
+        }
+
+        var revised = summary
+        // Live peaks can slightly exceed downsampled track speeds. Keep that precision
+        // unless the track identifies a spike or the archived peak is itself unsupported.
+        if hasSpeedWindow && (rejectedSpeed || summary.maxSpeedKmh - peak > speedJumpKmh || peak > summary.maxSpeedKmh) {
+            revised.maxSpeedKmh = peak
+        }
+        if hasElevationInterval {
+            revised.elevationGainMeters = elevation.gainMeters
+            revised.elevationLossMeters = elevation.lossMeters
+        }
+        guard revised != summary else { return self }
+        return RecordedTrip(
+            schemaVersion: schemaVersion, summary: revised, trackPoints: trackPoints,
+            segments: segments, editLineage: editLineage
         )
     }
 }
@@ -3326,6 +3431,7 @@ public final class CustomRideSessionHub: @unchecked Sendable {
             speedKmh: storedSpeed,
             powerWatts: cleanPower,
             cellDeltaMv: cellDeltaMv,
+            cellDeltaSampleTimestamp: cellDeltaMv == nil ? nil : _bmsTelemetry?.cellDeltaSampleTimestamp,
             voltageV: voltageV.flatMap { $0.isFinite ? $0 : nil },
             currentA: currentA.flatMap { $0.isFinite ? $0 : nil },
             socPercent: socPercent,

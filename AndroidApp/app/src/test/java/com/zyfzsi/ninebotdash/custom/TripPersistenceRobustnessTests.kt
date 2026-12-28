@@ -382,7 +382,9 @@ class TripPersistenceRobustnessTests {
                 altitudeMeters = 10.0,
                 speedKmh = 36.0,
                 powerWatts = 600.0,
-                cellDeltaMv = 20
+                cellDeltaMv = 20,
+                // Two identical cell replies, each reused by several track points.
+                cellDeltaSampleTimestamp = if (seq < 19) 1_760_000_015.875 else 1_760_000_018.125
             )
             sb.append(TripJsonCodec.encodeSequencedTrackPoint(SequencedTripTrackPoint(seq = seq, point = pt)))
             sb.append('\n')
@@ -401,7 +403,13 @@ class TripPersistenceRobustnessTests {
 
         val res = freshCoord.recoverDraftSync(sessionId)
         assertTrue("Expected recovery of all 20 points when track.jsonl is ahead of meta.json", res.isSuccess)
-        assertEquals(20, res.getOrThrow().trackPoints.size)
+        val recovered = res.getOrThrow().toCoreTrip().trackPoints
+        assertEquals(20, recovered.size)
+        assertNull(recovered[14].cellDeltaSampleTimestamp)
+        assertEquals(
+            listOf(1_760_000_015.875, 1_760_000_015.875, 1_760_000_015.875, 1_760_000_018.125, 1_760_000_018.125),
+            recovered.drop(15).map { it.cellDeltaSampleTimestamp }
+        )
     }
 
     // MARK: - 6. Corrupted Tail Truncation in track.jsonl

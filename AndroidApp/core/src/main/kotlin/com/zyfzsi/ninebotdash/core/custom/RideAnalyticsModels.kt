@@ -107,7 +107,8 @@ data class RideAnalyticsTrackPoint(
     val mosTempC: Double? = null,
     val frontTireBar: Double? = null,
     val rearTireBar: Double? = null,
-    val gearRaw: Int? = null
+    val gearRaw: Int? = null,
+    val cellDeltaSampleTimestamp: Double? = null
 )
 
 /**
@@ -155,7 +156,8 @@ data class RideAnalyticsSummary(
  */
 data class RideAnalyticsTrip(
     val summary: RideAnalyticsSummary,
-    val trackPoints: List<RideAnalyticsTrackPoint> = emptyList()
+    val trackPoints: List<RideAnalyticsTrackPoint> = emptyList(),
+    val segmentStartIndices: Set<Int> = emptySet()
 ) {
     val id: String get() = summary.id
 }

@@ -1,6 +1,6 @@
 <div align="center">
   <h1>九号仪表投屏 · NinebotDash9hao</h1>
-  <p><strong>iOS / Android 非官方定制版 · 双端统一 <code>v1.7.3-custom.2</code>（Build 57）· 2026-12-28 更新</strong></p>
+  <p><strong>iOS / Android 非官方定制版 · 双端统一 <code>v1.7.3-custom.3</code>（Build 58）· 2026-12-28 更新</strong></p>
   <p>
     <a href="https://github.com/qbqb14159/NinebotDash9hao/releases/latest">
       <img src="https://img.shields.io/github/v/release/qbqb14159/NinebotDash9hao?label=NinebotDash9hao%20Release&color=0ea5e9&style=flat-square" alt="NinebotDash9hao Latest Release" />
@@ -17,11 +17,17 @@
 
 | 平台 | 安装包 | 安装方式 |
 | --- | --- | --- |
-| **Android** | [Android 正式签名 APK（Build 57）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.2/NinebotDash9hao-Android-1.7.3-custom.2-build57-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
-| **iOS** | [iOS 未签名 IPA（Build 57）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.2/NinebotDash9hao-1.7.3-custom.2-build57-unsigned.ipa) | 下载后使用 SideStore / AltStore / Feather 等自行签名安装 |
-| **校验与说明** | [v1.7.3-custom.2 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.3-custom.2) | 含安装包 `.sha256` 校验文件与更新说明 |
+| **Android** | [Android 正式签名 APK（Build 58）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.3/NinebotDash9hao-Android-1.7.3-custom.3-build58-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
+| **iOS** | [iOS 未签名 IPA（Build 58）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.3/NinebotDash9hao-1.7.3-custom.3-build58-unsigned.ipa) | 下载后使用 SideStore / AltStore / Feather 等自行签名安装 |
+| **校验与说明** | [v1.7.3-custom.3 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.3-custom.3) | 含安装包 `.sha256` 校验文件与更新说明 |
 
-## 本版更新（v1.7.3-custom.2 / Build 57）
+## 本版更新（v1.7.3-custom.3 / Build 58）
+
+- **彦阳保护板**：骑行时优先查询总电压、电流，利用空闲时间读取单体电压，最快每 2 秒一次。通信不稳定时降低频率，停车时仍按 10 秒间隔查询。全程只读。
+- **电芯压差**：按趟分开统计尖峰与持续高压差。连续至少 3 次独立读数达到 50 mV，首末跨度至少 4 秒、相邻间隔不超过 12 秒才计入持续高压差。中间缺测或低于阈值则重新计数。其他达到阈值的行程计入尖峰，包含只有峰值、缺少持续证据的旧记录。
+- **iOS**：在「骑行 → 车辆与扩展 → 电池长期健康趋势」点击分类，查看行程及峰值时间和位置。旧行程自动重新分析最高车速和爬升，原始记录保留。海报底图临时加载失败时自动降低分辨率重试一次。
+
+### 历史更新（Build 57）
 
 - **iOS 骑行记录和行程复盘**：减少滑动时重复绘制的列表行和卡片，按需加载复盘内容，后台处理轨迹。图表支持点选和横向拖动，上下滑动时减少误触游标。
 - **里程与能耗**：区分采集完整性和定位精度，说明预计电量使用了哪些历史数据。仪表与 GPS 同时有效的时长不足全程的 80%，不建议调整倍率。经济巡航速度仅作经济性参考，请遵守限速。
@@ -106,7 +112,7 @@ python3 Tools/verify_artifact_version.py ipa "$dir/assets/$ipa" \
 (cd "$dir/assets" && shasum -a 256 "$ipa" > "$ipa.sha256")
 ```
 
-仅需自签安装时，到这里即可。正式发布前完成测试，把**同一提交**构建的 Android 正式签名 APK 及其 `.sha256` 放入上述 `assets` 目录。确认没有其他任务正在发布同一标签，再在同一终端执行：
+仅需自签安装时，到这里即可。正式发布前完成测试。在 GitHub Actions 手动构建时填写 `release_tag`、`effective_build` 和 `expected_sha`，勾选 `skip_ipa` 并关闭 `publish_release`，仅生成正式签名 APK。把**同一提交**的 APK 及其 `.sha256` 放入上述 `assets` 目录。确认没有其他任务正在发布同一标签，再在同一终端执行：
 
 ```bash
 (cd "$dir/assets" && shasum -a 256 -c "$ipa.sha256" "$apk.sha256")

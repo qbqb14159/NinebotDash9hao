@@ -1683,6 +1683,7 @@ class CustomRideSessionHub(
                 val trackSpeedKmh = validSpeedKmh ?: TripTrackPoint.MISSING_SPEED_SENTINEL
                 val bmsFresh = bmsFreshForSession
                 val cellDelta = if (bmsFresh) _bmsTelemetry?.deltaCellMillivolts else null
+                val cellSampleTime = if (cellDelta != null) _bmsTelemetry?.cellDeltaSampleTimestamp else null
                 val tpVoltage = (if (bmsFresh) _bmsTelemetry?.packVoltageVolts else null) ?: snapshot.vehicleBatteryVoltage
                 val tpCurrent = if (bmsFresh) _bmsTelemetry?.currentAmps else null
                 val tpSoc = (if (bmsFresh) _bmsTelemetry?.socPercent else null) ?: snapshot.vehicleBatteryPercent
@@ -1726,6 +1727,7 @@ class CustomRideSessionHub(
                             speedKmh = trackSpeedKmh,
                             powerWatts = effectivePower,
                             cellDeltaMv = cellDelta,
+                            cellDeltaSampleTimestamp = cellSampleTime,
                             voltageV = tpVoltage,
                             currentA = tpCurrent,
                             socPercent = tpSoc,
@@ -1756,6 +1758,7 @@ class CustomRideSessionHub(
                             speedKmh = trackSpeedKmh,
                             powerWatts = effectivePower,
                             cellDeltaMv = cellDelta,
+                            cellDeltaSampleTimestamp = cellSampleTime,
                             voltageV = tpVoltage,
                             currentA = tpCurrent,
                             socPercent = tpSoc,
@@ -2452,6 +2455,7 @@ class CustomRideSessionHub(
         speedKmh: Double,
         powerWatts: Double?,
         cellDeltaMv: Int?,
+        cellDeltaSampleTimestamp: Double?,
         voltageV: Double? = null,
         currentA: Double? = null,
         socPercent: Int? = null,
@@ -2494,6 +2498,7 @@ class CustomRideSessionHub(
             speedKmh = safeSpeed,
             powerWatts = cleanPower,
             cellDeltaMv = cellDeltaMv,
+            cellDeltaSampleTimestamp = cellDeltaSampleTimestamp,
             voltageV = voltageV?.takeIf { it.isFinite() },
             currentA = currentA?.takeIf { it.isFinite() },
             socPercent = socPercent,

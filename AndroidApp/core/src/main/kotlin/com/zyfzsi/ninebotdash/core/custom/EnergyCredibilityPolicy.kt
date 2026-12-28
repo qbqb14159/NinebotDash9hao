@@ -159,6 +159,8 @@ data class YanyangPollPlan(
 class YanyangPollScheduler {
     private val lastSuccessAt = HashMap<YanyangPollGroup, Double>()
     private val lastAttemptAt = HashMap<YanyangPollGroup, Double>()
+    private var cellBackoffLevel = 0
+    private var cellRecoverySuccesses = 0
 
     var consecutiveTimeouts: Int = 0
         private set
@@ -258,6 +260,17 @@ class YanyangPollScheduler {
             }
         }
 
+        // Only borrow an idle slot. Regular deadlines and the PACK fairness guard above win.
+        if (isMoving && !isFallbackDegraded && consecutiveTimeouts == 0 &&
+            cellBackoffLevel < 2 && packDueIn >= 0.15 && lastSuccessAt.containsKey(YanyangPollGroup.PACK)
+        ) {
+            val lastCells = lastGateTime(YanyangPollGroup.CELLS)
+            val interval = if (cellBackoffLevel == 0) 2.0 else 5.0
+            if (lastCells != null && nowSec - lastCells >= interval) {
+                return YanyangPollPlan(YanyangPollGroup.CELLS, 0.0, false)
+            }
+        }
+
         return YanyangPollPlan(
             group = earliestGroup,
             delaySec = earliestDelay,
@@ -277,6 +290,13 @@ class YanyangPollScheduler {
     fun recordSuccess(group: YanyangPollGroup, nowSec: Double) {
         lastSuccessAt[group] = nowSec
         consecutiveTimeouts = 0
+        if (group == YanyangPollGroup.CELLS && cellBackoffLevel > 0) {
+            cellRecoverySuccesses += 1
+            if (cellRecoverySuccesses >= EnergyCredibilityPolicy.YANYANG_RECOVERY_SUCCESS_THRESHOLD) {
+                cellBackoffLevel -= 1
+                cellRecoverySuccesses = 0
+            }
+        }
         if (isFallbackDegraded) {
             consecutiveSuccessesSinceFallback += 1
             if (consecutiveSuccessesSinceFallback >= EnergyCredibilityPolicy.YANYANG_RECOVERY_SUCCESS_THRESHOLD) {
@@ -292,9 +312,15 @@ class YanyangPollScheduler {
         }
     }
 
+    internal fun backOffCellPolling() {
+        cellBackoffLevel = (cellBackoffLevel + 1).coerceAtMost(2)
+        cellRecoverySuccesses = 0
+    }
+
     fun recordTimeout(nowSec: Double) {
         @Suppress("UNUSED_VARIABLE")
         val ignored = nowSec
+        backOffCellPolling()
         consecutiveTimeouts += 1
         consecutiveSuccessesSinceFallback = 0
         val wasDegraded = isFallbackDegraded
@@ -317,6 +343,8 @@ class YanyangPollScheduler {
     fun reset() {
         lastSuccessAt.clear()
         lastAttemptAt.clear()
+        cellBackoffLevel = 0
+        cellRecoverySuccesses = 0
         consecutiveTimeouts = 0
         consecutiveSuccessesSinceFallback = 0
         isFallbackDegraded = false

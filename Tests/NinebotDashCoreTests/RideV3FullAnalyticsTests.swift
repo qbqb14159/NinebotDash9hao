@@ -66,6 +66,30 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         return RecordedTrip(summary: summary, trackPoints: points)
     }
 
+    func testHistoryRecordsRankSustainedRideAheadOfIsolatedPeaks() {
+        let start = 1_760_000_000.0
+        func ride(_ id: String, speed: Double, spike: Bool) -> RecordedTrip {
+            let points = (0..<31).map { i -> TripTrackPoint in
+                let t = Double(i)
+                let isSpike = spike && i == 15
+                let elevation = spike ? 10.0 : 10.0 + t * 0.4
+                return TripTrackPoint(
+                    timestamp: start + t, latitude: 31.0 + t * 0.00006,
+                    longitude: 121, altitudeMeters: isSpike ? 254.0 : elevation,
+                    speedKmh: isSpike ? 66.8 : speed
+                )
+            }
+            return makeTrip(id: id, startedAt: start, durationSec: 30, distanceKm: 0.2,
+                            maxSpeedKmh: spike ? 66.8 : speed, points: points)
+        }
+        let trips = [ride("drift", speed: 20, spike: true), ride("hill", speed: 30, spike: false)]
+        let report = RideHistoryAnalyzer.analyze(trips: trips.map { $0.recalculatingHistoryMetrics() }, period: .all)
+        XCTAssertEqual(report.personalRecords.first { $0.id == "highest_speed" }?.tripId, "hill")
+        XCTAssertEqual(report.personalRecords.first { $0.id == "max_elevation_gain" }?.tripId, "hill")
+        XCTAssertEqual(report.current.maxSpeedKmh, 30)
+        XCTAssertEqual(trips[0].summary.maxSpeedKmh, 66.8)
+    }
+
     func testHistoryStatsPeriodSummaryAndCommonRouteMatching() {
         let baseTs: TimeInterval = 1_760_000_000
         let routeA: [TripTrackPoint] = (0..<12).map { i in
@@ -249,6 +273,46 @@ final class RideV3FullAnalyticsTests: XCTestCase {
 
         let unmasked = RideSharePrivacyHelper.maskedCoordinates(from: shortPts, maskStartEndRegion: false, maskRadiusMeters: 300.0)
         XCTAssertEqual(unmasked.count, 3)
+    }
+
+    func testCellDeltaCountsIndependentFramesAndSeparatesLegacySpikes() {
+        func ride(_ id: String, _ values: [Int?], frames: [Double]? = nil, split: Bool = false) -> RecordedTrip {
+            let s = CustomTripArchiveSummary(
+                id: id, startedAt: 100, endedAt: 160, distanceKm: 0.5, durationSec: 60,
+                maxSpeedKmh: 35, avgSpeedKmh: 30, peakPowerWatts: 900, peakRegenWatts: 0,
+                consumedWh: 12, regenWh: 0, avgWhPerKm: 24,
+                maxCellDeltaMv: values.compactMap { $0 }.max() ?? 70,
+                maxCellTempC: 24, maxMosTempC: 25, archiveReason: "manual"
+            )
+            let points = values.enumerated().map { i, value in
+                TripTrackPoint(timestamp: 100 + Double(i) * 2, latitude: 0, longitude: 0,
+                               speedKmh: 30, cellDeltaMv: value, cellDeltaSampleTimestamp: frames?[i])
+            }
+            let segments = split ? [
+                TripSegmentDescriptor(startedAt: 100, endedAt: 102, pointStartIndex: 0, pointCount: 2, distanceKm: 0.2, movingDurationSec: 2),
+                TripSegmentDescriptor(startedAt: 104, endedAt: 106, pointStartIndex: 2, pointCount: 2, distanceKm: 0.2, movingDurationSec: 2)
+            ] : nil
+            return RecordedTrip(summary: s, trackPoints: points, segments: segments)
+        }
+
+        let report = RideProAnalyzer.analyzeBatteryLongTermHealth(trips: [
+            ride("low", [49, 49, 49]), ride("noTrack", []),
+            ride("sameFrame", [67, 67, 67], frames: [100, 100, 100]),
+            ride("distinct", [50, 50, 50], frames: [100, 102, 104]),
+            ride("tooShort", [55, 57, 59], frames: [100, 101, 103]),
+            ride("legacy", Array(repeating: 78, count: 10)),
+            ride("legacyChanges", [50, 53, 55]),
+            ride("missing", [60, 62, nil, 64, 66]),
+            ride("recovery", [60, 62, 3, 64, 66]),
+            ride("gap", [60, 61, 62], frames: [85, 102, 104]),
+            ride("rollback", [60, 61, 62], frames: [100, 99, 104]),
+            ride("segments", [60, 62, 64, 66], split: true)
+        ])
+        XCTAssertEqual(report.weakCellAlertCount, 2)
+        XCTAssertEqual(report.cellDeltaSpikeCount, 9)
+        XCTAssertEqual(Set(report.points.filter { $0.cellDeltaEvent == .sustained }.map(\.tripId)),
+                       ["distinct", "legacyChanges"])
+        XCTAssertNil(report.points.first { $0.tripId == "low" }?.cellDeltaEvent)
     }
 
     func testV3_03_BatteryLongTermHealthIsolatesBatteries() {

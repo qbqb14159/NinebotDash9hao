@@ -82,6 +82,7 @@ import com.zyfzsi.ninebotdash.core.custom.RideBatteryAnalyzer
 import com.zyfzsi.ninebotdash.core.custom.RideBatteryConfig
 import com.zyfzsi.ninebotdash.core.custom.RideBatteryLongTermHealthSummary
 import com.zyfzsi.ninebotdash.core.custom.RideBatteryReport
+import com.zyfzsi.ninebotdash.core.custom.RideCellDeltaCategory
 import com.zyfzsi.ninebotdash.core.custom.RideBatterySnapshotResolver
 import com.zyfzsi.ninebotdash.core.custom.RideBehaviorAnalysis
 import com.zyfzsi.ninebotdash.core.custom.RideBehaviorAnalyzer
@@ -408,7 +409,7 @@ fun RideV3AnalyticsTabsCard(bundle: RideV3TripDetailBundle) {
                 RideV3DetailTab.BEHAVIOR -> BehaviorPanel(bundle.behavior)
                 RideV3DetailTab.POWER_COST -> PowerCostPanel(bundle.powerEnergy)
                 RideV3DetailTab.SPLITS -> SplitsPanel(bundle.splits)
-                RideV3DetailTab.BATTERY -> BatteryPanel(bundle.battery, bundle.historicalSnapshot)
+                RideV3DetailTab.BATTERY -> BatteryPanel(bundle.battery, bundle.historicalSnapshot, bundle.pro.cellDeltaCategory)
                 RideV3DetailTab.PRO -> ProAnalyticsPanel(bundle.pro)
                 RideV3DetailTab.QUALITY -> QualityTimelinePanel(bundle.quality, bundle.timeline)
             }
@@ -536,7 +537,11 @@ private fun SplitsPanel(report: RideSplitReport) {
 }
 
 @Composable
-private fun BatteryPanel(b: RideBatteryReport, histSnap: RideTripBatteryCapacitySnapshot?) {
+private fun BatteryPanel(
+    b: RideBatteryReport,
+    histSnap: RideTripBatteryCapacitySnapshot?,
+    cellDeltaCategory: RideCellDeltaCategory
+) {
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Surface(
             shape = RoundedCornerShape(10.dp),
@@ -559,8 +564,13 @@ private fun BatteryPanel(b: RideBatteryReport, histSnap: RideTripBatteryCapacity
         )
         V3StatRow(
             "压差 均值 / P95" to "${b.cellDelta.avgCellDeltaMv?.let { String.format(Locale.US, "%.0f", it) } ?: "--"} / ${b.cellDelta.p95CellDeltaMv?.let { String.format(Locale.US, "%.0f", it) } ?: "--"} mV",
-            "压差 峰值" to (b.cellDelta.maxCellDeltaMv?.let { "$it mV" } ?: "--")
+            "压差 峰值" to ((b.cellDelta.summaryMaxCellDeltaMv ?: b.cellDelta.maxCellDeltaMv)?.let { "$it mV" } ?: "--")
         )
+        when (cellDeltaCategory) {
+            RideCellDeltaCategory.SUSTAINED -> Text("压差持续异常：至少 3 次独立读数 ≥ 50 mV，跨度至少 4 秒。", fontSize = 12.sp)
+            RideCellDeltaCategory.SPIKE -> Text("压差尖峰：峰值 ≥ 50 mV，尚不能确认持续异常。", fontSize = 12.sp)
+            RideCellDeltaCategory.NONE -> Unit
+        }
         V3StatRow(
             "放电均 C 率" to (b.cRate.avgDischargeCRate?.let { String.format(Locale.US, "%.2f C", it) } ?: "--"),
             "峰值放电 C 率" to (b.cRate.peakDischargeCRate?.let { String.format(Locale.US, "%.2f C", it) } ?: "--")
@@ -1565,7 +1575,7 @@ fun RideV3VehicleAnalysisPanel(
                     RideBatterySnapshotResolver.normalizedLabel(metaMap[t.id]?.batterySnapshotLabel) == selectedBatteryLabel
                 }
             }
-            val maxDelta = filteredTrips.mapNotNull { it.summary.maxCellDeltaMv }.maxOrNull()
+            val maxDelta = health.points.asSequence().mapNotNull { it.maxCellDeltaMv }.maxOrNull()
             val maxTemp = filteredTrips.mapNotNull { it.summary.maxCellTempC }.maxOrNull()
             val peakPower = filteredTrips.map { it.summary.peakPowerWatts }.filter { it > 0.0 }.maxOrNull()
             val bmsCount = countTripsWithBmsTelemetry(filteredTrips)
@@ -1613,7 +1623,11 @@ fun RideV3VehicleAnalysisPanel(
                 }
                 V3StatRow(
                     "等效满循环" to (b.batteryHealth.equivalentFullCycles?.let { String.format(Locale.US, "%.2f 次", it) } ?: "--"),
-                    "压差 / 高温预警" to "${b.batteryHealth.weakCellAlertCount} / ${b.batteryHealth.highTempAlertCount} 趟"
+                    "高温预警" to "${b.batteryHealth.highTempAlertCount} 趟"
+                )
+                V3StatRow(
+                    "压差持续异常" to "${b.batteryHealth.weakCellAlertCount} 趟",
+                    "压差尖峰（未确认持续）" to "${b.batteryHealth.cellDeltaSpikeCount} 趟"
                 )
                 V3StatRow(
                     "历史最大压差" to (b.maxCellDeltaObservedMv?.let { "$it mV" } ?: "--"),

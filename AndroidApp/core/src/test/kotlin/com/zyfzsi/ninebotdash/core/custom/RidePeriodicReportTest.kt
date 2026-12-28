@@ -65,6 +65,61 @@ class RidePeriodicReportTest {
         )
     }
 
+    private fun cellPoint(time: Double, delta: Int? = 50, frame: Double? = time) =
+        RideAnalyticsTrackPoint(timestamp = time, cellDeltaMv = delta, cellDeltaSampleTimestamp = frame)
+
+    @Test
+    fun cellDeltaSeparatesSustainedTripsFromUnconfirmedPeaks() {
+        val tz = TimeZone.getTimeZone("UTC")
+        val start = 1798387200.0
+        fun trip(id: String, peak: Int?, vararg points: RideAnalyticsTrackPoint) =
+            makeTrip(id, start, 60.0, 1.0, 20.0, maxCellDeltaMv = peak, trackPoints = points.toList())
+        val trips = listOf(
+            trip("fresh", 95, cellPoint(start), cellPoint(start + 2), cellPoint(start + 4),
+                cellPoint(start + 5, 10), cellPoint(start + 7, 95)),
+            trip("legacy", 60, cellPoint(start, 50, null), cellPoint(start + 12, 51, null),
+                cellPoint(start + 24, 52, null)),
+            trip("summary", 80),
+            trip("cached", 55, cellPoint(start), cellPoint(start + 2, frame = start), cellPoint(start + 4)),
+            trip("normal", 49, cellPoint(start, 49)),
+            trip("noPeak", null, cellPoint(start), cellPoint(start + 2), cellPoint(start + 4))
+        )
+        val health = RideProAnalyzer.analyzeBatteryLongTermHealth(trips)
+        assertEquals(2, health.weakCellAlertCount)
+        assertEquals(2, health.cellDeltaSpikeCount)
+        val usage = RidePeriodicReportEngine.generateReport(
+            trips, RideReportPeriodKey.from(start, RideReportPeriodKind.MONTH, tz),
+            includeFootprint = false, referenceTimestampSec = start + 120, timeZone = tz
+        ).batteryUsage
+        assertEquals(2, usage.weakCellAlertCount)
+        assertEquals(2, usage.cellDeltaSpikeCount)
+        assertEquals(95, usage.maxCellDeltaMv)
+        assertEquals(95, usage.batteries.single().maxCellDeltaMv)
+    }
+
+    @Test
+    fun cellDeltaDoesNotBridgeInterruptionsOrCountStaleSamples() {
+        fun assertSpike(vararg points: RideAnalyticsTrackPoint, segments: Set<Int> = emptySet()) {
+            val trip = RideAnalyticsTrip(RideAnalyticsSummary(maxCellDeltaMv = 60), points.toList(), segmentStartIndices = segments)
+            assertEquals(RideCellDeltaCategory.SPIKE, RideProAnalyzer.analyze(trip).cellDeltaCategory)
+        }
+        val first = cellPoint(0.0)
+        val second = cellPoint(2.0)
+        val third = cellPoint(4.0)
+        assertSpike(first, second, third, segments = setOf(0, 2))
+        assertSpike(first, second, cellPoint(3.0, 49), third)
+        assertSpike(first, second, cellPoint(3.0, null), third)
+        assertSpike(first, second, cellPoint(4.0, frame = null))
+        assertSpike(first, second, cellPoint(6.0, frame = 3.99))
+        assertSpike(first, second, cellPoint(4.0, frame = 1.0), cellPoint(6.0))
+        assertSpike(first, second, cellPoint(1.0, frame = 3.0), third)
+        assertSpike(first, second, cellPoint(15.0, frame = 4.0))
+        assertSpike(cellPoint(20.0, frame = 0.0), cellPoint(22.0, frame = 2.0), cellPoint(24.0, frame = 15.0))
+        assertSpike(cellPoint(0.0, 55, null), cellPoint(2.0, 55, null), cellPoint(4.0, 56, null))
+        assertSpike(cellPoint(0.0, 55, null), cellPoint(13.0, 55, null),
+            cellPoint(15.0, 56, null), cellPoint(17.0, 57, null))
+    }
+
     @Test
     fun goldenVectorMonthlyPeriodicReportParity() {
         val file = resolveVectorFile("periodic_ride_report_vectors.json")
@@ -152,6 +207,7 @@ class RidePeriodicReportTest {
 
         assertEquals((exp["maxCellDeltaMv"] as Number).toInt(), report.batteryUsage.maxCellDeltaMv)
         assertEquals((exp["weakCellAlertCount"] as Number).toInt(), report.batteryUsage.weakCellAlertCount)
+        assertEquals((exp["cellDeltaSpikeCount"] as Number).toInt(), report.batteryUsage.cellDeltaSpikeCount)
         assertEquals((exp["equivalentFullCycles"] as Number).toDouble(), report.batteryUsage.equivalentFullCycles!!, tol)
     }
 

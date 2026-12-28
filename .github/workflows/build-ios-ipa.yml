@@ -38,6 +38,11 @@ on:
         options:
           - macos-26
           - macos-26-intel
+      skip_ipa:
+        description: "本机已构建 IPA 时仅生成 Android 安装包（自动发布时忽略）"
+        type: boolean
+        required: false
+        default: false
       skip_apk:
         description: "仅非发布模式下跳过无关 Android APK 重建"
         type: boolean
@@ -53,6 +58,7 @@ permissions:
 
 jobs:
   build-ipa:
+    if: ${{ inputs.publish_release == true || inputs.skip_ipa != true || inputs.skip_apk == true }}
     runs-on: ${{ inputs.ios_runner || 'macos-26' }}
     outputs:
       version: ${{ steps.resolve_version.outputs.upstream_version }}

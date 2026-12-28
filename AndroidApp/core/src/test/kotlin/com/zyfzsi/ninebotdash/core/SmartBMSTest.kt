@@ -687,6 +687,7 @@ class SmartBMSTest {
         assertEquals(1, cellValid)
         assertEquals(20, tel.cellVoltagesVolts.size)
         assertEquals(16, tel.deltaCellMillivolts)
+        assertEquals(2.1, tel.cellDeltaSampleTimestamp)
 
         val f4 = driver.nextPollFrames(2.5, 0.0, 2.1, 2.0, 3.0)
         assertTrue(f4[0].contentEquals(YanyangBMSDriver.STATUS_FAULT_COMMAND))
@@ -721,6 +722,19 @@ class SmartBMSTest {
         assertEquals(1, rHw.validFrames)
         assertEquals("YY-BCU20S100A", tel.deviceModel)
         assertEquals("彦阳 YYBMS (YY-BCU20S100A)", tel.detectedProtocolLabel)
+        assertEquals(2.1, tel.cellDeltaSampleTimestamp)
+        assertEquals(null, tel.clearLiveReadings().cellDeltaSampleTimestamp)
+
+        // A second identical measurement is independent; a PACK notification is not.
+        driver.setVehicleMoving(true)
+        assertTrue(driver.nextPollFrames(4.0, 0.0, 3.6, 3.5, 3.0).single().contentEquals(YanyangBMSDriver.PACK_COMMAND))
+        tel = driver.ingestNotification(packFrame, tel, 4150L, 4.15).first
+        assertEquals(2.1, tel.cellDeltaSampleTimestamp)
+        assertTrue(driver.nextPollFrames(4.35, 0.0, 4.15, 4.0, 3.0).single().contentEquals(YanyangBMSDriver.makeCellsCommand(20)))
+        assertTrue(driver.nextPollFrames(4.8, 0.0, 4.15, 4.35, 3.0).isEmpty())
+        tel = driver.ingestNotification(cellsFrame, tel, 4850L, 4.85).first
+        assertEquals(4.85, tel.cellDeltaSampleTimestamp)
+        assertEquals(16, tel.deltaCellMillivolts)
 
         // Modbus 0x83 exception fallback
         val exDriver = YanyangBMSDriver()

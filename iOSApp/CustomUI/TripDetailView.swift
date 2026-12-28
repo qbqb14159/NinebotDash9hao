@@ -122,11 +122,13 @@ struct TripDetailView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var currentTrip: RecordedTrip
+    @State private var analyzedTrip: RecordedTrip
     @State private var noteDraft: String
     @State private var isSavingNote = false
     @State private var noteSavedFeedback = false
 
-    @State private var heatmapMode: TripHeatmapMode = .speed
+    private let cellDeltaPeak: TripCellDeltaPeak?
+    @State private var heatmapMode: TripHeatmapMode
     @State private var splitPreset: RideSplitLengthPreset = .km1
     @State private var selectedTimestamp: TimeInterval?
     @State private var highlightRange: ClosedRange<TimeInterval>?
@@ -167,18 +169,32 @@ struct TripDetailView: View {
     @State private var showPrivacyZonesSheet: Bool = false
     @State private var confirmDelete = false
 
-    init(trip: RecordedTrip, customStore: CustomFeatureStore) {
+    init(trip: RecordedTrip, customStore: CustomFeatureStore, cellDeltaPeak: TripCellDeltaPeak? = nil) {
         self.trip = trip
         self.customStore = customStore
+        self.cellDeltaPeak = cellDeltaPeak
+        _heatmapMode = State(initialValue: cellDeltaPeak == nil ? .speed : .cellDelta)
+        _selectedTimestamp = State(initialValue: cellDeltaPeak?.sample?.timestamp)
         _updates = StateObject(wrappedValue: TripDetailUpdates(store: customStore, tripID: trip.id))
         _currentTrip = State(initialValue: trip)
+        _analyzedTrip = State(initialValue: customStore.historyTrips.first { $0.id == trip.id } ?? trip)
         _noteDraft = State(initialValue: trip.summary.note ?? "")
     }
 
-    private var summary: CustomTripArchiveSummary { currentTrip.summary }
+    private var summary: CustomTripArchiveSummary { analyzedTrip.summary }
     private var validPointCount: Int { cursorIndex?.indices.count ?? 0 }
 
+    private var isPeakSelected: Bool {
+        guard let sample = cellDeltaPeak?.sample else { return false }
+        return selectedTimestamp == sample.timestamp
+    }
+
     private var selectedCoordinate: CLLocationCoordinate2D? {
+        // The general cursor skips GPS gaps; never substitute a nearby fix for a peak.
+        if isPeakSelected, let sample = cellDeltaPeak?.sample {
+            guard sample.hasValidCoordinate else { return nil }
+            return CLLocationCoordinate2D(latitude: sample.latitude, longitude: sample.longitude)
+        }
         guard let ts = selectedTimestamp, let pt = cursorIndex?.nearest(to: ts) else { return nil }
         return CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
     }
@@ -343,7 +359,7 @@ struct TripDetailView: View {
             )
         }
         .sheet(isPresented: $showPosterSheet) {
-            TripSharePosterView(trip: currentTrip, metadata: tripMeta, customStore: customStore)
+            TripSharePosterView(trip: analyzedTrip, metadata: tripMeta, customStore: customStore)
         }
         .sheet(item: $shareItem) { item in
             CustomActivityShareSheet(item: item)
@@ -391,7 +407,7 @@ struct TripDetailView: View {
     private func runOffMainThreadAnalytics() async {
         let key = analyticsTaskKey
         isAnalyzing = true
-        let targetTrip = currentTrip
+        let targetTrip = analyzedTrip
         let powerCfg = extStore.powerEnergyConfig()
         // V3-03 Rev 2: Strictly use this trip's own historical bound battery snapshot (never fall back to current battery config).
         let meta = extStore.metadata(for: targetTrip.id)
@@ -624,6 +640,23 @@ struct TripDetailView: View {
                 tint: .blue
             )
 
+            if let peak = cellDeltaPeak {
+                VStack(alignment: .leading, spacing: 3) {
+                    Label("\(peak.category) · 全程峰值 \(peak.millivolts) mV", systemImage: "scope")
+                        .font(.subheadline.bold().monospacedDigit())
+                        .foregroundStyle(.indigo)
+                    Text(peak.details).font(.caption).foregroundStyle(.secondary)
+                    if let sample = peak.sample, !isPeakSelected || heatmapMode != .cellDelta {
+                        Button("返回压差峰值") {
+                            selectedTimestamp = sample.timestamp
+                            highlightRange = nil
+                            heatmapMode = .cellDelta
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+
             Picker("着色模式", selection: $heatmapMode) {
                 ForEach(TripHeatmapMode.allCases) { mode in
                     Text(mode.title).tag(mode)
@@ -633,7 +666,7 @@ struct TripDetailView: View {
 
             if cursorIndex?.points != currentTrip.trackPoints {
                 ProgressView("正在整理轨迹…")
-            } else if let index = cursorIndex, validPointCount >= 2 {
+            } else if let index = cursorIndex, validPointCount >= 2 || cellDeltaPeak?.sample?.hasValidCoordinate == true {
                 // Pass full trackPoints so TripHeatmapOverlay preserves (0,0) GPS dropout boundaries without straight-line bridging.
                 TripHeatmapMapView(
                     points: currentTrip.trackPoints,
@@ -642,6 +675,7 @@ struct TripDetailView: View {
                     maxSpeedKmh: max(20.0, summary.maxSpeedKmh),
                     peakPowerWatts: max(1200.0, summary.peakPowerWatts),
                     cursorCoordinate: selectedCoordinate,
+                    focusPeak: isPeakSelected,
                     highlightRange: highlightRange,
                     stopEvents: analytics?.behavior.stopEvents ?? [],
                     manualMarkers: manualMarkers
@@ -1257,6 +1291,7 @@ struct TripDetailView: View {
             isSavingNote = false
             if let updated {
                 currentTrip = updated
+                analyzedTrip = customStore.historyTrips.first { $0.id == updated.id } ?? updated
                 noteDraft = updated.summary.note ?? ""
                 noteSavedFeedback = true
             }
@@ -1332,6 +1367,7 @@ private struct TripHeatmapMapView: UIViewRepresentable {
     let maxSpeedKmh: Double
     let peakPowerWatts: Double
     let cursorCoordinate: CLLocationCoordinate2D?
+    let focusPeak: Bool
     let highlightRange: ClosedRange<TimeInterval>?
     let stopEvents: [RideStopEvent]
     let manualMarkers: [TripManualMarker]
@@ -1417,9 +1453,14 @@ private struct TripHeatmapMapView: UIViewRepresentable {
         }
 
         // Update interactive cursor annotation without redrawing full polyline
+        let shouldCenterPeak = focusPeak && !coordinator.wasPeakSelected
+        coordinator.wasPeakSelected = focusPeak
         if let cursorCoordinate {
             let d = TripGeoMath.toDisplayCoordinate(latitude: cursorCoordinate.latitude, longitude: cursorCoordinate.longitude)
             let displayCursor = CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
+            if shouldCenterPeak {
+                mapView.setRegion(MKCoordinateRegion(center: displayCursor, latitudinalMeters: 500, longitudinalMeters: 500), animated: false)
+            }
             if let existing = context.coordinator.cursorAnnotation {
                 existing.coordinate = displayCursor
             } else {
@@ -1439,6 +1480,7 @@ private struct TripHeatmapMapView: UIViewRepresentable {
         var lastStops: [RideStopEvent] = []
         var lastMarkers: [TripManualMarker] = []
         var cursorAnnotation: TripCursorAnnotation?
+        var wasPeakSelected = false
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let heatmap = overlay as? TripHeatmapOverlay {

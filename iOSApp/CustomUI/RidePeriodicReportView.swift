@@ -119,7 +119,7 @@ struct RidePeriodicReportView: View {
         let gen = requestGeneration
         isComputingReport = true
 
-        let trips = customStore.recordedTrips
+        let trips = customStore.historyTrips
         let kind = selectedKind
         let key = selectedPeriodKey
         // REPORT-05: Strict tag-only filter (never matches vehicleSnapshotName)
@@ -472,7 +472,7 @@ struct RidePeriodicReportView: View {
                 kpiTile(
                     title: "最高压差",
                     value: bat.maxCellDeltaMv.map { "\($0) mV" } ?? "--",
-                    sub: bat.weakCellAlertCount > 0 ? "告警 \(bat.weakCellAlertCount) 趟" : "正常",
+                    sub: bat.maxCellDeltaMv == nil ? "无压差记录" : "峰值含短时尖峰",
                     delta: nil
                 )
                 kpiTile(
@@ -489,6 +489,11 @@ struct RidePeriodicReportView: View {
                 )
             }
 
+            if bat.maxCellDeltaMv != nil {
+                Text("压差 ≥50 mV · 尖峰 \(bat.cellDeltaSpikeCount) 趟 · 持续高压差 \(bat.weakCellAlertCount) 趟")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            }
             ForEach(bat.batteries, id: \.id) { entry in
                 HStack(spacing: 8) {
                     VStack(alignment: .leading, spacing: 2) {

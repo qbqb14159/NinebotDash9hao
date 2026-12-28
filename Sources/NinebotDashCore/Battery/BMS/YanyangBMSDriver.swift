@@ -163,6 +163,7 @@ public final class YanyangBMSDriver: BMSDriver {
         splitSocTempCap = false
         splitStatusFault = false
         pollScheduler.reset()
+        explicitVehicleMoving = nil
         lastObservedCurrentAmps = 0.0
     }
 
@@ -296,7 +297,8 @@ public final class YanyangBMSDriver: BMSDriver {
                 targetQuery = .cells(count)
                 dispatchedGroup = .cells
             } else {
-                pollScheduler.recordSuccess(group: .cells, now: uptime)
+                // Throttle the unavailable query without fabricating a successful reply.
+                pollScheduler.recordAttempt(group: .cells, now: uptime)
                 targetQuery = .pack
                 dispatchedGroup = .pack
             }
@@ -338,6 +340,7 @@ public final class YanyangBMSDriver: BMSDriver {
                 && frameBuffer[1] == 0x03 {
                 let byteCount = Int(frameBuffer[2])
                 guard byteCount >= 2 && byteCount <= 128 && (byteCount % 2) == 0 else {
+                    pollScheduler.recordProtocolError()
                     frameBuffer.removeFirst()
                     result.droppedBytes += 1
                     continue
@@ -350,6 +353,7 @@ public final class YanyangBMSDriver: BMSDriver {
                 let actualCrc = BMSChecksum.readUInt16LE(frame, at: totalLen - 2)
                 if expectedCrc != actualCrc {
                     crcAggregator.recordError(category: "data_frame_crc", atUptime: uptime)
+                    pollScheduler.recordProtocolError()
                     frameBuffer.removeFirst()
                     result.droppedBytes += 1
                     continue
@@ -371,6 +375,7 @@ public final class YanyangBMSDriver: BMSDriver {
                 let actualCrc = BMSChecksum.readUInt16LE(frame, at: 3)
                 if expectedCrc != actualCrc {
                     crcAggregator.recordError(category: "exception_frame_crc", atUptime: uptime)
+                    pollScheduler.recordProtocolError()
                     frameBuffer.removeFirst()
                     result.droppedBytes += 1
                     continue
@@ -425,6 +430,7 @@ public final class YanyangBMSDriver: BMSDriver {
 
     private func handleModbusException(code: UInt8, result: inout BMSDecodeResult) {
         guard let active = pendingQuery else { return }
+        pollScheduler.recordProtocolError()
         pendingQuery = nil
         pendingQuerySentUptime = nil
 
@@ -482,6 +488,7 @@ public final class YanyangBMSDriver: BMSDriver {
                 pendingQuerySentUptime = nil
                 return
             }
+            pollScheduler.recordProtocolError()
         }
 
         // Fallback matching by byteCount + plausibility (supports unsolicited/delayed chunks and direct offline parsing)
@@ -703,21 +710,19 @@ public final class YanyangBMSDriver: BMSDriver {
         uptime: TimeInterval,
         result: inout BMSDecodeResult
     ) -> Bool {
-        let count = min(expectedCount, payload.count / 2)
-        guard count >= 3 else { return false }
+        guard expectedCount >= 3, payload.count == expectedCount * 2 else { return false }
         var cells: [Double] = []
-        cells.reserveCapacity(count)
-        for i in 0..<count {
+        cells.reserveCapacity(expectedCount)
+        for i in 0..<expectedCount {
             let mv = BMSChecksum.readUInt16LE(payload, at: i * 2)
-            if mv >= 500 && mv <= 5500 {
-                cells.append(Double(mv) / 1000.0)
-            }
+            guard mv > 500, mv < 5500 else { return false }
+            cells.append(Double(mv) / 1000.0)
         }
-        guard !cells.isEmpty else { return false }
 
         telemetry.cellCount = telemetry.cellCount ?? cells.count
         telemetry.cellVoltagesVolts = cells
         telemetry.deltaCellMillivolts = nil // Let refreshDerivedMetrics() recompute accurately from latest cells
+        telemetry.cellDeltaSampleTimestamp = now.timeIntervalSince1970
         stampProtocolMeta(into: &telemetry, now: now, uptime: uptime)
         telemetry.refreshDerivedMetrics()
 

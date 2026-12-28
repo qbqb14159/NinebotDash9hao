@@ -857,6 +857,11 @@ private fun PeriodicBatteryUsageCard(report: RidePeriodicReport) {
             if (bu.batteries.isEmpty()) {
                 Text("本周期暂无电池使用记录。", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
             } else {
+                Text(
+                    text = "压差持续异常 ${bu.weakCellAlertCount} 趟 · 尖峰（未确认持续）${bu.cellDeltaSpikeCount} 趟",
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
                 bu.batteries.forEach { entry ->
                     Surface(
                         shape = RoundedCornerShape(10.dp),

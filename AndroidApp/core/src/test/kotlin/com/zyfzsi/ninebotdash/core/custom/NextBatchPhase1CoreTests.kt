@@ -392,6 +392,24 @@ class NextBatchPhase1CoreTests {
     // =========================================================================
 
     @Test
+    fun f03_rangeSelectionHonorsRecordedSegmentBreakWithinInterpolationWindow() {
+        val trip = buildSteadyTrip(
+            id = "range-short-break",
+            startTs = 1_000.0,
+            segments = listOf(Triple(11, 36.0, 720.0))
+        ).copy(segmentStartIndices = setOf(0, 5))
+
+        val report = TripRangeSelectionEngine.analyze(trip, 1_002.0, 1_008.0)
+        assertEquals(2, report.dataQuality.segmentCount)
+        assertEquals(1.0, report.betweenSegmentStopDurationSec, 1e-6)
+        assertEquals(0.05, report.distanceKm, 1e-6)
+        assertEquals(1.0, report.consumedWh, 1e-6)
+
+        val gap = TripRangeSelectionEngine.analyze(trip, 1_004.25, 1_004.75)
+        assertEquals(0, gap.dataQuality.pointCount)
+    }
+
+    @Test
     fun f03_rangeSelectionExactMetricsSwapClampAndPrefixPreviewConsistency() {
         // 100s at 36 km/h (10 m/s -> 1.0 km total) @ 720W (20 Wh total -> 20 Wh/km)
         val trip = buildSteadyTrip(

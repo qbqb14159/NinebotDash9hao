@@ -197,7 +197,9 @@ data class BMSTelemetry(
     /** Capture-time online BMS peripheral UUID bound atomically when this telemetry snapshot was produced. */
     val sourceDeviceUUID: String? = null,
     /** Capture-time monotonic connection generation bound atomically when this telemetry snapshot was produced. */
-    val connectionGeneration: Long? = null
+    val connectionGeneration: Long? = null,
+    /** Unix seconds of the actual cell frame; unrelated notifications reuse this timestamp. */
+    val cellDeltaSampleTimestamp: Double? = null
 ) {
     private val hasAnyFieldLevelTimestamp: Boolean
         get() = powerUpdatedUptimeSec != null ||
@@ -296,6 +298,7 @@ data class BMSTelemetry(
         minCellVolts = null,
         maxCellVolts = null,
         deltaCellMillivolts = null,
+        cellDeltaSampleTimestamp = null,
         temperaturesC = emptyList(),
         mosfetTempC = null,
         chargeMosfetOn = null,

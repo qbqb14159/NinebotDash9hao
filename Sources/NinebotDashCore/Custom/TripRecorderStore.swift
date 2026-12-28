@@ -17,6 +17,8 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
     public let speedKmh: Double
     public let powerWatts: Double?
     public let cellDeltaMv: Int?
+    /// Unix seconds of the source frame. Cached points share a timestamp; legacy points have none.
+    public let cellDeltaSampleTimestamp: TimeInterval?
     public let voltageV: Double?
     public let currentA: Double?
     public let socPercent: Int?
@@ -53,6 +55,7 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
         speedKmh: Double,
         powerWatts: Double? = nil,
         cellDeltaMv: Int? = nil,
+        cellDeltaSampleTimestamp: TimeInterval? = nil,
         voltageV: Double? = nil,
         currentA: Double? = nil,
         socPercent: Int? = nil,
@@ -66,6 +69,7 @@ public struct TripTrackPoint: Codable, Equatable, Sendable {
         self.speedKmh = speedKmh
         self.powerWatts = powerWatts
         self.cellDeltaMv = cellDeltaMv
+        self.cellDeltaSampleTimestamp = cellDeltaSampleTimestamp
         self.voltageV = voltageV
         self.currentA = currentA
         self.socPercent = socPercent

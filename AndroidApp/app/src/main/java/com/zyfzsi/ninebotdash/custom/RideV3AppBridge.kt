@@ -55,6 +55,7 @@ fun TripTrackPoint.toCoreTrackPoint(): RideAnalyticsTrackPoint =
         currentA = currentA,
         socPercent = socPercent,
         cellDeltaMv = cellDeltaMv,
+        cellDeltaSampleTimestamp = cellDeltaSampleTimestamp,
         gearRaw = gearRaw
     )
 
@@ -99,5 +100,6 @@ fun CustomTripArchiveSummary.toCoreSummary(schemaVersion: Int? = null): RideAnal
 fun RecordedTrip.toCoreTrip(): RideAnalyticsTrip =
     RideAnalyticsTrip(
         summary = summary.toCoreSummary(schemaVersion = schemaVersion),
-        trackPoints = trackPoints.map { it.toCoreTrackPoint() }
+        trackPoints = trackPoints.map { it.toCoreTrackPoint() },
+        segmentStartIndices = segments?.mapTo(mutableSetOf()) { it.pointStartIndex }.orEmpty()
     )

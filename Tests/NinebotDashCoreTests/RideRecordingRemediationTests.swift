@@ -1302,6 +1302,108 @@ final class RideRecordingRemediationTests: XCTestCase {
         XCTAssertEqual(trip.summary.elevationLossMeters ?? 0.0, splitLoss, accuracy: 0.05)
     }
 
+    private func historyTrip(
+        _ samples: [(time: Double, speed: Double, altitude: Double)],
+        segments: [TripSegmentDescriptor]? = nil
+    ) -> RecordedTrip {
+        let summary = CustomTripArchiveSummary(
+            id: "history", startedAt: 0, endedAt: 60, distanceKm: 0.3, durationSec: 60,
+            maxSpeedKmh: 66.8, avgSpeedKmh: 18, peakPowerWatts: 500, peakRegenWatts: 0,
+            consumedWh: 3, regenWh: 0, avgWhPerKm: 10, maxCellDeltaMv: 55,
+            maxCellTempC: nil, maxMosTempC: nil, archiveReason: "manual",
+            elevationGainMeters: 99, elevationLossMeters: 88, note: "original", updatedAt: 70
+        )
+        let points = samples.map {
+            TripTrackPoint(timestamp: $0.time, latitude: 31, longitude: 121,
+                           altitudeMeters: $0.altitude, speedKmh: $0.speed, cellDeltaMv: 55)
+        }
+        return RecordedTrip(schemaVersion: 1, summary: summary, trackPoints: points, segments: segments)
+    }
+
+    func testHistoryMetricsRejectIsolatedSpeedAndAltitudeSpikesWithoutEditingTelemetry() {
+        let original = historyTrip([(0, 20, 100), (1, 66.8, 180), (2, 20, 100)])
+        let repaired = original.recalculatingHistoryMetrics()
+        XCTAssertEqual(repaired.summary.maxSpeedKmh, 20)
+        XCTAssertEqual(repaired.summary.elevationGainMeters, 0)
+        XCTAssertEqual(repaired.summary.elevationLossMeters, 0)
+        XCTAssertEqual(repaired.trackPoints, original.trackPoints)
+        XCTAssertEqual(repaired.schemaVersion, original.schemaVersion)
+        XCTAssertEqual(repaired.summary.note, original.summary.note)
+        XCTAssertEqual(repaired.summary.updatedAt, original.summary.updatedAt)
+        XCTAssertEqual(repaired.recalculatingHistoryMetrics(), repaired)
+    }
+
+    func testHistoryMetricsKeepSustainedSpeedAndRespectSegmentsStopsAndGaps() {
+        let segments = [
+            TripSegmentDescriptor(startedAt: 0, endedAt: 3, pointStartIndex: 0, pointCount: 4,
+                                  distanceKm: 0.1, movingDurationSec: 3),
+            TripSegmentDescriptor(startedAt: 4, endedAt: 22, pointStartIndex: 4, pointCount: 6,
+                                  distanceKm: 0.2, movingDurationSec: 4)
+        ]
+        let trip = historyTrip([
+            (0, 20, 10), (1, 66.8, 11), (2, 65, 14), (3, 20, 15),
+            (4, 20, 25), (5, 20, 21), (6, 0, 20), (7, 20, 16),
+            (21, 20, 26), (22, 20, 29)
+        ], segments: segments)
+        let repaired = trip.recalculatingHistoryMetrics()
+        XCTAssertEqual(repaired.summary.maxSpeedKmh, 66.8)
+        XCTAssertEqual(repaired.summary.elevationGainMeters, 7)
+        XCTAssertEqual(repaired.summary.elevationLossMeters, 4)
+        XCTAssertEqual(repaired.segments, segments)
+    }
+
+    func testHistoryMetricsRejectSpikesAtEitherEndOnlyWithTwoSupportingPoints() {
+        for samples: [(Double, Double, Double)] in [
+            [(0, 66.8, 110), (1, 20, 100), (2, 20, 100)],
+            [(0, 20, 100), (1, 20, 100), (2, 66.8, 90)]
+        ] {
+            let repaired = historyTrip(samples).recalculatingHistoryMetrics()
+            XCTAssertEqual(repaired.summary.maxSpeedKmh, 20)
+            XCTAssertEqual(repaired.summary.elevationGainMeters, 0)
+            XCTAssertEqual(repaired.summary.elevationLossMeters, 0)
+        }
+        let sustained = historyTrip([(0, 66.8, 110), (1, 65, 110), (2, 20, 105)])
+        XCTAssertEqual(sustained.recalculatingHistoryMetrics().summary.maxSpeedKmh, 66.8)
+        let short = historyTrip([(0, 66.8, 0), (1, 20, 0)])
+        XCTAssertEqual(short.recalculatingHistoryMetrics(), short)
+    }
+
+    func testHistoryMetricsRejectSpikesOnBothSidesOfAnEditBoundary() {
+        let segments = [
+            TripSegmentDescriptor(startedAt: 0, endedAt: 2, pointStartIndex: 0, pointCount: 3,
+                                  distanceKm: 0.1, movingDurationSec: 2),
+            TripSegmentDescriptor(startedAt: 3, endedAt: 5, pointStartIndex: 3, pointCount: 3,
+                                  distanceKm: 0.2, movingDurationSec: 2)
+        ]
+        let trip = historyTrip([
+            (0, 20, 100), (1, 20, 100), (2, 66.8, 108),
+            (3, 66.8, 108), (4, 20, 116), (5, 20, 116)
+        ], segments: segments)
+        let repaired = trip.recalculatingHistoryMetrics()
+        XCTAssertEqual(repaired.summary.maxSpeedKmh, 20)
+        XCTAssertEqual(repaired.summary.elevationGainMeters, 0)
+        XCTAssertEqual(repaired.summary.elevationLossMeters, 0)
+    }
+
+    func testHistoryMetricsKeepOriginalValuesWithoutContinuousSamples() {
+        for trip in [
+            historyTrip([]), historyTrip([(0, 20, 100)]),
+            historyTrip([(0, 20, 0), (1, 20, 120)]),
+            historyTrip([(0, 20, 100), (1, -1, 0), (2, 20, 110)]),
+            historyTrip([(0, 20, 100), (10, 21, 110), (10, 22, 115)])
+        ] {
+            XCTAssertEqual(trip.recalculatingHistoryMetrics(), trip)
+        }
+    }
+
+    func testHistoryMetricsRebuildElevationIndependentlyOfMissingSpeeds() {
+        let trip = historyTrip([(0, -1, 20), (1, -1, 4), (2, -1, 24), (3, -1, 21)])
+        let repaired = trip.recalculatingHistoryMetrics()
+        XCTAssertEqual(repaired.summary.maxSpeedKmh, 66.8)
+        XCTAssertEqual(repaired.summary.elevationGainMeters, 4)
+        XCTAssertEqual(repaired.summary.elevationLossMeters, 3)
+    }
+
     // MARK: - Suite 13: P2-4 Multi-<trkseg> GPX Export -> Import Regression
 
     func testMultiSegmentGPXExportImportPreventsCrossSegmentDistanceSpeedAndElevationPollution() throws {

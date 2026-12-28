@@ -68,6 +68,62 @@ public struct RideProAnalyticsReport: Codable, Sendable, Equatable {
     public let internalResistance: RideInternalResistanceEstimate
 }
 
+public enum RideCellDeltaEvent: String, Codable, Sendable {
+    case spike, sustained
+
+    static func classify(_ trip: RecordedTrip, threshold: Int) -> Self? {
+        guard let peak = trip.summary.maxCellDeltaMv, peak >= threshold else { return nil }
+        let points = trip.trackPoints
+        if let segments = trip.segments, !segments.isEmpty {
+            for segment in segments {
+                let start = segment.pointStartIndex
+                guard start >= 0, start < points.count, segment.pointCount > 0,
+                      segment.pointCount <= points.count - start else { continue }
+                if sustained(points[start..<(start + segment.pointCount)], threshold: threshold) {
+                    return .sustained
+                }
+            }
+        } else if sustained(points[...], threshold: threshold) {
+            return .sustained
+        }
+        return .spike
+    }
+
+    private static func sustained(_ points: ArraySlice<TripTrackPoint>, threshold: Int) -> Bool {
+        var count = 0
+        var first = 0.0, last = 0.0, lastTrackTime = 0.0
+        var previousValue = 0
+        var timestamped = false
+        for point in points {
+            let trackTime = point.timestamp
+            let time = point.cellDeltaSampleTimestamp ?? trackTime
+            guard let value = point.cellDeltaMv, value >= threshold, value <= 5000,
+                  trackTime.isFinite, trackTime > 0, time.isFinite, time > 0 else {
+                count = 0
+                continue
+            }
+            let hasTimestamp = point.cellDeltaSampleTimestamp != nil
+            if count > 0 && (trackTime <= lastTrackTime || trackTime - lastTrackTime > 12 ||
+                timestamped != hasTimestamp || time < last) {
+                count = 0
+            }
+            lastTrackTime = trackTime
+            // Legacy tracks have no frame time. A run of identical cached values is one observation.
+            if count > 0 && (hasTimestamp ? time == last : value == previousValue) { continue }
+            if count == 0 || time - last > 12 {
+                count = 0
+                first = time
+            }
+            timestamped = hasTimestamp
+            previousValue = value
+            last = time
+            count += 1
+            if count >= 3 && time - first >= 4 { return true }
+        }
+        return false
+    }
+}
+
 public struct RideBatteryLongTermHealthPoint: Codable, Sendable, Equatable, Identifiable {
     public let tripId: String
     public let startedAt: TimeInterval
@@ -75,6 +131,7 @@ public struct RideBatteryLongTermHealthPoint: Codable, Sendable, Equatable, Iden
     public let maxCellTempC: Double?
     public let avgWhPerKm: Double?
     public let estimatedResistanceMilliOhm: Double?
+    public let cellDeltaEvent: RideCellDeltaEvent?
     public var id: String { tripId }
 }
 
@@ -82,6 +139,7 @@ public struct RideBatteryLongTermHealthSummary: Codable, Sendable, Equatable {
     public let tripCount: Int
     public let equivalentFullCycles: Double?
     public let weakCellAlertCount: Int
+    public let cellDeltaSpikeCount: Int
     public let highTempAlertCount: Int
     public let points: [RideBatteryLongTermHealthPoint]
     public let note: String
@@ -145,6 +203,7 @@ public enum RideProAnalyzer {
         var totalDischargedWh = 0.0
         var accumulatedCycleFraction = 0.0
         var weakCount = 0
+        var spikeCount = 0
         var highTempCount = 0
         var points: [RideBatteryLongTermHealthPoint] = []
 
@@ -171,12 +230,15 @@ public enum RideProAnalyzer {
                 hasMissingHistoricalCapacity = true
             }
 
-            if let d = s.maxCellDeltaMv, d >= weakCellThresholdMv { weakCount += 1 }
+            let event = RideCellDeltaEvent.classify(trip, threshold: weakCellThresholdMv)
+            if event == .sustained { weakCount += 1 }
+            if event == .spike { spikeCount += 1 }
             if let temp = s.maxCellTempC, temp >= highTempThresholdC { highTempCount += 1 }
             let rEst = estimateInternalResistance(sanitizePoints(trip.trackPoints)).estimatedResistanceMilliOhm
             points.append(RideBatteryLongTermHealthPoint(
                 tripId: trip.id, startedAt: s.startedAt, maxCellDeltaMv: s.maxCellDeltaMv,
-                maxCellTempC: s.maxCellTempC, avgWhPerKm: s.avgWhPerKm, estimatedResistanceMilliOhm: rEst
+                maxCellTempC: s.maxCellTempC, avgWhPerKm: s.avgWhPerKm, estimatedResistanceMilliOhm: rEst,
+                cellDeltaEvent: event
             ))
         }
 
@@ -217,7 +279,8 @@ public enum RideProAnalyzer {
 
         return RideBatteryLongTermHealthSummary(
             tripCount: filtered.count, equivalentFullCycles: cycles,
-            weakCellAlertCount: weakCount, highTempAlertCount: highTempCount, points: points,
+            weakCellAlertCount: weakCount, cellDeltaSpikeCount: spikeCount,
+            highTempAlertCount: highTempCount, points: points,
             note: note
         )
     }

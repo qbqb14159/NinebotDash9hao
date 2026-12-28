@@ -47,7 +47,8 @@ data class TripTrackPoint(
     val currentA: Double? = null,
     val socPercent: Int? = null,
     val gearRaw: Int? = null,
-    val horizontalAccuracyMeters: Double? = null
+    val horizontalAccuracyMeters: Double? = null,
+    val cellDeltaSampleTimestamp: Double? = null
 ) {
     val hasValidCoordinate: Boolean
         get() = TripGeoMath.isValidCoordinate(latitude, longitude)
@@ -2318,6 +2319,9 @@ internal object TripJsonCodec {
         sb.append('{')
         sb.append("\"altitudeMeters\":").append(fmtNum(pt.altitudeMeters, 2)).append(',')
         sb.append("\"cellDeltaMv\":").append(pt.cellDeltaMv?.toString() ?: "null").append(',')
+        pt.cellDeltaSampleTimestamp?.takeIf { it.isFinite() }?.let {
+            sb.append("\"cellDeltaSampleTimestamp\":").append(it).append(',')
+        }
         sb.append("\"currentA\":").append(optNum(pt.currentA, 2)).append(',')
         sb.append("\"gearRaw\":").append(pt.gearRaw?.toString() ?: "null").append(',')
         pt.horizontalAccuracyMeters?.takeIf { it.isFinite() && it >= 0.0 }?.let {
@@ -2673,6 +2677,7 @@ internal object TripJsonCodec {
             speedKmh = spd,
             powerWatts = (m["powerWatts"] as? Number)?.toDouble(),
             cellDeltaMv = (m["cellDeltaMv"] as? Number)?.toInt(),
+            cellDeltaSampleTimestamp = (m["cellDeltaSampleTimestamp"] as? Number)?.toDouble()?.takeIf { it.isFinite() },
             voltageV = (m["voltageV"] as? Number)?.toDouble(),
             currentA = (m["currentA"] as? Number)?.toDouble(),
             socPercent = (m["socPercent"] as? Number)?.toInt(),

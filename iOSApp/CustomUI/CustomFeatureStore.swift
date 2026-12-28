@@ -405,6 +405,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
 
     @Published var lastAutoArchivedTrip: CustomTripArchiveSummary?
     @Published var recordedTrips: [RecordedTrip] = []
+    // Display-only metrics. Editing, backup and sync use the untouched archive.
+    private(set) var historyTrips: [RecordedTrip] = []
     @Published private(set) var tripsContentRevision: UInt64 = 0
     @Published private(set) var undoableEdits: [TripEditTransactionRecord] = []
     @Published private(set) var arrivalReviews: [NavigationArrivalReviewRecord] = []
@@ -609,8 +611,8 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 )
                 _ = self.tripEditCoordinator.recoverInterruptedTransactions()
                 _ = NavigationArrivalReviewCoordinator.shared.recoverAfterAppRestart()
-                let loaded = TripRecorderStore.shared.loadAll()
-                let archivedIds = Set(loaded.map(\.id))
+                let loaded = Self.loadHistory()
+                let archivedIds = Set(loaded.originals.map(\.id))
                 let recoverRes = TripManualMarkerStore.shared.recoverUnboundLiveMarkersResult(archivedTripIds: archivedIds)
                 DispatchQueue.main.async {
                     RideV3ExtensionStore.shared.reloadMetadataFromSidecarStore()
@@ -677,7 +679,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 vehicleProfileStore: VehicleProfileRegistryStore.shared,
                 syncGate: BackupRestoreSyncGate.shared
             )
-            let loaded = TripRecorderStore.shared.loadAll()
+            let loaded = Self.loadHistory()
             DispatchQueue.main.async {
                 RideV3ExtensionStore.shared.reloadMetadataFromSidecarStore()
                 self.applyReloadedTrips(loaded)
@@ -1022,18 +1024,29 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         }
     }
 
-    func applyReloadedTrips(_ loaded: [RecordedTrip]) {
-        recordedTrips = loaded
+    private struct LoadedHistory {
+        let originals: [RecordedTrip]
+        let analyzed: [RecordedTrip]
+    }
+
+    private static func loadHistory() -> LoadedHistory {
+        let originals = TripRecorderStore.shared.loadAll()
+        return LoadedHistory(originals: originals, analyzed: originals.map { $0.recalculatingHistoryMetrics() })
+    }
+
+    private func applyReloadedTrips(_ loaded: LoadedHistory) {
+        historyTrips = loaded.analyzed
+        recordedTrips = loaded.originals
         tripsContentRevision &+= 1
         manualMarkersRevision &+= 1
         undoableEdits = tripEditCoordinator.listUndoableEdits()
         arrivalReviews = NavigationArrivalReviewStore.shared.loadAll()
-        refreshNavEnergyBaseline(from: loaded)
+        refreshNavEnergyBaseline(from: loaded.originals)
     }
 
     func reloadRecordedTrips() {
         tripIOQueue.async { [weak self] in
-            let loaded = TripRecorderStore.shared.loadAll()
+            let loaded = Self.loadHistory()
             DispatchQueue.main.async {
                 self?.applyReloadedTrips(loaded)
             }
@@ -1139,7 +1152,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
         tripIOQueue.async { [weak self] in
             do {
                 let updated = try TripRecorderStore.shared.updateNote(tripId: id, note: note)
-                let reloaded = TripRecorderStore.shared.loadAll()
+                let reloaded = Self.loadHistory()
                 DispatchQueue.main.async {
                     self?.applyReloadedTrips(reloaded)
                     completion?(updated)
@@ -1184,7 +1197,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                     errors: ["读取导入文件失败：\(error.localizedDescription)"]
                 )
             }
-            let reloaded = TripRecorderStore.shared.loadAll()
+            let reloaded = Self.loadHistory()
             DispatchQueue.main.async {
                 self?.applyReloadedTrips(reloaded)
                 completion(report)

@@ -251,6 +251,7 @@ public struct RidePeriodicBatteryUsageSummary: Codable, Sendable, Equatable {
     public let maxCellTempC: Double?
     public let maxMosTempC: Double?
     public let weakCellAlertCount: Int
+    public let cellDeltaSpikeCount: Int
     public let highTempAlertCount: Int
     public let equivalentFullCycles: Double?
     public let cycleNote: String
@@ -909,6 +910,7 @@ public enum RidePeriodicReportEngine {
             maxCellTempC: overallMaxCellTemp,
             maxMosTempC: overallMaxMosTemp,
             weakCellAlertCount: longTerm.weakCellAlertCount,
+            cellDeltaSpikeCount: longTerm.cellDeltaSpikeCount,
             highTempAlertCount: longTerm.highTempAlertCount,
             equivalentFullCycles: longTerm.equivalentFullCycles,
             cycleNote: longTerm.note
@@ -1010,7 +1012,7 @@ public enum RidePeriodicReportEngine {
             let isPR = priorMax.map { fastest.summary.maxSpeedKmh > $0 + 1e-6 } ?? false
             records.append(RidePeriodicPersonalRecord(
                 id: "highest_speed",
-                title: "最高极速",
+                title: "最高车速",
                 valueText: String(format: "%.1f km/h", fastest.summary.maxSpeedKmh),
                 numericValue: fastest.summary.maxSpeedKmh,
                 unit: "km/h",

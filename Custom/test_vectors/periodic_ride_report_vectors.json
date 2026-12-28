@@ -92,7 +92,8 @@
     "avgWhPerKmDeltaRatio": -0.0266666667,
     "regenWhDeltaRatio": 1.4,
     "maxCellDeltaMv": 55,
-    "weakCellAlertCount": 1,
+    "weakCellAlertCount": 0,
+    "cellDeltaSpikeCount": 1,
     "equivalentFullCycles": 0.2361111111
   }
 }

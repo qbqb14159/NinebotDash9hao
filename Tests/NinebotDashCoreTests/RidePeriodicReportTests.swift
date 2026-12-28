@@ -45,6 +45,7 @@ final class RidePeriodicReportTests: XCTestCase {
         let regenWhDeltaRatio: Double
         let maxCellDeltaMv: Int
         let weakCellAlertCount: Int
+        let cellDeltaSpikeCount: Int
         let equivalentFullCycles: Double
     }
 
@@ -141,6 +142,7 @@ final class RidePeriodicReportTests: XCTestCase {
         XCTAssertEqual(report.comparison?.regenWhDeltaRatio ?? -99, exp.regenWhDeltaRatio, accuracy: tol)
         XCTAssertEqual(report.batteryUsage.maxCellDeltaMv, exp.maxCellDeltaMv)
         XCTAssertEqual(report.batteryUsage.weakCellAlertCount, exp.weakCellAlertCount)
+        XCTAssertEqual(report.batteryUsage.cellDeltaSpikeCount, exp.cellDeltaSpikeCount)
         XCTAssertEqual(report.batteryUsage.equivalentFullCycles ?? -1, exp.equivalentFullCycles, accuracy: tol)
         XCTAssertEqual(report.trends.count, 31)
     }
