@@ -78,6 +78,20 @@ public struct CustomBatteryPackProfile: Codable, Equatable, Sendable {
     /// Explicit nominal pack voltage in volts (e.g. 48, 60, 72, 84, 96). If `nil`, derived deterministically
     /// from `chemistry` + `cellCount` without reading instantaneous cell voltage.
     public var nominalVoltageV: Double?
+    /// Explicit product selection only. This is descriptive, never a BMS command.
+    public var product: Product?
+    public enum Product: String, Codable, Sendable {
+        case ditu54V90Ah
+
+        public var label: String { "狄兔 54V 90Ah · 14S" }
+        public var designCellFullV: Double { 4.30 }
+        public var chargeCellLimitV: Double { 4.20 }
+    }
+
+    public var confirmedProduct: Product? {
+        guard isUserConfirmed, nominalVoltageV == 54, capacityAh == 90, cellCount == 14 else { return nil }
+        return product
+    }
     /// Explicit battery chemistry (NCM / LFP / Lead-Acid).
     public var chemistry: BatteryChemistry?
     /// Explicit series cell count (e.g. 16, 20, 24).

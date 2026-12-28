@@ -918,6 +918,48 @@ public enum BackupRestorePreviewEngine {
 
     // MARK: - Read-Only Inspection
 
+    private enum ImportReadError: LocalizedError {
+        case tooLarge
+        case changed
+
+        var errorDescription: String? {
+            switch self {
+            case .tooLarge: return "导入文件超过 128 MiB 上限，请分批导入。"
+            case .changed: return "读取期间文件大小发生变化，请重新选择文件。"
+            }
+        }
+    }
+
+    public static func readImportFile(
+        from url: URL,
+        fileSystem: TripFileSystem = DefaultTripFileSystem()
+    ) throws -> Data {
+        let limit = 128 * 1024 * 1024
+        guard fileSystem is DefaultTripFileSystem else {
+            let data = try fileSystem.readData(from: url)
+            guard data.count <= limit else { throw ImportReadError.tooLarge }
+            return data
+        }
+
+        // Size and read the same open file, never an unbounded read after a path check.
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        let size = try handle.seekToEnd()
+        guard size <= UInt64(limit) else { throw ImportReadError.tooLarge }
+        try handle.seek(toOffset: 0)
+        let expected = Int(size)
+        var data = try handle.read(upToCount: expected + 1) ?? Data()
+        while data.count < expected {
+            guard let chunk = try handle.read(upToCount: expected - data.count + 1),
+                  !chunk.isEmpty else { throw ImportReadError.changed }
+            data.append(chunk)
+        }
+        guard data.count == expected, try handle.seekToEnd() == size else {
+            throw ImportReadError.changed
+        }
+        return data
+    }
+
     public static func inspectBackup(
         fileURL: URL,
         against store: TripRecorderStore,
@@ -928,7 +970,7 @@ public enum BackupRestorePreviewEngine {
         fileSystem: TripFileSystem = DefaultTripFileSystem()
     ) -> BackupRestorePreviewReport {
         do {
-            let data = try fileSystem.readData(from: fileURL)
+            let data = try readImportFile(from: fileURL, fileSystem: fileSystem)
             return inspectBackup(
                 data: data,
                 fileName: fileURL.lastPathComponent,

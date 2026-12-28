@@ -13,10 +13,10 @@ public enum RideDataQualityGrade: String, Codable, Sendable, Equatable {
 
     public var label: String {
         switch self {
-        case .a: return "A · 完整高精度"
-        case .b: return "B · 良好可用"
-        case .c: return "C · 部分缺失"
-        case .d: return "D · 仅摘要/稀疏"
+        case .a: return "A · 采集较完整"
+        case .b: return "B · 采集一般"
+        case .c: return "C · 缺失较多"
+        case .d: return "D · 数据不足"
         }
     }
 }
@@ -43,7 +43,7 @@ public enum RideDataQualityAnalyzer {
     ) -> RideDataQualityReport {
         let pts = trip.trackPoints
         let n = pts.count
-        let gpsValidCount = pts.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }.count
+        let gpsValidCount = pts.lazy.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }.count
         let gpsRatio = n > 0 ? Double(gpsValidCount) / Double(n) : 0.0
 
         var dts: [TimeInterval] = []
@@ -60,8 +60,8 @@ public enum RideDataQualityAnalyzer {
             lastTs = p.timestamp
         }
         dts.sort()
-        let medDt = dts.isEmpty ? nil : dts[dts.count / 2]
-        let p95Dt = dts.isEmpty ? nil : dts[min(dts.count - 1, Int(Double(dts.count - 1) * 0.95))]
+        let medDt = dts.isEmpty ? nil : (dts[(dts.count - 1) / 2] + dts[dts.count / 2]) / 2
+        let p95Dt = dts.isEmpty ? nil : dts[Int(ceil(Double(dts.count) * 0.95)) - 1]
 
         let pr = powerReport ?? RidePowerEnergyAnalyzer.analyze(trip: trip)
         let br = batteryReport ?? RideBatteryAnalyzer.analyze(trip: trip)
@@ -71,16 +71,13 @@ public enum RideDataQualityAnalyzer {
         let deltaCov = br.cellDelta.coverageRatio
 
         var notes: [String] = []
-        if n < 2 { notes.append("无有效轨迹点，仅展示摘要统计") }
-        if gpsRatio < 0.8 && n >= 2 { notes.append(String(format: "GPS 有效点占比 %.0f%%", gpsRatio * 100)) }
-        if gapCount > 0 { notes.append("存在 \(gapCount) 处超过 5 秒的遥测断连") }
-        if powerCov < 0.85 { notes.append(String(format: "功率覆盖率 %.0f%%（部分分段或分组能耗已门控）", powerCov * 100)) }
-        if voltCov < 0.85 { notes.append(String(format: "电压覆盖率 %.0f%%", voltCov * 100)) }
-        if notes.isEmpty { notes.append("GPS 与核心电控/BMS 遥测完整连续") }
+        if dts.isEmpty { notes.append("采样时间不足，无法判断记录是否连续") }
+        if powerCov < 0.85 { notes.append("功率记录不足，部分路段的能耗可能无法计算") }
+        notes.append("等级反映采集完整性，不代表定位精度。坐标占比按采样点数计算，包含可能漂移的点。")
 
         let score = (gpsRatio * 0.30) + (powerCov * 0.30) + (voltCov * 0.20) + (deltaCov * 0.20)
         let grade: RideDataQualityGrade
-        if n < 2 { grade = .d }
+        if dts.isEmpty { grade = .d }
         else if score >= 0.88 && gapCount <= 2 { grade = .a }
         else if score >= 0.65 { grade = .b }
         else if score >= 0.30 { grade = .c }
@@ -351,6 +348,8 @@ public enum RideBatterySnapshotResolver {
         let finalLabel: String
         if let explicitLabel {
             finalLabel = explicitLabel
+        } else if let product = profile.confirmedProduct {
+            finalLabel = product.label
         } else if let normUUID {
             let shortId = String(normUUID.prefix(8))
             finalLabel = String(format: "%.0fV %.0fAh (%.0fWh) · %@", v, ah, wh, shortId)
@@ -516,6 +515,66 @@ public final class RideTripSidecarStore: @unchecked Sendable {
             return current
         }
         return updated
+    }
+
+    /// Explicit correction of an existing pack, never an automatic fallback for future rides.
+    /// Keep a recoverable copy of the old sidecar before a single, locked batch write.
+    public func correctBatteryHistory(
+        tripIDs: [String], deviceUUID: String, profile: CustomBatteryPackProfile
+    ) throws -> Int {
+        guard let product = profile.confirmedProduct,
+              let uuid = RideBatterySnapshotResolver.normalizedUUID(deviceUUID),
+              let snapshot = RideBatterySnapshotResolver.makeConfirmedSnapshot(deviceUUID: uuid, profile: profile)
+        else { return 0 }
+        return try lock.withLock {
+            if case .corrupted(let detail) = _storageState {
+                throw RideTripSidecarStoreError.corruptedStorage(detail)
+            }
+            var updated = cache
+            var changed = 0
+            let oldLabel = "48V 90Ah (4320Wh) · \(uuid.prefix(8))"
+            let standardLabel = "54V 90Ah (4860Wh) · \(uuid.prefix(8))"
+            for id in tripIDs {
+                var m = updated[id] ?? RideTripSidecarMetadata()
+                guard RideBatterySnapshotResolver.normalizedLabel(m.vehicleSnapshotName) == nil else { continue }
+                let label = RideBatterySnapshotResolver.normalizedLabel(m.batterySnapshotLabel)
+                if let raw = RideBatterySnapshotResolver.normalizedLabel(m.batteryDeviceUUID) {
+                    guard RideBatterySnapshotResolver.normalizedUUID(raw) == uuid,
+                          label == nil || label == oldLabel || label == standardLabel || label == product.label,
+                          m.batteryCapacityAh == nil || m.batteryCapacityAh == 90,
+                          m.batteryNominalVoltageV == nil || m.batteryNominalVoltageV == 48 || m.batteryNominalVoltageV == 54,
+                          m.batteryNominalWh == nil || m.batteryNominalWh == 4320 || m.batteryNominalWh == 4860
+                    else { continue }
+                } else {
+                    guard label == nil, m.batteryCapacityAh == nil, m.batteryNominalVoltageV == nil,
+                          m.batteryNominalWh == nil else { continue }
+                }
+                m.batteryDeviceUUID = uuid
+                m.batterySnapshotLabel = snapshot.label
+                m.batteryCapacityAh = snapshot.capacityAh
+                m.batteryNominalVoltageV = snapshot.nominalVoltageV
+                m.batteryNominalWh = snapshot.nominalWh
+                guard updated[id] != m else { continue }
+                updated[id] = m
+                changed += 1
+            }
+            guard changed > 0 else { return 0 }
+            let data = try JSONEncoder().encode(updated)
+            let backupKey = storageKey + ".beforeBatteryCorrection." + uuid
+            if userDefaults.data(forKey: backupKey) == nil {
+                let original = try JSONEncoder().encode(cache)
+                userDefaults.set(original, forKey: backupKey)
+                guard userDefaults.data(forKey: backupKey) == original else {
+                    throw RideTripSidecarStoreError.encodingFailed("原档案备份失败，未修改历史行程")
+                }
+            }
+            userDefaults.set(data, forKey: storageKey)
+            guard userDefaults.data(forKey: storageKey) == data else {
+                throw RideTripSidecarStoreError.encodingFailed("历史行程保存失败")
+            }
+            cache = updated
+            return changed
+        }
     }
 
     /// Replaces or removes the sidecar metadata for `tripId` (used by transactional trip merge/split & undo).

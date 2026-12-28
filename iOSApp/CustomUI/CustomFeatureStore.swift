@@ -398,6 +398,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
     /// 0 表示按串数 + 化学体系确定性推导，非 0 表示显式标称电压（48/60/72/84/96/108V）
     @Published var batteryConfigNominalVoltage: Double = 0.0
     @Published var batteryConfigCapacityAh: Double = 32.0
+    @Published var batteryProduct: CustomBatteryPackProfile.Product?
     @Published var batteryConfigIsUserConfirmed: Bool = false
     @Published private(set) var activeBatteryProfileTarget: CustomBatteryProfileTarget = .globalDefault
     @Published private(set) var activeBatteryProfileDeviceUUID: String? = nil
@@ -546,6 +547,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             self.batteryConfigCellCount = defaultProfile.cellCount ?? 0
             self.batteryConfigNominalVoltage = defaultProfile.nominalVoltageV ?? 0.0
             self.batteryConfigCapacityAh = defaultProfile.capacityAh ?? 32.0
+            self.batteryProduct = defaultProfile.confirmedProduct
             self.batteryConfigIsUserConfirmed = true
             var cfg = CustomRideSessionHub.shared.config
             cfg.defaultBatteryProfile = defaultProfile
@@ -1166,7 +1168,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             }
             let report: TripImportReport
             do {
-                let data = try Data(contentsOf: url)
+                let data = try BackupRestorePreviewEngine.readImportFile(from: url)
                 report = TripArchiveTransfer.importData(
                     data,
                     fileName: url.lastPathComponent,
@@ -1705,6 +1707,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 batteryConfigCellCount = profile.cellCount ?? 0
                 batteryConfigNominalVoltage = profile.nominalVoltageV ?? 0.0
                 batteryConfigCapacityAh = profile.capacityAh ?? 32.0
+                batteryProduct = profile.confirmedProduct
                 batteryConfigIsUserConfirmed = true
             } else {
                 // Unconfigured new device: reset cleanly so previous device's confirmed settings never leak.
@@ -1712,6 +1715,7 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
                 batteryConfigCellCount = 0
                 batteryConfigNominalVoltage = 0.0
                 batteryConfigCapacityAh = 32.0
+                batteryProduct = nil
                 batteryConfigIsUserConfirmed = false
             }
             return
@@ -1725,12 +1729,14 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
             batteryConfigCellCount = defaultProfile.cellCount ?? 0
             batteryConfigNominalVoltage = defaultProfile.nominalVoltageV ?? 0.0
             batteryConfigCapacityAh = defaultProfile.capacityAh ?? 32.0
+            batteryProduct = defaultProfile.confirmedProduct
             batteryConfigIsUserConfirmed = true
         } else {
             batteryConfigChemistry = .ternaryLithium
             batteryConfigCellCount = 0
             batteryConfigNominalVoltage = 0.0
             batteryConfigCapacityAh = 32.0
+            batteryProduct = nil
             batteryConfigIsUserConfirmed = false
         }
     }
@@ -1739,13 +1745,16 @@ final class CustomFeatureStore: ObservableObject, @unchecked Sendable {
     @discardableResult
     func saveUserConfirmedBatteryProfile(forTarget target: CustomBatteryProfileTarget) -> CustomBatteryPackProfile {
         activeBatteryProfileTarget = target
-        let profile = CustomBatteryPackProfile(
+        var profile = CustomBatteryPackProfile(
             nominalVoltageV: batteryConfigNominalVoltage >= 24.0 ? batteryConfigNominalVoltage : nil,
             chemistry: batteryConfigChemistry,
             cellCount: batteryConfigCellCount >= 6 ? batteryConfigCellCount : nil,
             capacityAh: batteryConfigCapacityAh >= 5.0 ? batteryConfigCapacityAh : nil,
             isUserConfirmed: true
         )
+        profile.product = batteryProduct
+        profile.product = profile.confirmedProduct
+        batteryProduct = profile.product
         batteryConfigIsUserConfirmed = true
 
         if let targetUUID = target.deviceUUID, CustomRideSessionHub.isValidStableDeviceUUID(targetUUID) {

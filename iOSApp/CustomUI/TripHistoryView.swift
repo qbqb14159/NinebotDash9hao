@@ -4,6 +4,7 @@
 #if os(iOS)
 import SwiftUI
 import UniformTypeIdentifiers
+import Combine
 
 #if canImport(NinebotDashCore)
 import NinebotDashCore
@@ -16,14 +17,93 @@ private enum TripHistoryMainTab: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private final class TripHistoryState: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+    private var subscriptions = Set<AnyCancellable>()
+    private var trips: [RecordedTrip] = []
+    private let extStore = RideV3ExtensionStore.shared
+    private(set) var totalDistanceKm = 0.0
+    private(set) var totalDurationSec = 0.0
+    private(set) var overallAvgWhPerKm: Double?
+    private(set) var tags: [String] = []
+    private(set) var filteredTrips: [RecordedTrip] = []
+    var selectedTag = "" {
+        willSet { objectWillChange.send() }
+        didSet { filterTrips() }
+    }
+
+    init(store: CustomFeatureStore) {
+        // Consume published values directly: @Published emits before the store mutates.
+        store.$recordedTrips.sink { [weak self] trips in
+            self?.replaceTrips(trips)
+        }.store(in: &subscriptions)
+        extStore.$metadataRevision.sink { [weak self] _ in
+            guard let self else { return }
+            self.objectWillChange.send()
+            self.tags = self.extStore.allKnownTags
+            if !self.selectedTag.isEmpty && !self.tags.contains(self.selectedTag) {
+                self.selectedTag = ""
+            } else {
+                self.filterTrips()
+            }
+        }.store(in: &subscriptions)
+
+        observe(store.$undoableEdits)
+        observe(store.$manualMarkersRevision)
+        observe(store.$parkingLocationRevision)
+        observe(store.$privacyZonesRevision)
+        observe(store.$pendingFailedTrips)
+        observe(store.$recoverableTripDrafts)
+        observe(store.$tripPersistenceErrorBanner)
+        observe(store.$isCloudSyncBlockedByIncompleteRestore)
+    }
+
+    private func observe<Value>(_ publisher: Published<Value>.Publisher) {
+        publisher.dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }.store(in: &subscriptions)
+    }
+
+    private func replaceTrips(_ trips: [RecordedTrip]) {
+        objectWillChange.send()
+        self.trips = trips
+        totalDistanceKm = 0
+        totalDurationSec = 0
+        var validKm = 0.0
+        var netWh = 0.0
+        for trip in trips {
+            let s = trip.summary
+            totalDistanceKm += s.distanceKm
+            totalDurationSec += s.durationSec
+            if s.distanceKm >= 0.1 && (s.consumedWh > 0.01 || s.regenWh > 0.01) {
+                validKm += s.distanceKm
+                netWh += s.consumedWh - s.regenWh
+            }
+        }
+        overallAvgWhPerKm = validKm >= 0.1 && netWh > 0.01 ? netWh / validKm : nil
+        filterTrips()
+    }
+
+    private func filterTrips() {
+        filteredTrips = selectedTag.isEmpty ? trips : trips.filter {
+            extStore.metadataByTripId[$0.id]?.tags.contains(selectedTag) == true
+        }
+    }
+}
+
 /// 功能 #6（V3 升级）：骑行黑匣子主页面（历史行程 | 数据统计 | 车辆与扩展 + 方案 B iCloud 文件夹同步 + 导入/导出备份）
 struct TripHistoryView: View {
-    @ObservedObject var customStore: CustomFeatureStore
+    let customStore: CustomFeatureStore
     @ObservedObject private var cloudFolderManager = TripCloudFolderManager.shared
-    @ObservedObject private var extStore = RideV3ExtensionStore.shared
+    private let extStore = RideV3ExtensionStore.shared
+    @StateObject private var history: TripHistoryState
+
+    init(customStore: CustomFeatureStore) {
+        self.customStore = customStore
+        _history = StateObject(wrappedValue: TripHistoryState(store: customStore))
+    }
 
     @State private var selectedTab: TripHistoryMainTab = .history
-    @State private var selectedTagFilter: String = ""
     @State private var tripPendingDelete: RecordedTrip?
     @State private var draftPendingDiscard: RecoverableTripDraft?
     @State private var liveDistanceKm: Double = 0
@@ -32,6 +112,7 @@ struct TripHistoryView: View {
     @State private var showFileImporter = false
     @State private var confirmUnbindFolder = false
     @State private var shareItem: CustomShareableURL?
+    @State private var isPreparingExport = false
     @State private var transferAlertTitle: String = ""
     @State private var transferAlertMessage: String?
     @State private var isMergeSelectionMode: Bool = false
@@ -49,31 +130,6 @@ struct TripHistoryView: View {
             types.append(gpx)
         }
         return types
-    }
-
-    private var filteredTrips: [RecordedTrip] {
-        guard !selectedTagFilter.isEmpty else { return customStore.recordedTrips }
-        return customStore.recordedTrips.filter { trip in
-            extStore.metadata(for: trip.id).tags.contains(selectedTagFilter)
-        }
-    }
-
-    private var totalDistanceKm: Double {
-        customStore.recordedTrips.reduce(0) { $0 + $1.summary.distanceKm }
-    }
-
-    private var totalDurationSec: TimeInterval {
-        customStore.recordedTrips.reduce(0) { $0 + $1.summary.durationSec }
-    }
-
-    private var overallAvgWhPerKm: Double? {
-        let energyValid = customStore.recordedTrips.filter {
-            $0.summary.distanceKm >= 0.1 && ($0.summary.consumedWh > 0.01 || $0.summary.regenWh > 0.01)
-        }
-        let validKm = energyValid.reduce(0.0) { $0 + $1.summary.distanceKm }
-        let netWh = energyValid.reduce(0.0) { $0 + ($1.summary.consumedWh - $1.summary.regenWh) }
-        guard validKm >= 0.1, netWh > 0.01 else { return nil }
-        return netWh / validKm
     }
 
     var body: some View {
@@ -109,7 +165,7 @@ struct TripHistoryView: View {
                     } label: {
                         Label("导出全部备份 (.ndtrips.json)", systemImage: "archivebox")
                     }
-                    .disabled(customStore.recordedTrips.isEmpty)
+                    .disabled(customStore.recordedTrips.isEmpty || isPreparingExport)
 
                     Button {
                         showFileImporter = true
@@ -198,8 +254,15 @@ struct TripHistoryView: View {
                 cloudFolderManager.bindFolder(url: url)
             }
         }
+        .overlay(alignment: .top) {
+            if isPreparingExport {
+                ProgressView("正在准备导出…")
+                    .padding()
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+            }
+        }
         .sheet(item: $shareItem) { item in
-            CustomActivityShareSheet(items: [item.url])
+            CustomActivityShareSheet(item: item)
         }
         .sheet(isPresented: $showMergePreviewSheet) {
             let chosen = customStore.recordedTrips.filter { selectedMergeTripIds.contains($0.id) }
@@ -363,12 +426,12 @@ struct TripHistoryView: View {
         if !customStore.recordedTrips.isEmpty {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    tagFilterChip(title: "全部 (\(customStore.recordedTrips.count))", selected: selectedTagFilter.isEmpty) {
-                        selectedTagFilter = ""
+                    tagFilterChip(title: "全部 (\(customStore.recordedTrips.count))", selected: history.selectedTag.isEmpty) {
+                        history.selectedTag = ""
                     }
-                    ForEach(extStore.allKnownTags, id: \.self) { tag in
-                        tagFilterChip(title: "#\(tag)", selected: selectedTagFilter == tag) {
-                            selectedTagFilter = (selectedTagFilter == tag) ? "" : tag
+                    ForEach(history.tags, id: \.self) { tag in
+                        tagFilterChip(title: "#\(tag)", selected: history.selectedTag == tag) {
+                            history.selectedTag = (history.selectedTag == tag) ? "" : tag
                         }
                     }
                 }
@@ -396,11 +459,11 @@ struct TripHistoryView: View {
             .customNativeCard()
         }
 
-        if filteredTrips.isEmpty {
+        if history.filteredTrips.isEmpty {
             emptyStateCard
         } else {
             LazyVStack(spacing: 12) {
-                ForEach(filteredTrips) { trip in
+                ForEach(history.filteredTrips) { trip in
                     if isMergeSelectionMode {
                         let isSelected = selectedMergeTripIds.contains(trip.id)
                         Button {
@@ -431,6 +494,7 @@ struct TripHistoryView: View {
                             } label: {
                                 Label("导出单条 JSON", systemImage: "square.and.arrow.up")
                             }
+                            .disabled(isPreparingExport)
                             Button(role: .destructive) {
                                 tripPendingDelete = trip
                             } label: {
@@ -559,29 +623,44 @@ struct TripHistoryView: View {
     }
 
     private func exportAllBackupBundle() {
-        do {
-            let vehicleProfiles = extStore.buildVehicleProfilesMap()
-            let url = try TripArchiveTransfer.exportBackupBundleFile(
-                from: TripRecorderStore.shared,
-                sidecarStore: extStore.sidecarStore,
-                manualMarkerStore: TripManualMarkerStore.shared,
-                vehicleProfileStore: VehicleProfileRegistryStore.shared,
-                vehicleProfiles: vehicleProfiles.isEmpty ? nil : vehicleProfiles
-            )
-            shareItem = CustomShareableURL(url: url)
-        } catch {
-            transferAlertTitle = "导出备份失败"
-            transferAlertMessage = error.localizedDescription
+        let vehicleProfiles = extStore.buildVehicleProfilesMap()
+        let sidecar = extStore.sidecarStore
+        prepareExport(errorTitle: "导出备份失败") {
+            try CustomShareableURL.temporaryExport { directory in
+                try TripArchiveTransfer.exportBackupBundleFile(
+                    from: TripRecorderStore.shared,
+                    sidecarStore: sidecar,
+                    manualMarkerStore: TripManualMarkerStore.shared,
+                    vehicleProfileStore: VehicleProfileRegistryStore.shared,
+                    vehicleProfiles: vehicleProfiles.isEmpty ? nil : vehicleProfiles,
+                    in: directory
+                )
+            }
         }
     }
 
     private func exportSingleTripJSON(_ trip: RecordedTrip) {
-        do {
-            let url = try TripArchiveTransfer.exportSingleTripFile(trip)
-            shareItem = CustomShareableURL(url: url)
-        } catch {
-            transferAlertTitle = "导出 JSON 失败"
-            transferAlertMessage = error.localizedDescription
+        prepareExport(errorTitle: "导出 JSON 失败") {
+            try CustomShareableURL.temporaryFile(
+                TripArchiveTransfer.exportSingleTripJSON(trip), named: "ride_\(trip.id.prefix(8)).json"
+            )
+        }
+    }
+
+    private func prepareExport(
+        errorTitle: String,
+        write: @escaping @Sendable () throws -> CustomShareableURL
+    ) {
+        guard !isPreparingExport, shareItem == nil else { return }
+        isPreparingExport = true
+        Task { @MainActor in
+            defer { isPreparingExport = false }
+            do {
+                shareItem = try await Task.detached(priority: .userInitiated, operation: write).value
+            } catch {
+                transferAlertTitle = errorTitle
+                transferAlertMessage = error.localizedDescription
+            }
         }
     }
 
@@ -797,7 +876,7 @@ struct TripHistoryView: View {
                     Text("累计里程")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text(String(format: "%.1f km", totalDistanceKm))
+                    Text(String(format: "%.1f km", history.totalDistanceKm))
                         .font(.subheadline.weight(.bold).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -806,7 +885,7 @@ struct TripHistoryView: View {
                     Text("累计时长")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text(Self.formatDuration(totalDurationSec))
+                    Text(Self.formatDuration(history.totalDurationSec))
                         .font(.subheadline.weight(.bold).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -815,7 +894,7 @@ struct TripHistoryView: View {
                     Text("平均能耗")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
-                    Text(overallAvgWhPerKm.map { String(format: "%.0f Wh/km", $0) } ?? "--")
+                    Text(history.overallAvgWhPerKm.map { String(format: "%.0f Wh/km", $0) } ?? "--")
                         .font(.subheadline.weight(.bold).monospacedDigit())
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -874,7 +953,7 @@ struct TripHistoryView: View {
 
     private func tripRowCard(_ trip: RecordedTrip) -> some View {
         let s = trip.summary
-        let tags = extStore.metadata(for: trip.id).tags
+        let tags = extStore.metadataByTripId[trip.id]?.tags ?? []
         return VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
                 Text(Self.formatDateHeader(s.startedAt))
@@ -955,10 +1034,16 @@ struct TripHistoryView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
-    static func formatDateHeader(_ ts: TimeInterval) -> String {
+    private static let dateHeaderFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "zh_CN")
         df.dateFormat = "yyyy/MM/dd HH:mm"
+        return df
+    }()
+
+    static func formatDateHeader(_ ts: TimeInterval) -> String {
+        let df = dateHeaderFormatter
+        if df.timeZone != TimeZone.current { df.timeZone = .current }
         return df.string(from: Date(timeIntervalSince1970: ts))
     }
 

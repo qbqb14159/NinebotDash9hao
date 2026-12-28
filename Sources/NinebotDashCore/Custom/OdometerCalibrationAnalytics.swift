@@ -505,10 +505,11 @@ public enum OdometerCalibrationAnalyzer {
         if snapshot.midTripMultiplierChanged {
             skipReason = OdometerCalibrationUnavailableReason.midTripMultiplierChanged.displayText
         } else if !hasPairedDiff {
-            skipReason = "缺少有效 BLE+GPS 同区间配对数据，暂无法计算建议倍率"
-        } else if gps.coverageRatio < OdometerCalibrationConstants.minGpsCoverageRatioForSuggestion
-            || effectivePairedCov < OdometerCalibrationConstants.minGpsCoverageRatioForSuggestion {
+            skipReason = "仪表和 GPS 同时有效的路段太短，无法计算建议倍率"
+        } else if gps.coverageRatio < OdometerCalibrationConstants.minGpsCoverageRatioForSuggestion {
             skipReason = OdometerCalibrationUnavailableReason.lowGpsCoverage.displayText
+        } else if effectivePairedCov < OdometerCalibrationConstants.minGpsCoverageRatioForSuggestion {
+            skipReason = "仪表与 GPS 同时有效的时长不足全程的 80%，不建议调整倍率"
         } else if let pOdo = pairedOdo, let pGps = pairedGps,
                   pOdo >= OdometerCalibrationConstants.minPairedOdoKmForSuggestion,
                   pGps >= OdometerCalibrationConstants.minPairedGpsKmForSuggestion {
@@ -518,7 +519,7 @@ public enum OdometerCalibrationAnalyzer {
             if ratio < OdometerCalibrationConstants.minSuggestedMultiplier || ratio > OdometerCalibrationConstants.maxSuggestedMultiplier {
                 skipReason = "计算倍率超出合理范围 (0.70–1.35)，已拦截异常建议"
             } else if abs(ratio - currentMult) < requiredDelta {
-                skipReason = "当前倍率偏差在 100m 累计量化误差范围内，无需调整"
+                skipReason = "考虑仪表读数精度后，倍率差异未达到调整标准"
             } else {
                 suggested = (ratio * 1000.0).rounded() / 1000.0
             }
@@ -527,32 +528,25 @@ public enum OdometerCalibrationAnalyzer {
         }
 
         var notes: [String] = []
-        notes.append(String(format: "原车仪表 100m 步进累计量化不确定度约 ±%.1f%%（%d 段）", quantPct, segmentCount))
+        notes.append(String(format: "仪表每 100 米更新一次，按 %d 段累计估算，读数误差约为 ±%.1f%%，并非实测偏差", segmentCount, quantPct))
         if !allowFullTripDiff {
             if !hasPairedDiff {
-                notes.append("缺少同有效区间 BLE+GPS 配对数据，已隐藏偏差对比与建议倍率")
-            } else if gps.coverageRatio < OdometerCalibrationConstants.minCoverageForFullTripDiff {
-                notes.append(String(format: "GPS 覆盖率不足（%.0f%% < 80%%），已隐藏全程偏差对比，仅保留同有效区间局部对照", gps.coverageRatio * 100.0))
-            } else if effectivePairedCov < OdometerCalibrationConstants.minCoverageForFullTripDiff {
-                notes.append(String(format: "原车仪表/配对覆盖率不足（%.0f%% < 80%%），已隐藏全程偏差对比，仅保留同有效区间局部对照", effectivePairedCov * 100.0))
-            } else if !isFullTripIntervalComplete {
-                notes.append("行程存在仪表缺失、重锚或 GPS 中断，全程累计区间不一致，已隐藏全程偏差并改用同有效区间局部对照")
+                notes.append("对比偏差需要仪表和 GPS 在相同路段各记录至少 0.30 km")
+            } else {
+                notes.append("两种里程未能全程对齐，仅比较仪表和 GPS 同时有效的路段")
             }
         }
         if gps.rejectedDriftSegmentCount > 0 {
             notes.append("已过滤 \(gps.rejectedDriftSegmentCount) 处 GPS 漂移跳变段")
         }
         if gps.gapCount > 0 {
-            notes.append("存在 \(gps.gapCount) 处定位缺失/隧道断连段")
+            notes.append("有 \(gps.gapCount) 个采样区间缺少有效坐标或定位间隔过长")
         }
         if snapshot.bleDisconnectCount > 0 {
-            notes.append("本趟发生 \(snapshot.bleDisconnectCount) 次原车 BLE 断连，重连段已重新锚定")
+            notes.append("车辆蓝牙断开 \(snapshot.bleDisconnectCount) 次，重连后从新的仪表读数开始累计")
         }
         if snapshot.resetOrJumpCount > 0 {
             notes.append("本趟检测到 \(snapshot.resetOrJumpCount) 次仪表里程清零或异常跳变，已跳过异常增量")
-        }
-        if snapshot.midTripMultiplierChanged {
-            notes.append("本趟中途调整过倍率，已关闭建议倍率生成")
         }
 
         return OdometerCalibrationReport(

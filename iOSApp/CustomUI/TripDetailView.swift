@@ -31,11 +31,43 @@ enum TripHeatmapMode: String, CaseIterable, Identifiable {
     }
 }
 
+private struct TripCursorIndex: Sendable {
+    let points: [TripTrackPoint]
+    let indices: [Int]
+
+    init(_ points: [TripTrackPoint]) {
+        self.points = points
+        var valid = points.indices.filter { points[$0].hasValidCoordinate }
+        if zip(valid, valid.dropFirst()).contains(where: { points[$0.0].timestamp > points[$0.1].timestamp }) {
+            valid.sort { points[$0].timestamp < points[$1].timestamp }
+        }
+        indices = valid
+    }
+
+    func nearest(to time: TimeInterval) -> TripTrackPoint? {
+        guard !indices.isEmpty else { return nil }
+        var low = 0, high = indices.count
+        while low < high {
+            let mid = (low + high) / 2
+            if points[indices[mid]].timestamp < time { low = mid + 1 } else { high = mid }
+        }
+        if low == 0 { return points[indices[0]] }
+        let previous = points[indices[low - 1]]
+        if low == indices.count { return previous }
+        let next = points[indices[low]]
+        return time - previous.timestamp <= next.timestamp - time ? previous : next
+    }
+}
+
+private struct TripAnalysisKey: Equatable {
+    let points: [TripTrackPoint]
+    let settings: String
+}
+
 private struct TripV3AnalyticsBundle: Sendable {
     let behavior: RideBehaviorAnalysis
     let powerEnergy: RidePowerEnergyReport
     let battery: RideBatteryReport
-    let splits: RideSplitReport
     let pro: RideProAnalyticsReport
     let dataQuality: RideDataQualityReport
     let timeline: [RideTimelineEvent]
@@ -60,6 +92,8 @@ struct TripDetailView: View {
     @State private var selectedTimestamp: TimeInterval?
     @State private var highlightRange: ClosedRange<TimeInterval>?
 
+    @State private var cursorIndex: TripCursorIndex?
+    @State private var splitReport: RideSplitReport?
     @State private var analytics: TripV3AnalyticsBundle?
     @State private var isAnalyzing = true
 
@@ -102,15 +136,10 @@ struct TripDetailView: View {
     }
 
     private var summary: CustomTripArchiveSummary { currentTrip.summary }
-    private var validTrackPoints: [TripTrackPoint] {
-        currentTrip.trackPoints.filter { TripGeoMath.isValidCoordinate(latitude: $0.latitude, longitude: $0.longitude) }
-    }
+    private var validPointCount: Int { cursorIndex?.indices.count ?? 0 }
 
     private var selectedCoordinate: CLLocationCoordinate2D? {
-        guard let ts = selectedTimestamp,
-              let pt = validTrackPoints.min(by: { abs($0.timestamp - ts) < abs($1.timestamp - ts) }) else {
-            return nil
-        }
+        guard let ts = selectedTimestamp, let pt = cursorIndex?.nearest(to: ts) else { return nil }
         return CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
     }
 
@@ -118,9 +147,18 @@ struct TripDetailView: View {
         extStore.metadata(for: currentTrip.id)
     }
 
-    private var analyticsTaskKey: String {
+    private var powerSettingsKey: String {
+        "\(currentTrip.id)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.electricityCostEnabled)"
+    }
+
+    private var splitTaskKey: TripAnalysisKey {
+        TripAnalysisKey(points: currentTrip.trackPoints, settings: "\(powerSettingsKey)-\(splitPreset.rawValue)")
+    }
+
+    private var analyticsTaskKey: TripAnalysisKey {
         let meta = tripMeta
-        return "\(currentTrip.id)-\(splitPreset.rawValue)-\(extStore.electricityPricePerKwh)-\(extStore.chargingEfficiency)-\(extStore.electricityCostEnabled)-\(customStore.effectiveOdometerMultiplier)-\(customStore.manualMarkersRevision)-\(meta.batteryDeviceUUID ?? "")-\(meta.batterySnapshotLabel ?? "")-\(meta.batteryCapacityAh ?? -1)-\(meta.batteryNominalVoltageV ?? -1)-\(meta.batteryNominalWh ?? -1)-\(meta.odometerSnapshot?.rawVehicleOdoKm ?? -1)-\(meta.odometerSnapshot?.appliedMultiplier ?? -1)"
+        let settings = "\(powerSettingsKey)-\(customStore.effectiveOdometerMultiplier)-\(customStore.manualMarkersRevision)-\(meta.batteryDeviceUUID ?? "")-\(meta.batterySnapshotLabel ?? "")-\(meta.batteryCapacityAh ?? -1)-\(meta.batteryNominalVoltageV ?? -1)-\(meta.batteryNominalWh ?? -1)-\(meta.odometerSnapshot?.rawVehicleOdoKm ?? -1)-\(meta.odometerSnapshot?.appliedMultiplier ?? -1)"
+        return TripAnalysisKey(points: currentTrip.trackPoints, settings: settings)
     }
 
     var body: some View {
@@ -162,7 +200,7 @@ struct TripDetailView: View {
                     behaviorSection(bundle.behavior)
                     powerEnergySection(bundle.powerEnergy)
                     batterySection(bundle.battery)
-                    splitsSection(bundle.splits)
+                    splitsSection(splitReport)
                     proSection(bundle.pro)
                     timelineSection(bundle.timeline)
                     dataQualitySection(bundle.dataQuality)
@@ -210,6 +248,24 @@ struct TripDetailView: View {
                 }
             }
         }
+        .task(id: currentTrip.trackPoints) {
+            let points = currentTrip.trackPoints
+            guard cursorIndex?.points != points else { return }
+            let index = await Task.detached(priority: .userInitiated) { TripCursorIndex(points) }.value
+            guard !Task.isCancelled, points == currentTrip.trackPoints else { return }
+            cursorIndex = index
+        }
+        .task(id: splitTaskKey) {
+            let key = splitTaskKey
+            let target = currentTrip
+            let config = RideSplitConfig(splitLengthKm: splitPreset.rawValue, powerEnergyConfig: extStore.powerEnergyConfig())
+            splitReport = nil
+            let report = await Task.detached(priority: .userInitiated) {
+                RideSplitAnalyzer.analyze(trip: target, config: config)
+            }.value
+            guard !Task.isCancelled, key == splitTaskKey else { return }
+            splitReport = report
+        }
         .task(id: analyticsTaskKey) {
             await runOffMainThreadAnalytics()
         }
@@ -250,7 +306,7 @@ struct TripDetailView: View {
             TripSharePosterView(trip: currentTrip, metadata: tripMeta, customStore: customStore)
         }
         .sheet(item: $shareItem) { item in
-            CustomActivityShareSheet(items: [item.url])
+            CustomActivityShareSheet(item: item)
         }
         .sheet(isPresented: $showPrivacyZonesSheet) {
             NavigationStack {
@@ -291,11 +347,12 @@ struct TripDetailView: View {
 
     // MARK: - Off-Main-Thread Analytics Runner
 
+    @MainActor
     private func runOffMainThreadAnalytics() async {
+        let key = analyticsTaskKey
         isAnalyzing = true
         let targetTrip = currentTrip
         let powerCfg = extStore.powerEnergyConfig()
-        let splitCfg = RideSplitConfig(splitLengthKm: splitPreset.rawValue, powerEnergyConfig: powerCfg)
         // V3-03 Rev 2: Strictly use this trip's own historical bound battery snapshot (never fall back to current battery config).
         let meta = extStore.metadata(for: targetTrip.id)
         let histCap = RideBatterySnapshotResolver.resolvedHistoricalCapacity(for: meta)
@@ -309,7 +366,6 @@ struct TripDetailView: View {
             let beh = RideBehaviorAnalyzer.analyze(trip: targetTrip)
             let pwr = RidePowerEnergyAnalyzer.analyze(trip: targetTrip, config: powerCfg)
             let bat = RideBatteryAnalyzer.analyze(trip: targetTrip, config: batCfg)
-            let spl = RideSplitAnalyzer.analyze(trip: targetTrip, config: splitCfg)
             let pro = RideProAnalyzer.analyze(trip: targetTrip, nominalPackWh: nominalPackWh)
             let dq = RideDataQualityAnalyzer.analyze(trip: targetTrip, powerReport: pwr, batteryReport: bat)
             let baseTl = RideEventTimelineBuilder.build(trip: targetTrip, behavior: beh, power: pwr, battery: bat, pro: pro)
@@ -324,10 +380,11 @@ struct TripDetailView: View {
                 currentEffectiveMultiplier: currentOdoMult
             )
             return TripV3AnalyticsBundle(
-                behavior: beh, powerEnergy: pwr, battery: bat, splits: spl, pro: pro, dataQuality: dq, timeline: tl, odometerCalibration: odo
+                behavior: beh, powerEnergy: pwr, battery: bat, pro: pro, dataQuality: dq, timeline: tl, odometerCalibration: odo
             )
         }.value
 
+        guard !Task.isCancelled, key == analyticsTaskKey else { return }
         self.analytics = bundle
         self.isAnalyzing = false
     }
@@ -367,8 +424,11 @@ struct TripDetailView: View {
                         odoMetricTile(r.rawDeltaVsGpsKm != nil ? "校准后仪表里程" : "校准后有效累计", r.calibratedVehicleOdoKm.map { String(format: "%.2f km", $0) } ?? "--")
                         odoMetricTile("GPS 有效轨迹里程", String(format: "%.2f km", r.independentGpsKm))
                         odoMetricTile("当前骑行统计里程", String(format: "%.2f km", r.recordedSummaryKm))
-                        odoMetricTile("GPS / 配对覆盖率", String(format: "%.0f%% / %.0f%%", r.gpsCoverageRatio * 100.0, r.pairedCoverageRatio * 100.0))
+                        odoMetricTile("GPS / 同步时长占比", String(format: "%.1f%% / %.1f%%", r.gpsCoverageRatio * 100.0, r.pairedCoverageRatio * 100.0))
                     }
+                    Text("前者是过滤漂移后 GPS 有效的时间占比，后者是仪表与 GPS 同时有效的时间占比。偏差为仪表里程减去 GPS 里程。")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
 
                     if let rawDk = r.rawDeltaVsGpsKm, let rawDp = r.rawDeltaVsGpsPercent,
                        let calDk = r.calibratedDeltaVsGpsKm, let calDp = r.calibratedDeltaVsGpsPercent {
@@ -387,7 +447,7 @@ struct TripDetailView: View {
                               let pCalDk = r.pairedCalibratedDeltaVsGpsKm, let pCalDp = r.pairedCalibratedDeltaVsGpsPercent,
                               let pOdo = r.pairedValidOdoKm, let pGps = r.pairedValidGpsKm {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(String(format: "同有效区间对照（配对覆盖 %.0f%% · 仪表 %.2f km vs GPS %.2f km）", r.pairedCoverageRatio * 100.0, pOdo, pGps))
+                            Text(String(format: "同步路段：原车仪表 %.2f km，GPS %.2f km", pOdo, pGps))
                                 .font(.caption2.weight(.semibold))
                                 .foregroundStyle(.secondary)
                             Text(String(format: "同区间校准前：%@%.2f km (%@%.1f%%)", pRawDk >= 0 ? "+" : "", pRawDk, pRawDp >= 0 ? "+" : "", pRawDp))
@@ -407,7 +467,7 @@ struct TripDetailView: View {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(String(format: "建议里程倍率：%.3f×", suggested))
                                     .font(.caption.weight(.bold).monospacedDigit())
-                                Text("基于同有效区间 GPS 与原车仪表比值计算，需您确认后生效")
+                                Text("按同步路段的 GPS 里程 ÷ 原车仪表里程计算，确认后生效")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
@@ -509,7 +569,7 @@ struct TripDetailView: View {
                     .padding(.vertical, 8)
             }
             .buttonStyle(.bordered)
-            .disabled(validTrackPoints.count < 4)
+            .disabled(validPointCount < 4)
         }
     }
 
@@ -520,7 +580,7 @@ struct TripDetailView: View {
             CustomCardHeader(
                 title: "热力轨迹复盘",
                 systemImage: "map.fill",
-                trailingText: analytics.map { "质量 \($0.dataQuality.grade.rawValue) · \(validTrackPoints.count) 点" } ?? "\(validTrackPoints.count) 点",
+                trailingText: analytics.map { "\($0.dataQuality.grade.label) · \(validPointCount) 点" } ?? "\(validPointCount) 点",
                 tint: .blue
             )
 
@@ -531,7 +591,9 @@ struct TripDetailView: View {
             }
             .pickerStyle(.segmented)
 
-            if validTrackPoints.count >= 2 {
+            if cursorIndex?.points != currentTrip.trackPoints {
+                ProgressView("正在整理轨迹…")
+            } else if validPointCount >= 2 {
                 // Pass full trackPoints so TripHeatmapOverlay preserves (0,0) GPS dropout boundaries without straight-line bridging.
                 TripHeatmapMapView(
                     points: currentTrip.trackPoints,
@@ -650,7 +712,7 @@ struct TripDetailView: View {
         collapsibleCard(
             title: "骑行行为与速度分布",
             icon: "figure.outdoor.cycle",
-            trailing: "\(beh.stopCount) 次停车 · 置信 \(beh.confidence.rawValue.uppercased())",
+            trailing: String(format: "%d 次停车 · 有效时长 %.0f%%", beh.stopCount, beh.dataCoverageRatio * 100),
             tint: .teal,
             isExpanded: $expandBehavior
         ) {
@@ -773,11 +835,11 @@ struct TripDetailView: View {
 
     // MARK: - 7. 里程分段表 (Phase 1C-1)
 
-    private func splitsSection(_ splits: RideSplitReport) -> some View {
+    private func splitsSection(_ splits: RideSplitReport?) -> some View {
         collapsibleCard(
             title: "里程分段分析",
             icon: "ruler.fill",
-            trailing: "\(splits.segments.count) 段",
+            trailing: splits.map { "\($0.segments.count) 段" } ?? "计算中",
             tint: .blue,
             isExpanded: $expandSplits
         ) {
@@ -789,9 +851,9 @@ struct TripDetailView: View {
             }
             .pickerStyle(.segmented)
 
-            if splits.segments.isEmpty {
-                Text("暂无有效分段数据。").font(.caption).foregroundStyle(.secondary)
-            } else {
+            if splits == nil {
+                ProgressView()
+            } else if let splits, !splits.segments.isEmpty {
                 ForEach(splits.segments, id: \.index) { seg in
                     let isSelected = highlightRange == (seg.startTimestamp...seg.endTimestamp)
                     Button {
@@ -831,6 +893,8 @@ struct TripDetailView: View {
                     }
                     .buttonStyle(.plain)
                 }
+            } else {
+                Text("暂无有效分段数据。").font(.caption).foregroundStyle(.secondary)
             }
         }
     }
@@ -921,17 +985,23 @@ struct TripDetailView: View {
 
     private func dataQualitySection(_ dq: RideDataQualityReport) -> some View {
         collapsibleCard(
-            title: "数据质量报告",
+            title: "数据采集完整性",
             icon: "checkmark.shield.fill",
             trailing: dq.grade.label,
             tint: dq.grade == .a ? .green : (dq.grade == .b ? .blue : .orange),
             isExpanded: $expandQuality
         ) {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 8) {
-                statCell(title: "GPS / 功率覆盖", value: String(format: "%.0f%% / %.0f%%", dq.validGpsRatio * 100, dq.powerCoverageRatio * 100))
+                statCell(title: "有坐标的采样点", value: String(format: "%.0f%%", dq.validGpsRatio * 100))
+                statCell(title: "功率记录覆盖率", value: String(format: "%.0f%%", dq.powerCoverageRatio * 100))
                 statCell(title: "电压 / 压差覆盖", value: String(format: "%.0f%% / %.0f%%", dq.voltageCoverageRatio * 100, dq.cellDeltaCoverageRatio * 100))
-                statCell(title: "采样中位 / P95", value: "\(dq.medianIntervalSec.map { String(format: "%.2fs", $0) } ?? "--") / \(dq.p95IntervalSec.map { String(format: "%.2fs", $0) } ?? "--")")
-                statCell(title: "断连缺口 (>5s)", value: "\(dq.telemetryGapCount) 处")
+                statCell(title: "采样间隔超过 5 秒", value: dq.medianIntervalSec == nil ? "--" : "\(dq.telemetryGapCount) 次")
+                statCell(title: "采样间隔中位数", value: dq.medianIntervalSec.map { String(format: "%.2f 秒", $0) } ?? "--")
+                statCell(title: "95% 的间隔不超过", value: dq.p95IntervalSec.map { String(format: "%.2f 秒", $0) } ?? "--")
+            }
+            if dq.grade == .a {
+                Text("A级表示采集较完整，不代表 GPS 定位、里程或能耗测量准确。")
+                    .font(.caption2).foregroundStyle(.secondary)
             }
             ForEach(dq.notes, id: \.self) { note in
                 Text("• \(note)").font(.caption2).foregroundStyle(.secondary)
@@ -1061,7 +1131,7 @@ struct TripDetailView: View {
                 .font(.caption)
 
             if !storageHealthy {
-                Label("隐私区域存储异常：GPX / CSV 脱敏分享已锁定阻止，严禁回退原轨迹", systemImage: "exclamationmark.triangle.fill")
+                Label("无法读取隐私区域。为避免暴露原始轨迹，已暂停 GPX 和 CSV 脱敏分享。", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2)
                     .foregroundStyle(.red)
             } else {
@@ -1086,6 +1156,8 @@ struct TripDetailView: View {
                         .font(.caption.weight(.semibold)).frame(maxWidth: .infinity).padding(.vertical, 8)
                 }.buttonStyle(.bordered)
             }
+            .disabled(isPreparingExport)
+            if isPreparingExport { ProgressView("正在准备导出…") }
         }
         .padding(14)
         .customNativeCard()
@@ -1093,51 +1165,41 @@ struct TripDetailView: View {
 
     // MARK: - Helpers
 
-    private enum ExportFormat { case gpx, csv, json }
+    @State private var isPreparingExport = false
+    private enum ExportFormat: Sendable { case gpx, csv, json }
 
     private func exportTrip(format: ExportFormat) {
-        do {
-            let url: URL
-            let exportDir = FileManager.default.temporaryDirectory.appendingPathComponent("NinebotDashTripExport", isDirectory: true)
-            try FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
-            let shortId = String(currentTrip.id.prefix(8))
-            switch format {
-            case .gpx:
-                switch TripExportFormatter.exportMaskedGPXResult(
-                    trip: currentTrip,
-                    privacyZoneStore: PrivacyZoneStore.shared,
-                    maskStartEndRegion: maskShareExportStartEnd,
-                    startEndRadiusMeters: 300.0
-                ) {
-                case .success(let gpxText):
-                    let outURL = exportDir.appendingPathComponent("ride_\(shortId)_masked.gpx")
-                    try Data(gpxText.utf8).write(to: outURL, options: .atomic)
-                    url = outURL
-                case .failure(let err):
-                    exportErrorMessage = "GPX 脱敏导出已终止：\(err.localizedDescription)"
-                    return
-                }
-            case .csv:
-                switch TripExportFormatter.exportMaskedCSVResult(
-                    trip: currentTrip,
-                    privacyZoneStore: PrivacyZoneStore.shared,
-                    maskStartEndRegion: maskShareExportStartEnd,
-                    startEndRadiusMeters: 300.0
-                ) {
-                case .success(let csvText):
-                    let outURL = exportDir.appendingPathComponent("ride_\(shortId)_masked.csv")
-                    try Data(csvText.utf8).write(to: outURL, options: .atomic)
-                    url = outURL
-                case .failure(let err):
-                    exportErrorMessage = "CSV 脱敏导出已终止：\(err.localizedDescription)"
-                    return
-                }
-            case .json:
-                url = try TripArchiveTransfer.exportSingleTripFile(currentTrip)
+        guard !isPreparingExport, shareItem == nil else { return }
+        isPreparingExport = true
+        let trip = currentTrip
+        let mask = maskShareExportStartEnd
+        Task { @MainActor in
+            defer { isPreparingExport = false }
+            do {
+                shareItem = try await Task.detached(priority: .userInitiated) {
+                    let name = "ride_\(trip.id.prefix(8))"
+                    if format == .json {
+                        return try CustomShareableURL.temporaryFile(
+                            TripArchiveTransfer.exportSingleTripJSON(trip), named: "\(name).json"
+                        )
+                    }
+                    let text = try (format == .gpx
+                        ? TripExportFormatter.exportMaskedGPXResult(
+                            trip: trip, privacyZoneStore: PrivacyZoneStore.shared,
+                            maskStartEndRegion: mask, startEndRadiusMeters: 300
+                        )
+                        : TripExportFormatter.exportMaskedCSVResult(
+                            trip: trip, privacyZoneStore: PrivacyZoneStore.shared,
+                            maskStartEndRegion: mask, startEndRadiusMeters: 300
+                        )
+                    ).get()
+                    let ext = format == .gpx ? "gpx" : "csv"
+                    return try CustomShareableURL.temporaryFile(Data(text.utf8), named: "\(name)_masked.\(ext)")
+                }.value
+            } catch {
+                let prefix = format == .json ? "完整备份失败" : "脱敏导出已终止"
+                exportErrorMessage = "\(prefix)：\(error.localizedDescription)"
             }
-            shareItem = CustomShareableURL(url: url)
-        } catch {
-            exportErrorMessage = error.localizedDescription
         }
     }
 
@@ -1239,36 +1301,41 @@ private struct TripHeatmapMapView: UIViewRepresentable {
     }
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
-        let markerSignature = manualMarkers.map { "\($0.id):\($0.kind.rawValue)" }
-        let needsRefit = context.coordinator.lastPointCount != points.count
-        let routeChanged = needsRefit || context.coordinator.lastMode != mode || context.coordinator.lastHighlight != highlightRange || context.coordinator.lastManualMarkerSignature != markerSignature
-        context.coordinator.lastPointCount = points.count
-        context.coordinator.lastMode = mode
-        context.coordinator.lastHighlight = highlightRange
-        context.coordinator.lastManualMarkerSignature = markerSignature
-
-        if routeChanged {
-            mapView.removeOverlays(mapView.overlays)
-            let nonCursor = mapView.annotations.filter { !($0 is TripCursorAnnotation) }
-            mapView.removeAnnotations(nonCursor)
-
-            let validPts = points.filter(\.hasValidCoordinate)
-            guard validPts.count >= 2 else { return }
-
+        let coordinator = context.coordinator
+        let needsRefit = coordinator.lastPoints != points
+        if needsRefit || coordinator.overlay?.mode != mode || coordinator.overlay?.maxSpeedKmh != maxSpeedKmh || coordinator.overlay?.peakPowerWatts != peakPowerWatts {
+            if let old = coordinator.overlay { mapView.removeOverlay(old) }
+            coordinator.lastPoints = points
             let overlay = TripHeatmapOverlay(
                 points: points, mode: mode, maxSpeedKmh: maxSpeedKmh,
                 peakPowerWatts: peakPowerWatts, highlightRange: highlightRange
             )
+            coordinator.overlay = overlay
             mapView.addOverlay(overlay, level: .aboveRoads)
+            if needsRefit {
+                    let rect = overlay.boundingMapRect
+                    if !rect.isNull && !rect.isEmpty {
+                        let padded = mapView.mapRectThatFits(rect, edgePadding: UIEdgeInsets(top: 32, left: 32, bottom: 32, right: 32))
+                        mapView.setVisibleMapRect(padded, animated: false)
+                    }
+            }
+        } else if let overlay = coordinator.overlay, overlay.highlightRange != highlightRange {
+            overlay.highlightRange = highlightRange
+            mapView.renderer(for: overlay)?.setNeedsDisplay()
+        }
 
-            if let first = validPts.first {
+        if needsRefit || coordinator.lastStops != stopEvents || coordinator.lastMarkers != manualMarkers {
+            coordinator.lastStops = stopEvents
+            coordinator.lastMarkers = manualMarkers
+            mapView.removeAnnotations(mapView.annotations.filter { $0 is TripEndpointAnnotation })
+            if let first = points.first(where: \.hasValidCoordinate) {
                 let d = TripGeoMath.toDisplayCoordinate(latitude: first.latitude, longitude: first.longitude)
                 mapView.addAnnotation(TripEndpointAnnotation(
                     coordinate: CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude),
                     title: "起点", kind: .start
                 ))
             }
-            if let last = validPts.last {
+            if let last = points.last(where: \.hasValidCoordinate) {
                 let d = TripGeoMath.toDisplayCoordinate(latitude: last.latitude, longitude: last.longitude)
                 mapView.addAnnotation(TripEndpointAnnotation(
                     coordinate: CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude),
@@ -1299,14 +1366,6 @@ private struct TripHeatmapMapView: UIViewRepresentable {
                     ))
                 }
             }
-
-            if needsRefit {
-                let rect = overlay.boundingMapRect
-                if !rect.isNull && !rect.isEmpty {
-                    let padded = mapView.mapRectThatFits(rect, edgePadding: UIEdgeInsets(top: 32, left: 32, bottom: 32, right: 32))
-                    mapView.setVisibleMapRect(padded, animated: false)
-                }
-            }
         }
 
         // Update interactive cursor annotation without redrawing full polyline
@@ -1327,10 +1386,10 @@ private struct TripHeatmapMapView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
-        var lastPointCount: Int = 0
-        var lastMode: TripHeatmapMode?
-        var lastHighlight: ClosedRange<TimeInterval>?
-        var lastManualMarkerSignature: [String] = []
+        var lastPoints: [TripTrackPoint] = []
+        var overlay: TripHeatmapOverlay?
+        var lastStops: [RideStopEvent] = []
+        var lastMarkers: [TripManualMarker] = []
         var cursorAnnotation: TripCursorAnnotation?
 
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -1401,7 +1460,13 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
     let mode: TripHeatmapMode
     let maxSpeedKmh: Double
     let peakPowerWatts: Double
-    let highlightRange: ClosedRange<TimeInterval>?
+    // MapKit can draw tiles concurrently while SwiftUI updates the selection.
+    private let highlightLock = NSLock()
+    private var selection: ClosedRange<TimeInterval>?
+    var highlightRange: ClosedRange<TimeInterval>? {
+        get { highlightLock.withLock { selection } }
+        set { highlightLock.withLock { selection = newValue } }
+    }
     let minVoltage: Double, maxVoltage: Double
     let maxCellDelta: Double
     let minAltitude: Double, maxAltitude: Double
@@ -1418,7 +1483,7 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
         self.mode = mode
         self.maxSpeedKmh = max(10.0, maxSpeedKmh)
         self.peakPowerWatts = max(500.0, peakPowerWatts)
-        self.highlightRange = highlightRange
+        self.selection = highlightRange
 
         let volts = points.compactMap(\.voltageV).filter { $0 >= 10 && $0.isFinite }
         self.minVoltage = volts.min() ?? 60.0
@@ -1464,6 +1529,7 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
         let segMPs = heatmapOverlay.segmentMapPoints
         let segPts = heatmapOverlay.segments
+        let highlightRange = heatmapOverlay.highlightRange
         guard !segMPs.isEmpty else { return }
 
         let baseLineWidth = max(4.5, 6.0 / max(zoomScale, 0.0001))
@@ -1490,7 +1556,7 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
             for i in 0..<(mps.count - 1) {
                 let a = pts[i], b = pts[i + 1]
                 let inHighlight: Bool = {
-                    guard let hr = heatmapOverlay.highlightRange else { return true }
+                    guard let hr = highlightRange else { return true }
                     return b.timestamp >= hr.lowerBound && a.timestamp <= hr.upperBound
                 }()
                 let color = segmentColor(for: a, next: b).withAlphaComponent(inHighlight ? 1.0 : 0.22)

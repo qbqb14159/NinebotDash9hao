@@ -4,6 +4,7 @@
 #if os(iOS)
 import SwiftUI
 import UIKit
+import Combine
 
 #if canImport(NinebotDashCore)
 import NinebotDashCore
@@ -14,8 +15,29 @@ import NinebotDashCore
 /// - 「设备连接」集中管理九号原车蓝牙与彦阳 BMS 电池蓝牙，通过仪表顶部状态胶囊与设置页首项进入（隐藏外接控制器，底层零删除，确保上游更新 0 冲突）
 /// - 内置霍尔/GPS 速度校准弹窗与高清高德 / Apple Maps 切换
 struct CustomRootView: View {
-    @StateObject private var controller = DashboardController()
-    @ObservedObject private var customStore = CustomFeatureStore.shared
+    // Keep controller ownership stable without forwarding telemetry to the entire TabView.
+    @MainActor
+    private final class RootState: ObservableObject {
+        let controller = DashboardController()
+        let objectWillChange = ObservableObjectPublisher()
+        private var subscriptions = Set<AnyCancellable>()
+
+        init() {
+            controller.$pendingOpenNavigationSheet.removeDuplicates().dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &subscriptions)
+            controller.$pendingImportedThemeNotice.removeDuplicates().dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &subscriptions)
+            CustomFeatureStore.shared.$pendingCalibrationSuggestion.dropFirst()
+                .sink { [weak self] _ in self?.objectWillChange.send() }
+                .store(in: &subscriptions)
+        }
+    }
+
+    @StateObject private var root = RootState()
+    private var controller: DashboardController { root.controller }
+    private let customStore = CustomFeatureStore.shared
     @AppStorage("custom.colorSchemePreference") private var colorSchemeRaw = CustomColorSchemePreference.system.rawValue
     @State private var selectedTab = 0
     @State private var dismissModalsToken = 0
@@ -1371,6 +1393,7 @@ struct CustomSettingsTabView: View {
                 }
 
                 Section {
+                    BatteryHistorySettings(store: customStore, target: resolvedBatteryProfileTarget)
                     Picker("电池化学体系", selection: $customStore.batteryConfigChemistry) {
                         ForEach(BatteryChemistry.allCases) { chem in
                             Text(chem.displayName).tag(chem)
@@ -1390,6 +1413,7 @@ struct CustomSettingsTabView: View {
                     Picker("标称电压", selection: $customStore.batteryConfigNominalVoltage) {
                         Text("按串数与化学体系推导").tag(0.0)
                         Text("48 V").tag(48.0)
+                        Text("54 V").tag(54.0)
                         Text("60 V").tag(60.0)
                         Text("72 V").tag(72.0)
                         Text("84 V").tag(84.0)
@@ -1431,7 +1455,11 @@ struct CustomSettingsTabView: View {
                             .foregroundStyle(.orange)
                     }
 
-                    if effectiveSelectedNominalVoltage >= 84.0 {
+                    if effectiveSelectedNominalVoltage == 54 {
+                        Text("54 V 用于计算标称能量。仪表电压平台使用自动判断，不会修改充电器或 BMS。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else if effectiveSelectedNominalVoltage >= 84.0 {
                         Text("84/96/108V 规格由定制动态续航与 BMS 独立生效；上游电压估算平台仅支持 48/60/72V，保存时将自动切回自动判断以避免档位冲突。")
                             .font(.caption)
                             .foregroundStyle(.orange)
@@ -1469,7 +1497,7 @@ struct CustomSettingsTabView: View {
                 } header: {
                     Text("电池规格与动态续航")
                 } footer: {
-                    Text("按稳定设备 UUID 持久化用户确认的电池参数（化学体系、串数、标称电压、容量），严禁根据瞬时电芯电压自动跳档或写入未经确认的推断。")
+                    Text("电池类型、串数、标称电压和容量按车辆分别保存。电芯电压波动不会改变你确认的设置。")
                 }
 
                 Section {
@@ -1691,6 +1719,89 @@ struct CustomSettingsTabView: View {
             ) ?? 0.0
         }
         return 0.0
+    }
+}
+
+private struct BatteryHistorySettings: View {
+    @ObservedObject var store: CustomFeatureStore
+    let target: CustomBatteryProfileTarget
+    @State private var pendingUUID: String?
+    @State private var message: String?
+    @State private var working = false
+
+    private var bmsUUID: String? {
+        switch target {
+        case .onlineBMS(let id), .offlinePreferredBMS(let id): return id
+        default: return nil
+        }
+    }
+
+    var body: some View {
+        let product = CustomBatteryPackProfile.Product.ditu54V90Ah
+        let matches = store.batteryProduct == product && store.batteryConfigCapacityAh == 90
+            && store.batteryConfigCellCount == 14 && store.batteryConfigNominalVoltage == 54
+        Button(matches ? "取消狄兔型号标记" : "填入\(product.label)") {
+            message = nil
+            if matches {
+                store.batteryProduct = nil
+            } else {
+                store.batteryProduct = product
+                store.batteryConfigCellCount = 14
+                store.batteryConfigNominalVoltage = 54
+                store.batteryConfigCapacityAh = 90
+            }
+        }
+        .buttonStyle(.borderless)
+        if matches {
+            Text(String(format: "标称 4860 Wh，实际可用能量待实测。设计满电 %.2f V/节（%.1f V），当前限充 %.2f V/节（%.1f V）。仅记录设置，不控制充电。",
+                        product.designCellFullV, product.designCellFullV * 14,
+                        product.chargeCellLimitV, product.chargeCellLimitV * 14))
+                .font(.caption)
+            if let id = bmsUUID,
+               CustomRideSessionHub.shared.batteryProfile(forDeviceUUID: id)?.confirmedProduct == product {
+                Button(working ? "正在归并…" : "将历史行程归入这块电池") {
+                    pendingUUID = id
+                }
+                .buttonStyle(.borderless)
+                .disabled(working || store.recordedTrips.isEmpty)
+                .confirmationDialog("确认历史行程使用同一块电池？", isPresented: Binding(
+                    get: { pendingUUID != nil }, set: { if !$0 { pendingUUID = nil } }
+                ), presenting: pendingUUID) { uuid in
+                    Button("确认归入 \(product.label)") { merge(uuid) }
+                    Button("取消", role: .cancel) {}
+                } message: { uuid in
+                    Text("将未指定车辆和电池的历史行程，以及同一 BMS（\(uuid.prefix(8))）的旧 48V/54V 90Ah 档案归入此电池。跳过其他电池和自定义档案，不改动原始轨迹或实测数据。")
+                }
+            } else {
+                Text("请连接电池 BMS，核对化学体系并在下方保存规格，再归并历史行程。")
+                    .font(.caption)
+            }
+            if let message { Text(message).font(.caption) }
+        }
+    }
+
+    private func merge(_ uuid: String) {
+        guard bmsUUID == uuid, let profile = CustomRideSessionHub.shared.batteryProfile(forDeviceUUID: uuid),
+              profile.confirmedProduct != nil else {
+            message = "电池已切换，请重新确认。"
+            return
+        }
+        working = true
+        let trips = store.recordedTrips
+        let metadata = RideV3ExtensionStore.shared
+        let sidecar = metadata.sidecarStore
+        Task { @MainActor in
+            defer { working = false }
+            do {
+                let count = try await Task.detached(priority: .userInitiated) {
+                    try sidecar.correctBatteryHistory(tripIDs: trips.map(\.id), deviceUUID: uuid, profile: profile)
+                }.value
+                metadata.reloadMetadataFromSidecarStore()
+                message = count == 0 ? "没有需要归并的行程。" : "已归并 \(count) 趟行程。"
+            } catch {
+                message = error.localizedDescription
+            }
+        }
     }
 }
 

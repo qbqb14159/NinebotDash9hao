@@ -21,7 +21,7 @@ struct EcoSpeedAnalyticsView: View {
 
     private var taskKey: String {
         let storeRev = TripRecorderStore.shared.currentMutationRevision
-        let metaCount = extStore.metadataByTripId.count
+        let metaCount = extStore.metadataRevision
         let profileKey = selectedProfileId ?? "__auto__"
         return "\(storeRev)-\(customStore.tripsContentRevision)-\(metaCount)-\(selectedTimeRange.rawValue)-\(profileKey)"
     }
@@ -42,7 +42,7 @@ struct EcoSpeedAnalyticsView: View {
                     .padding(24)
                     .customNativeCard()
                 } else if let report {
-                    if report.availableProfiles.count > 1 {
+                    if !report.availableProfiles.isEmpty {
                         profileSelectorCard(report)
                     }
 
@@ -132,12 +132,12 @@ struct EcoSpeedAnalyticsView: View {
     private func profileSelectorCard(_ r: EcoSpeedAnalyticsReport) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             CustomCardHeader(
-                title: "车辆 / 电池档案隔离",
+                title: "车辆与电池档案",
                 systemImage: "battery.100percent.bolt",
                 trailingText: "\(r.availableProfiles.count) 个档案",
                 tint: .orange
             )
-            Text("不同车辆或电池包的能耗特征相互独立，切换下方档案以避免跨车混算。")
+            Text("各档案分开统计。旧行程未指定电池？可在「设置 → 电池规格与动态续航」归并。")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
@@ -200,9 +200,9 @@ struct EcoSpeedAnalyticsView: View {
                     tint: r.steepRiseBin != nil ? .orange : .secondary
                 )
                 insightTile(
-                    title: "最优区间预计续航",
+                    title: "标称能量理论续航",
                     primary: r.optimalBin?.estimatedRangeKm.map { String(format: "%.0f km", $0) } ?? "--",
-                    secondary: r.packCapacityWh.map { String(format: "基于 %.0f Wh 满电", $0) } ?? "未确认电池总容量",
+                    secondary: r.packCapacityWh.map { String(format: "按标称 %.0f Wh，未扣除限充影响", $0) } ?? "未确认电池总容量",
                     tint: r.optimalBin?.estimatedRangeKm != nil ? .blue : .secondary
                 )
                 insightTile(
@@ -383,7 +383,7 @@ struct EcoSpeedAnalyticsView: View {
             CustomCardHeader(
                 title: "各速度区间明细",
                 systemImage: "list.bullet.rectangle.portrait",
-                trailingText: r.packCapacityWh != nil ? "含满电预计续航" : "无容量不估续航",
+                trailingText: r.packCapacityWh != nil ? "按标称能量估算" : "无容量不估续航",
                 tint: .indigo
             )
 
@@ -544,7 +544,8 @@ struct EcoSpeedAnalyticsView: View {
         if let b = profile.batteryProfileLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
             parts.append(b)
         }
-        if let wh = profile.packCapacityWh, wh.isFinite, wh > 0 {
+        if let wh = profile.packCapacityWh, wh.isFinite, wh > 0,
+           profile.batteryProfileLabel?.contains("Wh") != true {
             parts.append(String(format: "%.0fWh", wh))
         }
         if !parts.isEmpty {
@@ -553,7 +554,7 @@ struct EcoSpeedAnalyticsView: View {
         if let uuid = profile.batteryDeviceUUID?.trimmingCharacters(in: .whitespacesAndNewlines), !uuid.isEmpty {
             return "电池 \(uuid.prefix(8))"
         }
-        return "默认车辆配置"
+        return "未指定电池"
     }
 
     private func tagPill(_ text: String, color: Color) -> some View {

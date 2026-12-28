@@ -430,7 +430,7 @@ struct TripPlaybackView: View {
                                 return "行程分段断点（\(gapStr)）· 无跨段插值"
                             }
                             let gapStr = frame.gapDurationSec.map { "断连 \(Int($0.rounded()))s" } ?? "无采样"
-                            return "遥测缺失（\(gapStr)）· 不伪造数据"
+                            return "这段时间没有骑行数据（\(gapStr)）"
                         }()
                         Text(badgeText)
                             .font(.caption2.weight(.semibold))

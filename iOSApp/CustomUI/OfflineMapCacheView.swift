@@ -153,7 +153,7 @@ struct OfflineMapCacheView: View {
                     .foregroundStyle(.orange)
             } else if rt.consecutiveFailures > 0, customStore.mapTileProvider != .localMBTiles {
                 Label(
-                    "在线底图弱网降级（连续失败 \(rt.consecutiveFailures) 次，冷却中 \(rt.cooldownCellCount) 格），投屏渲染已非阻塞保持矢量路线。",
+                    "在线地图连续加载失败 \(rt.consecutiveFailures) 次。投屏仍显示路线，部分区域的底图可能暂时缺失。",
                     systemImage: "exclamationmark.triangle.fill"
                 )
                 .font(.caption)

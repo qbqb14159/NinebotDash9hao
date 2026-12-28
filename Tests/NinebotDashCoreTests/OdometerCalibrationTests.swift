@@ -1118,6 +1118,9 @@ final class OdometerCalibrationTests: XCTestCase {
             )
             let rep = OdometerCalibrationAnalyzer.analyze(trip: trip, snapshot: snap, currentEffectiveMultiplier: 1.0)
             XCTAssertEqual(rep.credibility, c.expectedCredibility, "Paired coverage \(c.covPct)% credibility mismatch")
+            if c.covPct > 0 && c.covPct < 80 {
+                XCTAssertTrue(rep.suggestionSkipReason?.contains("同时有效") == true)
+            }
             XCTAssertEqual(rep.pairedRawDeltaVsGpsPercent != nil, c.expectLocalDiff, "Paired coverage \(c.covPct)% local diff mismatch")
             XCTAssertEqual(rep.rawDeltaVsGpsPercent != nil, c.expectFullDiff, "Paired coverage \(c.covPct)% full diff mismatch")
             XCTAssertEqual(rep.suggestedMultiplier != nil, c.expectSuggestion, "Paired coverage \(c.covPct)% suggestion mismatch")

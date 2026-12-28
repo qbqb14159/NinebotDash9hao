@@ -50,21 +50,38 @@ struct TripSharePosterView: View {
         return 0
     }
 
-    private var maskedTrackResult: PrivacyMaskedTrackResult? {
-        switch resolvedPrivacyPolicy {
-        case .success(let policy):
-            return RideSharePrivacyHelper.maskedTrackSegments(from: trip.trackPoints, policy: policy)
-        case .failure:
-            return nil
+    private struct MaskKey: Equatable, Sendable {
+        let points: [TripTrackPoint]
+        let policy: PrivacyMaskingPolicy?
+    }
+
+    private struct MaskedRoute: Sendable {
+        let key: MaskKey
+        let segments: [[(Double, Double)]]
+        let isEntireRouteHidden: Bool
+
+        init(key: MaskKey) {
+            self.key = key
+            let result = key.policy.map { RideSharePrivacyHelper.maskedTrackSegments(from: key.points, policy: $0) }
+            segments = result?.coordinateSegments ?? []
+            isEntireRouteHidden = result?.isEntireRouteHidden ?? true
         }
     }
 
-    private var maskedTrackSegments: [[(Double, Double)]] {
-        maskedTrackResult?.coordinateSegments ?? []
+    private struct SnapshotKey: Equatable {
+        let mask: MaskKey
+        let showMap: Bool
+        let retry: Int
     }
 
-    private var totalMaskedCoordCount: Int {
-        maskedTrackSegments.reduce(0) { $0 + $1.count }
+    @State private var maskedRoute: MaskedRoute?
+
+    private var maskKey: MaskKey {
+        MaskKey(points: trip.trackPoints, policy: try? resolvedPrivacyPolicy.get())
+    }
+
+    private var snapshotKey: SnapshotKey {
+        SnapshotKey(mask: maskKey, showMap: showMapBackdrop, retry: retryNonce)
     }
 
     var body: some View {
@@ -146,7 +163,7 @@ struct TripSharePosterView: View {
                         .padding(.vertical, 10)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(backdropState.exportReadiness == .loadingMap)
+                    .disabled(maskedRoute?.key != maskKey || backdropState.exportReadiness == .loadingMap)
                 }
                 .padding(16)
             }
@@ -159,7 +176,7 @@ struct TripSharePosterView: View {
                 }
             }
             .sheet(item: $shareURL) { item in
-                CustomActivityShareSheet(items: [item.url])
+                CustomActivityShareSheet(item: item)
             }
             .sheet(isPresented: $showPrivacyZonesSheet) {
                 NavigationStack {
@@ -170,10 +187,6 @@ struct TripSharePosterView: View {
                             }
                         }
                 }
-            }
-            .onChange(of: customStore.privacyZonesRevision) { _ in
-                mapSnapshotImage = nil
-                mapSnapshotSegments = []
             }
             .alert("地图底图未加载成功", isPresented: $showMapFailedExportConfirm) {
                 Button("重试加载底图") {
@@ -192,13 +205,16 @@ struct TripSharePosterView: View {
             } message: {
                 Text(renderError ?? "")
             }
-            .task(id: "\(showMapBackdrop)_\(maskStartEndRegion)_\(trip.id)_\(retryNonce)_\(customStore.privacyZonesRevision)") {
+            .task(id: snapshotKey) {
                 await refreshMapSnapshot()
             }
         }
     }
 
     private var posterCanvas: some View {
+        // Never display a previous policy's route or snapshot while a replacement is pending.
+        let route = maskedRoute?.key == maskKey ? maskedRoute : nil
+        let maskedTrackSegments = route?.segments ?? []
         let s = trip.summary
         let dateStr: String = {
             let df = DateFormatter()
@@ -259,7 +275,7 @@ struct TripSharePosterView: View {
                     }
                 } else {
                     VStack(spacing: 6) {
-                        let isPrivacyHidden = isPrivacyStorageUnhealthy || (maskedTrackResult?.isEntireRouteHidden ?? false) || maskStartEndRegion || enabledCustomZoneCount > 0
+                        let isPrivacyHidden = isPrivacyStorageUnhealthy || (route?.isEntireRouteHidden ?? false) || maskStartEndRegion || enabledCustomZoneCount > 0
                         Image(systemName: isPrivacyHidden ? "eye.slash.fill" : "location.slash")
                             .font(.title3)
                             .foregroundStyle(.white.opacity(0.6))
@@ -362,16 +378,18 @@ struct TripSharePosterView: View {
 
     @MainActor
     private func exportPosterPNG() {
+        guard maskedRoute?.key == maskKey else {
+            renderError = "隐私设置已变化，请稍后重新生成海报。"
+            return
+        }
         let renderer = ImageRenderer(content: posterCanvas)
         renderer.scale = 3.0
         guard let img = renderer.uiImage, let png = img.pngData() else {
             renderError = "无法渲染海报图像。"
             return
         }
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ride_poster_\(trip.id).png")
         do {
-            try png.write(to: url, options: .atomic)
-            shareURL = CustomShareableURL(url: url)
+            shareURL = try CustomShareableURL.temporaryFile(png, named: "ride_poster.png")
         } catch {
             renderError = error.localizedDescription
         }
@@ -379,14 +397,22 @@ struct TripSharePosterView: View {
 
     @MainActor
     private func refreshMapSnapshot() async {
-        let segments = maskedTrackSegments
-        let flatCoords = segments.flatMap { $0 }
+        guard !Task.isCancelled else { return }
+        let key = snapshotKey
         mapSnapshotImage = nil
         mapSnapshotSegments = []
-
+        let route: MaskedRoute
+        if let cached = maskedRoute, cached.key == key.mask {
+            route = cached
+        } else {
+            route = await Task.detached(priority: .userInitiated) { MaskedRoute(key: key.mask) }.value
+            guard !Task.isCancelled, key == snapshotKey else { return }
+            maskedRoute = route
+        }
+        let segments = route.segments
         guard let requestID = backdropState.beginRequest(
-            showMapBackdrop: showMapBackdrop,
-            maskedCoordCount: flatCoords.count
+            showMapBackdrop: key.showMap,
+            maskedCoordCount: segments.reduce(0) { $0 + $1.count }
         ) else {
             return
         }
@@ -427,7 +453,7 @@ struct TripSharePosterView: View {
             } onCancel: {
                 snapshotter.cancel()
             }
-            guard !Task.isCancelled else {
+            guard !Task.isCancelled, key == snapshotKey else {
                 backdropState.handleCancellation(requestID: requestID)
                 return
             }
@@ -494,7 +520,7 @@ struct TripSharePosterView: View {
                 mapSnapshotSegments = projectedSegments
             }
         } catch {
-            if Task.isCancelled {
+            if Task.isCancelled || key != snapshotKey {
                 backdropState.handleCancellation(requestID: requestID)
             } else if backdropState.completeFailure(requestID: requestID, message: error.localizedDescription) {
                 mapSnapshotImage = nil

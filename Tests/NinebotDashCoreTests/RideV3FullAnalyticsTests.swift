@@ -6,6 +6,32 @@ import XCTest
 @testable import NinebotDashCore
 
 final class RideV3FullAnalyticsTests: XCTestCase {
+    func testConfirmedBatteryCorrectionPreservesOtherPacksAndSurvivesReload() throws {
+        let suite = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let store = RideTripSidecarStore(userDefaults: defaults)
+        let uuid = UUID().uuidString
+        var profile = CustomBatteryPackProfile(nominalVoltageV: 54, cellCount: 14, capacityAh: 90)
+        profile.product = .ditu54V90Ah
+        let old = CustomBatteryPackProfile(nominalVoltageV: 48, cellCount: 14, capacityAh: 90)
+        let other = UUID().uuidString
+        for id in [uuid, other] {
+            let snap = try XCTUnwrap(RideBatterySnapshotResolver.makeConfirmedSnapshot(deviceUUID: id, profile: old))
+            XCTAssertTrue(store.bindSnapshotIfAbsent(forTripId: id, snapshot: snap))
+        }
+        store.updateMetadata(for: "default") { $0.tags = ["通勤"] }
+        store.updateMetadata(for: "custom") { $0.batterySnapshotLabel = "备用" }
+        let ids = ["default", uuid, other, "custom"]
+        XCTAssertEqual(try store.correctBatteryHistory(tripIDs: ids, deviceUUID: uuid, profile: profile), 2)
+        let saved = RideTripSidecarStore(userDefaults: defaults)
+        XCTAssertEqual(saved.metadata(for: "default").tags, ["通勤"])
+        XCTAssertEqual(saved.metadata(for: "default").batteryDeviceUUID, uuid)
+        XCTAssertEqual(saved.metadata(for: uuid).batteryNominalWh, 4860)
+        XCTAssertEqual(saved.metadata(for: other).batteryNominalWh, 4320)
+        XCTAssertEqual(saved.metadata(for: "custom").batterySnapshotLabel, "备用")
+        XCTAssertEqual(try saved.correctBatteryHistory(tripIDs: ids, deviceUUID: uuid, profile: profile), 0)
+    }
 
     private func makeTrip(
         id: String,

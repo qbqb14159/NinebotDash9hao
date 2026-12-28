@@ -149,7 +149,7 @@ struct RidePeriodicSharePosterView: View {
                 }
             }
             .sheet(item: $shareURL) { item in
-                CustomActivityShareSheet(items: [item.url])
+                CustomActivityShareSheet(item: item)
             }
             .alert("生成失败", isPresented: Binding(get: { renderError != nil }, set: { if !$0 { renderError = nil } })) {
                 Button("确定", role: .cancel) {}
@@ -373,11 +373,8 @@ struct RidePeriodicSharePosterView: View {
             renderError = "无法渲染分享长图。"
             return
         }
-        let safeId = report.periodKey.id.replacingOccurrences(of: "/", with: "-")
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("ride_report_\(safeId).png")
         do {
-            try png.write(to: url, options: .atomic)
-            shareURL = CustomShareableURL(url: url)
+            shareURL = try CustomShareableURL.temporaryFile(png, named: "ride_report_\(report.periodKey.id).png")
         } catch {
             renderError = error.localizedDescription
         }

@@ -137,16 +137,76 @@ struct CustomDashboardPreviewCanvas: View {
     }
 }
 
-struct CustomShareableURL: Identifiable, Equatable {
+final class CustomShareableURL: Identifiable, Equatable, Sendable {
     let id = UUID()
     let url: URL
+    private let ownedDirectory: URL?
+
+    static func == (lhs: CustomShareableURL, rhs: CustomShareableURL) -> Bool {
+        lhs === rhs
+    }
+
+    convenience init(url: URL) {
+        self.init(url: url, ownedDirectory: nil)
+    }
+
+    private init(url: URL, ownedDirectory: URL?) {
+        self.url = url
+        self.ownedDirectory = ownedDirectory
+    }
+
+    static func temporaryExport(_ write: (URL) throws -> URL) throws -> CustomShareableURL {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("NinebotDashShare-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            return CustomShareableURL(url: try write(directory), ownedDirectory: directory)
+        } catch {
+            try? FileManager.default.removeItem(at: directory)
+            throw error
+        }
+    }
+
+    static func temporaryFile(_ data: Data, named name: String) throws -> CustomShareableURL {
+        try temporaryExport { directory in
+            let url = directory.appendingPathComponent(name.replacingOccurrences(of: "/", with: "-"))
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+            return url
+        }
+    }
+
+    fileprivate func removeExport() {
+        if let ownedDirectory {
+            try? FileManager.default.removeItem(at: ownedDirectory)
+        }
+    }
+
+    // Also covers abandoned exports that never reached a presentation.
+    deinit { removeExport() }
 }
 
 struct CustomActivityShareSheet: UIViewControllerRepresentable {
     let items: [Any]
+    private let export: CustomShareableURL?
+
+    init(items: [Any]) {
+        self.items = items
+        export = nil
+    }
+
+    init(item: CustomShareableURL) {
+        items = [item.url]
+        export = item
+    }
 
     func makeUIViewController(context: Context) -> UIActivityViewController {
-        UIActivityViewController(activityItems: items, applicationActivities: nil)
+        let controller = UIActivityViewController(activityItems: items, applicationActivities: nil)
+        if let export {
+            controller.completionWithItemsHandler = { _, _, _, _ in
+                export.removeExport()
+            }
+        }
+        return controller
     }
 
     func updateUIViewController(_ uiViewController: UIActivityViewController, context: Context) {}
