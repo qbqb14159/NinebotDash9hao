@@ -26,6 +26,7 @@ private final class TripHistoryState: ObservableObject {
     private(set) var totalDurationSec = 0.0
     private(set) var overallAvgWhPerKm: Double?
     private(set) var tags: [String] = []
+    private(set) var unassignedCount = 0
     private(set) var filteredTrips: [RecordedTrip] = []
     var selectedTag = "" {
         willSet { objectWillChange.send() }
@@ -49,7 +50,13 @@ private final class TripHistoryState: ObservableObject {
         }.store(in: &subscriptions)
 
         observe(store.$undoableEdits)
-        observe(store.$manualMarkersRevision)
+        store.$manualMarkersRevision.sink { [weak self] _ in
+            guard let self else { return }
+            let count = TripManualMarkerStore.shared.unassignedMarkers().count
+            guard count != self.unassignedCount else { return }
+            self.objectWillChange.send()
+            self.unassignedCount = count
+        }.store(in: &subscriptions)
         observe(store.$parkingLocationRevision)
         observe(store.$privacyZonesRevision)
         observe(store.$pendingFailedTrips)
@@ -403,8 +410,7 @@ struct TripHistoryView: View {
             persistenceErrorBanner(errorText)
         }
 
-        let _ = customStore.manualMarkersRevision
-        let unassignedCount = TripManualMarkerStore.shared.unassignedMarkers().count
+        let unassignedCount = history.unassignedCount
         if unassignedCount > 0 {
             UnassignedManualMarkersBanner(count: unassignedCount) {
                 showUnassignedMarkersSheet = true
@@ -463,8 +469,8 @@ struct TripHistoryView: View {
             emptyStateCard
         } else {
             LazyVStack(spacing: 12) {
-                ForEach(history.filteredTrips) { trip in
-                    if isMergeSelectionMode {
+                if isMergeSelectionMode {
+                    ForEach(history.filteredTrips) { trip in
                         let isSelected = selectedMergeTripIds.contains(trip.id)
                         Button {
                             if isSelected {
@@ -481,7 +487,9 @@ struct TripHistoryView: View {
                             }
                         }
                         .buttonStyle(.plain)
-                    } else {
+                    }
+                } else {
+                    ForEach(history.filteredTrips) { trip in
                         NavigationLink {
                             TripDetailView(trip: trip, customStore: customStore)
                         } label: {
@@ -952,24 +960,33 @@ struct TripHistoryView: View {
     }
 
     private func tripRowCard(_ trip: RecordedTrip) -> some View {
-        let s = trip.summary
-        let tags = extStore.metadataByTripId[trip.id]?.tags ?? []
-        return VStack(alignment: .leading, spacing: 10) {
+        HistoryRow(s: trip.summary, pointCount: trip.trackPoints.count,
+                   tags: extStore.metadataByTripId[trip.id]?.tags ?? []).equatable()
+    }
+}
+
+private struct HistoryRow: View, Equatable {
+    let s: CustomTripArchiveSummary
+    let pointCount: Int
+    let tags: [String]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline) {
-                Text(Self.formatDateHeader(s.startedAt))
+                Text(TripHistoryView.formatDateHeader(s.startedAt))
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.primary)
                 Spacer()
                 HStack(spacing: 6) {
-                    if !trip.trackPoints.isEmpty {
-                        Text("\(trip.trackPoints.count) 点")
+                    if pointCount > 0 {
+                        Text("\(pointCount) 点")
                             .font(.caption2.monospacedDigit())
                             .padding(.horizontal, 7)
                             .padding(.vertical, 2)
                             .background(Color.blue.opacity(0.12), in: Capsule())
                             .foregroundStyle(.blue)
                     }
-                    Text(Self.reasonLabel(s.archiveReason))
+                    Text(TripHistoryView.reasonLabel(s.archiveReason))
                         .font(.caption2)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
@@ -983,7 +1000,7 @@ struct TripHistoryView: View {
 
             HStack(spacing: 0) {
                 rowMetric(title: "里程", value: String(format: "%.2f km", s.distanceKm))
-                rowMetric(title: "时长", value: Self.formatDuration(s.durationSec))
+                rowMetric(title: "时长", value: TripHistoryView.formatDuration(s.durationSec))
                 rowMetric(title: "均速", value: String(format: "%.1f km/h", s.avgSpeedKmh))
                 rowMetric(
                     title: "能耗",
@@ -1034,6 +1051,9 @@ struct TripHistoryView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+}
+
+extension TripHistoryView {
     private static let dateHeaderFormatter: DateFormatter = {
         let df = DateFormatter()
         df.locale = Locale(identifier: "zh_CN")

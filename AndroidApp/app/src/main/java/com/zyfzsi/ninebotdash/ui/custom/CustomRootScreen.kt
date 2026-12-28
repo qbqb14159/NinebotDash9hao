@@ -2517,7 +2517,7 @@ private fun SettingsTabContent(
                 Text("恢复里程倍率默认（跟随霍尔 / 1.000×）", color = Color(0xFFFF9500), fontWeight = FontWeight.Medium, fontSize = 13.sp)
             }
             Text(
-                text = "仅影响后续新骑行的原车仪表累计里程修正，绝不改写历史已归档行程里程。",
+                text = "里程修正从下一趟骑行生效，已归档里程保持原值。",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2615,7 +2615,7 @@ private fun SettingsTabContent(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "当前电池规格尚未确认保存，动态续航将按保守策略抑制或仅作参考。",
+                        text = "电池规格待确认，动态续航可能暂时隐藏或显示粗略估算。请核对并保存规格。",
                         fontSize = 12.sp,
                         color = Color(0xFFFF9500),
                         modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)

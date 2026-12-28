@@ -1367,7 +1367,7 @@ struct CustomSettingsTabView: View {
                 } header: {
                     Text("仪表里程倍率校准（原车仪表 vs GPS）")
                 } footer: {
-                    Text("校准仪表里程 = 原车仪表有效增量 × 倍率。作为独立校准与 GPS 交叉验证功能，不替换现有骑行统计、能耗与续航权威里程。")
+                    Text("校准里程 = 仪表有效增量 × 倍率，用于和 GPS 对照。骑行统计、能耗和续航仍按原有里程计算。")
                 }
 
                 Section {

@@ -39,18 +39,16 @@ struct CustomNativeGroupedCardModifier: ViewModifier {
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         content
-            .background(Color(uiColor: .secondarySystemGroupedBackground), in: shape)
+            .background {
+                shape.fill(Color(uiColor: .secondarySystemGroupedBackground))
+                    .shadow(color: colorScheme == .light ? Color.black.opacity(0.04) : .clear,
+                            radius: 8, x: 0, y: 2)
+            }
             .overlay(
                 shape.strokeBorder(
                     Color(uiColor: .separator).opacity(colorScheme == .dark ? 0.35 : 0.22),
                     lineWidth: 0.5
                 )
-            )
-            .shadow(
-                color: colorScheme == .light ? Color.black.opacity(0.04) : .clear,
-                radius: 8,
-                x: 0,
-                y: 2
             )
     }
 }

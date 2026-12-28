@@ -307,7 +307,7 @@ struct BackupRestorePreviewView: View {
             Label("恢复策略（默认安全模式）", systemImage: "shield.checkered")
                 .font(.headline)
 
-            Text("默认安全模式仅对「可新增」行程执行只增不覆写导入（importAsNewOnly）；若预览后本地状态发生变化，绝不会静默覆盖现有记录。完全重复、ID 内容冲突、疑似重复与本地已删除条目均默认跳过。")
+            Text("默认只导入「可新增」行程，保留本地已有记录。重复、ID 冲突、疑似重复和本地已删除的行程都会跳过。")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 
@@ -375,7 +375,7 @@ struct BackupRestorePreviewView: View {
             Label("疑似重复（\(items.count) 条）", systemImage: "doc.on.doc")
                 .font(.headline)
                 .foregroundStyle(.yellow)
-            Text("不同 ID 但起止时间与里程高度接近，默认跳过，绝不静默合并：")
+            Text("以下行程 ID 不同，但起止时间和里程相近，默认跳过：")
                 .font(.caption)
                 .foregroundStyle(.secondary)
 

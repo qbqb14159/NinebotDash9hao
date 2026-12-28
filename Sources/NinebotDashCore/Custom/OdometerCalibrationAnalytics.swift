@@ -528,7 +528,7 @@ public enum OdometerCalibrationAnalyzer {
         }
 
         var notes: [String] = []
-        notes.append(String(format: "仪表每 100 米更新一次，按 %d 段累计估算，读数误差约为 ±%.1f%%，并非实测偏差", segmentCount, quantPct))
+        notes.append(String(format: "仪表每 100 米更新一次。按 %d 段累计，估计该读数步长带来的误差范围为 ±%.1f%%", segmentCount, quantPct))
         if !allowFullTripDiff {
             if !hasPairedDiff {
                 notes.append("对比偏差需要仪表和 GPS 在相同路段各记录至少 0.30 km")

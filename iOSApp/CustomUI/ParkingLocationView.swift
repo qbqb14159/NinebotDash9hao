@@ -102,7 +102,7 @@ struct ParkingLocationView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("仅移除当前车辆（\(vehicleDisplayName(selectedVehicleKey))）已保存的停车坐标，不影响历史骑行记录。")
+            Text("仅移除当前车辆（\(vehicleDisplayName(selectedVehicleKey))）已保存的停车坐标，保留历史骑行记录。")
         }
         .alert(
             "提示",

@@ -3790,7 +3790,7 @@ final class DashboardController: ObservableObject {
 
     func selectExternalControllerDevice(_ device: BLEDiscoveredDevice) {
         guard !device.isNinebotCandidate else {
-            appendLog("已忽略九号车辆主蓝牙设备（不可作为外接控制器）：\(device.name)", category: "CTRL")
+            appendLog("配对外接控制器时已跳过车机蓝牙：\(device.name)", category: "CTRL")
             return
         }
         var next = externalControllerConfig
@@ -3889,7 +3889,7 @@ final class DashboardController: ObservableObject {
 
     func selectBMSDevice(_ device: BLEDiscoveredDevice) {
         guard !device.isNinebotCandidate else {
-            appendLog("已忽略九号车辆主蓝牙设备（不可作为独立 BMS）：\(device.name)", category: "BMS")
+            appendLog("配对独立 BMS 时已跳过车机蓝牙：\(device.name)", category: "BMS")
             return
         }
         var next = bmsConfig

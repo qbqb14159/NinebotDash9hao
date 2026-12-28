@@ -403,7 +403,7 @@ private fun ParkingLocationRecordCard(
                         }
                     }
                     Text(
-                        text = "不确定精度圈 ±${record.horizontalAccuracyMeters.roundToInt()}m · 仅本地记录，非车辆实时位置",
+                        text = "停车时定位精度约 ±${record.horizontalAccuracyMeters.roundToInt()} 米。停车位置仅保存在本机，不会上传云端；显示位置为停车瞬间记录，非车辆实时位置。",
                         fontSize = 9.5.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier

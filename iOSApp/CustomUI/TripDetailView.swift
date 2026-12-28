@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 #if os(iOS)
+import Combine
 import MapKit
 import SwiftUI
 import UIKit
@@ -34,6 +35,9 @@ enum TripHeatmapMode: String, CaseIterable, Identifiable {
 private struct TripCursorIndex: Sendable {
     let points: [TripTrackPoint]
     let indices: [Int]
+    let geometry: TripHeatmapGeometry
+    let chartRows: [RideChartSampleRow]
+    let chartMetrics: [RideChartMetricKind]
 
     init(_ points: [TripTrackPoint]) {
         self.points = points
@@ -42,6 +46,12 @@ private struct TripCursorIndex: Sendable {
             valid.sort { points[$0].timestamp < points[$1].timestamp }
         }
         indices = valid
+        geometry = TripHeatmapGeometry(points: points)
+        let rows = RideChartDownsampler.buildRows(from: points)
+        chartRows = rows
+        chartMetrics = RideChartMetricKind.allCases.filter { metric in
+            rows.contains { $0.values[metric] != nil }
+        }
     }
 
     func nearest(to time: TimeInterval) -> TripTrackPoint? {
@@ -56,6 +66,34 @@ private struct TripCursorIndex: Sendable {
         if low == indices.count { return previous }
         let next = points[indices[low]]
         return time - previous.timestamp <= next.timestamp - time ? previous : next
+    }
+}
+
+// Keep live dashboard updates out of the archived trip's view tree.
+private final class TripDetailUpdates: ObservableObject {
+    let objectWillChange = ObservableObjectPublisher()
+    private var subscriptions = Set<AnyCancellable>()
+    private(set) var reviews: [NavigationArrivalReviewRecord] = []
+
+    init(store: CustomFeatureStore, tripID: String) {
+        store.$arrivalReviews.sink { [weak self] records in
+            guard let self else { return }
+            let matching = records.filter { $0.tripId == tripID }
+            guard self.reviews != matching else { return }
+            self.objectWillChange.send()
+            self.reviews = matching
+        }.store(in: &subscriptions)
+        observe(store.$manualMarkersRevision)
+        observe(store.$privacyZonesRevision)
+        observe(store.$hallSpeedMultiplier)
+        observe(store.$odometerFollowHallMultiplier)
+        observe(store.$odometerIndependentMultiplier)
+    }
+
+    private func observe<Value>(_ publisher: Published<Value>.Publisher) {
+        publisher.dropFirst().sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }.store(in: &subscriptions)
     }
 }
 
@@ -78,7 +116,8 @@ private struct TripV3AnalyticsBundle: Sendable {
 /// 支持离线异步分析、5 种热力轨迹 + 游标/事件/分段双向联动、多指标双轴曲线、骑行行为/能耗电费/电池/分段/进阶分析/时间轴/数据质量/标签快照、离线回放与脱敏海报。
 struct TripDetailView: View {
     let trip: RecordedTrip
-    @ObservedObject var customStore: CustomFeatureStore
+    let customStore: CustomFeatureStore
+    @StateObject private var updates: TripDetailUpdates
     @ObservedObject private var extStore = RideV3ExtensionStore.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -131,6 +170,7 @@ struct TripDetailView: View {
     init(trip: RecordedTrip, customStore: CustomFeatureStore) {
         self.trip = trip
         self.customStore = customStore
+        _updates = StateObject(wrappedValue: TripDetailUpdates(store: customStore, tripID: trip.id))
         _currentTrip = State(initialValue: trip)
         _noteDraft = State(initialValue: trip.summary.note ?? "")
     }
@@ -163,7 +203,7 @@ struct TripDetailView: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 14) {
+            LazyVStack(spacing: 14) {
                 quickActionBar
                 heatmapCard
                 coreRideStatsCard
@@ -194,7 +234,7 @@ struct TripDetailView: View {
 
                 if let bundle = analytics {
                     TripArrivalReviewCardView(
-                        reviews: customStore.arrivalReviews.filter { $0.tripId == currentTrip.id }
+                        reviews: updates.reviews
                     )
                     odometerCalibrationSection(bundle.odometerCalibration)
                     behaviorSection(bundle.behavior)
@@ -514,7 +554,7 @@ struct TripDetailView: View {
             }
         } message: {
             if let s = pendingSuggestedOdoMultiplier {
-                Text(String(format: "将仪表里程校准设为独立倍率 %.3f×（不影响历史行程已锁定的原始数据，也不替换现有骑行统计权威里程）。", s))
+                Text(String(format: "将仪表里程倍率单独设为 %.3f×，用于后续行程的 GPS 对照。历史记录和骑行统计里程保持原值。", s))
             }
         }
     }
@@ -593,10 +633,11 @@ struct TripDetailView: View {
 
             if cursorIndex?.points != currentTrip.trackPoints {
                 ProgressView("正在整理轨迹…")
-            } else if validPointCount >= 2 {
+            } else if let index = cursorIndex, validPointCount >= 2 {
                 // Pass full trackPoints so TripHeatmapOverlay preserves (0,0) GPS dropout boundaries without straight-line bridging.
                 TripHeatmapMapView(
                     points: currentTrip.trackPoints,
+                    geometry: index.geometry,
                     mode: heatmapMode,
                     maxSpeedKmh: max(20.0, summary.maxSpeedKmh),
                     peakPowerWatts: max(1200.0, summary.peakPowerWatts),
@@ -696,11 +737,17 @@ struct TripDetailView: View {
                 trailingText: "拖动联动地图",
                 tint: .indigo
             )
-            TripAnalyticsChartsView(
-                points: currentTrip.trackPoints,
-                selectedTimestamp: $selectedTimestamp,
-                highlightRange: $highlightRange
-            )
+            if let index = cursorIndex, index.points == currentTrip.trackPoints {
+                TripAnalyticsChartsView(
+                    rows: index.chartRows,
+                    availableMetrics: index.chartMetrics,
+                    selectedTimestamp: $selectedTimestamp,
+                    highlightRange: $highlightRange
+                )
+            } else {
+                ProgressView("正在整理曲线…")
+                    .frame(maxWidth: .infinity, minHeight: 190)
+            }
         }
         .padding(14)
         .customNativeCard()
@@ -1000,7 +1047,7 @@ struct TripDetailView: View {
                 statCell(title: "95% 的间隔不超过", value: dq.p95IntervalSec.map { String(format: "%.2f 秒", $0) } ?? "--")
             }
             if dq.grade == .a {
-                Text("A级表示采集较完整，不代表 GPS 定位、里程或能耗测量准确。")
+                Text("A级：综合覆盖得分至少 88%，超过 5 秒的采样间隔最多 2 次。")
                     .font(.caption2).foregroundStyle(.secondary)
             }
             ForEach(dq.notes, id: \.self) { note in
@@ -1280,6 +1327,7 @@ private extension String {
 
 private struct TripHeatmapMapView: UIViewRepresentable {
     let points: [TripTrackPoint]
+    let geometry: TripHeatmapGeometry
     let mode: TripHeatmapMode
     let maxSpeedKmh: Double
     let peakPowerWatts: Double
@@ -1307,7 +1355,7 @@ private struct TripHeatmapMapView: UIViewRepresentable {
             if let old = coordinator.overlay { mapView.removeOverlay(old) }
             coordinator.lastPoints = points
             let overlay = TripHeatmapOverlay(
-                points: points, mode: mode, maxSpeedKmh: maxSpeedKmh,
+                geometry: geometry, mode: mode, maxSpeedKmh: maxSpeedKmh,
                 peakPowerWatts: peakPowerWatts, highlightRange: highlightRange
             )
             coordinator.overlay = overlay
@@ -1455,8 +1503,9 @@ private final class TripEndpointAnnotation: NSObject, MKAnnotation {
 }
 
 private final class TripHeatmapOverlay: NSObject, MKOverlay {
-    let segments: [[TripTrackPoint]]
-    let segmentMapPoints: [[MKMapPoint]]
+    let geometry: TripHeatmapGeometry
+    var boundingMapRect: MKMapRect { geometry.boundingMapRect }
+    var coordinate: CLLocationCoordinate2D { geometry.coordinate }
     let mode: TripHeatmapMode
     let maxSpeedKmh: Double
     let peakPowerWatts: Double
@@ -1467,23 +1516,30 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
         get { highlightLock.withLock { selection } }
         set { highlightLock.withLock { selection = newValue } }
     }
+
+    init(geometry: TripHeatmapGeometry, mode: TripHeatmapMode, maxSpeedKmh: Double,
+         peakPowerWatts: Double, highlightRange: ClosedRange<TimeInterval>?) {
+        self.geometry = geometry
+        self.mode = mode
+        self.maxSpeedKmh = max(10.0, maxSpeedKmh)
+        self.peakPowerWatts = max(500.0, peakPowerWatts)
+        self.selection = highlightRange
+    }
+}
+
+private struct TripHeatmapGeometry: Sendable {
+    let segments: [[TripTrackPoint]]
+    let segmentMapPoints: [[MKMapPoint]]
     let minVoltage: Double, maxVoltage: Double
     let maxCellDelta: Double
     let minAltitude: Double, maxAltitude: Double
     let boundingMapRect: MKMapRect
     let coordinate: CLLocationCoordinate2D
 
-    init(
-        points: [TripTrackPoint], mode: TripHeatmapMode, maxSpeedKmh: Double,
-        peakPowerWatts: Double, highlightRange: ClosedRange<TimeInterval>?
-    ) {
+    init(points: [TripTrackPoint]) {
         // Split across mid-track (0,0) telemetry gaps so GPS dropouts never draw straight-line bridges.
         let splitSegs = TripGeoMath.splitIntoValidCoordinateSegments(points)
         self.segments = splitSegs
-        self.mode = mode
-        self.maxSpeedKmh = max(10.0, maxSpeedKmh)
-        self.peakPowerWatts = max(500.0, peakPowerWatts)
-        self.selection = highlightRange
 
         let volts = points.compactMap(\.voltageV).filter { $0 >= 10 && $0.isFinite }
         self.minVoltage = volts.min() ?? 60.0
@@ -1509,7 +1565,7 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
                 maxX = max(maxX, mp.x); maxY = max(maxY, mp.y)
             }
         }
-        if minX.isFinite && minY.isFinite && maxX.isFinite && maxY.isFinite {
+        if minX <= maxX && minY <= maxY && minX.isFinite && minY.isFinite && maxX.isFinite && maxY.isFinite {
             self.boundingMapRect = MKMapRect(x: minX, y: minY, width: max(400.0, maxX - minX), height: max(400.0, maxY - minY))
             self.coordinate = MKMapPoint(x: (minX + maxX) / 2.0, y: (minY + maxY) / 2.0).coordinate
         } else {
@@ -1527,8 +1583,8 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
     }
 
     override func draw(_ mapRect: MKMapRect, zoomScale: MKZoomScale, in context: CGContext) {
-        let segMPs = heatmapOverlay.segmentMapPoints
-        let segPts = heatmapOverlay.segments
+        let segMPs = heatmapOverlay.geometry.segmentMapPoints
+        let segPts = heatmapOverlay.geometry.segments
         let highlightRange = heatmapOverlay.highlightRange
         guard !segMPs.isEmpty else { return }
 
@@ -1572,6 +1628,7 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
     }
 
     private func segmentColor(for a: TripTrackPoint, next b: TripTrackPoint) -> UIColor {
+        let geometry = heatmapOverlay.geometry
         switch heatmapOverlay.mode {
         case .speed:
             let sa = a.validSpeedKmh ?? b.validSpeedKmh ?? 0.0
@@ -1591,15 +1648,15 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
             ])
         case .voltage:
             guard let v = a.voltageV ?? b.voltageV else { return .systemGray }
-            let t = min(1.0, max(0.0, (v - heatmapOverlay.minVoltage) / max(1e-6, heatmapOverlay.maxVoltage - heatmapOverlay.minVoltage)))
+            let t = min(1.0, max(0.0, (v - geometry.minVoltage) / max(1e-6, geometry.maxVoltage - geometry.minVoltage)))
             return interpolateStops(t: t, stops: [(0.0, 0.95, 0.22, 0.22), (0.5, 0.98, 0.72, 0.10), (1.0, 0.15, 0.78, 0.42)])
         case .cellDelta:
             guard let d = a.cellDeltaMv ?? b.cellDeltaMv else { return .systemGray }
-            let t = min(1.0, max(0.0, Double(d) / heatmapOverlay.maxCellDelta))
+            let t = min(1.0, max(0.0, Double(d) / geometry.maxCellDelta))
             return interpolateStops(t: t, stops: [(0.0, 0.15, 0.78, 0.42), (0.5, 0.98, 0.72, 0.10), (1.0, 0.95, 0.22, 0.22)])
         case .altitude:
             let avgAlt = (a.altitudeMeters + b.altitudeMeters) * 0.5
-            let t = min(1.0, max(0.0, (avgAlt - heatmapOverlay.minAltitude) / max(1e-6, heatmapOverlay.maxAltitude - heatmapOverlay.minAltitude)))
+            let t = min(1.0, max(0.0, (avgAlt - geometry.minAltitude) / max(1e-6, geometry.maxAltitude - geometry.minAltitude)))
             return interpolateStops(t: t, stops: [(0.0, 0.10, 0.68, 0.78), (0.5, 0.20, 0.80, 0.40), (1.0, 0.96, 0.54, 0.14)])
         }
     }

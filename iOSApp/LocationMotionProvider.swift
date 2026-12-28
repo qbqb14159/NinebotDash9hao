@@ -645,7 +645,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             if active {
                 if backgroundActivitySession == nil {
                     backgroundActivitySession = CLBackgroundActivitySession()
-                    onLog?("已持有 CLBackgroundActivitySession（iOS 17+ 后台定位保活缓解措施；注：后台断流根因属待验证假设，不保证冷启动或绝对不断流）")
+                    onLog?("已启动后台定位会话（iOS 17+，CLBackgroundActivitySession）")
                 }
             } else if let session = backgroundActivitySession as? CLBackgroundActivitySession {
                 session.invalidate()

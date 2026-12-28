@@ -233,7 +233,7 @@ object RideProAnalyzer {
             }
             totalDischargedWh > 0.0 && accumulatedCycleFraction > 0.0 -> {
                 cycles = accumulatedCycleFraction
-                note = "等效循环严格按历史行程绑定的电池容量快照估算，不受后续更换电池配置影响，不作为故障诊断依据。"
+                note = "等效循环按每趟行程保存的电池容量估算，用于跟踪累计使用量。更换配置后，历史数值保持不变。"
             }
             else -> {
                 cycles = null
@@ -540,7 +540,7 @@ object RideProAnalyzer {
     }
 
     private fun estimateInternalResistance(pts: List<RideAnalyticsTrackPoint>): RideInternalResistanceEstimate {
-        val disclaimer = "基于同步电压/电流阶跃的统计估算，受电芯温度与 SOC 影响，仅供参考，不代表电芯故障。"
+        val disclaimer = "内阻根据电压和电流的同步变化估算。请在温度和电量相近时比较，排查电芯故障还需结合保护板告警和检测结果。"
         if (pts.size < 2) {
             return RideInternalResistanceEstimate(
                 pairedTransitionCount = 0,

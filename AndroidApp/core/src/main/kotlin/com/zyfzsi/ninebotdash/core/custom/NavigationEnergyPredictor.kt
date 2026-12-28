@@ -54,7 +54,7 @@ enum class NavigationEnergyBatterySource(val rawValue: String, val displayLabel:
 enum class NavigationEnergyBaselineScope(val rawValue: String, val displayLabel: String) {
     EXACT_UUID("exact_uuid", "同电池历史基线"),
     SAME_LABEL("same_label", "同配置历史基线"),
-    ALL_TRIPS_FALLBACK("all_trips_fallback", "跨电池历史参考"),
+    ALL_TRIPS_FALLBACK("all_trips_fallback", "跨电池历史能耗"),
     NONE("none", "无历史基线");
 
     companion object {
@@ -66,7 +66,7 @@ enum class NavigationEnergyBaselineScope(val rawValue: String, val displayLabel:
 enum class NavigationEnergyConfidence(val rawValue: String, val displayLabel: String) {
     HIGH("high", "高可信"),
     MEDIUM("medium", "中可信"),
-    LOW("low", "粗略参考");
+    LOW("low", "粗略估算");
 
     companion object {
         fun fromRaw(raw: String?): NavigationEnergyConfidence? = entries.firstOrNull { it.rawValue == raw }
@@ -506,11 +506,11 @@ object NavigationEnergyPredictor {
             else -> {
                 when {
                     baseline.scope == NavigationEnergyBaselineScope.ALL_TRIPS_FALLBACK ->
-                        notices.add("当前电池无历史样本，暂引用跨电池记录作粗略参考")
+                        notices.add("当前电池还没有行程记录，暂用其他电池的历史能耗估算")
                     baseline.isWeak ->
-                        notices.add("历史样本里程较少，预测仅供参考")
+                        notices.add("历史里程较短，预计到达电量的误差可能较大")
                     else ->
-                        notices.add("样本有限，预测仅供参考")
+                        notices.add("可用行程较少，预计电量可能波动较大")
                 }
                 NavigationEnergyConfidence.LOW
             }
@@ -582,7 +582,7 @@ object NavigationEnergyPredictor {
                 rtArrivalWh = aWh
                 rtArrivalSoc = min(resolvedBat.currentSoc, max(-99.0, (aWh / resolvedBat.packWh) * 100.0))
                 canCompleteRT = aWh >= 0.0
-                roundTripNotice = "偏航重算后返程按原出发路线估算，仅供参考"
+                roundTripNotice = "已重新规划去程，返程电量仍按原出发路线估算"
                 notices.add(roundTripNotice)
             } else {
                 roundTripMode = NavigationRoundTripMode.UNAVAILABLE_AFTER_REROUTE

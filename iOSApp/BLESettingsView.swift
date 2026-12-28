@@ -455,7 +455,7 @@ struct BLESettingsView: View {
         } header: {
             Text("实验功能：自动唤醒仪表投屏")
         } footer: {
-            Text("仅用于自动开启或退出仪表投屏界面，绝不触碰任何车辆控制设置。点击停止投屏后会退出仪表画面并保持蓝牙连接。")
+            Text("自动开启或退出仪表投屏，车辆控制设置保持原样。点击停止投屏后会退出仪表画面并保持蓝牙连接。")
         }
     }
 
@@ -463,10 +463,10 @@ struct BLESettingsView: View {
         let proj = controller.hasEverConnectedBLE && controller.bleProjectionTriggerEnabled
         let naviTheme = controller.effectiveTFTNaviThemeAppearance != nil
         switch (proj, naviTheme) {
-        case (true, true): return "连接状态（数据读取 + 自动开屏与字体颜色，绝不控车）"
-        case (true, false): return "连接状态（数据读取 + 自动开屏，绝不控车）"
-        case (false, true): return "连接状态（数据读取 + 仪表字体颜色，绝不控车）"
-        case (false, false): return "连接状态（仅读取数据，绝不控车）"
+        case (true, true): return "连接状态（数据读取 + 自动开屏与字体颜色）"
+        case (true, false): return "连接状态（数据读取 + 自动开屏）"
+        case (false, true): return "连接状态（数据读取 + 仪表字体颜色）"
+        case (false, false): return "连接状态（仅读取数据）"
         }
     }
 
@@ -509,7 +509,7 @@ struct BLESettingsView: View {
         } header: {
             Text("实验功能：仪表投屏字体颜色")
         } footer: {
-            Text("仅调整九号 4.3 寸 / 5 寸 / 7 寸仪表投屏时顶部状态栏与悬浮卡片的文字颜色，解决黑底黑字或白底白字看不清的问题；退出投屏后不影响日常仪表显示，也不涉及任何车辆控制。")
+            Text("仅调整九号 4.3 寸 / 5 寸 / 7 寸仪表投屏时顶部状态栏与悬浮卡片的文字颜色，解决黑底黑字或白底白字看不清的问题。退出投屏后恢复日常显示。")
         }
     }
 
@@ -692,7 +692,7 @@ struct BLESettingsView: View {
 
                     Text("3. 上车使用提醒")
                         .font(.subheadline.weight(.bold))
-                    Text("蓝牙连接仅用于读取骑行数据与可选的仪表画面联动，绝不修改任何车辆控制参数；使用前请关闭官方「九号出行」后台避免双端抢连。")
+                    Text("蓝牙用于读取骑行数据和可选的仪表画面联动，车辆控制参数保持原样。使用前请关闭官方「九号出行」后台避免双端抢连。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

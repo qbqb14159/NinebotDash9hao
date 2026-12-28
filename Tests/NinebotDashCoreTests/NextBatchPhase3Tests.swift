@@ -131,8 +131,8 @@ final class NextBatchPhase3Tests: XCTestCase {
 
         // Apple 表述明确有限临时缓存，不全面允许持久化也不误称全面禁止缓存
         XCTAssertTrue(apple.licenseNotice.contains("有限临时缓存"))
-        XCTAssertTrue(apple.offlineNavigationDisclaimer.contains("不等于完整离线导航"))
-        XCTAssertTrue(local.licenseNotice.contains("绝不静默联网"))
+        XCTAssertTrue(apple.offlineNavigationDisclaimer.contains("搜索目的地和偏航后重新规划路线需要联网"))
+        XCTAssertTrue(local.licenseNotice.contains("只读取本地离线包"))
     }
 
     // MARK: - 02. 区分仪表热点与可用联网 Wi-Fi（零外部探测）

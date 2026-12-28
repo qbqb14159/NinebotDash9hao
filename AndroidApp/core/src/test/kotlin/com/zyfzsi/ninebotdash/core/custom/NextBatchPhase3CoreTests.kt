@@ -33,7 +33,7 @@ class NextBatchPhase3CoreTests {
         assertTrue(local.supportsPersistentOfflineCache)
         assertFalse(local.requiresNetwork)
         assertFalse(local.allowsSilentNetworkFallback)
-        assertTrue(local.offlineNavigationDisclaimer.contains("不等于完整离线导航"))
+        assertTrue(local.offlineNavigationDisclaimer.contains("搜索目的地和偏航后重新规划路线需要联网"))
     }
 
     @Test

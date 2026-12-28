@@ -310,7 +310,7 @@ fun PrivacyZonesSheet(
                                     Box(modifier = Modifier.fillMaxSize()) {
                                         if (anchorLatLon == null) {
                                             Text(
-                                                text = "暂无本地坐标参照（请先开启定位、手动输入经纬度或完成一次本地骑行；本页绝不伪造默认城市坐标，也不联网）",
+                                                text = "暂无本地坐标。请开启定位、输入经纬度或完成一次骑行。本页离线运行。",
                                                 fontSize = 11.sp,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier

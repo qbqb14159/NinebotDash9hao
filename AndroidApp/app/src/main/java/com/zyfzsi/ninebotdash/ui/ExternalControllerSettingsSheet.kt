@@ -349,7 +349,7 @@ fun ExternalControllerSettingsSheet(
                     ExternalControllerConnectionState.Disconnected -> Color.Gray
                 }
                 DashCard {
-                    Text("连接状态（仅读取数据，绝不改参数）", color = DashColors.Cyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+                    Text("连接状态（仅读取数据）", color = DashColors.Cyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     Spacer(Modifier.height(8.dp))
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Box(Modifier.size(10.dp).clip(CircleShape).background(statusDot))
@@ -804,7 +804,7 @@ fun ExternalControllerSettingsSheet(
                                 fontSize = 12.sp
                             )
                             Text(
-                                "2. 严格只读安全保障：本应用仅读取控制器发出的实时运行数据与基础规格，绝不修改任何限流、弱磁或保护参数。",
+                                "2. 只读连接：读取实时运行数据和基础规格，限流、弱磁和保护参数保持原样。",
                                 color = Color.White.copy(alpha = 0.9f),
                                 fontSize = 12.sp
                             )

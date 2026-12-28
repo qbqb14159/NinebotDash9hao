@@ -3338,7 +3338,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
     fun selectBmsDevice(device: BLEDiscoveredDevice) {
         if (device.isNinebotCandidate) {
-            appendLog("已忽略九号车辆主蓝牙设备（不可作为独立 BMS）：${device.name}", "BMS")
+            appendLog("配对独立 BMS 时已跳过车机蓝牙：${device.name}", "BMS")
             return
         }
         val cur = _uiState.value.bmsConfig
@@ -3416,7 +3416,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
     fun selectExternalControllerDevice(device: BLEDiscoveredDevice) {
         if (device.isNinebotCandidate) {
-            appendLog("已忽略九号车辆主蓝牙设备（不可作为外接控制器）：${device.name}", "CTRL")
+            appendLog("配对外接控制器时已跳过车机蓝牙：${device.name}", "CTRL")
             return
         }
         val cur = _uiState.value.externalControllerConfig

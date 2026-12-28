@@ -35,8 +35,36 @@ private extension RideChartMetricKind {
     }
 }
 
+private extension Array where Element == RideChartSampleRow {
+    // Chart rows are time-ordered and accumulated distance never decreases.
+    func nearestSample(to target: Double, axis: KeyPath<Element, Double>) -> Element? {
+        guard !isEmpty else { return nil }
+        func lowerBound(_ value: Double) -> Int {
+            var lo = 0, hi = count
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2
+                if self[mid][keyPath: axis] < value { lo = mid + 1 }
+                else { hi = mid }
+            }
+            return lo
+        }
+        let right = lowerBound(target)
+        if right == 0 { return self[0] }
+        let leftValue = self[right - 1][keyPath: axis]
+        if right < count && self[right][keyPath: axis] - target < target - leftValue {
+            return self[right]
+        }
+        // A stop can span several samples at the same distance. Keep the first.
+        if right > 1 && self[right - 2][keyPath: axis] == leftValue {
+            return self[lowerBound(leftValue)]
+        }
+        return self[right - 1]
+    }
+}
+
 struct TripAnalyticsChartsView: View {
-    let points: [TripTrackPoint]
+    let rows: [RideChartSampleRow]
+    let availableMetrics: [RideChartMetricKind]
     @Binding var selectedTimestamp: TimeInterval?
     @Binding var highlightRange: ClosedRange<TimeInterval>?
 
@@ -45,16 +73,6 @@ struct TripAnalyticsChartsView: View {
     @State private var secondaryMetric: RideChartMetricKind? = .power
     @State private var zoomLevel: Double = 1.0
     @State private var panOffset: Double = 0.0
-
-    private var rows: [RideChartSampleRow] {
-        Self.buildRows(from: points)
-    }
-
-    private var availableMetrics: [RideChartMetricKind] {
-        RideChartMetricKind.allCases.filter { kind in
-            rows.contains { $0.values[kind] != nil }
-        }
-    }
 
     private var visibleWindow: ClosedRange<Double> {
         guard let last = rows.last else { return 0...1 }
@@ -75,8 +93,8 @@ struct TripAnalyticsChartsView: View {
         return lo...(lo + span)
     }
 
-    private var visibleRows: [RideChartSampleRow] {
-        let win = visibleWindow
+    private func visibleRows(in win: ClosedRange<Double>) -> [RideChartSampleRow] {
+        if highlightRange == nil && zoomLevel == 1 { return rows }
         return rows.filter { row in
             let x = xAxisMode == .time ? row.elapsedSec : row.distanceKm
             return x >= win.lowerBound - 1e-6 && x <= win.upperBound + 1e-6
@@ -85,7 +103,7 @@ struct TripAnalyticsChartsView: View {
 
     private var selectedRow: RideChartSampleRow? {
         guard let ts = selectedTimestamp else { return nil }
-        return rows.min { abs($0.timestamp - ts) < abs($1.timestamp - ts) }
+        return rows.nearestSample(to: ts, axis: \.timestamp)
     }
 
     var body: some View {
@@ -169,8 +187,10 @@ struct TripAnalyticsChartsView: View {
                 }
             }
 
-            if visibleRows.count >= 2 {
-                chartCanvas
+            let window = visibleWindow
+            let samples = visibleRows(in: window)
+            if samples.count >= 2 {
+                chartCanvas(visibleRows: samples, win: window)
                     .frame(height: 190)
                     .background(Color(uiColor: .tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
 
@@ -179,7 +199,7 @@ struct TripAnalyticsChartsView: View {
                         .tint(.blue)
                 }
 
-                rangeStatsStrip
+                rangeStatsStrip(visibleRows: samples)
             } else {
                 Text("当前区间数据点不足，无法绘制曲线。")
                     .font(.caption)
@@ -211,8 +231,7 @@ struct TripAnalyticsChartsView: View {
         .foregroundStyle(metric.color)
     }
 
-    private var chartCanvas: some View {
-        let win = visibleWindow
+    private func chartCanvas(visibleRows: [RideChartSampleRow], win: ClosedRange<Double>) -> some View {
         // V3-06: Downsample primary and secondary metrics independently while strictly preserving gap breaks.
         let primaryDrawRows = Self.downsamplePreservingExtrema(visibleRows, metric: primaryMetric, maxPoints: 260)
         let secondaryDrawRows = secondaryMetric.map { Self.downsamplePreservingExtrema(visibleRows, metric: $0, maxPoints: 260) } ?? []
@@ -309,27 +328,30 @@ struct TripAnalyticsChartsView: View {
                 .padding(.vertical, 6)
             }
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
+            .onTapGesture { location in
+                selectSample(at: location.x, width: geo.size.width, samples: visibleRows, window: win)
+            }
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 12)
                     .onChanged { value in
-                        let padL: CGFloat = 36
-                        let padR: CGFloat = secondaryMetric == nil ? 12 : 38
-                        let plotW = max(10, geo.size.width - padL - padR)
-                        let frac = min(1.0, max(0.0, Double((value.location.x - padL) / plotW)))
-                        let targetX = win.lowerBound + frac * (win.upperBound - win.lowerBound)
-                        if let nearest = visibleRows.min(by: {
-                            let xa = xAxisMode == .time ? $0.elapsedSec : $0.distanceKm
-                            let xb = xAxisMode == .time ? $1.elapsedSec : $1.distanceKm
-                            return abs(xa - targetX) < abs(xb - targetX)
-                        }) {
-                            selectedTimestamp = nearest.timestamp
-                        }
+                        guard abs(value.translation.width) > abs(value.translation.height) else { return }
+                        selectSample(at: value.location.x, width: geo.size.width, samples: visibleRows, window: win)
                     }
             )
         }
     }
 
-    private var rangeStatsStrip: some View {
+    private func selectSample(at x: CGFloat, width: CGFloat, samples: [RideChartSampleRow], window: ClosedRange<Double>) {
+        let plotWidth = max(10, width - 36 - (secondaryMetric == nil ? 12 : 38))
+        let fraction = min(1, max(0, Double((x - 36) / plotWidth)))
+        let target = window.lowerBound + fraction * (window.upperBound - window.lowerBound)
+        let axis: KeyPath<RideChartSampleRow, Double> = xAxisMode == .time ? \.elapsedSec : \.distanceKm
+        if let nearest = samples.nearestSample(to: target, axis: axis), selectedTimestamp != nearest.timestamp {
+            selectedTimestamp = nearest.timestamp
+        }
+    }
+
+    private func rangeStatsStrip(visibleRows: [RideChartSampleRow]) -> some View {
         let vals = visibleRows.compactMap { $0.values[primaryMetric] }
         let avg = vals.isEmpty ? nil : (vals.reduce(0, +) / Double(vals.count))
         let maxV = vals.max()
@@ -368,11 +390,7 @@ struct TripAnalyticsChartsView: View {
         }
     }
 
-    // MARK: - Raw Data Extraction & Peak-Preserving Downsampling (delegated to Core RideChartDownsampler)
-
-    static func buildRows(from raw: [TripTrackPoint]) -> [RideChartSampleRow] {
-        RideChartDownsampler.buildRows(from: raw)
-    }
+    // MARK: - Peak-Preserving Downsampling
 
     static func downsamplePreservingExtrema(
         _ rows: [RideChartSampleRow], metric: RideChartMetricKind, maxPoints: Int

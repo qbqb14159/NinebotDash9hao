@@ -174,10 +174,10 @@ fun BleSettingsSheet(
                                 val proj = state.hasEverConnectedBle && state.bleProjectionTriggerEnabled
                                 val naviTheme = state.effectiveTFTNaviThemeAppearance != null
                                 when {
-                                    proj && naviTheme -> "数据读取 + 自动开屏与字体颜色，绝不控车"
-                                    proj -> "数据读取 + 自动开屏，绝不控车"
-                                    naviTheme -> "数据读取 + 仪表字体颜色，绝不控车"
-                                    else -> "仅读取车辆数据，绝不控车"
+                                    proj && naviTheme -> "数据读取 + 自动开屏与字体颜色"
+                                    proj -> "数据读取 + 自动开屏"
+                                    naviTheme -> "数据读取 + 仪表字体颜色"
+                                    else -> "仅读取车辆数据"
                                 }
                             },
                             color = DashColors.TextSecondary,
@@ -512,7 +512,7 @@ fun BleSettingsSheet(
                             }
                         }
                         Text(
-                            "仅用于自动开启或退出仪表投屏界面，绝不触碰任何车辆控制设置。",
+                            "自动开启或退出仪表投屏，车辆控制设置保持原样。",
                             color = DashColors.TextSecondary,
                             fontSize = 11.sp
                         )
@@ -526,7 +526,7 @@ fun BleSettingsSheet(
                     Text("实验功能：仪表投屏字体颜色", color = DashColors.Cyan, fontWeight = FontWeight.Bold, fontSize = 13.sp)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "调整九号 4.3 寸 / 5 寸 / 7 寸仪表投屏时顶部状态栏与悬浮卡片的文字颜色，解决黑底黑字或白底白字看不清的问题；退出投屏后不影响日常仪表显示，也不涉及车辆控制。",
+                        "调整九号 4.3 寸 / 5 寸 / 7 寸仪表投屏时顶部状态栏与悬浮卡片的文字颜色，解决黑底黑字或白底白字看不清的问题。退出投屏后恢复日常显示。",
                         color = DashColors.TextSecondary,
                         fontSize = 11.5.sp
                     )
@@ -897,7 +897,7 @@ fun BleSettingsSheet(
                     Text(
                         "\n1. 一键蓝牙配对（推荐）：车辆通电靠近车头并彻底关闭官方「九号出行」，点「扫描附近九号车辆并一键配对」，等提示「车机已就绪」后短按车上 P 键即可自动保存、自动开启「投屏时自动开启仪表画面」并直连。\n" +
                             "2. 或手动导入离线凭证（优先读取）：若已备好本车离线凭证并希望与官方 App 共用，也可在上方手动粘贴保存；同时存在离线凭证和本机配对密钥时始终优先离线凭证，配对密钥可左滑单独删除。\n" +
-                            "3. 安全提醒：蓝牙连接仅用于读取骑行数据与可选的仪表画面联动，绝不修改任何车辆控制参数；切回「九号出行」后若连接失效，点「一键重新配对」即可恢复。",
+                            "3. 安全提醒：蓝牙用于读取骑行数据和可选的仪表画面联动，车辆控制参数保持原样。切回「九号出行」后若连接失效，点「一键重新配对」即可恢复。",
                         color = DashColors.TextSecondary,
                         fontSize = 12.sp,
                         lineHeight = 18.sp

@@ -256,7 +256,7 @@ private fun ActiveNavigationEnergyContent(prediction: NavigationEnergyPrediction
 
             if (prediction.roundTripMode == NavigationRoundTripMode.REROUTED_ORIGINAL_BASELINE_ESTIMATE) {
                 Text(
-                    text = "偏航重算：往返按原路线估算，仅供参考",
+                    text = "已重新规划去程，返程电量仍按原出发路线估算",
                     fontSize = 11.sp,
                     color = Color(0xFFFF9500),
                     fontWeight = FontWeight.Medium

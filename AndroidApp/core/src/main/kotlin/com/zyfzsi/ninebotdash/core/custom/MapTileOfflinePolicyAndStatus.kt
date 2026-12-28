@@ -37,7 +37,7 @@ data class MapTileProviderOfflineCapability(
 ) {
     companion object {
         const val STANDARD_OFFLINE_NAV_DISCLAIMER: String =
-            "离线底图仅提供无网络时的地图背景，不等于完整离线导航；目的地搜索与偏航重算仍需联网。"
+            "离线时可查看地图背景。搜索目的地和偏航后重新规划路线需要联网。"
 
         fun forProvider(key: MapTileProviderCapabilityKey): MapTileProviderOfflineCapability = when (key) {
             MapTileProviderCapabilityKey.AMAP_HD -> MapTileProviderOfflineCapability(
@@ -65,7 +65,7 @@ data class MapTileProviderOfflineCapability(
                 allowsSilentNetworkFallback = false,
                 badgeText = "支持断网离线底图",
                 cacheScopeSummary = "从您自行导入的本地合法 MBTiles 栅格包（PNG/JPEG/WebP）只读渲染，支持沿途有界滚动预热、限额与 LRU 淘汰；不修改原始导入包。",
-                licenseNotice = "仅读取本地已导入包；若路线超出包覆盖范围或缺少瓦片，将明确提示并降级为矢量路线，绝不静默联网或外发位置。"
+                licenseNotice = "地图只读取本地离线包。超出覆盖范围或缺图时会提示并改为只显示路线，不会自动联网或外发位置。"
             )
         }
     }
@@ -160,8 +160,8 @@ sealed class MapNetworkConnectivityState {
     val detailDescription: String
         get() = when (this) {
             Offline -> "当前设备无可用网络；在线底图与偏航重算暂不可用，若已选用本地 MBTiles 离线包可在覆盖范围内继续显示底图。"
-            is DashboardHotspotNoInternet -> "当前 Wi-Fi 位于仪表投屏热点（$subnetSummary），不具备互联网访问能力，不会被误判为可联网 Wi-Fi。"
-            is DashboardHotspotWithCellularFallback -> "当前 Wi-Fi 位于仪表投屏热点（$subnetSummary），非可联网 Wi-Fi；在线请求将依赖蜂窝数据回落。"
+            is DashboardHotspotNoInternet -> "已连接仪表投屏热点（$subnetSummary）。此热点用于投屏，访问互联网请切换网络。"
+            is DashboardHotspotWithCellularFallback -> "已连接仪表投屏热点（$subnetSummary），非可联网 Wi-Fi；在线请求将依赖蜂窝数据回落。"
             WifiInternetConfirmed -> "当前连接非仪表 Wi-Fi，且当前路径近期真实网络请求已确认互联网可达。"
             WifiPendingVerification -> "已连接非仪表 Wi-Fi，系统报告链路就绪，但当前路径尚未有近期真实网络请求验证互联网可达（未发起额外探活）。"
             is WifiDegradedOrUnreachable -> "当前 Wi-Fi 近期在线底图/算路请求异常（$recentErrorCategory），互联网可能不可用或处于弱网；投屏渲染已非阻塞降级。"

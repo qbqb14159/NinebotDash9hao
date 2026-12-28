@@ -58,7 +58,7 @@ public enum NavigationEnergyBaselineScope: String, Codable, Sendable, Equatable 
         switch self {
         case .exactUUID: return "同电池历史基线"
         case .sameLabel: return "同配置历史基线"
-        case .allTripsFallback: return "跨电池历史参考"
+        case .allTripsFallback: return "跨电池历史能耗"
         case .none: return "无历史基线"
         }
     }
@@ -73,7 +73,7 @@ public enum NavigationEnergyConfidence: String, Codable, Sendable, Equatable {
         switch self {
         case .high: return "高可信"
         case .medium: return "中可信"
-        case .low: return "粗略参考"
+        case .low: return "粗略估算"
         }
     }
 }
@@ -626,11 +626,11 @@ public enum NavigationEnergyPredictor {
         } else {
             confidence = .low
             if baseline.scope == .allTripsFallback {
-                notices.append("当前电池无历史样本，暂引用跨电池记录作粗略参考")
+                notices.append("当前电池还没有行程记录，暂用其他电池的历史能耗估算")
             } else if baseline.isWeak {
-                notices.append("历史样本里程较少，预测仅供参考")
+                notices.append("历史里程较短，预计到达电量的误差可能较大")
             } else {
-                notices.append("样本有限，预测仅供参考")
+                notices.append("可用行程较少，预计电量可能波动较大")
             }
         }
         notices.append("未计入未知坡度与逆风影响")
@@ -708,8 +708,8 @@ public enum NavigationEnergyPredictor {
                 rtArrivalSoc = min(resolvedBat.currentSoc, max(-99.0, (aWh / resolvedBat.packWh) * 100.0))
                 canCompleteRT = aWh >= 0.0
                 estimatedByDoubleRemaining = false
-                roundTripNotice = "偏航重算后返程按原出发路线估算，仅供参考"
-                notices.append("偏航重算后返程按原出发路线估算，仅供参考")
+                roundTripNotice = "已重新规划去程，返程电量仍按原出发路线估算"
+                notices.append("已重新规划去程，返程电量仍按原出发路线估算")
             } else {
                 // Rerouted without locked original departure baseline -> degrade cleanly rather than doubling remaining distance
                 roundTripMode = .unavailableAfterReroute

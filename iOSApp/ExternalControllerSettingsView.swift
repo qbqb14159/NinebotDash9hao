@@ -338,7 +338,7 @@ struct ExternalControllerSettingsView: View {
                 }
             ))
         } header: {
-            Text("连接状态（仅读取数据，绝不改参数）")
+            Text("连接状态（仅读取数据）")
         }
     }
 
@@ -570,7 +570,7 @@ struct ExternalControllerSettingsView: View {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("1. 支持与九号蓝牙同时在线：九号蓝牙负责仪表自动开屏与车辆状态，外接控制器负责同步实时车速、实时功率与电池电压。")
                         .font(.caption)
-                    Text("2. 严格只读安全保障：本应用仅读取控制器发出的实时运行数据与基础规格，绝不修改任何限流、弱磁或保护参数。")
+                    Text("2. 只读连接：读取实时运行数据和基础规格，限流、弱磁和保护参数保持原样。")
                         .font(.caption)
                     Text("3. 防抢连提醒：多数控制器同一时间仅允许一台手机连接，骑行使用前请彻底关闭官方控制器 App 后台。")
                         .font(.caption)

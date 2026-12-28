@@ -1025,7 +1025,7 @@ fun RideV3OdometerCalibrationCard(
                 Text(
                     text = String.format(
                         Locale.US,
-                        "将切换为独立里程倍率 %.3fx（不修改霍尔车速倍率）。新倍率仅对未来新骑行生效，不会改写任何历史行程的冻结里程快照。",
+                        "将里程倍率单独设为 %.3f×，从下一趟骑行生效。霍尔车速倍率和已归档里程保持原值。",
                         pending
                     ),
                     fontSize = 13.sp

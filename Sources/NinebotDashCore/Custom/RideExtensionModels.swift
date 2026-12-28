@@ -73,7 +73,7 @@ public enum RideDataQualityAnalyzer {
         var notes: [String] = []
         if dts.isEmpty { notes.append("采样时间不足，无法判断记录是否连续") }
         if powerCov < 0.85 { notes.append("功率记录不足，部分路段的能耗可能无法计算") }
-        notes.append("等级反映采集完整性，不代表定位精度。坐标占比按采样点数计算，包含可能漂移的点。")
+        notes.append("采集等级看记录是否齐全。有坐标的采样点包含漂移点，轨迹筛选结果见「仪表里程校准与 GPS 对照」。")
 
         let score = (gpsRatio * 0.30) + (powerCov * 0.30) + (voltCov * 0.20) + (deltaCov * 0.20)
         let grade: RideDataQualityGrade
