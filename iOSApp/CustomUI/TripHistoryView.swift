@@ -938,7 +938,7 @@ struct TripHistoryView: View {
             Image(systemName: "map.circle")
                 .font(.system(size: 40))
                 .foregroundStyle(.secondary)
-            Text(selectedTagFilter.isEmpty ? "暂无骑行记录" : "该标签下暂无骑行记录")
+            Text(history.selectedTag.isEmpty ? "暂无骑行记录" : "该标签下暂无骑行记录")
                 .font(.headline)
             Text("开始投屏或持续车速超过 3 km/h 将自动开启记录；熄火/断连 5 秒或手动归档时自动保存（短于 100 米的挪车会自动过滤）。")
                 .font(.caption)
