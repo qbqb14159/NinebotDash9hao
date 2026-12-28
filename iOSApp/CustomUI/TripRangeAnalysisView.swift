@@ -370,7 +370,7 @@ struct TripRangeAnalysisView: View {
                                     .frame(width: 42, alignment: .leading)
                                 Text(ev.title)
                                     .font(.caption2.weight(.semibold))
-                                    .foregroundStyle(ev.kind == .manualMarker ? .pink : .primary)
+                                    .foregroundStyle(ev.category == .manualMarker ? .pink : .primary)
                                 Spacer()
                                 Text(ev.detail)
                                     .font(.caption2.monospacedDigit())

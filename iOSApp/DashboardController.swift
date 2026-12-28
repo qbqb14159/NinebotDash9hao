@@ -6130,7 +6130,6 @@ final class DashboardController: ObservableObject {
     }
 
     private func handleNavigationArrived(destinationName: String) {
-        CustomFeatureStore.shared.stopOfflineCorridorWarmup()
         let label = destinationName.isEmpty ? "目的地" : "「\(destinationName)」"
         appendLog("已到达终点\(label)，已自动停止导航", category: "NAV")
         // Do not clobber a brand-new route planning session started before this MainActor task ran.
@@ -6189,9 +6188,7 @@ final class DashboardController: ObservableObject {
     private func completeArrivalReviewTracking() {
         let hub = CustomRideSessionHub.shared
         let snap = hub.currentOverlaySnapshot()
-        let currentSnap = lastSnapshot ?? TelemetrySnapshot()
         let batteryInput = hub.currentBatteryEnergyInput(
-            snapshot: currentSnap,
             isDemoOrPreview: isDemoMode
         )
         _ = NavigationArrivalReviewCoordinator.shared.completeArrival(

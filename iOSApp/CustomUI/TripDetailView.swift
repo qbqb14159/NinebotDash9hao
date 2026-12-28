@@ -133,8 +133,8 @@ struct TripDetailView: View {
                 TripRangeAnalysisView(
                     trip: currentTrip,
                     manualMarkers: manualMarkers,
-                    highlightRange: $highlightRange,
                     selectedTimestamp: $selectedTimestamp,
+                    highlightRange: $highlightRange,
                     isExpanded: $expandRangeAnalysis
                 )
                 TripDetailManualMarkersCard(

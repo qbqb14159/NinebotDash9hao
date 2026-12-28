@@ -150,7 +150,7 @@ struct EcoSpeedAnalyticsView: View {
                             selectedBinId = nil
                         } label: {
                             HStack(spacing: 5) {
-                                Text(profile.displayLabel)
+                                Text(profileDisplayLabel(profile))
                                     .font(.caption.weight(.semibold))
                                 Text("(\(profile.tripCount)趟)")
                                     .font(.caption2.monospacedDigit())
@@ -534,6 +534,26 @@ struct EcoSpeedAnalyticsView: View {
             .padding(.vertical, 2)
             .background(color.opacity(0.14), in: Capsule())
             .foregroundStyle(color)
+    }
+
+    private func profileDisplayLabel(_ profile: EcoSpeedProfileDescriptor) -> String {
+        var parts: [String] = []
+        if let v = profile.vehicleName?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty {
+            parts.append(v)
+        }
+        if let b = profile.batteryProfileLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+            parts.append(b)
+        }
+        if let wh = profile.packCapacityWh, wh.isFinite, wh > 0 {
+            parts.append(String(format: "%.0fWh", wh))
+        }
+        if !parts.isEmpty {
+            return parts.joined(separator: " · ")
+        }
+        if let uuid = profile.batteryDeviceUUID?.trimmingCharacters(in: .whitespacesAndNewlines), !uuid.isEmpty {
+            return "电池 \(uuid.prefix(8))"
+        }
+        return "默认车辆配置"
     }
 
     private func tagPill(_ text: String, color: Color) -> some View {
