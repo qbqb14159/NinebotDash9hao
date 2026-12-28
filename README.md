@@ -1,6 +1,6 @@
 <div align="center">
   <h1>九号仪表投屏 · NinebotDash9hao</h1>
-  <p><strong>iOS / Android 非官方定制版 · 双端统一 <code>v1.7.2-custom.10</code>（Build 53）· 2026-12-25 更新</strong></p>
+  <p><strong>iOS / Android 非官方定制版 · 双端统一 <code>v1.7.3-custom.2</code>（Build 57）· 2026-12-28 更新</strong></p>
   <p>
     <a href="https://github.com/qbqb14159/NinebotDash9hao/releases/latest">
       <img src="https://img.shields.io/github/v/release/qbqb14159/NinebotDash9hao?label=NinebotDash9hao%20Release&color=0ea5e9&style=flat-square" alt="NinebotDash9hao Latest Release" />
@@ -11,17 +11,23 @@
   </p>
 </div>
 
-> 基于 [`zyfzsi/NinebotDash`](https://github.com/zyfzsi/NinebotDash) 上游 `v1.7.2` 定制维护的九号 5 寸 / 7 寸仪表无线投屏双端应用。保留上游内置与热加载主题体系，新增骑行黑匣子与周期报告、到达电量估算、独立里程校准、锁屏独立导航、彦阳 BMS 与九号原车蓝牙增强、日间白底模式及实时功率波形浮窗。
+> 基于 [`zyfzsi/NinebotDash`](https://github.com/zyfzsi/NinebotDash) 上游 `v1.7.3` 定制维护的九号 5 寸 / 7 寸仪表无线投屏双端应用。保留上游内置与热加载主题体系，新增骑行黑匣子与周期报告、到达电量估算、独立里程校准、锁屏独立导航、彦阳 BMS 与九号原车蓝牙增强、日间白底模式及实时功率波形浮窗。
 
 ## 下载定制版
 
 | 平台 | 安装包 | 安装方式 |
 | --- | --- | --- |
-| **Android** | [Android 正式签名 APK（v1.7.2-custom.10 / Build 53）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.10/NinebotDash9hao-Android-1.7.2-custom.10-build53-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
-| **iOS** | [iOS 未签名 IPA（v1.7.2-custom.10 / Build 53）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.2-custom.10/NinebotDash9hao-1.7.2-custom.10-build53-unsigned.ipa) | 未签名包，需使用 SideStore / AltStore / Feather / TrollStore 等自行签名安装 |
-| **校验与说明** | [v1.7.2-custom.10 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.2-custom.10) | 含安装包 `.sha256` 校验文件与更新说明 |
+| **Android** | [Android 正式签名 APK（Build 57）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.2/NinebotDash9hao-Android-1.7.3-custom.2-build57-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
+| **iOS** | [iOS 未签名 IPA（Build 57）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.2/NinebotDash9hao-1.7.3-custom.2-build57-unsigned.ipa) | 下载后使用 SideStore / AltStore / Feather 等自行签名安装 |
+| **校验与说明** | [v1.7.3-custom.2 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.3-custom.2) | 含安装包 `.sha256` 校验文件与更新说明 |
 
-## 本版更新（v1.7.2-custom.10 / Build 53 · 双端正式版）
+## 本版更新（v1.7.3-custom.2 / Build 57）
+
+- **iOS 骑行记录和行程复盘**：减少滑动时重复绘制的列表行和卡片，按需加载复盘内容，后台处理轨迹。图表支持点选和横向拖动，上下滑动时减少误触游标。
+- **里程与能耗**：区分采集完整性和定位精度，说明预计电量使用了哪些历史数据。仪表与 GPS 同时有效的时长不足全程的 80%，不建议调整倍率。经济巡航速度仅作经济性参考，请遵守限速。
+- **停车位置**：仅保存在本机，不会上传云端；显示位置为停车瞬间记录，非车辆实时位置。
+
+### 历史更新（Build 53）
 
 本版为 **iOS & Android 双端统一正式版**，重点修复中国大陆轨迹复盘地图偏移，并同步延续 `custom.9` 的双端定制诊断日志与防误开趟特性：
 
@@ -63,6 +69,55 @@
 - **锁屏导航与后台记录**：请授予「始终允许」后台定位权限及蓝牙/附近设备权限，并将应用加入系统电池优化白名单。
 - **Android 升级**：Build 36 及之后版本均使用同一固定正式签名，可直接覆盖安装；如仍停留在 Build 35 或更早调试签名包，请先卸载再安装。
 - **iOS 安装**：下载 `.ipa` 后通过自签工具安装；若出现旧版历史数据兼容提示，建议先通过应用内备份导出行程记录。
+
+## 本地构建未签名 IPA 与发布
+
+维护者使用完整 Xcode（本版为 27.3）和 iOS SDK，在仓库根目录运行下列命令。先完成 Xcode 首次启动设置，准备好 Python 3、`jq` 和已登录的 GitHub CLI。使用已推送的发布提交，版本信息以 `Custom/release_version.json` 为准。
+
+```bash
+set -e
+export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
+cfg=$(python3 Tools/custom_version.py show --verify-source --json)
+tag=$(jq -r .release_tag <<<"$cfg")
+version=$(jq -r .upstream_version <<<"$cfg")
+build=$(jq -r .effective_build <<<"$cfg")
+ipa=$(jq -r .ipa_name <<<"$cfg")
+apk=$(jq -r .apk_name <<<"$cfg")
+sha=$(git rev-parse HEAD)
+dir=$(mktemp -d)
+echo "输出目录：$dir/assets"
+mkdir "$dir/Payload" "$dir/assets"
+xcodebuild -project NinebotDash.xcodeproj -scheme NinebotDash \
+  -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+  -derivedDataPath "$dir/build" CURRENT_PROJECT_VERSION="$build" \
+  CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY='' build
+app="$dir/Payload/NinebotDash.app"
+ditto "$dir/build/Build/Products/Release-iphoneos/NinebotDash.app" "$app"
+plutil -replace CFBundleShortVersionString -string "$version" "$app/Info.plist"
+plutil -replace CFBundleVersion -string "$build" "$app/Info.plist"
+plutil -replace CustomReleaseTag -string "$tag" "$app/Info.plist"
+test -s "$app/LICENSE"
+test -s "$app/NOTICE"
+test ! -e "$app/embedded.mobileprovision"
+codesign -dv "$app" 2>&1 | grep 'not signed'
+(cd "$dir" && zip -qry "assets/$ipa" Payload)
+python3 Tools/verify_artifact_version.py ipa "$dir/assets/$ipa" \
+  --expected-short-version "$version" --expected-build "$build" --expected-release-tag "$tag"
+(cd "$dir/assets" && shasum -a 256 "$ipa" > "$ipa.sha256")
+```
+
+仅需自签安装时，到这里即可。正式发布前完成测试，把**同一提交**构建的 Android 正式签名 APK 及其 `.sha256` 放入上述 `assets` 目录。确认没有其他任务正在发布同一标签，再在同一终端执行：
+
+```bash
+(cd "$dir/assets" && shasum -a 256 -c "$ipa.sha256" "$apk.sha256")
+python3 Tools/ci_publish_release.py --repo qbqb14159/NinebotDash9hao \
+  --release-tag "$tag" --target-sha "$sha" --ios-version "$version" \
+  --android-version "$version" --build "$build" --ios-build "$build" --android-build "$build" \
+  --version-config Custom/release_version.json --ipa-name "$ipa" --apk-name "$apk" \
+  --assets-dir "$dir/assets" --notes-file RELEASE_NOTES.md
+```
+
+只向 GitHub Release 上传两个安装包和各自的校验文件。iOS 自签证书、描述文件及 Android 签名密钥均留在各自的签名环境中。
 
 ## 许可与声明
 
