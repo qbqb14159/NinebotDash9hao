@@ -30,6 +30,19 @@ on:
         type: string
         required: false
         default: ""
+      ios_runner:
+        description: "iOS 构建托管 Runner（标准免费池，默认 macos-26）"
+        type: choice
+        required: false
+        default: "macos-26"
+        options:
+          - macos-26
+          - macos-26-intel
+      skip_apk:
+        description: "仅非发布模式下跳过无关 Android APK 重建"
+        type: boolean
+        required: false
+        default: false
 
 concurrency:
   group: release-${{ inputs.release_tag || github.ref }}
@@ -40,7 +53,7 @@ permissions:
 
 jobs:
   build-ipa:
-    runs-on: macos-26
+    runs-on: ${{ inputs.ios_runner || 'macos-26' }}
     outputs:
       version: ${{ steps.resolve_version.outputs.upstream_version }}
       build: ${{ steps.resolve_version.outputs.effective_build }}
@@ -239,6 +252,7 @@ jobs:
             dist/NinebotDash9hao-*-unsigned.ipa.sha256
 
   build-apk:
+    if: ${{ inputs.publish_release == true || inputs.skip_apk != true }}
     runs-on: ubuntu-latest
     outputs:
       apk_name: ${{ steps.resolve_version.outputs.apk_name }}
