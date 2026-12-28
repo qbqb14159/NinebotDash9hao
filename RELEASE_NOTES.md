@@ -1,4 +1,9 @@
-## 九号仪表投屏 v1.7.2-custom.12（Build 55）
+## 九号仪表投屏 v1.7.3-custom.1（Build 56）
+
+### 同步上游 NinebotDash v1.7.3
+
+- iOS 和 Android 新增里德计量器（e管家）只读支持。
+- Android 改进控制器蓝牙连接时的数据包长度协商，保留定制版重连与彦阳协议锁定功能。
 
 ### iOS
 
@@ -10,4 +15,4 @@
 
 ### 安装
 
-iOS 提供无签名 IPA，需自行签名安装。Android 同步提供签名 APK，本版未变更 Android 功能。下载后可用同名 .sha256 文件校验。
+iOS 提供无签名 IPA，需自行签名安装。Android 提供正式签名 APK。下载后可用同名 .sha256 文件校验。

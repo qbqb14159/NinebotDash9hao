@@ -294,6 +294,7 @@ class AndroidBleTransport(private val appContext: Context) : BLETransport {
     private var controllerServiceDiscoveryTimeouts = 0
     private var controllerSavedMacFallbackFuture: ScheduledFuture<*>? = null
     private var controllerFallbackScanWindowFuture: ScheduledFuture<*>? = null
+    private var controllerMtuNegotiation: ControllerMtuNegotiation? = null
     private var controllerServiceDiscoveryWatchdogFuture: ScheduledFuture<*>? = null
     private var controllerPreSubscribeFuture: ScheduledFuture<*>? = null
     private var controllerSetupWatchdogFuture: ScheduledFuture<*>? = null

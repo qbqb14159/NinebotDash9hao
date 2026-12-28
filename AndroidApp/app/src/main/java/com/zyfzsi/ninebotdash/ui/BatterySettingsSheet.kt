@@ -195,7 +195,7 @@ fun BatterySettingsSheet(
                             if (lockedBmsKind == BMSKind.YANYANG) {
                                 "彦阳智能 BMS 专用（实时电量、电压、电流、电芯与功率回退）"
                             } else {
-                                "极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝 / 陆行电量计"
+                                "极空 / 嘉佰达 / 蚂蚁 / 达锂 / 天邦达 / 彦阳 / 蓝宝 / 陆行 / 里德"
                             },
                             color = DashColors.TextSecondary,
                             fontSize = 11.5.sp
@@ -258,7 +258,8 @@ fun BatterySettingsSheet(
                             options = listOf(
                                 BMSKind.YANYANG to "彦阳",
                                 BMSKind.LANBAO to "蓝宝",
-                                BMSKind.LUXING to "陆行"
+                                BMSKind.LUXING to "陆行",
+                                BMSKind.LSD to "里德"
                             ),
                             selected = bmsCfg.kind,
                             onSelect = { onUpdateBmsConfig(bmsCfg.copy(kind = it)) }
