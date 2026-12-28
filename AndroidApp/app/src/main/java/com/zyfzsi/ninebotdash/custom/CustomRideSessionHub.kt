@@ -147,7 +147,8 @@ data class LiveTrackCoordinateSample(
     val altitudeMeters: Double = 0.0,
     val fixUptimeSec: Double,
     val sampleTimestampSec: Double? = null,
-    val isValidFix: Boolean = true
+    val isValidFix: Boolean = true,
+    val horizontalAccuracyMeters: Double? = null
 )
 
 /**
@@ -269,7 +270,8 @@ data class CustomTripArchiveSummary(
     val ambientTempC: Double? = null,
     val bmsConsumedAhDelta: Double? = null,
     val note: String? = null,
-    val updatedAt: Double? = null
+    val updatedAt: Double? = null,
+    val vehicleKey: String? = null
 ) {
     fun withUpdatedNote(newNote: String?, updatedAt: Double): CustomTripArchiveSummary =
         copy(note = newNote, updatedAt = updatedAt)
@@ -329,6 +331,9 @@ data class CustomTripArchiveSummary(
             append("  \"startVoltageV\": ").append(optNum(startVoltageV)).append(",\n")
             append("  \"startedAt\": ").append(num(startedAt)).append(",\n")
             append("  \"updatedAt\": ").append(optNum(updatedAt)).append(",\n")
+            if (vehicleKey != null) {
+                append("  \"vehicleKey\": ").append(optStr(vehicleKey)).append(",\n")
+            }
             append("  \"weatherText\": ").append(optStr(weatherText)).append("\n")
             append("}\n")
         }
@@ -365,6 +370,7 @@ data class ActiveTripDraftSnapshot(
     val maxMosTempC: Double?,
     val vehicleOdometerCheckDeltaKm: Double,
     val deviceId: String?,
+    val vehicleKey: String? = null,
     val totalRecordedTrackPointCount: Int,
     val unflushedTrackPoints: List<SequencedTripTrackPoint>,
     val lastFlushedSequence: Int
@@ -519,6 +525,7 @@ class CustomRideSessionHub(
     private var sessionStartedMonotonicUptime: Double? = null
     private var accumulatedActiveDurationSec: Double = 0.0
     private var sessionDeviceId: String? = null
+    private var sessionVehicleBleDeviceId: String? = null
     private var sessionMaxSpeedKmh: Double = 0.0
     private var sessionPeakPowerW: Double = 0.0
     private var sessionPeakRegenW: Double = 0.0
@@ -804,6 +811,9 @@ class CustomRideSessionHub(
             val didChange = (_vehicleBleConnected != connected) || (_vehicleBleDeviceId != normId)
             _vehicleBleConnected = connected
             _vehicleBleDeviceId = normId
+            if (sessionActive && sessionVehicleBleDeviceId == null && normId != null) {
+                sessionVehicleBleDeviceId = normId
+            }
             if (!connected) {
                 _rawVehicleBleSocPercent = null
                 _rawVehicleBleSocUpdatedUptime = null
@@ -837,6 +847,9 @@ class CustomRideSessionHub(
             val didChange = (_vehicleBleConnected != connected) || (_vehicleBleDeviceId != normId)
             _vehicleBleConnected = connected
             _vehicleBleDeviceId = normId
+            if (sessionActive && sessionVehicleBleDeviceId == null && normId != null) {
+                sessionVehicleBleDeviceId = normId
+            }
             _rawVehicleBleSocPercent = validSoc
             _rawVehicleBleSocUpdatedUptime = validUptime
             didChange
@@ -902,6 +915,7 @@ class CustomRideSessionHub(
             maxMosTempC = sessionMaxMosTempC,
             vehicleOdometerCheckDeltaKm = observedVehicleOdoDeltaKm,
             deviceId = sessionDeviceId ?: _bmsDeviceId,
+            vehicleKey = sessionVehicleBleDeviceId,
             totalRecordedTrackPointCount = max(0, nextTrackSequence - 1),
             unflushedTrackPoints = unflushed,
             lastFlushedSequence = lastFlushedTrackSequence
@@ -946,7 +960,8 @@ class CustomRideSessionHub(
         altitudeMeters: Double = 0.0,
         fixUptimeSec: Double? = null,
         sampleTimestampSec: Double? = null,
-        isValidFix: Boolean = true
+        isValidFix: Boolean = true,
+        horizontalAccuracyMeters: Double? = null
     ) {
         synchronized(lock) {
             if (isValidFix &&
@@ -960,7 +975,8 @@ class CustomRideSessionHub(
                     altitudeMeters = if (altitudeMeters.isFinite()) altitudeMeters else 0.0,
                     fixUptimeSec = fixUptimeSec ?: clockSec(),
                     sampleTimestampSec = sampleTimestampSec,
-                    isValidFix = true
+                    isValidFix = true,
+                    horizontalAccuracyMeters = horizontalAccuracyMeters?.takeIf { it.isFinite() && it >= 0.0 }
                 )
             } else {
                 latestCoordinate = null
@@ -1465,6 +1481,7 @@ class CustomRideSessionHub(
                 sessionStartedMonotonicUptime = mono
                 accumulatedActiveDurationSec = 0.0
                 sessionDeviceId = input.deviceId ?: _bmsDeviceId
+                sessionVehicleBleDeviceId = _vehicleBleDeviceId
                 lastMonotonicUptimeSec = mono
                 lastVehicleOdoKm = null
                 odometerAccumulator = RideSessionOdometerAccumulator(
@@ -1494,6 +1511,9 @@ class CustomRideSessionHub(
 
             if (!input.deviceId.isNullOrEmpty()) {
                 sessionDeviceId = input.deviceId
+            }
+            if (sessionVehicleBleDeviceId == null && _vehicleBleDeviceId != null) {
+                sessionVehicleBleDeviceId = _vehicleBleDeviceId
             }
             val activeSid = sessionId
             if (activeSid != null) {
@@ -1710,6 +1730,7 @@ class CustomRideSessionHub(
                             currentA = tpCurrent,
                             socPercent = tpSoc,
                             gearRaw = tpGear,
+                            horizontalAccuracyMeters = effectiveCoord.horizontalAccuracyMeters,
                             allowCoordinateLess = false
                         )
                         if (didAppend) {
@@ -2083,6 +2104,7 @@ class CustomRideSessionHub(
         sessionStartedMonotonicUptime = null
         accumulatedActiveDurationSec = 0.0
         sessionDeviceId = null
+        sessionVehicleBleDeviceId = null
         sessionMaxSpeedKmh = 0.0
         sessionPeakPowerW = 0.0
         sessionPeakRegenW = 0.0
@@ -2434,6 +2456,7 @@ class CustomRideSessionHub(
         currentA: Double? = null,
         socPercent: Int? = null,
         gearRaw: Int? = null,
+        horizontalAccuracyMeters: Double? = null,
         allowCoordinateLess: Boolean = false
     ): Boolean {
         val isCoordValid = TripGeoMath.isValidCoordinate(latitude, longitude)
@@ -2474,7 +2497,8 @@ class CustomRideSessionHub(
             voltageV = voltageV?.takeIf { it.isFinite() },
             currentA = currentA?.takeIf { it.isFinite() },
             socPercent = socPercent,
-            gearRaw = gearRaw
+            gearRaw = gearRaw,
+            horizontalAccuracyMeters = if (isCoordValid) horizontalAccuracyMeters?.takeIf { it.isFinite() && it >= 0.0 } else null
         )
         val seq = nextTrackSequence
         nextTrackSequence += 1
@@ -2842,7 +2866,8 @@ class CustomRideSessionHub(
             ambientTempC = sessionAmbientTempC,
             bmsConsumedAhDelta = bmsAhDelta,
             note = null,
-            updatedAt = effectiveEndTs
+            updatedAt = effectiveEndTs,
+            vehicleKey = sessionVehicleBleDeviceId
         )
     }
 

@@ -132,7 +132,8 @@ data class RideTimelineEvent(
         MIN_VOLTAGE("minVoltage"),
         MAX_CELL_DELTA("maxCellDelta"),
         HARSH_ACCEL("harshAccel"),
-        HARSH_BRAKE("harshBrake")
+        HARSH_BRAKE("harshBrake"),
+        MANUAL_MARKER("manualMarker")
     }
 }
 
@@ -295,6 +296,44 @@ object RideEventTimelineBuilder {
         )
 
         return events.sortedBy { it.timestamp }
+    }
+
+    /**
+     * Merges user-created manual markers into an existing timeline, sorted stably by timestamp.
+     * Matches iOS `RideEventTimelineBuilder.mergeManualMarkers`.
+     */
+    fun mergeManualMarkers(
+        events: List<RideTimelineEvent>,
+        markers: List<TripManualMarker>,
+        tripStartTimestamp: Double
+    ): List<RideTimelineEvent> {
+        if (markers.isEmpty()) return events
+        val out = ArrayList<RideTimelineEvent>(events.size + markers.size)
+        out.addAll(events)
+        for (m in markers) {
+            val detailParts = ArrayList<String>(4)
+            m.note?.trim()?.takeIf { it.isNotEmpty() }?.let { detailParts.add(it) }
+            m.speedKmh?.takeIf { it.isFinite() }?.let {
+                detailParts.add(String.format(Locale.US, "%.1f km/h", it))
+            }
+            m.socPercent?.let { detailParts.add("SOC $it%") }
+            m.powerWatts?.takeIf { it.isFinite() }?.let { detailParts.add("${it.roundToInt()} W") }
+            val hasCoord = m.latitude != null && m.longitude != null &&
+                RideAnalyticsGeoMath.isValidCoordinate(m.latitude, m.longitude)
+            out.add(
+                RideTimelineEvent(
+                    id = "manual-${m.id}",
+                    category = RideTimelineEvent.Category.MANUAL_MARKER,
+                    title = "打点 · ${m.kind.label}",
+                    detail = if (detailParts.isEmpty()) m.kind.label else detailParts.joinToString(" · "),
+                    timestamp = m.timestamp,
+                    elapsedSec = max(0.0, m.timestamp - tripStartTimestamp),
+                    latitude = if (hasCoord) m.latitude else null,
+                    longitude = if (hasCoord) m.longitude else null
+                )
+            )
+        }
+        return out.sortedBy { it.timestamp }
     }
 }
 
@@ -461,19 +500,50 @@ class InMemoryRideSidecarStorage : RideSidecarKeyValueStorage {
 /**
  * Core testable persistence layer for V3 trip sidecar metadata (zero RecordedTrip V1/V2 schema mutation).
  * Uses `:core` [MiniJson] (zero `org.json` / third-party dependency).
+ * F07 R2/R3: Supports fail-closed [StorageState], full persistence digest, and forward/rollback CAS.
  */
 class RideTripSidecarStore(
     private val storage: RideSidecarKeyValueStorage = InMemoryRideSidecarStorage(),
     private val storageKey: String = DEFAULT_STORAGE_KEY
 ) {
+    sealed class StorageState {
+        data object Healthy : StorageState()
+        data class Corrupted(val reason: String) : StorageState()
+        data class IOFailure(val reason: String) : StorageState()
+    }
+
+    class StorageUnhealthyException(message: String) : Exception(message)
+    class ConcurrentConflictException(message: String) : Exception(message)
+
     private val lock = Any()
     private val cache = LinkedHashMap<String, RideTripSidecarMetadata>()
+    private var _storageState: StorageState = StorageState.Healthy
+
+    val storageState: StorageState
+        get() = synchronized(lock) { _storageState }
 
     init {
-        storage.getString(storageKey)?.let { raw ->
-            decodeAll(raw)?.let { decoded ->
-                cache.putAll(decoded)
+        try {
+            val raw = storage.getString(storageKey)
+            if (raw != null && raw.isNotBlank()) {
+                val decoded = decodeAll(raw)
+                if (decoded != null) {
+                    cache.putAll(decoded)
+                    _storageState = StorageState.Healthy
+                } else {
+                    _storageState = StorageState.Corrupted("Sidecar 元数据 JSON 解析失败")
+                }
             }
+        } catch (t: Throwable) {
+            _storageState = StorageState.IOFailure(t.message ?: t.javaClass.simpleName)
+        }
+    }
+
+    private fun requireHealthyLocked() {
+        when (val st = _storageState) {
+            is StorageState.Healthy -> Unit
+            is StorageState.Corrupted -> throw StorageUnhealthyException("Sidecar 存储损坏：${st.reason}")
+            is StorageState.IOFailure -> throw StorageUnhealthyException("Sidecar 存储读取失败：${st.reason}")
         }
     }
 
@@ -481,19 +551,90 @@ class RideTripSidecarStore(
         LinkedHashMap(cache)
     }
 
+    @Throws(StorageUnhealthyException::class)
+    fun allMetadataThrowing(): Map<String, RideTripSidecarMetadata> = synchronized(lock) {
+        requireHealthyLocked()
+        LinkedHashMap(cache)
+    }
+
     fun metadata(forTripId: String): RideTripSidecarMetadata = synchronized(lock) {
         cache[forTripId] ?: RideTripSidecarMetadata()
+    }
+
+    /** Returns the persisted sidecar entry for [forTripId], or `null` if absent. */
+    fun rawMetadata(forTripId: String): RideTripSidecarMetadata? = synchronized(lock) {
+        cache[forTripId]
+    }
+
+    /** Atomically replaces or deletes (when [metadata] is `null`) a sidecar entry. */
+    fun replaceMetadata(metadata: RideTripSidecarMetadata?, forTripId: String) = synchronized(lock) {
+        if (_storageState !is StorageState.Healthy) return@synchronized
+        if (metadata == null) {
+            cache.remove(forTripId)
+        } else {
+            cache[forTripId] = metadata
+        }
+        persistLocked()
     }
 
     fun updateMetadata(
         forTripId: String,
         transform: (RideTripSidecarMetadata) -> RideTripSidecarMetadata
     ): RideTripSidecarMetadata = synchronized(lock) {
+        if (_storageState !is StorageState.Healthy) {
+            return@synchronized cache[forTripId] ?: RideTripSidecarMetadata()
+        }
         val current = cache[forTripId] ?: RideTripSidecarMetadata()
         val updated = transform(current)
         cache[forTripId] = updated
         persistLocked()
         updated
+    }
+
+    /**
+     * F07 R2/R3: Lock-protected forward CAS write. Rejects if current persisted digest differs
+     * from [expectedPreviousDigest] (`null` means must currently be absent).
+     */
+    @Throws(StorageUnhealthyException::class, ConcurrentConflictException::class)
+    fun saveMetadataForwardIfMatchingPreviousDigestThrowing(
+        metadata: RideTripSidecarMetadata,
+        forTripId: String,
+        expectedPreviousDigest: String?
+    ) {
+        synchronized(lock) {
+            requireHealthyLocked()
+            val currentDigest = cache[forTripId]?.let { persistenceDigestHexThrowing(it) }
+            if (currentDigest != expectedPreviousDigest) {
+                throw ConcurrentConflictException("Sidecar($forTripId) 在快照后已被外部并发修改，已拒绝覆盖")
+            }
+            cache[forTripId] = metadata
+            persistLocked()
+        }
+    }
+
+    /**
+     * F07 R2/R3: Lock-protected rollback CAS write/delete. Returns `false` (preserving external edits)
+     * if current persisted digest does not match [expectedCurrentDigest].
+     */
+    @Throws(StorageUnhealthyException::class)
+    fun replaceMetadataIfMatchingDigestThrowing(
+        replacement: RideTripSidecarMetadata?,
+        forTripId: String,
+        expectedCurrentDigest: String
+    ): Boolean = synchronized(lock) {
+        requireHealthyLocked()
+        val current = cache[forTripId] ?: return@synchronized false
+        val currentDigest = persistenceDigestHexThrowing(current)
+        if (currentDigest != expectedCurrentDigest) {
+            return@synchronized false
+        }
+        if (replacement == null) {
+            cache.remove(forTripId)
+        } else {
+            cache[forTripId] = replacement
+        }
+        persistLocked()
+        true
     }
 
     /**
@@ -523,6 +664,7 @@ class RideTripSidecarStore(
     ): Boolean {
         if (!snapshot.nominalWh.isFinite() || snapshot.nominalWh <= 100.0) return false
         return synchronized(lock) {
+            if (_storageState !is StorageState.Healthy) return@synchronized false
             val current = cache[forTripId] ?: RideTripSidecarMetadata()
             val alreadyHasBattery = RideBatterySnapshotResolver.normalizedUUID(current.batteryDeviceUUID) != null ||
                 RideBatterySnapshotResolver.normalizedLabel(current.batterySnapshotLabel) != null ||
@@ -543,24 +685,78 @@ class RideTripSidecarStore(
 
     private fun persistLocked() {
         val root = LinkedHashMap<String, Any?>()
-        for ((tripId, meta) in cache) {
-            val entry = LinkedHashMap<String, Any?>()
-            entry["tags"] = meta.tags
-            if (meta.vehicleSnapshotName != null) entry["vehicleSnapshotName"] = meta.vehicleSnapshotName
-            if (meta.batteryDeviceUUID != null) entry["batteryDeviceUUID"] = meta.batteryDeviceUUID
-            if (meta.batterySnapshotLabel != null) entry["batterySnapshotLabel"] = meta.batterySnapshotLabel
-            if (meta.batteryCapacityAh != null) entry["batteryCapacityAh"] = meta.batteryCapacityAh
-            if (meta.batteryNominalVoltageV != null) entry["batteryNominalVoltageV"] = meta.batteryNominalVoltageV
-            if (meta.batteryNominalWh != null) entry["batteryNominalWh"] = meta.batteryNominalWh
-            if (meta.modTag != null) entry["modTag"] = meta.modTag
-            if (meta.odometerSnapshot != null) entry["odometerSnapshot"] = meta.odometerSnapshot.toJsonMap()
-            root[tripId] = entry
+        for (tripId in cache.keys.sorted()) {
+            val meta = cache[tripId] ?: continue
+            root[tripId] = encodeMetadataToMap(meta)
         }
         storage.putString(storageKey, MiniJson.stringify(root))
     }
 
+    /**
+     * F07: Lock-protected CAS update for sidecar metadata.
+     * - If [expectedDigest] is `null`, succeeds only when no metadata currently exists for [tripId].
+     * - If [expectedDigest] is non-null, succeeds only when current metadata exists and its
+     *   [persistenceDigestHexThrowing] equals [expectedDigest].
+     */
+    fun compareAndSetMetadata(
+        tripId: String,
+        expectedDigest: String?,
+        newMetadata: RideTripSidecarMetadata?
+    ): Boolean = synchronized(lock) {
+        val current = cache[tripId]
+        val currentDigest = current?.let { persistenceDigestHexThrowing(it) }
+        if (currentDigest != expectedDigest) {
+            return@synchronized false
+        }
+        if (newMetadata == null) {
+            cache.remove(tripId)
+        } else {
+            cache[tripId] = newMetadata
+        }
+        persistLocked()
+        true
+    }
+
     companion object {
         const val DEFAULT_STORAGE_KEY = "custom.rideV3.tripMetadata.v1"
+
+        fun encodeMetadataToMap(meta: RideTripSidecarMetadata): Map<String, Any?> {
+            val entry = LinkedHashMap<String, Any?>()
+            if (meta.batteryCapacityAh != null) entry["batteryCapacityAh"] = meta.batteryCapacityAh
+            if (meta.batteryDeviceUUID != null) entry["batteryDeviceUUID"] = meta.batteryDeviceUUID
+            if (meta.batteryNominalVoltageV != null) entry["batteryNominalVoltageV"] = meta.batteryNominalVoltageV
+            if (meta.batteryNominalWh != null) entry["batteryNominalWh"] = meta.batteryNominalWh
+            if (meta.batterySnapshotLabel != null) entry["batterySnapshotLabel"] = meta.batterySnapshotLabel
+            if (meta.modTag != null) entry["modTag"] = meta.modTag
+            if (meta.odometerSnapshot != null) entry["odometerSnapshot"] = meta.odometerSnapshot.toJsonMap()
+            entry["tags"] = meta.tags
+            if (meta.vehicleSnapshotName != null) entry["vehicleSnapshotName"] = meta.vehicleSnapshotName
+            return entry
+        }
+
+        @Suppress("UNCHECKED_CAST")
+        fun decodeMetadataFromMap(map: Map<String, Any?>): RideTripSidecarMetadata {
+            val tags = (map["tags"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+            val odoMap = map["odometerSnapshot"] as? Map<String, Any?>
+            return RideTripSidecarMetadata(
+                tags = tags,
+                vehicleSnapshotName = map["vehicleSnapshotName"] as? String,
+                batteryDeviceUUID = map["batteryDeviceUUID"] as? String,
+                batterySnapshotLabel = map["batterySnapshotLabel"] as? String,
+                batteryCapacityAh = (map["batteryCapacityAh"] as? Number)?.toDouble(),
+                batteryNominalVoltageV = (map["batteryNominalVoltageV"] as? Number)?.toDouble(),
+                batteryNominalWh = (map["batteryNominalWh"] as? Number)?.toDouble(),
+                modTag = map["modTag"] as? String,
+                odometerSnapshot = odoMap?.let { RideTripOdometerSnapshot.fromJsonMap(it) }
+            )
+        }
+
+        fun persistenceDigestHexThrowing(meta: RideTripSidecarMetadata): String {
+            val canonical = MiniJson.stringify(encodeMetadataToMap(meta))
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            val digest = md.digest(canonical.toByteArray(Charsets.UTF_8))
+            return digest.joinToString("") { "%02x".format(it) }
+        }
 
         private fun decodeAll(json: String): Map<String, RideTripSidecarMetadata>? {
             return try {
@@ -568,21 +764,8 @@ class RideTripSidecarStore(
                 val out = LinkedHashMap<String, RideTripSidecarMetadata>()
                 for ((tripId, rawVal) in obj) {
                     @Suppress("UNCHECKED_CAST")
-                    val map = rawVal as? Map<String, Any?> ?: continue
-                    val tags = (map["tags"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
-                    @Suppress("UNCHECKED_CAST")
-                    val odoMap = map["odometerSnapshot"] as? Map<String, Any?>
-                    out[tripId] = RideTripSidecarMetadata(
-                        tags = tags,
-                        vehicleSnapshotName = map["vehicleSnapshotName"] as? String,
-                        batteryDeviceUUID = map["batteryDeviceUUID"] as? String,
-                        batterySnapshotLabel = map["batterySnapshotLabel"] as? String,
-                        batteryCapacityAh = (map["batteryCapacityAh"] as? Number)?.toDouble(),
-                        batteryNominalVoltageV = (map["batteryNominalVoltageV"] as? Number)?.toDouble(),
-                        batteryNominalWh = (map["batteryNominalWh"] as? Number)?.toDouble(),
-                        modTag = map["modTag"] as? String,
-                        odometerSnapshot = odoMap?.let { RideTripOdometerSnapshot.fromJsonMap(it) }
-                    )
+                    val map = rawVal as? Map<String, Any?> ?: return null
+                    out[tripId] = decodeMetadataFromMap(map)
                 }
                 out
             } catch (_: Throwable) {
@@ -977,59 +1160,240 @@ object RideSharePrivacyHelper {
         maskStartEndRegion: Boolean,
         maskRadiusMeters: Double = 300.0
     ): List<List<Pair<Double, Double>>> {
-        val valid = points.filter { RideAnalyticsGeoMath.isValidCoordinate(it.latitude, it.longitude) }
-        if (valid.size < 2) return emptyList()
+        val policy = PrivacyMaskingPolicy(
+            maskStartEndRegion = maskStartEndRegion,
+            startEndRadiusMeters = maskRadiusMeters,
+            customZones = emptyList(),
+            isStorageHealthy = true
+        )
+        return maskedSegments(points = points, policy = policy).segments.map { seg ->
+            seg.map { Pair(it.latitude, it.longitude) }
+        }
+    }
 
-        val applyPrivacy = maskStartEndRegion && maskRadiusMeters > 0.0
-        val first = valid.first()
-        val last = valid.last()
-        val startCenter = Pair(first.latitude, first.longitude)
-        val endCenter = Pair(last.latitude, last.longitude)
+    /**
+     * F06: Policy-driven privacy masking for [RideAnalyticsTrackPoint] lists.
+     * Supports both start/end radius masking and arbitrary enabled custom [PrivacyZone]s,
+     * splitting segments on chord intersections so polylines never cut across any masked circle.
+     * Fail-closed: returns empty segments when `!policy.isStorageHealthy`.
+     */
+    fun maskedSegments(
+        points: List<RideAnalyticsTrackPoint>,
+        policy: PrivacyMaskingPolicy
+    ): PrivacyMaskedTrackResult<RideAnalyticsTrackPoint> =
+        maskedSegmentsGeneric(
+            points = points,
+            latitudeSelector = { it.latitude },
+            longitudeSelector = { it.longitude },
+            policy = policy
+        )
 
-        fun isInsidePrivacyCircle(pt: Pair<Double, Double>): Boolean {
-            if (!applyPrivacy) return false
-            val threshold = maskRadiusMeters + BOUNDARY_SAFETY_EPSILON_METERS
-            val dStart = RideAnalyticsGeoMath.haversineMeters(pt.first, pt.second, startCenter.first, startCenter.second)
-            if (dStart <= threshold) return true
-            val dEnd = RideAnalyticsGeoMath.haversineMeters(pt.first, pt.second, endCenter.first, endCenter.second)
-            return dEnd <= threshold
+    /**
+     * F06: Generic policy-driven masking algorithm shared by `:core` analytics and `:app` GPX/CSV exporters.
+     */
+    fun <T> maskedSegmentsGeneric(
+        points: List<T>,
+        latitudeSelector: (T) -> Double,
+        longitudeSelector: (T) -> Double,
+        policy: PrivacyMaskingPolicy
+    ): PrivacyMaskedTrackResult<T> {
+        val validPoints = points.filter {
+            RideAnalyticsGeoMath.isValidCoordinate(latitudeSelector(it), longitudeSelector(it))
+        }
+        if (!policy.isStorageHealthy) {
+            return PrivacyMaskedTrackResult(
+                segments = emptyList(),
+                removedPointCount = validPoints.size,
+                totalValidPointCount = validPoints.size,
+                appliedStartEndMask = policy.maskStartEndRegion,
+                appliedCustomZoneCount = 0,
+                blockedByStorageFailure = true
+            )
+        }
+        if (validPoints.size < 2) {
+            return PrivacyMaskedTrackResult(
+                segments = emptyList(),
+                removedPointCount = 0,
+                totalValidPointCount = validPoints.size,
+                appliedStartEndMask = false,
+                appliedCustomZoneCount = 0,
+                blockedByStorageFailure = false
+            )
         }
 
-        fun segmentCrossesCircle(a: Pair<Double, Double>, b: Pair<Double, Double>, center: Pair<Double, Double>): Boolean {
-            if (!applyPrivacy) return false
-            return segmentViolatesPrivacyCircle(segStart = a, segEnd = b, center = center, maskRadiusMeters = maskRadiusMeters)
+        val circles = ArrayList<Pair<Pair<Double, Double>, Double>>()
+        val applyStartEnd = policy.maskStartEndRegion && policy.effectiveStartEndRadiusMeters > 0.0
+        if (applyStartEnd) {
+            val first = validPoints.first()
+            val last = validPoints.last()
+            val r = policy.effectiveStartEndRadiusMeters
+            circles.add(Pair(Pair(latitudeSelector(first), longitudeSelector(first)), r))
+            circles.add(Pair(Pair(latitudeSelector(last), longitudeSelector(last)), r))
+        }
+        val activeZones = policy.activeCustomZones
+        for (z in activeZones) {
+            circles.add(Pair(Pair(z.centerLatitude, z.centerLongitude), z.sanitizedRadiusMeters))
         }
 
-        val segments = mutableListOf<List<Pair<Double, Double>>>()
-        val currentSegment = mutableListOf<Pair<Double, Double>>()
+        fun isInsideAnyCircle(coord: Pair<Double, Double>): Boolean {
+            for ((center, radius) in circles) {
+                val threshold = radius + BOUNDARY_SAFETY_EPSILON_METERS
+                val d = RideAnalyticsGeoMath.haversineMeters(
+                    coord.first,
+                    coord.second,
+                    center.first,
+                    center.second
+                )
+                if (d <= threshold) return true
+            }
+            return false
+        }
+
+        fun segmentCrossesAnyCircle(a: Pair<Double, Double>, b: Pair<Double, Double>): Boolean {
+            for ((center, radius) in circles) {
+                if (segmentViolatesPrivacyCircle(
+                        segStart = a,
+                        segEnd = b,
+                        center = center,
+                        maskRadiusMeters = radius
+                    )
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        val segments = ArrayList<List<T>>()
+        val current = ArrayList<T>()
+        var prevCoord: Pair<Double, Double>? = null
 
         fun flushCurrent() {
-            if (currentSegment.size >= 2) {
-                segments.add(ArrayList(currentSegment))
+            if (current.size >= 2) {
+                segments.add(ArrayList(current))
             }
-            currentSegment.clear()
+            current.clear()
+            prevCoord = null
         }
 
         for (rawPt in points) {
-            if (!RideAnalyticsGeoMath.isValidCoordinate(rawPt.latitude, rawPt.longitude)) {
+            val lat = latitudeSelector(rawPt)
+            val lon = longitudeSelector(rawPt)
+            if (!RideAnalyticsGeoMath.isValidCoordinate(lat, lon)) {
                 flushCurrent()
                 continue
             }
-            val coord = Pair(rawPt.latitude, rawPt.longitude)
-            if (isInsidePrivacyCircle(coord)) {
+            val coord = Pair(lat, lon)
+            if (isInsideAnyCircle(coord)) {
                 flushCurrent()
                 continue
             }
-            val prev = currentSegment.lastOrNull()
-            if (prev != null) {
-                if (segmentCrossesCircle(prev, coord, startCenter) || segmentCrossesCircle(prev, coord, endCenter)) {
-                    flushCurrent()
-                }
+            val prev = prevCoord
+            if (prev != null && segmentCrossesAnyCircle(prev, coord)) {
+                flushCurrent()
             }
-            currentSegment.add(coord)
+            current.add(rawPt)
+            prevCoord = coord
         }
         flushCurrent()
-        return segments
+
+        val surviving = segments.sumOf { it.size }
+        return PrivacyMaskedTrackResult(
+            segments = segments,
+            removedPointCount = max(0, validPoints.size - surviving),
+            totalValidPointCount = validPoints.size,
+            appliedStartEndMask = applyStartEnd,
+            appliedCustomZoneCount = activeZones.size,
+            blockedByStorageFailure = false
+        )
+    }
+
+    /**
+     * F06: Filters manual markers for external share/export surfaces (fail-closed if storage unhealthy).
+     */
+    fun filterMarkers(
+        markers: List<TripManualMarker>,
+        policy: PrivacyMaskingPolicy,
+        tripPointsForStartEnd: List<RideAnalyticsTrackPoint> = emptyList()
+    ): List<TripManualMarker> {
+        if (!policy.isStorageHealthy) return emptyList()
+        val circles = buildCirclesForPolicy(policy, tripPointsForStartEnd)
+        if (circles.isEmpty()) return markers
+        return markers.filter { m ->
+            val lat = m.latitude ?: return@filter true
+            val lon = m.longitude ?: return@filter true
+            if (!RideAnalyticsGeoMath.isValidCoordinate(lat, lon)) return@filter true
+            !isCoordinateInsideCircles(lat, lon, circles)
+        }
+    }
+
+    /**
+     * F06: Filters timeline events for external share/export surfaces (fail-closed if storage unhealthy).
+     */
+    fun filterEvents(
+        events: List<RideTimelineEvent>,
+        policy: PrivacyMaskingPolicy,
+        tripPointsForStartEnd: List<RideAnalyticsTrackPoint> = emptyList()
+    ): List<RideTimelineEvent> {
+        if (!policy.isStorageHealthy) return emptyList()
+        val circles = buildCirclesForPolicy(policy, tripPointsForStartEnd)
+        if (circles.isEmpty()) return events
+        return events.filter { ev ->
+            val lat = ev.latitude ?: return@filter true
+            val lon = ev.longitude ?: return@filter true
+            if (!RideAnalyticsGeoMath.isValidCoordinate(lat, lon)) return@filter true
+            !isCoordinateInsideCircles(lat, lon, circles)
+        }
+    }
+
+    /**
+     * F06: Filters parking records against active custom privacy zones (fail-closed if storage unhealthy).
+     */
+    fun filterParkingRecords(
+        records: List<ParkingLocationRecord>,
+        policy: PrivacyMaskingPolicy
+    ): List<ParkingLocationRecord> {
+        if (!policy.isStorageHealthy) return emptyList()
+        val activeZones = policy.activeCustomZones
+        if (activeZones.isEmpty()) return records
+        return records.filter { rec ->
+            activeZones.none { zone -> zone.contains(rec.latitudeWGS84, rec.longitudeWGS84) }
+        }
+    }
+
+    /** Returns all privacy circles `(center, radiusMeters)` active for [policy] and optional track points. */
+    fun buildCirclesForPolicy(
+        policy: PrivacyMaskingPolicy,
+        tripPointsForStartEnd: List<RideAnalyticsTrackPoint> = emptyList()
+    ): List<Pair<Pair<Double, Double>, Double>> {
+        if (!policy.isStorageHealthy) return emptyList()
+        val circles = ArrayList<Pair<Pair<Double, Double>, Double>>()
+        if (policy.maskStartEndRegion && policy.effectiveStartEndRadiusMeters > 0.0) {
+            val valid = tripPointsForStartEnd.filter {
+                RideAnalyticsGeoMath.isValidCoordinate(it.latitude, it.longitude)
+            }
+            if (valid.size >= 2) {
+                val r = policy.effectiveStartEndRadiusMeters
+                circles.add(Pair(Pair(valid.first().latitude, valid.first().longitude), r))
+                circles.add(Pair(Pair(valid.last().latitude, valid.last().longitude), r))
+            }
+        }
+        for (z in policy.activeCustomZones) {
+            circles.add(Pair(Pair(z.centerLatitude, z.centerLongitude), z.sanitizedRadiusMeters))
+        }
+        return circles
+    }
+
+    private fun isCoordinateInsideCircles(
+        latitude: Double,
+        longitude: Double,
+        circles: List<Pair<Pair<Double, Double>, Double>>
+    ): Boolean {
+        for ((center, radius) in circles) {
+            val d = RideAnalyticsGeoMath.haversineMeters(latitude, longitude, center.first, center.second)
+            if (d <= radius + BOUNDARY_SAFETY_EPSILON_METERS) return true
+        }
+        return false
     }
 
     fun pointToSegmentDistanceMeters(

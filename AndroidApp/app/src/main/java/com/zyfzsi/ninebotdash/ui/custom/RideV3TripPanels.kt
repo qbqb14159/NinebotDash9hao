@@ -51,6 +51,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -1056,18 +1057,26 @@ fun RideV3OdometerCalibrationCard(
 @Composable
 fun RideV3SharePosterDialog(
     coreTrip: RideAnalyticsTrip,
+    customStore: CustomFeatureStore,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val privacyZones by customStore.privacyZones.collectAsState()
+    val privacyStorageState by customStore.privacyStorageState.collectAsState()
     var showMapBackdrop by remember { mutableStateOf(true) }
     var maskStartEnd by remember { mutableStateOf(true) }
-    val maskedSegments = remember(coreTrip.id, maskStartEnd) {
+    var showPrivacyZonesSheet by remember { mutableStateOf(false) }
+    val privacyPolicy = remember(maskStartEnd, privacyZones, privacyStorageState) {
+        customStore.currentPrivacyPolicy(maskStartEndRegion = maskStartEnd)
+    }
+    val maskedSegments: List<List<Pair<Double, Double>>> = remember(coreTrip.id, privacyPolicy) {
         RideSharePrivacyHelper.maskedSegments(
             points = coreTrip.trackPoints,
-            maskStartEndRegion = maskStartEnd,
-            maskRadiusMeters = 300.0
-        ).filter { it.size >= 2 }
+            policy = privacyPolicy
+        ).segments
+            .map { seg -> seg.map { Pair(it.latitude, it.longitude) } }
+            .filter { it.size >= 2 }
     }
     val unwrappedSegments = remember(maskedSegments) {
         RideSharePrivacyHelper.unwrapSegmentsForPlanarCanvas(maskedSegments)
@@ -1086,11 +1095,11 @@ fun RideV3SharePosterDialog(
         }
     }
 
-    LaunchedEffect(coreTrip.id, maskStartEnd, showMapBackdrop) {
+    LaunchedEffect(coreTrip.id, privacyPolicy, showMapBackdrop) {
         // Always clear stale backdrop immediately on toggle so unmasked/old tiles never flash.
         mapBackdrop = null
         val requestId = requestGuard.beginRequest(
-            showMapBackdrop = showMapBackdrop,
+            showMapBackdrop = showMapBackdrop && privacyPolicy.isStorageHealthy,
             coordsCount = flatGeoCoords.size
         )
         if (requestId == null) {
@@ -1106,7 +1115,7 @@ fun RideV3SharePosterDialog(
                 heightPx = 540
             )
         }
-        if (requestGuard.isCurrent(requestId, showMapBackdrop = showMapBackdrop, coordsCount = flatGeoCoords.size)) {
+        if (requestGuard.isCurrent(requestId, showMapBackdrop = showMapBackdrop && privacyPolicy.isStorageHealthy, coordsCount = flatGeoCoords.size)) {
             mapBackdrop = fetched
             isLoadingBackdrop = false
         }
@@ -1117,11 +1126,15 @@ fun RideV3SharePosterDialog(
         RideV3SharePosterRenderer.validateBackdropSegments(maskedSegments, mapBackdrop)
     }
     val readyBackdrop = if (validatedBackdropSegments != null) mapBackdrop else null
-    val renderMode = RideV3SharePosterRenderer.resolvePosterRenderMode(
-        showMapBackdrop = showMapBackdrop,
-        coordsCount = flatGeoCoords.size,
-        hasReadyBackdrop = validatedBackdropSegments != null
-    )
+    val renderMode = if (!privacyPolicy.isStorageHealthy) {
+        PosterRenderMode.ROUTE_HIDDEN_PRIVACY
+    } else {
+        RideV3SharePosterRenderer.resolvePosterRenderMode(
+            showMapBackdrop = showMapBackdrop,
+            coordsCount = flatGeoCoords.size,
+            hasReadyBackdrop = validatedBackdropSegments != null
+        )
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -1145,6 +1158,20 @@ fun RideV3SharePosterDialog(
                     Spacer(Modifier.width(6.dp))
                     Text("起终点 300m 隐私脱敏", fontSize = 13.sp, modifier = Modifier.weight(1f))
                     Switch(checked = maskStartEnd, onCheckedChange = { maskStartEnd = it })
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "已启用自定义隐私区：${privacyPolicy.activeCustomZones.size} 个",
+                        fontSize = 12.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { showPrivacyZonesSheet = true }) {
+                        Text("管理隐私区", fontSize = 12.sp)
+                    }
                 }
 
                 when (renderMode) {
@@ -1237,13 +1264,15 @@ fun RideV3SharePosterDialog(
                             modifier = Modifier.fillMaxWidth()
                         ) {
                             Text(
-                                text = if (maskStartEnd) {
-                                    "起终点 300m 隐私脱敏后剩余不足 2 个轨迹点，已自动隐藏路线（禁止回退原始轨迹）。"
+                                text = if (!privacyPolicy.isStorageHealthy) {
+                                    privacyPolicy.storageFailureReason ?: "隐私区域存储异常，已自动隐藏路线并阻止分享。"
+                                } else if (privacyPolicy.hasActiveMasking) {
+                                    "隐私脱敏后剩余不足 2 个轨迹点，已自动隐藏路线（禁止回退原始轨迹）。"
                                 } else {
                                     "本趟行程无足够有效 GPS 轨迹点。"
                                 },
                                 fontSize = 12.sp,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                color = if (!privacyPolicy.isStorageHealthy) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center,
                                 modifier = Modifier.padding(16.dp)
                             )
@@ -1270,13 +1299,17 @@ fun RideV3SharePosterDialog(
         },
         confirmButton = {
             FilledTonalButton(
-                enabled = !isExporting,
+                enabled = !isExporting && privacyPolicy.isStorageHealthy,
                 onClick = {
+                    if (!privacyPolicy.isStorageHealthy) {
+                        exportError = privacyPolicy.storageFailureReason ?: "隐私区域存储异常，已阻止分享"
+                        return@FilledTonalButton
+                    }
                     isExporting = true
                     exportError = null
                     // Capture current snapshot immediately — never block on network for basemap.
                     val snapshotSegments = maskedSegments
-                    val snapshotMask = maskStartEnd
+                    val snapshotMask = privacyPolicy.hasActiveMasking
                     val snapshotShowMap = showMapBackdrop
                     val snapshotBackdrop = readyBackdrop
                     scope.launch {
@@ -1318,6 +1351,13 @@ fun RideV3SharePosterDialog(
             TextButton(onClick = onDismiss) { Text("关闭") }
         }
     )
+
+    if (showPrivacyZonesSheet) {
+        PrivacyZonesSheet(
+            customStore = customStore,
+            onDismiss = { showPrivacyZonesSheet = false }
+        )
+    }
 }
 
 /**

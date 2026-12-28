@@ -12,6 +12,8 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.SystemClock
+import com.zyfzsi.ninebotdash.core.custom.MapNetworkTransportKind
+import com.zyfzsi.ninebotdash.core.custom.MapRequestNetworkAttribution
 import com.zyfzsi.ninebotdash.core.navigation.AmapNavigationException
 import com.zyfzsi.ninebotdash.core.navigation.AmapWebServiceClient
 import com.zyfzsi.ninebotdash.core.navigation.CyclingNavigationEngine
@@ -47,10 +49,50 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
         val styleMode: StyleMode = StyleMode.DARK_COCKPIT
     )
 
+    /** Structured custom tile fetch result preserving verifiable network receipt, transport attribution & offline miss metadata. */
+    data class CustomFetchResult<T : Any>(
+        val payload: T?,
+        val performedRealNetworkRequest: Boolean = false,
+        val partialMissingSubTiles: Int = 0,
+        val missingReason: String? = null,
+        val errorCategory: String? = null,
+        val networkAttribution: MapRequestNetworkAttribution? = null
+    )
+
+    /** Atomic immutable provider configuration snapshot captured per in-flight reservation. */
+    data class ProviderConfig<T : Any>(
+        val allowKeylessCustomTile: Boolean = false,
+        val forbidNetworkFallback: Boolean = false,
+        val customFetcher: ((GeoCoordMath.QuantizedTileCell, Int, StyleMode) -> CustomFetchResult<T>)? = null
+    )
+
+    /** Verifiable outcome callback distinguishing real-time vs prefetch, real network vs cache hit, and actual network identity. */
+    data class TileFetchReceipt(
+        val isRealtime: Boolean,
+        val hit: Boolean,
+        val performedRealNetworkRequest: Boolean,
+        val partialMissingSubTiles: Int = 0,
+        val missingReason: String? = null,
+        val errorCategory: String? = null,
+        val uptimeSec: Double,
+        val requestPathGeneration: Long = 0L,
+        val networkAttribution: MapRequestNetworkAttribution? = null
+    )
+
     internal data class FetchOutcome<T : Any>(
         val payload: T,
-        val logicalTileSizePx: Int
+        val logicalTileSizePx: Int,
+        val performedRealNetworkRequest: Boolean = false,
+        val partialMissingSubTiles: Int = 0,
+        val networkAttribution: MapRequestNetworkAttribution? = null
     )
+
+    internal class OfflineTileMissingException(
+        val missingReason: String,
+        val performedRealNetworkRequest: Boolean = false,
+        val errorCategory: String = "offline_missing",
+        val networkAttribution: MapRequestNetworkAttribution? = null
+    ) : Exception(missingReason)
 
     internal data class CachedEntry<T : Any>(
         val cell: GeoCoordMath.QuantizedTileCell,
@@ -81,7 +123,7 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
             var future: Future<*>? = null
         )
 
-        private data class PendingSubmission(
+        private data class PendingSubmission<T : Any>(
             val key: String,
             val cell: GeoCoordMath.QuantizedTileCell,
             val sizePx: Int,
@@ -89,7 +131,9 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
             val apiKey: String,
             val generation: Long,
             val requestId: Long,
-            val isPrefetch: Boolean
+            val isPrefetch: Boolean,
+            val configSnapshot: ProviderConfig<T>,
+            val requestPathGeneration: Long
         )
 
         private val lock = Any()
@@ -102,8 +146,36 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
         private var lastApiKeyHash = 0
         private var activeTile: CachedEntry<T>? = null
         private var activeTileKey: String? = null
+        private var providerConfig: ProviderConfig<T> = ProviderConfig()
+        private var configAwareFetcher: ((GeoCoordMath.QuantizedTileCell, Int, StyleMode, String, ProviderConfig<T>, () -> Boolean) -> FetchOutcome<T>?)? = null
 
         var onLog: ((String) -> Unit)? = null
+        var onFetchReceipt: ((TileFetchReceipt) -> Unit)? = null
+        var pathGenerationProvider: (() -> Long)? = null
+
+        internal fun setConfigAwareFetcher(
+            fn: (GeoCoordMath.QuantizedTileCell, Int, StyleMode, String, ProviderConfig<T>, () -> Boolean) -> FetchOutcome<T>?
+        ) {
+            synchronized(lock) { configAwareFetcher = fn }
+        }
+
+        fun currentProviderConfig(): ProviderConfig<T> = synchronized(lock) { providerConfig }
+
+        /** Atomically swaps provider config + bumps generation + cancels in-flight + clears cache. */
+        fun updateProviderConfig(newConfig: ProviderConfig<T>) {
+            val toCancel = synchronized(lock) {
+                providerConfig = newConfig
+                generation++
+                val futures = inFlight.values.mapNotNull { it.future }
+                inFlight.clear()
+                cache.clear()
+                failedCooldownUntil.clear()
+                activeTile = null
+                activeTileKey = null
+                futures
+            }
+            toCancel.forEach { it.cancel(true) }
+        }
 
         fun inFlightCount(): Int = synchronized(lock) { inFlight.size }
 
@@ -139,7 +211,7 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
             val holdReachPx = computeHoldReachPx(reqSizePx, effectiveScale)
             val prefetchCells = computeApproachingPrefetchCells(gcjPoint, targetCell, reqGridStep)
 
-            val submissions = ArrayList<PendingSubmission>(maxConcurrentFetches)
+            val submissions = ArrayList<PendingSubmission<T>>(maxConcurrentFetches)
             var cancelledOld: List<Future<*>> = emptyList()
             val result: CachedEntry<T>? = synchronized(lock) {
                 if (lastApiKeyHash != 0 && lastApiKeyHash != keyHash) {
@@ -241,7 +313,7 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
             cleanKey: String,
             uptimeSec: Double,
             isPrefetch: Boolean,
-            outSubmissions: MutableList<PendingSubmission>
+            outSubmissions: MutableList<PendingSubmission<T>>
         ) {
             val existing = inFlight[key]
             if (existing != null) {
@@ -259,11 +331,13 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
             }
             val requestId = nextRequestId++
             val gen = generation
+            val cfgSnap = providerConfig
             inFlight[key] = InFlightEntry(
                 requestId = requestId,
                 generation = gen,
                 isPrefetch = isPrefetch
             )
+            val reqPathGen = pathGenerationProvider?.invoke() ?: 0L
             outSubmissions.add(
                 PendingSubmission(
                     key = key,
@@ -273,12 +347,14 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
                     apiKey = cleanKey,
                     generation = gen,
                     requestId = requestId,
-                    isPrefetch = isPrefetch
+                    isPrefetch = isPrefetch,
+                    configSnapshot = cfgSnap,
+                    requestPathGeneration = reqPathGen
                 )
             )
         }
 
-        private fun submitReservedTask(sub: PendingSubmission) {
+        private fun submitReservedTask(sub: PendingSubmission<T>) {
             val future = try {
                 executor.submit { executeFetch(sub) }
             } catch (t: Throwable) {
@@ -303,14 +379,35 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
             }
         }
 
-        private fun executeFetch(sub: PendingSubmission) {
+        private fun isSubmissionStillValid(sub: PendingSubmission<T>): Boolean {
+            if (Thread.currentThread().isInterrupted) return false
+            return synchronized(lock) {
+                generation == sub.generation && inFlight[sub.key]?.requestId == sub.requestId
+            }
+        }
+
+        private fun executeFetch(sub: PendingSubmission<T>) {
             try {
-                if (Thread.currentThread().isInterrupted) {
-                    synchronized(lock) { releaseReservationLocked(sub.key, sub.requestId) }
-                    return
+                // Guard against race between executor.submit() and Future registration when provider switches mid-flight!
+                val validAtStart = synchronized(lock) {
+                    val ok = !Thread.currentThread().isInterrupted &&
+                        generation == sub.generation &&
+                        inFlight[sub.key]?.requestId == sub.requestId
+                    if (!ok) {
+                        releaseReservationLocked(sub.key, sub.requestId)
+                    }
+                    ok
                 }
-                val outcome = fetcher(sub.cell, sub.sizePx, sub.styleMode, sub.apiKey)
-                if (Thread.currentThread().isInterrupted) {
+                if (!validAtStart) return
+
+                val aware = synchronized(lock) { configAwareFetcher }
+                val isStillValid: () -> Boolean = { isSubmissionStillValid(sub) }
+                val outcome = if (aware != null) {
+                    aware(sub.cell, sub.sizePx, sub.styleMode, sub.apiKey, sub.configSnapshot, isStillValid)
+                } else {
+                    if (!isStillValid()) null else fetcher(sub.cell, sub.sizePx, sub.styleMode, sub.apiKey)
+                }
+                if (!isStillValid()) {
                     synchronized(lock) { releaseReservationLocked(sub.key, sub.requestId) }
                     return
                 }
@@ -318,6 +415,7 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
                     throw AmapNavigationException("INCOMPLETE_TILE", "地图瓦片不完整或拉取失败")
                 }
 
+                var receiptToEmit: TileFetchReceipt? = null
                 synchronized(lock) {
                     val currentEntry = inFlight[sub.key]
                     val promotedToPrimary = if (currentEntry != null && currentEntry.requestId == sub.requestId) {
@@ -342,14 +440,31 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
                         activeTile = entry
                         activeTileKey = sub.key
                     }
+                    receiptToEmit = TileFetchReceipt(
+                        isRealtime = promotedToPrimary,
+                        hit = true,
+                        performedRealNetworkRequest = outcome.performedRealNetworkRequest,
+                        partialMissingSubTiles = outcome.partialMissingSubTiles,
+                        missingReason = null,
+                        errorCategory = null,
+                        uptimeSec = clockSec(),
+                        requestPathGeneration = sub.requestPathGeneration,
+                        networkAttribution = outcome.networkAttribution
+                    )
                 }
+                receiptToEmit?.let { onFetchReceipt?.invoke(it) }
             } catch (t: Throwable) {
                 if (t is InterruptedException || Thread.currentThread().isInterrupted) {
                     synchronized(lock) { releaseReservationLocked(sub.key, sub.requestId) }
                     return
                 }
                 val nowSec = clockSec()
+                var promotedToPrimary = !sub.isPrefetch
                 val shouldLog = synchronized(lock) {
+                    val currentEntry = inFlight[sub.key]
+                    if (currentEntry != null && currentEntry.requestId == sub.requestId) {
+                        promotedToPrimary = !currentEntry.isPrefetch
+                    }
                     releaseReservationLocked(sub.key, sub.requestId)
                     if (generation != sub.generation) return@synchronized false
                     failedCooldownUntil[sub.key] = nowSec + retryCooldownSec
@@ -357,7 +472,24 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
                     true
                 }
                 if (shouldLog) {
-                    val category = (t as? AmapNavigationException)?.diagnosticCategory ?: "tile_error"
+                    val offlineErr = t as? OfflineTileMissingException
+                    val category = offlineErr?.errorCategory
+                        ?: (t as? AmapNavigationException)?.diagnosticCategory
+                        ?: "tile_error"
+                    val realNet = offlineErr?.performedRealNetworkRequest
+                        ?: (!sub.configSnapshot.forbidNetworkFallback)
+                    onFetchReceipt?.invoke(
+                        TileFetchReceipt(
+                            isRealtime = promotedToPrimary,
+                            hit = false,
+                            performedRealNetworkRequest = realNet,
+                            missingReason = offlineErr?.missingReason ?: t.message,
+                            errorCategory = category,
+                            uptimeSec = nowSec,
+                            requestPathGeneration = sub.requestPathGeneration,
+                            networkAttribution = offlineErr?.networkAttribution
+                        )
+                    )
                     onLog?.invoke("暗黑街道底图加载降级（cell=${sub.key}, code=$category）")
                 }
             }
@@ -513,11 +645,53 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
             return result
         }
 
-        /** Finds a validated internet network so HTTPS map/route requests still succeed while on a no-internet dashboard AP. */
-        fun openInternetConnection(context: Context, url: URL): HttpURLConnection {
+        data class NetworkCandidateDescriptor(
+            val networkId: String,
+            val isWifi: Boolean,
+            val isCellular: Boolean,
+            val hasValidatedInternet: Boolean
+        )
+
+        data class OpenedInternetConnection(
+            val connection: HttpURLConnection,
+            val attribution: MapRequestNetworkAttribution
+        )
+
+        /**
+         * Pure-JVM deterministic network selector matching Android `openInternetConnectionWithAttribution`:
+         * selects `validatedWifi ?: cellularFallback ?: activeNetwork` and returns the ACTUAL chosen network's attribution.
+         */
+        internal fun selectInternetNetworkAttribution(
+            candidates: List<NetworkCandidateDescriptor>,
+            activeNetwork: NetworkCandidateDescriptor?
+        ): MapRequestNetworkAttribution {
+            var cellularFallback: NetworkCandidateDescriptor? = null
+            var validatedWifi: NetworkCandidateDescriptor? = null
+            for (c in candidates) {
+                if (!c.hasValidatedInternet) continue
+                if (c.isCellular) {
+                    cellularFallback = c
+                } else if (c.isWifi) {
+                    validatedWifi = c
+                }
+            }
+            val chosen = validatedWifi ?: cellularFallback ?: activeNetwork ?: return MapRequestNetworkAttribution(
+                transport = MapNetworkTransportKind.UNKNOWN,
+                networkId = null
+            )
+            val kind = when {
+                chosen.isWifi -> MapNetworkTransportKind.WIFI
+                chosen.isCellular -> MapNetworkTransportKind.CELLULAR
+                else -> MapNetworkTransportKind.OTHER
+            }
+            return MapRequestNetworkAttribution(transport = kind, networkId = chosen.networkId)
+        }
+
+        /** Finds a validated internet network and returns BOTH the connection and its verifiable transport/Network identity. */
+        fun openInternetConnectionWithAttribution(context: Context, url: URL): OpenedInternetConnection {
             val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             if (cm != null) {
-                val chosen: Network? = runCatching {
+                val chosenPair: Pair<Network, MapRequestNetworkAttribution>? = runCatching {
                     @Suppress("DEPRECATION")
                     val nets = cm.allNetworks
                     var cellularFallback: Network? = null
@@ -533,15 +707,37 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
                             validatedWifi = net
                         }
                     }
-                    validatedWifi ?: cellularFallback ?: cm.activeNetwork
+                    val chosen = validatedWifi ?: cellularFallback ?: cm.activeNetwork
+                    if (chosen != null) {
+                        val caps = cm.getNetworkCapabilities(chosen)
+                        val kind = when {
+                            caps == null -> MapNetworkTransportKind.UNKNOWN
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> MapNetworkTransportKind.WIFI
+                            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> MapNetworkTransportKind.CELLULAR
+                            else -> MapNetworkTransportKind.OTHER
+                        }
+                        chosen to MapRequestNetworkAttribution(
+                            transport = kind,
+                            networkId = chosen.networkHandle.toString()
+                        )
+                    } else null
                 }.getOrNull()
-                if (chosen != null) {
-                    val conn = runCatching { chosen.openConnection(url) as? HttpURLConnection }.getOrNull()
-                    if (conn != null) return conn
+                if (chosenPair != null) {
+                    val conn = runCatching { chosenPair.first.openConnection(url) as? HttpURLConnection }.getOrNull()
+                    if (conn != null) {
+                        return OpenedInternetConnection(conn, chosenPair.second)
+                    }
                 }
             }
-            return url.openConnection() as HttpURLConnection
+            return OpenedInternetConnection(
+                connection = url.openConnection() as HttpURLConnection,
+                attribution = MapRequestNetworkAttribution(MapNetworkTransportKind.UNKNOWN, null)
+            )
         }
+
+        /** Finds a validated internet network so HTTPS map/route requests still succeed while on a no-internet dashboard AP. */
+        fun openInternetConnection(context: Context, url: URL): HttpURLConnection =
+            openInternetConnectionWithAttribution(context, url).connection
 
         /** Decodes Amap's original daylight static map PNG into an uncompressed ARGB_8888 Bitmap. */
         fun decodeOriginalDaylight(bytes: ByteArray): Bitmap? {
@@ -618,9 +814,14 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
         }
     }
 
+    private val lastStaticRequestAttribution = ThreadLocal<MapRequestNetworkAttribution?>()
     private val client = AmapWebServiceClient(
         timeoutMs = 10_000,
-        connectionOpener = { url -> openInternetConnection(appContext, url) }
+        connectionOpener = { url ->
+            val opened = openInternetConnectionWithAttribution(appContext, url)
+            lastStaticRequestAttribution.set(opened.attribution)
+            opened.connection
+        }
     )
     private val executor = Executors.newFixedThreadPool(MAX_CONCURRENT_FETCHES) { r ->
         Thread(r, "NinebotDash-MapTiles").apply { isDaemon = true }
@@ -629,25 +830,77 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
         executor = executor,
         clockSec = { SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0 },
         isPayloadUsable = { !it.isRecycled },
-        fetcher = { cell, sizePx, styleMode, apiKey -> fetchBitmapOutcome(cell, sizePx, styleMode, apiKey) }
-    )
+        fetcher = { cell, sizePx, styleMode, apiKey ->
+            fetchBitmapOutcome(cell, sizePx, styleMode, apiKey, ProviderConfig()) { !Thread.currentThread().isInterrupted }
+        }
+    ).apply {
+        setConfigAwareFetcher { cell, sizePx, styleMode, apiKey, cfg, isStillValid ->
+            fetchBitmapOutcome(cell, sizePx, styleMode, apiKey, cfg, isStillValid)
+        }
+    }
 
     var onLog: ((String) -> Unit)? = null
         set(value) {
             field = value
             core.onLog = value
         }
-    @Volatile
+
+    var onFetchReceipt: ((TileFetchReceipt) -> Unit)? = null
+        set(value) {
+            field = value
+            core.onFetchReceipt = value
+        }
+
+    var pathGenerationProvider: (() -> Long)? = null
+        set(value) {
+            field = value
+            core.pathGenerationProvider = value
+        }
+
+    /** Atomically updates tile provider policy & fetcher, bumping generation and clearing stale cache/in-flight. */
+    fun updateProviderConfig(
+        allowKeylessCustomTile: Boolean,
+        forbidNetworkFallback: Boolean,
+        customFetcher: ((GeoCoordMath.QuantizedTileCell, Int, StyleMode) -> CustomFetchResult<Bitmap>)?
+    ) {
+        core.updateProviderConfig(
+            ProviderConfig(
+                allowKeylessCustomTile = allowKeylessCustomTile,
+                forbidNetworkFallback = forbidNetworkFallback,
+                customFetcher = customFetcher
+            )
+        )
+    }
+
+    /** Legacy compatibility shim delegating atomically to [updateProviderConfig]. */
     var customTileFetcher: ((GeoCoordMath.QuantizedTileCell, Int, StyleMode) -> Bitmap?)? = null
-    @Volatile
+        set(value) {
+            field = value
+            val cur = core.currentProviderConfig()
+            core.updateProviderConfig(
+                cur.copy(
+                    customFetcher = value?.let { fn ->
+                        { c, s, m -> CustomFetchResult(payload = fn(c, s, m), performedRealNetworkRequest = false) }
+                    }
+                )
+            )
+        }
+
+    /** Legacy compatibility shim delegating atomically to [updateProviderConfig]. */
     var allowKeylessCustomTile: Boolean = false
+        set(value) {
+            field = value
+            val cur = core.currentProviderConfig()
+            core.updateProviderConfig(cur.copy(allowKeylessCustomTile = value))
+        }
 
     fun clearCache() {
         core.clearCache()
     }
 
     fun canResolveTiles(apiKey: String): Boolean {
-        return canResolveTiles(apiKey, allowKeylessCustomTile, customTileFetcher != null)
+        val cfg = core.currentProviderConfig()
+        return canResolveTiles(apiKey, cfg.allowKeylessCustomTile, cfg.customFetcher != null)
     }
 
     fun resolveTile(
@@ -682,30 +935,87 @@ class AndroidDarkMapTileManager(private val appContext: Context) {
         cell: GeoCoordMath.QuantizedTileCell,
         sizePx: Int,
         styleMode: StyleMode,
-        apiKey: String
+        apiKey: String,
+        cfg: ProviderConfig<Bitmap>,
+        isStillValid: () -> Boolean
     ): FetchOutcome<Bitmap>? {
-        val customBmp = customTileFetcher?.invoke(cell, sizePx, styleMode)
-        if (Thread.currentThread().isInterrupted) return null
+        if (!isStillValid()) return null
+        val customRes = cfg.customFetcher?.invoke(cell, sizePx, styleMode)
+        if (!isStillValid()) return null
+        val customBmp = customRes?.payload
         val fromCustomFetcher = customBmp != null && !customBmp.isRecycled
-        val bmp = if (fromCustomFetcher) {
-            customBmp!!
-        } else {
-            if (apiKey.isEmpty()) {
-                throw AmapNavigationException("NO_API_KEY", "未配置高德 Key 且高清瓦片拉取失败")
-            }
-            val bytes = client.fetchStaticMapBytes(apiKey, cell.center, cell.zoom, sizePx)
-            if (Thread.currentThread().isInterrupted) return null
-            when (styleMode) {
-                StyleMode.DARK_COCKPIT -> decodeAndDarkStyle(bytes)
-                StyleMode.ORIGINAL_DAYLIGHT -> decodeOriginalDaylight(bytes)
-            } ?: throw AmapNavigationException("DECODE_ERROR", "地图服务返回格式异常，请稍后重试")
+        if (fromCustomFetcher) {
+            val actualTilePx = resolveCachedTileSizePx(
+                fromCustomFetcher = true,
+                requestedSizePx = sizePx,
+                bitmapWidth = customBmp!!.width,
+                bitmapHeight = customBmp.height
+            )
+            return FetchOutcome(
+                payload = customBmp,
+                logicalTileSizePx = actualTilePx,
+                performedRealNetworkRequest = customRes?.performedRealNetworkRequest == true,
+                partialMissingSubTiles = customRes?.partialMissingSubTiles ?: 0,
+                networkAttribution = customRes?.networkAttribution
+            )
         }
+        // Strict offline boundary: when forbidNetworkFallback is true (LOCAL_MBTILES), NEVER fall back to Amap HTTP!
+        if (cfg.forbidNetworkFallback) {
+            throw OfflineTileMissingException(
+                missingReason = customRes?.missingReason ?: "本地离线包缺少当前区域瓦片（已禁止静默联网）",
+                performedRealNetworkRequest = false,
+                errorCategory = customRes?.errorCategory ?: "offline_missing",
+                networkAttribution = null
+            )
+        }
+        if (apiKey.isEmpty()) {
+            throw OfflineTileMissingException(
+                missingReason = "未配置高德 Key 且高清瓦片拉取失败",
+                performedRealNetworkRequest = customRes?.performedRealNetworkRequest == true,
+                errorCategory = customRes?.errorCategory ?: "NO_API_KEY",
+                networkAttribution = customRes?.networkAttribution
+            )
+        }
+        // Re-verify generation/request validity right before online fallback HTTP call!
+        if (!isStillValid()) return null
+        lastStaticRequestAttribution.remove()
+        val bytes = try {
+            client.fetchStaticMapBytes(apiKey, cell.center, cell.zoom, sizePx)
+        } catch (t: Throwable) {
+            val staticAttr = lastStaticRequestAttribution.get()
+            lastStaticRequestAttribution.remove()
+            val cat = (t as? AmapNavigationException)?.diagnosticCategory ?: "tile_error"
+            throw OfflineTileMissingException(
+                missingReason = t.message ?: "地图瓦片拉取失败",
+                performedRealNetworkRequest = true,
+                errorCategory = cat,
+                networkAttribution = staticAttr
+            )
+        }
+        val staticAttr = lastStaticRequestAttribution.get()
+        lastStaticRequestAttribution.remove()
+        if (!isStillValid()) return null
+        val bmp = when (styleMode) {
+            StyleMode.DARK_COCKPIT -> decodeAndDarkStyle(bytes)
+            StyleMode.ORIGINAL_DAYLIGHT -> decodeOriginalDaylight(bytes)
+        } ?: throw OfflineTileMissingException(
+            missingReason = "地图服务返回格式异常，请稍后重试",
+            performedRealNetworkRequest = true,
+            errorCategory = "DECODE_ERROR",
+            networkAttribution = staticAttr
+        )
         val actualTilePx = resolveCachedTileSizePx(
-            fromCustomFetcher = fromCustomFetcher,
+            fromCustomFetcher = false,
             requestedSizePx = sizePx,
             bitmapWidth = bmp.width,
             bitmapHeight = bmp.height
         )
-        return FetchOutcome(payload = bmp, logicalTileSizePx = actualTilePx)
+        return FetchOutcome(
+            payload = bmp,
+            logicalTileSizePx = actualTilePx,
+            performedRealNetworkRequest = true,
+            partialMissingSubTiles = 0,
+            networkAttribution = staticAttr
+        )
     }
 }

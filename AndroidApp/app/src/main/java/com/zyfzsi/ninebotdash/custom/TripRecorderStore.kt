@@ -46,7 +46,8 @@ data class TripTrackPoint(
     val voltageV: Double? = null,
     val currentA: Double? = null,
     val socPercent: Int? = null,
-    val gearRaw: Int? = null
+    val gearRaw: Int? = null,
+    val horizontalAccuracyMeters: Double? = null
 ) {
     val hasValidCoordinate: Boolean
         get() = TripGeoMath.isValidCoordinate(latitude, longitude)
@@ -67,15 +68,120 @@ data class TripTrackPoint(
 }
 
 /**
- * Complete persisted ride record (summary + downsampled trajectory).
+ * Explicit segment boundary descriptor (1:1 Swift `TripSegmentDescriptor` wire schema).
+ * Populated for merged/split trips and multi-segment GPX/CSV imports; `null` for single-session trips.
+ */
+data class TripSegmentDescriptor(
+    val id: String = UUID.randomUUID().toString(),
+    val sourceTripId: String? = null,
+    val startedAt: Double,
+    val endedAt: Double,
+    val pointStartIndex: Int,
+    val pointCount: Int,
+    val distanceKm: Double,
+    val movingDurationSec: Double,
+    val stopGapBeforeSec: Double? = null
+) {
+    companion object {
+        fun buildFromSegmentIds(
+            points: List<TripTrackPoint>,
+            segmentIds: List<Int>
+        ): List<TripSegmentDescriptor>? {
+            if (points.isEmpty() || points.size != segmentIds.size) return null
+            val runs = mutableListOf<Pair<Int, Int>>() // (startIdx, count)
+            var runStart = 0
+            for (i in 1 until points.size) {
+                if (segmentIds[i] != segmentIds[i - 1]) {
+                    runs.add(runStart to (i - runStart))
+                    runStart = i
+                }
+            }
+            runs.add(runStart to (points.size - runStart))
+            if (runs.size <= 1) return null
+
+            val out = ArrayList<TripSegmentDescriptor>(runs.size)
+            var prevEndTs: Double? = null
+            runs.forEachIndexed { idx, (start, count) ->
+                val slice = points.subList(start, start + count)
+                val segStartTs = slice.first().timestamp
+                val segEndTs = max(segStartTs, slice.last().timestamp)
+                var distM = 0.0
+                var movingSec = 0.0
+                for (j in 1 until slice.size) {
+                    val a = slice[j - 1]
+                    val b = slice[j]
+                    val d = TripGeoMath.haversineMeters(a.latitude, a.longitude, b.latitude, b.longitude)
+                    if (d.isFinite() && d < 5000.0) distM += d
+                    val dt = b.timestamp - a.timestamp
+                    if (dt.isFinite() && dt > 0.0 && dt <= 60.0 && (b.validSpeedKmh ?: 0.0) >= 2.0) {
+                        movingSec += dt
+                    }
+                }
+                val gap = prevEndTs?.let { max(0.0, segStartTs - it) }
+                out.add(
+                    TripSegmentDescriptor(
+                        id = "seg-${idx + 1}",
+                        sourceTripId = null,
+                        startedAt = segStartTs,
+                        endedAt = segEndTs,
+                        pointStartIndex = start,
+                        pointCount = count,
+                        distanceKm = distM / 1000.0,
+                        movingDurationSec = movingSec,
+                        stopGapBeforeSec = gap
+                    )
+                )
+                prevEndTs = segEndTs
+            }
+            return out
+        }
+    }
+}
+
+/**
+ * Edit provenance metadata (1:1 Swift `TripEditLineage` wire schema).
+ */
+data class TripEditLineage(
+    val editId: String,
+    val kind: String,
+    val editedAt: Double,
+    val sourceTripIds: List<String> = emptyList(),
+    val siblingResultIds: List<String> = emptyList(),
+    val splitTimestamp: Double? = null,
+    val partIndex: Int? = null,
+    val restoredFromTripId: String? = null
+)
+
+/**
+ * Complete persisted ride record (summary + downsampled trajectory + optional Swift-compatible segments/editLineage).
  * Exact 1:1 port of iOS `RecordedTrip`.
  */
 data class RecordedTrip(
     val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
     val summary: CustomTripArchiveSummary,
-    val trackPoints: List<TripTrackPoint>
+    val trackPoints: List<TripTrackPoint>,
+    val segments: List<TripSegmentDescriptor>? = null,
+    val editLineage: TripEditLineage? = null
 ) {
     val id: String get() = summary.id
+
+    /**
+     * Returns disjoint track point segments honoring explicit [segments] boundaries when present and valid.
+     */
+    fun segmentedTrackPoints(): List<List<TripTrackPoint>> {
+        val segs = segments?.takeIf { it.isNotEmpty() } ?: return listOf(trackPoints)
+        val out = ArrayList<List<TripTrackPoint>>(segs.size)
+        val total = trackPoints.size.toLong()
+        for (seg in segs) {
+            val start = seg.pointStartIndex
+            val count = seg.pointCount
+            val endLong = start.toLong() + count.toLong()
+            if (start >= 0 && count > 0 && endLong <= total) {
+                out.add(trackPoints.subList(start, endLong.toInt()))
+            }
+        }
+        return if (out.isNotEmpty()) out else listOf(trackPoints)
+    }
 
     fun updatingNote(
         note: String?,
@@ -238,7 +344,7 @@ object TripExportFormatter {
         trip.summary.bmsConsumedAhDelta?.takeIf { it.isFinite() }?.let {
             metaExt.add("      <nd:bms_consumed_ah_delta>${fmt(it, 3)}</nd:bms_consumed_ah_delta>")
         }
-        trip.summary.note?.takeIf { it.isNotEmpty() }?.let {
+        trip.summary.note?.trim()?.takeIf { it.isNotEmpty() }?.let {
             metaExt.add("      <nd:note>${xmlEscape(it)}</nd:note>")
         }
         if (metaExt.isNotEmpty()) {
@@ -249,7 +355,9 @@ object TripExportFormatter {
         sb.append("  </metadata>\n")
         sb.append("  <trk>\n")
         sb.append("    <name>").append(name).append("</name>\n")
-        val segments = TripGeoMath.splitIntoValidCoordinateSegments(trip.trackPoints)
+        val segments = trip.segmentedTrackPoints().flatMap { seg ->
+            TripGeoMath.splitIntoValidCoordinateSegments(seg)
+        }
         if (segments.isEmpty()) {
             sb.append("    <trkseg>\n")
             sb.append("    </trkseg>\n")
@@ -339,6 +447,321 @@ object TripExportFormatter {
             sb.append('\n')
         }
         return sb.toString()
+    }
+
+    /**
+     * F06: Fail-closed privacy-masked GPX 1.1 export.
+     * - Fails closed when [policy.isStorageHealthy] is false or when masking removes all valid segments.
+     * - Emits each surviving contiguous segment as an independent `<trkseg>` (zero chords across privacy circles).
+     * - Adds `<nd:privacy_masked>true</nd:privacy_masked>` in metadata extensions when masking is active,
+     *   never leaking privacy zone names or coordinates.
+     */
+    fun exportMaskedGPXResult(
+        trip: RecordedTrip,
+        policy: com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy,
+        title: String? = null
+    ): Result<String> {
+        if (!policy.isStorageHealthy) {
+            return Result.failure(
+                com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.StorageUnavailable(
+                    policy.storageFailureReason ?: "隐私区存储不可用"
+                )
+            )
+        }
+        // F06: Compute whole-trip fixed start/end 300m circles ONCE across the entire trip's valid points
+        // so that segment 2 passing within 50m of segment 1's start point is strictly masked even if >300m
+        // from segment 2's own endpoints.
+        val wholeTripValidPoints = trip.trackPoints.filter {
+            TripGeoMath.isValidCoordinate(it.latitude, it.longitude)
+        }
+        val fixedEndpointZones = mutableListOf<com.zyfzsi.ninebotdash.core.custom.PrivacyZone>()
+        val appliedWholeStartEnd = policy.maskStartEndRegion && wholeTripValidPoints.isNotEmpty()
+        if (appliedWholeStartEnd) {
+            val firstPt = wholeTripValidPoints.first()
+            val lastPt = wholeTripValidPoints.last()
+            fixedEndpointZones.add(
+                com.zyfzsi.ninebotdash.core.custom.PrivacyZone(
+                    id = "__trip_start_mask__",
+                    name = "start",
+                    centerLatitude = firstPt.latitude,
+                    centerLongitude = firstPt.longitude,
+                    radiusMeters = policy.startEndRadiusMeters,
+                    isEnabled = true
+                )
+            )
+            fixedEndpointZones.add(
+                com.zyfzsi.ninebotdash.core.custom.PrivacyZone(
+                    id = "__trip_end_mask__",
+                    name = "end",
+                    centerLatitude = lastPt.latitude,
+                    centerLongitude = lastPt.longitude,
+                    radiusMeters = policy.startEndRadiusMeters,
+                    isEnabled = true
+                )
+            )
+        }
+        val perSegmentPolicy = policy.copy(
+            maskStartEndRegion = false,
+            customZones = policy.customZones + fixedEndpointZones
+        )
+        val rawSegments = trip.segmentedTrackPoints()
+        val allMaskedSegments = mutableListOf<List<TripTrackPoint>>()
+        var totalValid = 0
+        var surviving = 0
+        var blocked = false
+        val activeUserZoneCount = policy.activeCustomZones.size
+        for (seg in rawSegments) {
+            val m = com.zyfzsi.ninebotdash.core.custom.RideSharePrivacyHelper.maskedSegmentsGeneric(
+                points = seg,
+                latitudeSelector = { it.latitude },
+                longitudeSelector = { it.longitude },
+                policy = perSegmentPolicy
+            )
+            if (m.blockedByStorageFailure) {
+                blocked = true
+                break
+            }
+            totalValid += m.totalValidPointCount
+            surviving += m.survivingPointCount
+            allMaskedSegments.addAll(m.segments)
+        }
+        if (blocked) {
+            return Result.failure(
+                com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.StorageUnavailable(
+                    policy.storageFailureReason ?: "隐私区存储不可用"
+                )
+            )
+        }
+        if (totalValid == 0) {
+            return Result.failure(com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.NoValidTrackPoints)
+        }
+        if (surviving == 0 || allMaskedSegments.isEmpty()) {
+            return Result.failure(com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.EntireRouteHidden)
+        }
+        val masked = com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedTrackResult(
+            segments = allMaskedSegments,
+            removedPointCount = max(0, totalValid - surviving),
+            totalValidPointCount = totalValid,
+            appliedStartEndMask = appliedWholeStartEnd,
+            appliedCustomZoneCount = activeUserZoneCount,
+            blockedByStorageFailure = false
+        )
+
+        val name = xmlEscape(title ?: "九号骑行记录 ${fmt(trip.summary.distanceKm, 2)} km")
+        val avgWhText = trip.summary.avgWhPerKm?.takeIf { it.isFinite() }?.let { "${fmt(it, 1)} Wh/km" } ?: "--"
+        val desc = xmlEscape(
+            "里程 ${fmt(trip.summary.distanceKm, 2)} km · 均速 ${fmt(trip.summary.avgSpeedKmh, 1)} km/h · 极速 ${fmt(trip.summary.maxSpeedKmh, 1)} km/h · 能耗 $avgWhText"
+        )
+
+        val sb = StringBuilder(masked.survivingPointCount * 220 + 512)
+        sb.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n")
+        sb.append("<gpx version=\"1.1\" creator=\"NinebotDash9hao\" xmlns=\"http://www.topografix.com/GPX/1/1\" xmlns:nd=\"https://github.com/qbqb14159/NinebotDash9hao/gpx/1\">\n")
+        sb.append("  <metadata>\n")
+        sb.append("    <name>").append(name).append("</name>\n")
+        sb.append("    <desc>").append(desc).append("</desc>\n")
+        sb.append("    <time>").append(iso8601UTC(trip.summary.startedAt)).append("</time>\n")
+        val metaExt = mutableListOf<String>()
+        if (policy.hasActiveMasking) {
+            metaExt.add("      <nd:privacy_masked>true</nd:privacy_masked>")
+        }
+        trip.summary.movingDurationSec?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:moving_duration_sec>${fmt(it, 1)}</nd:moving_duration_sec>")
+        }
+        trip.summary.movingAvgSpeedKmh?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:moving_avg_speed_kmh>${fmt(it, 2)}</nd:moving_avg_speed_kmh>")
+        }
+        trip.summary.elevationGainMeters?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:elevation_gain_m>${fmt(it, 1)}</nd:elevation_gain_m>")
+        }
+        trip.summary.elevationLossMeters?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:elevation_loss_m>${fmt(it, 1)}</nd:elevation_loss_m>")
+        }
+        trip.summary.startSocPercent?.let {
+            metaExt.add("      <nd:start_soc_pct>$it</nd:start_soc_pct>")
+        }
+        trip.summary.endSocPercent?.let {
+            metaExt.add("      <nd:end_soc_pct>$it</nd:end_soc_pct>")
+        }
+        trip.summary.bmsConsumedAhDelta?.takeIf { it.isFinite() }?.let {
+            metaExt.add("      <nd:bms_consumed_ah_delta>${fmt(it, 3)}</nd:bms_consumed_ah_delta>")
+        }
+        // F06: Public masked GPX export MUST NEVER include free-text `note` (may contain home/work address).
+        if (metaExt.isNotEmpty()) {
+            sb.append("    <extensions>\n")
+            for (line in metaExt) sb.append(line).append('\n')
+            sb.append("    </extensions>\n")
+        }
+        sb.append("  </metadata>\n")
+        sb.append("  <trk>\n")
+        sb.append("    <name>").append(name).append("</name>\n")
+        for (segment in masked.segments) {
+            sb.append("    <trkseg>\n")
+            for (pt in segment) {
+                sb.append("      <trkpt lat=\"").append(fmt(pt.latitude, 6))
+                    .append("\" lon=\"").append(fmt(pt.longitude, 6)).append("\">\n")
+                if (pt.altitudeMeters.isFinite()) {
+                    sb.append("        <ele>").append(fmt(pt.altitudeMeters, 1)).append("</ele>\n")
+                }
+                sb.append("        <time>").append(iso8601UTC(pt.timestamp)).append("</time>\n")
+                val extLines = ArrayList<String>(7)
+                pt.validSpeedKmh?.let {
+                    extLines.add("          <nd:speed_kmh>${fmt(it, 2)}</nd:speed_kmh>")
+                }
+                pt.powerWatts?.takeIf { it.isFinite() }?.let {
+                    extLines.add("          <nd:power_w>${fmt(it, 1)}</nd:power_w>")
+                }
+                pt.cellDeltaMv?.takeIf { it >= 0 }?.let {
+                    extLines.add("          <nd:cell_delta_mv>$it</nd:cell_delta_mv>")
+                }
+                pt.voltageV?.takeIf { it.isFinite() }?.let {
+                    extLines.add("          <nd:voltage_v>${fmt(it, 2)}</nd:voltage_v>")
+                }
+                pt.currentA?.takeIf { it.isFinite() }?.let {
+                    extLines.add("          <nd:current_a>${fmt(it, 2)}</nd:current_a>")
+                }
+                pt.socPercent?.let {
+                    extLines.add("          <nd:soc_pct>$it</nd:soc_pct>")
+                }
+                pt.gearRaw?.let {
+                    extLines.add("          <nd:gear_raw>$it</nd:gear_raw>")
+                }
+                if (extLines.isNotEmpty()) {
+                    sb.append("        <extensions>\n")
+                    for (line in extLines) sb.append(line).append('\n')
+                    sb.append("        </extensions>\n")
+                }
+                sb.append("      </trkpt>\n")
+            }
+            sb.append("    </trkseg>\n")
+        }
+        sb.append("  </trk>\n")
+        sb.append("</gpx>\n")
+        return Result.success(sb.toString())
+    }
+
+    /**
+     * F06: Fail-closed privacy-masked CSV export with `segment_index` column so masked gaps are explicit.
+     */
+    fun exportMaskedCSVResult(
+        trip: RecordedTrip,
+        policy: com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy,
+        includeExtendedV2Columns: Boolean = false
+    ): Result<String> {
+        if (!policy.isStorageHealthy) {
+            return Result.failure(
+                com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.StorageUnavailable(
+                    policy.storageFailureReason ?: "隐私区存储不可用"
+                )
+            )
+        }
+        // F06: Apply whole-trip fixed start/end 300m circles across ALL segments so multi-segment CSV
+        // never leaks the original trip's start/end through another segment passing nearby.
+        val wholeTripValidPoints = trip.trackPoints.filter {
+            TripGeoMath.isValidCoordinate(it.latitude, it.longitude)
+        }
+        val fixedEndpointZones = mutableListOf<com.zyfzsi.ninebotdash.core.custom.PrivacyZone>()
+        if (policy.maskStartEndRegion && wholeTripValidPoints.isNotEmpty()) {
+            val firstPt = wholeTripValidPoints.first()
+            val lastPt = wholeTripValidPoints.last()
+            fixedEndpointZones.add(
+                com.zyfzsi.ninebotdash.core.custom.PrivacyZone(
+                    id = "__trip_start_mask__",
+                    name = "start",
+                    centerLatitude = firstPt.latitude,
+                    centerLongitude = firstPt.longitude,
+                    radiusMeters = policy.startEndRadiusMeters,
+                    isEnabled = true
+                )
+            )
+            fixedEndpointZones.add(
+                com.zyfzsi.ninebotdash.core.custom.PrivacyZone(
+                    id = "__trip_end_mask__",
+                    name = "end",
+                    centerLatitude = lastPt.latitude,
+                    centerLongitude = lastPt.longitude,
+                    radiusMeters = policy.startEndRadiusMeters,
+                    isEnabled = true
+                )
+            )
+        }
+        val perSegmentPolicy = policy.copy(
+            maskStartEndRegion = false,
+            customZones = policy.customZones + fixedEndpointZones
+        )
+        val rawSegments = trip.segmentedTrackPoints()
+        val maskedSegments = mutableListOf<List<TripTrackPoint>>()
+        var totalValid = 0
+        var surviving = 0
+        var blocked = false
+        for (seg in rawSegments) {
+            val m = com.zyfzsi.ninebotdash.core.custom.RideSharePrivacyHelper.maskedSegmentsGeneric(
+                points = seg,
+                latitudeSelector = { it.latitude },
+                longitudeSelector = { it.longitude },
+                policy = perSegmentPolicy
+            )
+            if (m.blockedByStorageFailure) {
+                blocked = true
+                break
+            }
+            totalValid += m.totalValidPointCount
+            surviving += m.survivingPointCount
+            maskedSegments.addAll(m.segments)
+        }
+        if (blocked) {
+            return Result.failure(
+                com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.StorageUnavailable(
+                    policy.storageFailureReason ?: "隐私区存储不可用"
+                )
+            )
+        }
+        if (totalValid == 0) {
+            return Result.failure(com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.NoValidTrackPoints)
+        }
+        if (surviving == 0 || maskedSegments.isEmpty()) {
+            return Result.failure(com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.EntireRouteHidden)
+        }
+
+        val sb = StringBuilder(surviving * 120 + 160)
+        if (includeExtendedV2Columns) {
+            sb.append("segment_index,timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv,voltage_v,current_a,soc_pct,gear_raw\n")
+        } else {
+            sb.append("segment_index,timestamp_iso,timestamp_unix,latitude,longitude,altitude_m,speed_kmh,power_w,cell_delta_mv\n")
+        }
+        maskedSegments.forEachIndexed { segIdx, segment ->
+            val segNumber = segIdx + 1
+            for (pt in segment) {
+                val iso = iso8601UTC(pt.timestamp)
+                val unix = if (pt.timestamp.isFinite()) fmt(pt.timestamp, 3) else "0.000"
+                val lat = fmt(pt.latitude, 6)
+                val lon = fmt(pt.longitude, 6)
+                val alt = if (pt.altitudeMeters.isFinite()) fmt(pt.altitudeMeters, 1) else ""
+                val spd = pt.validSpeedKmh?.let { fmt(it, 2) } ?: ""
+                val pwr = pt.powerWatts?.takeIf { it.isFinite() }?.let { fmt(it, 1) } ?: ""
+                val dmv = pt.cellDeltaMv?.let { max(0, it).toString() } ?: ""
+                sb.append(segNumber).append(',')
+                    .append(iso).append(',')
+                    .append(unix).append(',')
+                    .append(lat).append(',')
+                    .append(lon).append(',')
+                    .append(alt).append(',')
+                    .append(spd).append(',')
+                    .append(pwr).append(',')
+                    .append(dmv)
+                if (includeExtendedV2Columns) {
+                    val volt = pt.voltageV?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: ""
+                    val curr = pt.currentA?.takeIf { it.isFinite() }?.let { fmt(it, 2) } ?: ""
+                    val soc = pt.socPercent?.toString() ?: ""
+                    val gear = pt.gearRaw?.toString() ?: ""
+                    sb.append(',').append(volt)
+                        .append(',').append(curr)
+                        .append(',').append(soc)
+                        .append(',').append(gear)
+                }
+                sb.append('\n')
+            }
+        }
+        return Result.success(sb.toString())
     }
 
     fun makeSummaryCSV(trip: RecordedTrip): String {
@@ -765,10 +1188,20 @@ enum class SyncStoreWriteOutcome {
     SKIPPED_LOCAL_CORRUPTED
 }
 
+/** F07 R2/R3: Structured error for lock-protected full-local-digest conditional trip mutations. */
+sealed class ConditionalTripWriteError(message: String) : Exception(message) {
+    data class AlreadyExists(val tripId: String) : ConditionalTripWriteError("行程已存在：$tripId")
+    data class NotFound(val tripId: String) : ConditionalTripWriteError("行程不存在：$tripId")
+    data class DigestMismatch(val expected: String, val actual: String) :
+        ConditionalTripWriteError("本地行程内容已变化（预期摘要 $expected，实际 $actual）")
+    data class Corrupted(val reason: String) : ConditionalTripWriteError("本地行程文件已损坏：$reason")
+    data class IOFailure(val error: TripPersistenceError) : ConditionalTripWriteError(error.userFacingMessage)
+}
+
 /**
  * Per-trip JSON file store for the Riding Blackbox (#6).
  * Pure Kotlin JSON codec (zero `org.json` dependency so JVM unit tests run reliably).
- * 1:1 port of iOS `TripRecorderStore` (Stage 2A Rev 5 Follow-up + Rev 2 CAS).
+ * 1:1 port of iOS `TripRecorderStore` (Stage 2A Rev 5 Follow-up + Rev 2 CAS + F07 R1/R2/R3).
  */
 class TripRecorderStore(
     val storageDir: File,
@@ -780,6 +1213,8 @@ class TripRecorderStore(
     private val fileSystem: TripFileSystem get() = underlyingFileSystem
     private var mutationRevision: Long = 0L
     private val sessionMutationRevision = HashMap<String, Long>()
+    /** F07 R1: Tracks legacy duplicate paths whose cleanup failed after canonical v2 write succeeded. */
+    private val pendingLegacyCleanupByTripId = HashMap<String, MutableSet<String>>()
 
     @Volatile
     var onTripSaved: ((RecordedTrip) -> Unit)? = null
@@ -788,6 +1223,54 @@ class TripRecorderStore(
     var onTripDeleted: ((String) -> Unit)? = null
 
     val quarantineDir: File get() = File(storageDir, "Quarantine")
+
+    fun pendingLegacyCleanupPaths(tripId: String): Set<String> = synchronized(lock) {
+        pendingLegacyCleanupByTripId[tripId]?.toSet() ?: emptySet()
+    }
+
+    /** Retries cleaning up any previously failed legacy duplicate files for [tripId] (or all trips when null). */
+    fun retryPendingLegacyCleanup(tripId: String? = null): Int = synchronized(lock) {
+        val targetIds = if (tripId != null) listOf(tripId) else pendingLegacyCleanupByTripId.keys.toList()
+        var cleaned = 0
+        for (sid in targetIds) {
+            val canonicalFile = canonicalV2FileLocked(sid)
+            if (fileSystem.probeFileExistence(canonicalFile) != FileExistenceOutcome.Exists) continue
+            val paths = pendingLegacyCleanupByTripId[sid] ?: continue
+            val remaining = HashSet<String>()
+            for (path in paths) {
+                val legacyFile = File(path)
+                if (legacyFile.name == canonicalFile.name) continue
+                val belongsToSid = try {
+                    val raw = fileSystem.readData(legacyFile)
+                    decodeSummaryHeader(raw)?.id == sid || decodeValidTrip(raw)?.id == sid
+                } catch (t: Throwable) {
+                    if (TripPersistenceError.isFileNotFoundError(t)) {
+                        cleaned += 1
+                        continue
+                    }
+                    remaining.add(path)
+                    continue
+                }
+                if (!belongsToSid) continue
+                try {
+                    fileSystem.removeItem(legacyFile)
+                    cleaned += 1
+                } catch (t: Throwable) {
+                    if (TripPersistenceError.isFileNotFoundError(t)) {
+                        cleaned += 1
+                    } else {
+                        remaining.add(path)
+                    }
+                }
+            }
+            if (remaining.isEmpty()) {
+                pendingLegacyCleanupByTripId.remove(sid)
+            } else {
+                pendingLegacyCleanupByTripId[sid] = remaining
+            }
+        }
+        cleaned
+    }
 
     private fun bumpRevisionLocked(sessionId: String): Long {
         mutationRevision += 1L
@@ -803,14 +1286,144 @@ class TripRecorderStore(
     private fun saveLocked(trip: RecordedTrip): File {
         try {
             fileSystem.createDirectory(storageDir, fileProtection = true)
-            val target = fileForTripLocked(trip.summary)
+            val target = canonicalV2FileLocked(trip.id)
             val json = TripJsonCodec.encodeRecordedTrip(trip)
             fileSystem.writeAtomic(json.toByteArray(Charsets.UTF_8), target, fileProtection = true)
             bumpRevisionLocked(trip.id)
+            cleanupLegacyDuplicatesLocked(trip.id, canonicalFile = target)
             return target
         } catch (t: Throwable) {
             throw TripPersistenceError.classify(t)
         }
+    }
+
+    private fun cleanupLegacyDuplicatesLocked(sessionId: String, canonicalFile: File) {
+        val files = try {
+            fileSystem.contentsOfDirectory(storageDir)
+        } catch (_: Throwable) {
+            return
+        }
+        val targetPrefix = sessionId.take(8)
+        for (file in files) {
+            if (!file.extension.equals("json", ignoreCase = true)) continue
+            if (file.name == canonicalFile.name) continue
+            val prefixHint = extractStandardSessionIdPrefix(file)
+            if (prefixHint != null && prefixHint != targetPrefix && !file.name.contains(sessionId)) continue
+            val data = try {
+                fileSystem.readData(file)
+            } catch (t: Throwable) {
+                if (!TripPersistenceError.isFileNotFoundError(t)) {
+                    pendingLegacyCleanupByTripId.getOrPut(sessionId) { HashSet() }.add(file.absolutePath)
+                }
+                continue
+            }
+            val matchesTarget = decodeSummaryHeader(data)?.let { it.id == sessionId }
+                ?: decodeValidTrip(data)?.let { it.id == sessionId }
+                ?: false
+            if (matchesTarget) {
+                try {
+                    fileSystem.removeItem(file)
+                    pendingLegacyCleanupByTripId[sessionId]?.remove(file.absolutePath)
+                } catch (t: Throwable) {
+                    if (!TripPersistenceError.isFileNotFoundError(t)) {
+                        pendingLegacyCleanupByTripId.getOrPut(sessionId) { HashSet() }.add(file.absolutePath)
+                    }
+                }
+            }
+        }
+        if (pendingLegacyCleanupByTripId[sessionId]?.isEmpty() == true) {
+            pendingLegacyCleanupByTripId.remove(sessionId)
+        }
+    }
+
+    fun saveIfNotExists(
+        trip: RecordedTrip,
+        bypassMinimumDistance: Boolean = false,
+        notifySyncHooks: Boolean = true
+    ): Result<File> {
+        if (!bypassMinimumDistance && trip.summary.distanceKm < minDistanceKm) {
+            return Result.failure(ConditionalTripWriteError.IOFailure(TripPersistenceError.IOFailed("行程里程低于最小归档阈值")))
+        }
+        val savedResult = synchronized(lock) {
+            when (val existing = findValidFormalTripLocked(trip.id)) {
+                is TripFileReadOutcome.Valid -> return@synchronized Result.failure<File>(ConditionalTripWriteError.AlreadyExists(trip.id))
+                is TripFileReadOutcome.Corrupted -> return@synchronized Result.failure<File>(ConditionalTripWriteError.Corrupted(existing.reason))
+                is TripFileReadOutcome.IOFailure -> return@synchronized Result.failure<File>(ConditionalTripWriteError.IOFailure(existing.error))
+                is TripFileReadOutcome.NotFound -> Unit
+            }
+            try {
+                Result.success(saveLocked(trip))
+            } catch (e: TripPersistenceError) {
+                Result.failure(ConditionalTripWriteError.IOFailure(e))
+            }
+        }
+        if (savedResult.isSuccess && notifySyncHooks) {
+            onTripSaved?.invoke(trip)
+        }
+        return savedResult
+    }
+
+    fun saveIfMatchingLocalDigest(
+        trip: RecordedTrip,
+        expectedLocalDigest: String,
+        bypassMinimumDistance: Boolean = false,
+        notifySyncHooks: Boolean = true
+    ): Result<File> {
+        if (!bypassMinimumDistance && trip.summary.distanceKm < minDistanceKm) {
+            return Result.failure(ConditionalTripWriteError.IOFailure(TripPersistenceError.IOFailed("行程里程低于最小归档阈值")))
+        }
+        val savedResult = synchronized(lock) {
+            when (val existing = findValidFormalTripLocked(trip.id)) {
+                is TripFileReadOutcome.NotFound -> return@synchronized Result.failure<File>(ConditionalTripWriteError.NotFound(trip.id))
+                is TripFileReadOutcome.Corrupted -> return@synchronized Result.failure<File>(ConditionalTripWriteError.Corrupted(existing.reason))
+                is TripFileReadOutcome.IOFailure -> return@synchronized Result.failure<File>(ConditionalTripWriteError.IOFailure(existing.error))
+                is TripFileReadOutcome.Valid -> {
+                    val actualDigest = localPersistenceDigestHexThrowing(existing.value)
+                    if (actualDigest != expectedLocalDigest) {
+                        return@synchronized Result.failure<File>(ConditionalTripWriteError.DigestMismatch(expectedLocalDigest, actualDigest))
+                    }
+                }
+            }
+            try {
+                Result.success(saveLocked(trip))
+            } catch (e: TripPersistenceError) {
+                Result.failure(ConditionalTripWriteError.IOFailure(e))
+            }
+        }
+        if (savedResult.isSuccess && notifySyncHooks) {
+            onTripSaved?.invoke(trip)
+        }
+        return savedResult
+    }
+
+    fun deleteIfMatchingLocalDigest(
+        tripId: String,
+        expectedLocalDigest: String,
+        notifySyncHooks: Boolean = false
+    ): Result<Unit> {
+        val deleteResult = synchronized(lock) {
+            when (val existing = findValidFormalTripLocked(tripId)) {
+                is TripFileReadOutcome.NotFound -> return@synchronized Result.success(Unit)
+                is TripFileReadOutcome.Corrupted -> return@synchronized Result.failure<Unit>(ConditionalTripWriteError.Corrupted(existing.reason))
+                is TripFileReadOutcome.IOFailure -> return@synchronized Result.failure<Unit>(ConditionalTripWriteError.IOFailure(existing.error))
+                is TripFileReadOutcome.Valid -> {
+                    val actualDigest = localPersistenceDigestHexThrowing(existing.value)
+                    if (actualDigest != expectedLocalDigest) {
+                        return@synchronized Result.failure<Unit>(ConditionalTripWriteError.DigestMismatch(expectedLocalDigest, actualDigest))
+                    }
+                }
+            }
+            try {
+                deleteLocked(tripId)
+                Result.success(Unit)
+            } catch (e: TripPersistenceError) {
+                Result.failure(ConditionalTripWriteError.IOFailure(e))
+            }
+        }
+        if (deleteResult.isSuccess && notifySyncHooks) {
+            onTripDeleted?.invoke(tripId)
+        }
+        return deleteResult
     }
 
     /** Persists a [RecordedTrip] atomically. Returns `null` if shorter than [minDistanceKm]. */
@@ -830,6 +1443,17 @@ class TripRecorderStore(
             onTripSaved?.invoke(trip)
         }
         return savedFile
+    }
+
+    /**
+     * F07: Publishes committed trips to sync hooks (`onTripSaved`) strictly AFTER a restore
+     * transaction has durably persisted `.committed` and released its restore lease.
+     */
+    fun notifySyncHooksForCommittedTrips(trips: List<RecordedTrip>) {
+        val hook = onTripSaved ?: return
+        for (trip in trips) {
+            hook.invoke(trip)
+        }
     }
 
     /**
@@ -967,11 +1591,17 @@ class TripRecorderStore(
             val trip = decodeValidTrip(data)
             if (trip != null) {
                 val existing = validMap[trip.id]
-                if (existing == null ||
-                    trip.trackPoints.size > existing.trip.trackPoints.size ||
-                    (trip.trackPoints.size == existing.trip.trackPoints.size &&
-                        trip.summary.endedAt > existing.trip.summary.endedAt)
-                ) {
+                val newIsCanonical = isCanonicalV2FileName(file.name, trip.id)
+                val existingIsCanonical = existing != null && isCanonicalV2FileName(existing.file.name, trip.id)
+                val shouldReplace = when {
+                    existing == null -> true
+                    newIsCanonical && !existingIsCanonical -> true
+                    !newIsCanonical && existingIsCanonical -> false
+                    else -> trip.trackPoints.size > existing.trip.trackPoints.size ||
+                        (trip.trackPoints.size == existing.trip.trackPoints.size &&
+                            trip.summary.endedAt > existing.trip.summary.endedAt)
+                }
+                if (shouldReplace) {
                     validMap[trip.id] = FormalTripScanResult.ValidEntry(trip = trip, file = file)
                 }
             } else {
@@ -1029,6 +1659,7 @@ class TripRecorderStore(
         }
 
         var bestMatch: RecordedTrip? = null
+        var bestMatchIsCanonical = false
         var candidateIOFailure: TripPersistenceError? = null
         var directCorruptedReason: String? = null
 
@@ -1054,12 +1685,18 @@ class TripRecorderStore(
                 val fullTrip = decodeValidTrip(data, expectedSessionId = sessionId)
                 if (fullTrip != null) {
                     val existing = bestMatch
-                    if (existing == null ||
-                        fullTrip.trackPoints.size > existing.trackPoints.size ||
-                        (fullTrip.trackPoints.size == existing.trackPoints.size &&
-                            fullTrip.summary.endedAt > existing.summary.endedAt)
-                    ) {
+                    val newIsCanonical = isCanonicalV2FileName(file.name, sessionId)
+                    val shouldReplace = when {
+                        existing == null -> true
+                        newIsCanonical && !bestMatchIsCanonical -> true
+                        !newIsCanonical && bestMatchIsCanonical -> false
+                        else -> fullTrip.trackPoints.size > existing.trackPoints.size ||
+                            (fullTrip.trackPoints.size == existing.trackPoints.size &&
+                                fullTrip.summary.endedAt > existing.summary.endedAt)
+                    }
+                    if (shouldReplace) {
                         bestMatch = fullTrip
+                        bestMatchIsCanonical = newIsCanonical
                     }
                 } else if (isDirectCandidate && directCorruptedReason == null) {
                     directCorruptedReason = "正式行程文件（${file.name}）完整校验失败"
@@ -1146,8 +1783,11 @@ class TripRecorderStore(
         }
 
         val orderedCandidates = directCandidates + legacyNonStandardCandidates
+        val legacyMatches = mutableListOf<File>()
+        val canonicalMatches = mutableListOf<File>()
         var candidateIOFailure: TripPersistenceError? = null
 
+        // Pass 1: Read & classify all candidates FIRST (fail-closed if any candidate read fails to prevent resurrection).
         for (file in orderedCandidates) {
             val data = try {
                 fileSystem.readData(file)
@@ -1164,12 +1804,10 @@ class TripRecorderStore(
                 ?: false
 
             if (matchesTarget) {
-                try {
-                    fileSystem.removeItem(file)
-                } catch (t: Throwable) {
-                    if (!TripPersistenceError.isFileNotFoundError(t)) {
-                        throw TripPersistenceError.classify(t)
-                    }
+                if (isCanonicalV2FileName(file.name, tripId)) {
+                    canonicalMatches.add(file)
+                } else {
+                    legacyMatches.add(file)
                 }
             }
         }
@@ -1177,6 +1815,19 @@ class TripRecorderStore(
         if (candidateIOFailure != null) {
             throw candidateIOFailure
         }
+
+        // Pass 2 (F07 R1): Delete legacy files FIRST, then canonical v2 file LAST.
+        for (file in legacyMatches + canonicalMatches) {
+            try {
+                fileSystem.removeItem(file)
+                pendingLegacyCleanupByTripId[tripId]?.remove(file.absolutePath)
+            } catch (t: Throwable) {
+                if (!TripPersistenceError.isFileNotFoundError(t)) {
+                    throw TripPersistenceError.classify(t)
+                }
+            }
+        }
+        pendingLegacyCleanupByTripId.remove(tripId)
         bumpRevisionLocked(tripId)
     }
 
@@ -1277,17 +1928,81 @@ class TripRecorderStore(
         }
     }
 
-    fun fileForTrip(summary: CustomTripArchiveSummary): File = synchronized(lock) {
-        fileForTripLocked(summary)
+    /** F06: Fail-closed privacy-masked GPX 1.1 file export. */
+    fun exportMaskedGPXFile(
+        trip: RecordedTrip,
+        policy: com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy,
+        exportDir: File,
+        title: String? = null
+    ): Result<File> {
+        val content = TripExportFormatter.exportMaskedGPXResult(trip, policy, title)
+            .getOrElse { return Result.failure(it) }
+        return runCatching {
+            fileSystem.createDirectory(exportDir, fileProtection = false)
+            val target = File(exportDir, TripExportFormatter.suggestedFileName(trip, "gpx"))
+            fileSystem.writeAtomic(content.toByteArray(Charsets.UTF_8), target, fileProtection = false)
+            target
+        }.recoverCatching { throw TripPersistenceError.classify(it) }
     }
 
-    private fun fileForTripLocked(summary: CustomTripArchiveSummary): File {
-        val prefix = summary.id.take(8)
-        return File(storageDir, "trip_${summary.startedAt.toLong()}_$prefix.json")
+    /** F06: Fail-closed privacy-masked CSV file export. */
+    fun exportMaskedCSVFile(
+        trip: RecordedTrip,
+        policy: com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy,
+        exportDir: File,
+        includeExtendedV2Columns: Boolean = false
+    ): Result<File> {
+        val content = TripExportFormatter.exportMaskedCSVResult(trip, policy, includeExtendedV2Columns)
+            .getOrElse { return Result.failure(it) }
+        return runCatching {
+            fileSystem.createDirectory(exportDir, fileProtection = false)
+            val target = File(exportDir, TripExportFormatter.suggestedFileName(trip, "csv"))
+            fileSystem.writeAtomic(content.toByteArray(Charsets.UTF_8), target, fileProtection = false)
+            target
+        }.recoverCatching { throw TripPersistenceError.classify(it) }
+    }
+
+    fun fileForTrip(summary: CustomTripArchiveSummary): File = synchronized(lock) {
+        canonicalV2FileLocked(summary.id)
+    }
+
+    private fun canonicalV2FileLocked(sessionId: String): File {
+        return File(storageDir, canonicalV2FileName(sessionId))
     }
 
     companion object {
         const val DEFAULT_MINIMUM_DISTANCE_KM: Double = 0.10
+
+        /** F07 R1: Canonical v2 filename `trip_id_<safePrefix8>_<sha256Hex16>.json` (independent of startedAt). */
+        fun canonicalV2FileName(sessionId: String): String {
+            val safePrefix = sessionId.take(8).map { ch ->
+                if (ch.isLetterOrDigit() || ch == '-') ch else '_'
+            }.joinToString("").ifEmpty { "id" }
+            val hash16 = sha256Hex(sessionId.toByteArray(Charsets.UTF_8)).take(16)
+            return "trip_id_${safePrefix}_$hash16.json"
+        }
+
+        fun isCanonicalV2FileName(fileName: String, sessionId: String): Boolean {
+            return fileName == canonicalV2FileName(sessionId)
+        }
+
+        fun sha256Hex(data: ByteArray): String {
+            val md = java.security.MessageDigest.getInstance("SHA-256")
+            return md.digest(data).joinToString("") { "%02x".format(it) }
+        }
+
+        /**
+         * F07 R2/R3: Full local persistence digest covering EVERY persisted field of [RecordedTrip].
+         * Strictly distinct from `NDTRIP-CANON-V2` cloud hash (which intentionally omits local-only fields).
+         */
+        fun localPersistenceDigestHexThrowing(trip: RecordedTrip): String {
+            val encoded = TripJsonCodec.encodeRecordedTrip(trip)
+            return sha256Hex(encoded.toByteArray(Charsets.UTF_8))
+        }
+
+        fun localPersistenceDigestHex(trip: RecordedTrip): String {
+            return localPersistenceDigestHexThrowing(trip)
+        }
 
         /** Strict validation of a trip summary's identity, timestamps, and numeric integrity. */
         fun isValidSummary(summary: CustomTripArchiveSummary): Boolean {
@@ -1324,6 +2039,18 @@ class TripRecorderStore(
                 }
                 pt.powerWatts?.let { if (!it.isFinite()) return false }
             }
+            trip.segments?.let { segs ->
+                val totalPoints = trip.trackPoints.size.toLong()
+                for (seg in segs) {
+                    if (seg.id.trim().isEmpty()) return false
+                    if (!seg.startedAt.isFinite() || !seg.endedAt.isFinite() || seg.endedAt < seg.startedAt) return false
+                    if (!seg.distanceKm.isFinite() || seg.distanceKm < 0.0) return false
+                    if (!seg.movingDurationSec.isFinite() || seg.movingDurationSec < 0.0) return false
+                    if (seg.pointStartIndex < 0 || seg.pointCount <= 0) return false
+                    val endLong = seg.pointStartIndex.toLong() + seg.pointCount.toLong()
+                    if (endLong > totalPoints) return false
+                }
+            }
             return true
         }
 
@@ -1342,11 +2069,21 @@ class TripRecorderStore(
         internal fun extractSessionIdPrefixHint(file: File): String? = extractStandardSessionIdPrefix(file)
 
         /**
-         * Returns the `<prefix>` component only when the filename strictly matches standard
-         * `trip_<digits>_<prefix>.json` naming. Returns `null` for legacy/non-standard `.json` files.
+         * Returns the `<prefix>` component when the filename matches EITHER canonical v2
+         * `trip_id_<prefix>_<hash16>.json` OR legacy `trip_<digits>_<prefix>.json`.
+         * Returns `null` for non-standard `.json` files.
          */
         internal fun extractStandardSessionIdPrefix(file: File): String? {
             val base = file.nameWithoutExtension
+            if (base.startsWith("trip_id_")) {
+                val rest = base.removePrefix("trip_id_")
+                val lastUnderscore = rest.lastIndexOf('_')
+                if (lastUnderscore > 0 && rest.length - lastUnderscore - 1 == 16) {
+                    val prefix = rest.substring(0, lastUnderscore)
+                    if (prefix.isNotEmpty()) return prefix
+                }
+                return null
+            }
             val parts = base.split('_')
             if (parts.size != 3 ||
                 parts[0] != "trip" ||
@@ -1402,6 +2139,9 @@ internal object TripJsonCodec {
         sb.append("  \"schemaVersion\": ").append(meta.schemaVersion).append(",\n")
         sb.append("  \"sessionId\": ").append(escStr(meta.sessionId)).append(",\n")
         sb.append("  \"startedAt\": ").append(fmtNum(meta.startedAt, 4)).append(",\n")
+        if (meta.vehicleKey != null) {
+            sb.append("  \"vehicleKey\": ").append(optStr(meta.vehicleKey)).append(",\n")
+        }
         sb.append("  \"vehicleOdometerCheckDeltaKm\": ").append(fmtNum(meta.vehicleOdometerCheckDeltaKm, 4)).append("\n")
         sb.append("}\n")
         return sb.toString()
@@ -1446,7 +2186,44 @@ internal object TripJsonCodec {
             }
             sb.append(inner)
         }
-        sb.append("]\n")
+        val segs = trip.segments
+        val lin = trip.editLineage
+        sb.append("]")
+        if (segs != null) {
+            sb.append(",\n").append(inner).append("\"segments\": [")
+            segs.forEachIndexed { idx, seg ->
+                if (idx > 0) sb.append(',')
+                sb.append('{')
+                sb.append("\"id\":").append(escStr(seg.id)).append(',')
+                seg.sourceTripId?.let { sb.append("\"sourceTripId\":").append(escStr(it)).append(',') }
+                sb.append("\"startedAt\":").append(fmtNum(seg.startedAt, 4)).append(',')
+                sb.append("\"endedAt\":").append(fmtNum(seg.endedAt, 4)).append(',')
+                sb.append("\"pointStartIndex\":").append(seg.pointStartIndex).append(',')
+                sb.append("\"pointCount\":").append(seg.pointCount).append(',')
+                sb.append("\"distanceKm\":").append(fmtNum(seg.distanceKm, 4)).append(',')
+                sb.append("\"movingDurationSec\":").append(fmtNum(seg.movingDurationSec, 4))
+                seg.stopGapBeforeSec?.takeIf { it.isFinite() }?.let {
+                    sb.append(",\"stopGapBeforeSec\":").append(fmtNum(it, 4))
+                }
+                sb.append('}')
+            }
+            sb.append(']')
+        }
+        if (lin != null) {
+            sb.append(",\n").append(inner).append("\"editLineage\": {")
+            sb.append("\"editId\":").append(escStr(lin.editId)).append(',')
+            sb.append("\"kind\":").append(escStr(lin.kind)).append(',')
+            sb.append("\"editedAt\":").append(fmtNum(lin.editedAt, 4)).append(',')
+            sb.append("\"sourceTripIds\":[").append(lin.sourceTripIds.joinToString(",") { escStr(it) }).append("],")
+            sb.append("\"siblingResultIds\":[").append(lin.siblingResultIds.joinToString(",") { escStr(it) }).append("]")
+            lin.splitTimestamp?.takeIf { it.isFinite() }?.let {
+                sb.append(",\"splitTimestamp\":").append(fmtNum(it, 4))
+            }
+            lin.partIndex?.let { sb.append(",\"partIndex\":").append(it) }
+            lin.restoredFromTripId?.let { sb.append(",\"restoredFromTripId\":").append(escStr(it)) }
+            sb.append('}')
+        }
+        sb.append("\n")
         sb.append(indent).append('}')
     }
 
@@ -1543,6 +2320,9 @@ internal object TripJsonCodec {
         sb.append("\"cellDeltaMv\":").append(pt.cellDeltaMv?.toString() ?: "null").append(',')
         sb.append("\"currentA\":").append(optNum(pt.currentA, 2)).append(',')
         sb.append("\"gearRaw\":").append(pt.gearRaw?.toString() ?: "null").append(',')
+        pt.horizontalAccuracyMeters?.takeIf { it.isFinite() && it >= 0.0 }?.let {
+            sb.append("\"horizontalAccuracyMeters\":").append(fmtNum(it, 2)).append(',')
+        }
         sb.append("\"latitude\":").append(fmtNum(pt.latitude, 6)).append(',')
         sb.append("\"longitude\":").append(fmtNum(pt.longitude, 6)).append(',')
         sb.append("\"powerWatts\":").append(optNum(pt.powerWatts, 1)).append(',')
@@ -1588,6 +2368,9 @@ internal object TripJsonCodec {
         sb.append(inner).append("\"startVoltageV\": ").append(optNum(s.startVoltageV, 3)).append(",\n")
         sb.append(inner).append("\"startedAt\": ").append(fmtNum(s.startedAt, 4)).append(",\n")
         sb.append(inner).append("\"updatedAt\": ").append(optNum(s.updatedAt, 4)).append(",\n")
+        if (s.vehicleKey != null) {
+            sb.append(inner).append("\"vehicleKey\": ").append(optStr(s.vehicleKey)).append(",\n")
+        }
         sb.append(inner).append("\"weatherText\": ").append(optStr(s.weatherText)).append("\n")
         sb.append(indent).append('}')
     }
@@ -1681,6 +2464,7 @@ internal object TripJsonCodec {
             maxMosTempC = (m["maxMosTempC"] as? Number)?.toDouble(),
             vehicleOdometerCheckDeltaKm = (m["vehicleOdometerCheckDeltaKm"] as? Number)?.toDouble() ?: 0.0,
             deviceId = m["deviceId"] as? String,
+            vehicleKey = m["vehicleKey"] as? String,
             checkpointSequence = checkpointSequence
         )
     }
@@ -1730,7 +2514,71 @@ internal object TripJsonCodec {
             val pt = mapToTrackPoint(ptMap) ?: return null
             points.add(pt)
         }
-        return RecordedTrip(schemaVersion = schema, summary = summary, trackPoints = points)
+        val rawSegmentsValue = root["segments"]
+        val segments: List<TripSegmentDescriptor>? = if (rawSegmentsValue == null) {
+            null
+        } else {
+            val rawSegments = rawSegmentsValue as? List<Any?> ?: return null
+            val parsedSegs = ArrayList<TripSegmentDescriptor>(rawSegments.size)
+            val totalPoints = points.size.toLong()
+            for (segObj in rawSegments) {
+                val m = segObj as? Map<String, Any?> ?: return null
+                val id = (m["id"] as? String)?.takeIf { it.isNotBlank() } ?: return null
+                val startedAt = (m["startedAt"] as? Number)?.toDouble() ?: return null
+                val endedAt = (m["endedAt"] as? Number)?.toDouble() ?: return null
+                if (!startedAt.isFinite() || !endedAt.isFinite() || endedAt < startedAt) return null
+                val startNum = (m["pointStartIndex"] as? Number)?.toLong() ?: return null
+                val countNum = (m["pointCount"] as? Number)?.toLong() ?: return null
+                if (startNum < 0L || countNum <= 0L || startNum > Int.MAX_VALUE.toLong() || countNum > Int.MAX_VALUE.toLong()) {
+                    return null
+                }
+                if (startNum + countNum > totalPoints) return null
+                val distanceKm = (m["distanceKm"] as? Number)?.toDouble() ?: 0.0
+                val movingDurationSec = (m["movingDurationSec"] as? Number)?.toDouble() ?: 0.0
+                if (!distanceKm.isFinite() || distanceKm < 0.0 || !movingDurationSec.isFinite() || movingDurationSec < 0.0) {
+                    return null
+                }
+                val stopGap = (m["stopGapBeforeSec"] as? Number)?.toDouble()
+                if (stopGap != null && (!stopGap.isFinite() || stopGap < 0.0)) return null
+                parsedSegs.add(
+                    TripSegmentDescriptor(
+                        id = id,
+                        sourceTripId = m["sourceTripId"] as? String,
+                        startedAt = startedAt,
+                        endedAt = endedAt,
+                        pointStartIndex = startNum.toInt(),
+                        pointCount = countNum.toInt(),
+                        distanceKm = distanceKm,
+                        movingDurationSec = movingDurationSec,
+                        stopGapBeforeSec = stopGap
+                    )
+                )
+            }
+            parsedSegs
+        }
+        val linObj = root["editLineage"] as? Map<String, Any?>
+        val editLineage = linObj?.let { m ->
+            val editId = m["editId"] as? String ?: return@let null
+            val kind = m["kind"] as? String ?: return@let null
+            val editedAt = (m["editedAt"] as? Number)?.toDouble() ?: return@let null
+            TripEditLineage(
+                editId = editId,
+                kind = kind,
+                editedAt = editedAt,
+                sourceTripIds = (m["sourceTripIds"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+                siblingResultIds = (m["siblingResultIds"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList(),
+                splitTimestamp = (m["splitTimestamp"] as? Number)?.toDouble(),
+                partIndex = (m["partIndex"] as? Number)?.toInt(),
+                restoredFromTripId = m["restoredFromTripId"] as? String
+            )
+        }
+        return RecordedTrip(
+            schemaVersion = schema,
+            summary = summary,
+            trackPoints = points,
+            segments = segments,
+            editLineage = editLineage
+        )
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1807,7 +2655,8 @@ internal object TripJsonCodec {
             ambientTempC = (m["ambientTempC"] as? Number)?.toDouble(),
             bmsConsumedAhDelta = (m["bmsConsumedAhDelta"] as? Number)?.toDouble(),
             note = m["note"] as? String,
-            updatedAt = (m["updatedAt"] as? Number)?.toDouble()
+            updatedAt = (m["updatedAt"] as? Number)?.toDouble(),
+            vehicleKey = m["vehicleKey"] as? String
         )
     }
 
@@ -1827,7 +2676,8 @@ internal object TripJsonCodec {
             voltageV = (m["voltageV"] as? Number)?.toDouble(),
             currentA = (m["currentA"] as? Number)?.toDouble(),
             socPercent = (m["socPercent"] as? Number)?.toInt(),
-            gearRaw = (m["gearRaw"] as? Number)?.toInt()
+            gearRaw = (m["gearRaw"] as? Number)?.toInt(),
+            horizontalAccuracyMeters = (m["horizontalAccuracyMeters"] as? Number)?.toDouble()?.takeIf { it.isFinite() && it >= 0.0 }
         )
     }
 

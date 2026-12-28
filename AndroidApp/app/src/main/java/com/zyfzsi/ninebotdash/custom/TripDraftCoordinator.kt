@@ -35,6 +35,7 @@ data class TripDraftMeta(
     val maxMosTempC: Double? = null,
     val vehicleOdometerCheckDeltaKm: Double = 0.0,
     val deviceId: String? = null,
+    val vehicleKey: String? = null,
     val checkpointSequence: Int
 ) {
     val isValid: Boolean
@@ -86,7 +87,8 @@ data class TripDraftMeta(
             maxCellDeltaMv = maxCellDeltaMv,
             maxCellTempC = maxCellTempC,
             maxMosTempC = maxMosTempC,
-            archiveReason = reason
+            archiveReason = reason,
+            vehicleKey = vehicleKey
         )
     }
 
@@ -193,7 +195,10 @@ data class TripRecoveryReport(
     val recoverableDrafts: List<RecoverableTripDraft>,
     val pendingFailedTrips: List<PendingRetryTripRecord>,
     val quarantinedArtifacts: List<QuarantinedTripArtifact>,
-    val errors: List<String> = emptyList()
+    val errors: List<String> = emptyList(),
+    val validFormalTripIds: Set<String> = emptySet(),
+    val uncertainSessionIds: Set<String> = emptySet(),
+    val hasGlobalUncertainty: Boolean = false
 )
 
 /** Configuration for [TripDraftCoordinator]. */
@@ -304,13 +309,17 @@ class TripDraftCoordinator(
     private val callbackLock = Any()
     private var _onStateChanged: ((TripPersistenceCoordinatorState) -> Unit)? = null
     private var _onTripSaved: ((RecordedTrip) -> Unit)? = null
+    private var _onDraftDiscarded: ((String) -> Unit)? = null
+    private var _markerDetachHook: ((String) -> Result<Int>)? = null
     private var _cloudDeletionHooks: CloudDeletionTransactionHooks? = null
 
     val draftsRootDir: File get() = File(recorderStore.storageDir, "Drafts")
     val pendingRetriesRootDir: File get() = File(recorderStore.storageDir, "PendingRetries")
     val deletedMarkersRootDir: File get() = File(recorderStore.storageDir, "Deleted")
+    val draftDiscardsRootDir: File get() = File(recorderStore.storageDir, "DraftDiscards")
 
     fun deletedMarkerFile(sessionId: String): File = File(deletedMarkersRootDir, "$sessionId.deleted")
+    fun draftDiscardMarkerFile(sessionId: String): File = File(draftDiscardsRootDir, "$sessionId.draftdiscard")
     fun draftDirectory(sessionId: String): File = File(draftsRootDir, sessionId)
     fun draftMetaFile(sessionId: String): File = File(draftDirectory(sessionId), "meta.json")
     fun draftTrackFile(sessionId: String): File = File(draftDirectory(sessionId), "track.jsonl")
@@ -324,6 +333,30 @@ class TripDraftCoordinator(
         synchronized(callbackLock) { _onTripSaved = handler }
     }
 
+    fun setOnDraftDiscarded(handler: ((String) -> Unit)?) {
+        synchronized(callbackLock) { _onDraftDiscarded = handler }
+    }
+
+    /**
+     * F04: Synchronous transactional hook invoked BEFORE removing `Deleted/<sessionId>.deleted`
+     * on whole-trip discard, short-trip discard, orphan-draft discard, and startup Step-0 recovery.
+     * NEVER invoked when formal trip or independent pending retry is preserved.
+     */
+    fun setMarkerDetachHook(handler: ((String) -> Result<Int>)?) {
+        synchronized(callbackLock) { _markerDetachHook = handler }
+    }
+
+    private fun detachMarkersIfHookedOnIOQueue(sessionId: String): TripPersistenceError? {
+        val hook = synchronized(callbackLock) { _markerDetachHook } ?: return null
+        val res = try {
+            hook(sessionId)
+        } catch (t: Throwable) {
+            return TripPersistenceError.classify(t)
+        }
+        val err = res.exceptionOrNull() ?: return null
+        return TripPersistenceError.classify(err)
+    }
+
     fun setCloudDeletionTransactionHooks(hooks: CloudDeletionTransactionHooks?) {
         synchronized(callbackLock) { _cloudDeletionHooks = hooks }
     }
@@ -334,7 +367,11 @@ class TripDraftCoordinator(
             handleSessionDirty(sessionId = sessionId, unflushedCount = unflushedCount)
         }
         sessionHub.setOnShortSessionDiscarded { sessionId ->
-            discardDraftAsync(sessionId = sessionId)
+            discardDraftAsync(sessionId = sessionId) { res ->
+                if (res.isSuccess) {
+                    synchronized(callbackLock) { _onDraftDiscarded }?.invoke(sessionId)
+                }
+            }
         }
         ioExecutor.execute {
             startPeriodicTimerOnIOQueue()
@@ -594,6 +631,7 @@ class TripDraftCoordinator(
                 maxMosTempC = snapshot.maxMosTempC,
                 vehicleOdometerCheckDeltaKm = snapshot.vehicleOdometerCheckDeltaKm,
                 deviceId = snapshot.deviceId,
+                vehicleKey = snapshot.vehicleKey,
                 checkpointSequence = newWatermark
             )
             val metaBytes = TripJsonCodec.encodeTripDraftMeta(meta).toByteArray(Charsets.UTF_8)
@@ -1369,7 +1407,10 @@ class TripDraftCoordinator(
                     recoverableDrafts = recoverableDraftsBySessionId.values.sortedByDescending { it.startedAt },
                     pendingFailedTrips = pendingRetryRecordsBySessionId.values.sortedByDescending { it.createdAt },
                     quarantinedArtifacts = emptyList(),
-                    errors = recoveryErrors
+                    errors = recoveryErrors,
+                    validFormalTripIds = emptySet(),
+                    uncertainSessionIds = uncertainHighPrioritySessionIds.toSet(),
+                    hasGlobalUncertainty = true
                 )
             }
             is LocalDeletionMarkerScanOutcome.Scanned -> {
@@ -1419,12 +1460,20 @@ class TripDraftCoordinator(
                         }
                     }
 
+                    // F04: Detach any remaining live manual markers for this discarded session BEFORE removing Deleted/<id>.deleted.
+                    var markerDetachError: TripPersistenceError? = null
                     if (formalDeleteError == null && auxErr == null && outboxPromoteError == null) {
+                        markerDetachError = detachMarkersIfHookedOnIOQueue(deletedSid)
+                    }
+
+                    if (formalDeleteError == null && auxErr == null && outboxPromoteError == null && markerDetachError == null) {
                         removeDeletionTombstoneOnIOQueue(deletedSid)
                         cleanedRedundantIds.add(deletedSid)
                     } else {
-                        val cleanupErr = formalDeleteError ?: auxErr ?: outboxPromoteError!!
-                        val msg = if (outboxPromoteError != null && formalDeleteError == null && auxErr == null) {
+                        val cleanupErr = formalDeleteError ?: auxErr ?: outboxPromoteError ?: markerDetachError!!
+                        val msg = if (markerDetachError != null && formalDeleteError == null && auxErr == null && outboxPromoteError == null) {
+                            "已放弃行程的手动打点解绑未完成（已保留删除标记，故障解除重启后将继续补偿）：${deletionErrorDetail(markerDetachError)}"
+                        } else if (outboxPromoteError != null && formalDeleteError == null && auxErr == null) {
                             "已提交删除的云同步事务晋升失败（已保留删除标记，后续重启或同步将继续补提）：${deletionErrorDetail(cleanupErr)}"
                         } else {
                             "已提交删除的行程补清未完成（已记录防恢复删除标记，后续重启或重试将继续补清）：${deletionErrorDetail(cleanupErr)}"
@@ -1434,6 +1483,156 @@ class TripDraftCoordinator(
                             recoveryIOErrorMessage = msg
                         }
                     }
+                }
+            }
+        }
+
+        // Step 0b: Recover interrupted orphan/short-trip draft discards (`DraftDiscards/<sessionId>.draftdiscard`).
+        // Strictly isolated from whole-trip `Deleted/`: NEVER deletes formal trips or PendingRetries,
+        // NEVER touches existing whole-trip `Deleted/` markers, and re-arbitrates Priority 1 / Priority 2 before detaching markers.
+        var draftDiscardGlobalUncertainty = false
+        when (val draftDiscardDirProbe = fileSystem.probeFileExistence(draftDiscardsRootDir)) {
+            is FileExistenceOutcome.NotFound -> Unit
+            is FileExistenceOutcome.IOFailure -> {
+                draftDiscardGlobalUncertainty = true
+                val msg = "孤立草稿清理目录读取失败，已保留现场：${deletionErrorDetail(draftDiscardDirProbe.error)}"
+                recoveryErrors.add(msg)
+                if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+            }
+            is FileExistenceOutcome.Exists -> {
+                val entriesResult = try {
+                    Result.success(fileSystem.contentsOfDirectory(draftDiscardsRootDir))
+                } catch (t: Throwable) {
+                    Result.failure(TripPersistenceError.classify(t))
+                }
+                val entries = entriesResult.getOrElse { err ->
+                    draftDiscardGlobalUncertainty = true
+                    val pErr = err as? TripPersistenceError ?: TripPersistenceError.classify(err)
+                    val msg = "孤立草稿清理目录遍历失败，已保留现场：${deletionErrorDetail(pErr)}"
+                    recoveryErrors.add(msg)
+                    if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                    emptyList()
+                }
+                for (file in entries.sortedBy { it.name }) {
+                    if (!file.name.endsWith(".draftdiscard")) continue
+                    val stem = file.name.removeSuffix(".draftdiscard")
+                    if (stem.isBlank()) continue
+                    val sid = try {
+                        val raw = fileSystem.readData(file).toString(Charsets.UTF_8)
+                        val obj = TripJsonCodec.parseJsonObject(raw)
+                        val parsedSid = obj?.get("sessionId") as? String
+                        if (parsedSid.isNullOrBlank()) {
+                            throw java.io.IOException("Invalid draftdiscard marker: missing sessionId")
+                        }
+                        parsedSid
+                    } catch (t: Throwable) {
+                        uncertainHighPrioritySessionIds.add(stem)
+                        val pErr = TripPersistenceError.classify(t)
+                        val msg = "孤立草稿清理标记读取异常（${file.name}），已保留现场：${deletionErrorDetail(pErr)}"
+                        recoveryErrors.add(msg)
+                        if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                        continue
+                    }
+
+                    // If whole-trip Deleted/ owns this sessionId, never interfere with whole-trip marker or logic.
+                    if (deletedSessionIds.contains(sid) || failedMarkerSessionIds.contains(sid)) {
+                        if (cleanedRedundantIds.contains(sid) && !failedMarkerSessionIds.contains(sid)) {
+                            removeDraftDiscardMarkerOnIOQueue(sid)
+                        }
+                        continue
+                    }
+
+                    // Re-arbitrate Priority 1: Formal trip
+                    when (val formalOutcome = recorderStore.findValidFormalTrip(sid)) {
+                        is TripFileReadOutcome.IOFailure -> {
+                            uncertainHighPrioritySessionIds.add(sid)
+                            val msg = "孤立草稿恢复受阻：正式行程暂不可读，已保留证据（${formalOutcome.error.userFacingMessage}）"
+                            recoveryErrors.add(msg)
+                            if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                            continue
+                        }
+                        is TripFileReadOutcome.Valid -> {
+                            // Formal trip exists -> NEVER delete formal trip, NEVER detach markers! Only clean redundant draft.
+                            val draftCleanErr = removeDraftDirBestEffortStrictOnIOQueue(sid)
+                            if (draftCleanErr != null) {
+                                val msg = "正式行程已存在，冗余草稿补清失败（已保留草稿清理标记）：${deletionErrorDetail(draftCleanErr)}"
+                                recoveryErrors.add(msg)
+                                if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                            } else {
+                                removeDraftDiscardMarkerOnIOQueue(sid)
+                                cleanedRedundantIds.add(sid)
+                            }
+                            continue
+                        }
+                        is TripFileReadOutcome.Corrupted -> {
+                            // Corrupted formal file present -> do NOT delete it and do NOT detach markers until resolved.
+                            uncertainHighPrioritySessionIds.add(sid)
+                            val msg = "孤立草稿恢复受阻：检测到损坏的正式行程文件，已保留现场与打点"
+                            recoveryErrors.add(msg)
+                            if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                            continue
+                        }
+                        is TripFileReadOutcome.NotFound -> Unit
+                    }
+
+                    // Re-arbitrate Priority 2: PendingRetry
+                    when (val pendingOutcome = readPendingRetryRecordOnIOQueue(sid)) {
+                        is TripFileReadOutcome.IOFailure -> {
+                            uncertainHighPrioritySessionIds.add(sid)
+                            val msg = "孤立草稿恢复受阻：待重试副本暂不可读，已保留证据（${pendingOutcome.error.userFacingMessage}）"
+                            recoveryErrors.add(msg)
+                            if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                            continue
+                        }
+                        is TripFileReadOutcome.Valid -> {
+                            // PendingRetry exists -> NEVER delete PendingRetry, NEVER detach markers!
+                            val dependsOnDraft = (pendingOutcome.value.frozenPacket?.lastFlushedSequence ?: 0) > 0
+                            if (dependsOnDraft) {
+                                // PendingRetry depends on draft track -> keep draft intact & retire invalid orphan-discard intent.
+                                removeDraftDiscardMarkerOnIOQueue(sid)
+                            } else {
+                                // Independent PendingRetry -> only remove redundant draft, keep PendingRetry & markers intact.
+                                val draftCleanErr = removeDraftDirBestEffortStrictOnIOQueue(sid)
+                                if (draftCleanErr != null) {
+                                    val msg = "独立待重试副本已存在，冗余草稿补清失败（已保留草稿清理标记）：${deletionErrorDetail(draftCleanErr)}"
+                                    recoveryErrors.add(msg)
+                                    if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                                } else {
+                                    removeDraftDiscardMarkerOnIOQueue(sid)
+                                    cleanedRedundantIds.add(sid)
+                                }
+                            }
+                            continue
+                        }
+                        is TripFileReadOutcome.Corrupted -> {
+                            uncertainHighPrioritySessionIds.add(sid)
+                            val msg = "孤立草稿恢复受阻：检测到损坏的待重试文件，已保留现场与打点"
+                            recoveryErrors.add(msg)
+                            if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                            continue
+                        }
+                        is TripFileReadOutcome.NotFound -> Unit
+                    }
+
+                    // Confirmed true orphan draft (no formal trip and no PendingRetry):
+                    val draftCleanErr = removeDraftDirBestEffortStrictOnIOQueue(sid)
+                    if (draftCleanErr != null) {
+                        val msg = "孤立草稿补清失败（已保留恢复标记）：${deletionErrorDetail(draftCleanErr)}"
+                        recoveryErrors.add(msg)
+                        if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                        continue
+                    }
+
+                    val detachErr = detachMarkersIfHookedOnIOQueue(sid)
+                    if (detachErr != null) {
+                        val msg = "孤立草稿打点解绑未完成（已保留草稿恢复标记，故障解除重启后将继续补偿）：${deletionErrorDetail(detachErr)}"
+                        recoveryErrors.add(msg)
+                        if (recoveryIOErrorMessage == null) recoveryIOErrorMessage = msg
+                        continue
+                    }
+
+                    removeDraftDiscardMarkerOnIOQueue(sid)
+                    cleanedRedundantIds.add(sid)
                 }
             }
         }
@@ -1739,14 +1938,66 @@ class TripDraftCoordinator(
 
         val sortedDrafts = discoveredDrafts.values.sortedByDescending { it.startedAt }
         val sortedPending = pendingRetryRecordsBySessionId.values.sortedByDescending { it.createdAt }
+        val allUncertainIds = LinkedHashSet<String>(uncertainHighPrioritySessionIds).apply {
+            addAll(failedMarkerSessionIds)
+        }
         return TripRecoveryReport(
             autoRecoveredTripIds = autoRecoveredIds,
             cleanedRedundantSessionIds = cleanedRedundantIds,
             recoverableDrafts = sortedDrafts,
             pendingFailedTrips = sortedPending,
             quarantinedArtifacts = newQuarantined,
-            errors = recoveryErrors
+            errors = recoveryErrors,
+            validFormalTripIds = validFormalIds.toSet(),
+            uncertainSessionIds = allUncertainIds,
+            hasGlobalUncertainty = hasUnclassifiedFormalIOFailure || draftDiscardGlobalUncertainty
         )
+    }
+
+    /**
+     * Unified production startup recovery chain:
+     * 1. Runs [performStartupRecoveryOnIOQueue] as the single authoritative arbiter.
+     * 2. Passes confirmed formal IDs, protected PendingRetry/draft IDs, and uncertain IDs into
+     *    [TripManualMarkerStore.recoverUnboundLiveMarkersBarrier] so legacy/unbound markers are
+     *    bound or detached strictly under coordinator authority.
+     */
+    fun performStartupRecoveryWithMarkersSync(
+        markerStore: TripManualMarkerStore
+    ): Pair<TripRecoveryReport, Result<TripManualMarkerStore.RecoveryReport>> {
+        val report = performStartupRecoverySync()
+        val protectedIds = LinkedHashSet<String>().apply {
+            for (pending in report.pendingFailedTrips) add(pending.id)
+            for (draft in report.recoverableDrafts) add(draft.sessionId)
+        }
+        val markerRes = markerStore.recoverUnboundLiveMarkersBarrier(
+            archivedTripIds = report.validFormalTripIds,
+            discardedSessionIds = emptySet(),
+            protectedSessionIds = protectedIds,
+            uncertainSessionIds = report.uncertainSessionIds,
+            hasGlobalUncertainty = report.hasGlobalUncertainty
+        )
+        return report to markerRes
+    }
+
+    fun performStartupRecoveryWithMarkersAsync(
+        markerStore: TripManualMarkerStore,
+        completion: ((TripRecoveryReport, Result<TripManualMarkerStore.RecoveryReport>) -> Unit)? = null
+    ) {
+        ioExecutor.execute {
+            val report = performStartupRecoveryOnIOQueue(nowSec = System.currentTimeMillis() / 1000.0)
+            val protectedIds = LinkedHashSet<String>().apply {
+                for (pending in report.pendingFailedTrips) add(pending.id)
+                for (draft in report.recoverableDrafts) add(draft.sessionId)
+            }
+            val markerRes = markerStore.recoverUnboundLiveMarkersBarrier(
+                archivedTripIds = report.validFormalTripIds,
+                discardedSessionIds = emptySet(),
+                protectedSessionIds = protectedIds,
+                uncertainSessionIds = report.uncertainSessionIds,
+                hasGlobalUncertainty = report.hasGlobalUncertainty
+            )
+            completion?.invoke(report, markerRes)
+        }
     }
 
     // MARK: - User Actions: Recover Draft / Discard Draft / Manual Retry
@@ -2075,6 +2326,13 @@ class TripDraftCoordinator(
                 return Result.failure(primaryError)
             }
 
+            val markerDetachError = detachMarkersIfHookedOnIOQueue(sessionId)
+            if (markerDetachError != null) {
+                lastErrorMessage = "放弃整趟行程时手动打点解绑失败（已保留删除标记，故障解除重启或重试将继续补偿）：${deletionErrorDetail(markerDetachError)}"
+                emitStateOnIOQueue()
+                return Result.failure(markerDetachError)
+            }
+
             removeDeletionTombstoneOnIOQueue(sessionId)
             if (pendingRetryRecordsBySessionId.isEmpty()) {
                 lastErrorMessage = null
@@ -2092,6 +2350,7 @@ class TripDraftCoordinator(
                 return Result.failure(formalOutcome.error)
             }
             is TripFileReadOutcome.Valid -> {
+                // Formal trip exists -> only remove redundant draft, NEVER detach manual markers!
                 try {
                     fileSystem.removeItem(draftDirectory(sessionId))
                 } catch (t: Throwable) {
@@ -2114,6 +2373,7 @@ class TripDraftCoordinator(
         }
 
         // Priority 2: Always re-arbitrate PendingRetry (memory & disk) before touching draft track files.
+        var hasIndependentPendingRetry = false
         when (val pendingOutcome = readPendingRetryRecordOnIOQueue(sessionId)) {
             is TripFileReadOutcome.IOFailure -> {
                 uncertainHighPrioritySessionIds.add(sessionId)
@@ -2133,27 +2393,102 @@ class TripDraftCoordinator(
                     emitStateOnIOQueue()
                     return Result.failure(err)
                 }
+                hasIndependentPendingRetry = true
             }
             is TripFileReadOutcome.NotFound, is TripFileReadOutcome.Corrupted -> Unit
         }
 
-        try {
-            fileSystem.removeItem(draftDirectory(sessionId))
-        } catch (t: Throwable) {
-            if (!TripPersistenceError.isFileNotFoundError(t)) {
-                val err = TripPersistenceError.classify(t)
-                lastErrorMessage = "放弃草稿失败：${err.userFacingMessage}"
-                emitStateOnIOQueue()
-                return Result.failure(err)
+        if (hasIndependentPendingRetry) {
+            // Independent PendingRetry still exists -> only remove redundant draft, NEVER detach manual markers!
+            try {
+                fileSystem.removeItem(draftDirectory(sessionId))
+            } catch (t: Throwable) {
+                if (!TripPersistenceError.isFileNotFoundError(t)) {
+                    val err = TripPersistenceError.classify(t)
+                    lastErrorMessage = "放弃草稿失败：${err.userFacingMessage}"
+                    emitStateOnIOQueue()
+                    return Result.failure(err)
+                }
             }
+            recoverableDraftsBySessionId.remove(sessionId)
+            clearDraftMemoryCachesOnIOQueue(sessionId)
+            emitStateOnIOQueue()
+            return Result.success(Unit)
+        }
+
+        // True orphan draft / short-trip discard (no formal trip and no pending retry):
+        // Persist dedicated orphan-draft intent in `DraftDiscards/<sessionId>.draftdiscard`
+        // (strictly isolated from whole-trip `Deleted/` so startup recovery NEVER deletes a formal trip
+        // or PendingRetry that appears before restart and NEVER triggers cloud deletion).
+        val hasMarkerHook = synchronized(callbackLock) { _markerDetachHook != null }
+        if (hasMarkerHook) {
+            val draftMarkerError = writeDraftDiscardMarkerOnIOQueue(sessionId)
+            if (draftMarkerError != null) {
+                lastErrorMessage = "放弃草稿未提交（持久化草稿清理标记写入失败，已保留现场）：${deletionErrorDetail(draftMarkerError)}"
+                emitStateOnIOQueue()
+                return Result.failure(draftMarkerError)
+            }
+        }
+
+        val draftCleanErr = removeDraftDirBestEffortStrictOnIOQueue(sessionId)
+        if (draftCleanErr != null) {
+            lastErrorMessage = "放弃草稿失败：${draftCleanErr.userFacingMessage}"
+            emitStateOnIOQueue()
+            return Result.failure(draftCleanErr)
         }
         recoverableDraftsBySessionId.remove(sessionId)
         clearDraftMemoryCachesOnIOQueue(sessionId)
+
+        val markerDetachError = detachMarkersIfHookedOnIOQueue(sessionId)
+        if (markerDetachError != null) {
+            lastErrorMessage = "放弃草稿时手动打点解绑失败（已保留草稿恢复标记，重启后将继续补偿）：${deletionErrorDetail(markerDetachError)}"
+            emitStateOnIOQueue()
+            return Result.failure(markerDetachError)
+        }
+
+        if (hasMarkerHook) {
+            removeDraftDiscardMarkerOnIOQueue(sessionId)
+        }
         if (pendingRetryRecordsBySessionId.isEmpty()) {
             lastErrorMessage = null
         }
         emitStateOnIOQueue()
         return Result.success(Unit)
+    }
+
+    private fun writeDraftDiscardMarkerOnIOQueue(sessionId: String): TripPersistenceError? {
+        return try {
+            fileSystem.createDirectory(draftDiscardsRootDir, fileProtection = false)
+            val escaped = sessionId.replace("\\", "\\\\").replace("\"", "\\\"")
+            val payload = """{"schemaVersion":1,"sessionId":"$escaped","scope":"orphan_draft_only"}"""
+            fileSystem.writeAtomic(
+                data = payload.toByteArray(Charsets.UTF_8),
+                to = draftDiscardMarkerFile(sessionId),
+                fileProtection = false
+            )
+            null
+        } catch (t: Throwable) {
+            TripPersistenceError.classify(t)
+        }
+    }
+
+    private fun removeDraftDiscardMarkerOnIOQueue(sessionId: String) {
+        try {
+            fileSystem.removeItem(draftDiscardMarkerFile(sessionId))
+        } catch (t: Throwable) {
+            if (!TripPersistenceError.isFileNotFoundError(t)) {
+                // Best-effort cleanup after committed completion; next startup is idempotent.
+            }
+        }
+    }
+
+    private fun removeDraftDirBestEffortStrictOnIOQueue(sessionId: String): TripPersistenceError? {
+        return try {
+            fileSystem.removeItem(draftDirectory(sessionId))
+            null
+        } catch (t: Throwable) {
+            if (TripPersistenceError.isFileNotFoundError(t)) null else TripPersistenceError.classify(t)
+        }
     }
 
     fun retryFailedTripAsync(

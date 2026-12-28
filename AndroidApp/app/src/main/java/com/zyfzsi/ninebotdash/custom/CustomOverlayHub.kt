@@ -111,10 +111,31 @@ class CustomOverlayHub(
                 liveEnergy = liveEnergy,
                 monotonicUptime = monotonicUptimeSec
             )
-            if (prediction != null) {
+            val primaryBounds = if (prediction != null) {
                 drawNavigationEnergyPill(
                     canvas = canvas,
                     pill = NavigationEnergyOverlayState.compactPillText(prediction),
+                    isLightTheme = isLightTheme
+                )
+            } else {
+                null
+            }
+
+            // F02: Secondary target-arrival-SOC reverse solver pill (strictly decoupled from forward prediction)
+            val targetEval = navigationEnergy.evaluateTargetSoc(
+                navigation = snapshot.navigation,
+                batteryInput = batteryInput,
+                liveEnergy = liveEnergy,
+                primaryPrediction = prediction,
+                monotonicUptime = monotonicUptimeSec
+            )
+            if (targetEval != null) {
+                val targetPill = com.zyfzsi.ninebotdash.core.custom.GlobalNavigationTargetSocOverlay
+                    .compactPillText(targetEval)
+                drawTargetSocPill(
+                    canvas = canvas,
+                    primaryBounds = primaryBounds,
+                    pill = targetPill,
                     isLightTheme = isLightTheme
                 )
             }
@@ -126,7 +147,7 @@ class CustomOverlayHub(
             canvas: DashCanvas,
             pill: NavigationEnergyOverlayState.CompactPillPresentation,
             isLightTheme: Boolean
-        ) {
+        ): NavigationEnergyOverlayState.PillBounds {
             val screen = canvas.screen
             val keepout = screen.floatingKeepout
             val topRightKeepoutMaxY = if (keepout != null && keepout.maxX > screen.width * 0.55) {
@@ -142,6 +163,63 @@ class CustomOverlayHub(
                 floatingTopRightKeepoutMaxY = topRightKeepoutMaxY,
                 textLength = pill.text.length
             )
+            drawCompactPill(
+                canvas = canvas,
+                bounds = bounds,
+                pill = pill,
+                isLightTheme = isLightTheme,
+                fontSize = 11.5
+            )
+            return bounds
+        }
+
+        private fun drawTargetSocPill(
+            canvas: DashCanvas,
+            primaryBounds: NavigationEnergyOverlayState.PillBounds?,
+            pill: NavigationEnergyOverlayState.CompactPillPresentation,
+            isLightTheme: Boolean
+        ) {
+            val screen = canvas.screen
+            val bounds = if (primaryBounds != null) {
+                NavigationEnergyOverlayState.targetSocPillBounds(
+                    primaryBounds = primaryBounds,
+                    screenWidth = screen.width,
+                    screenHeight = screen.height,
+                    bottomInset = screen.bottomInset,
+                    textLength = pill.text.length
+                )
+            } else {
+                val keepout = screen.floatingKeepout
+                val topRightKeepoutMaxY = if (keepout != null && keepout.maxX > screen.width * 0.55) {
+                    keepout.maxY
+                } else {
+                    null
+                }
+                NavigationEnergyOverlayState.pillBounds(
+                    screenWidth = screen.width,
+                    screenHeight = screen.height,
+                    topInset = screen.topInset,
+                    bottomInset = screen.bottomInset,
+                    floatingTopRightKeepoutMaxY = topRightKeepoutMaxY,
+                    textLength = pill.text.length
+                )
+            }
+            drawCompactPill(
+                canvas = canvas,
+                bounds = bounds,
+                pill = pill,
+                isLightTheme = isLightTheme,
+                fontSize = 10.5
+            )
+        }
+
+        private fun drawCompactPill(
+            canvas: DashCanvas,
+            bounds: NavigationEnergyOverlayState.PillBounds,
+            pill: NavigationEnergyOverlayState.CompactPillPresentation,
+            isLightTheme: Boolean,
+            fontSize: Double
+        ) {
             val rect = DashRect(x = bounds.x, y = bounds.y, width = bounds.width, height = bounds.height)
 
             val accent: DashColor
@@ -217,7 +295,7 @@ class CustomOverlayHub(
                 text = pill.text,
                 x = rect.minX + 21.0,
                 y = rect.midY,
-                size = 11.5,
+                size = fontSize,
                 weight = DashFontWeight.BOLD,
                 color = textColor,
                 align = DashTextAlign.LEFT,

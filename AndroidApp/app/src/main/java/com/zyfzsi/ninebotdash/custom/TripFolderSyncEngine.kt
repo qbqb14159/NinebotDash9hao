@@ -3317,6 +3317,35 @@ object TripFolderSyncEngine {
         nowSec: Double = System.currentTimeMillis() / 1000.0,
         shouldAbort: () -> Boolean = { false }
     ): TripOutboxDrainReport {
+        val syncLease = BackupRestoreSyncGate.tryAcquireSync(localStore.storageDir)
+        if (syncLease == null) {
+            val reason = BackupRestoreSyncGate.blockedSyncReason(localStore.storageDir)
+                ?: "备份恢复事务正在进行中，已暂停云同步出站队列"
+            return TripOutboxDrainReport(
+                failedCount = 1,
+                errors = listOf(reason)
+            )
+        }
+        return syncLease.use {
+            drainOutboxWithLease(
+                localStore = localStore,
+                backend = backend,
+                outboxStore = outboxStore,
+                scopeId = scopeId,
+                nowSec = nowSec,
+                shouldAbort = shouldAbort
+            )
+        }
+    }
+
+    private fun drainOutboxWithLease(
+        localStore: TripRecorderStore,
+        backend: SyncFolderBackend,
+        outboxStore: TripSyncOutboxStore,
+        scopeId: String,
+        nowSec: Double,
+        shouldAbort: () -> Boolean
+    ): TripOutboxDrainReport {
         var pushedDeletions = 0
         var pushedSaves = 0
         var skippedCount = 0
@@ -3550,6 +3579,36 @@ object TripFolderSyncEngine {
      * - Uses `NDTRIP-CANON-V2` streaming SHA-256 tie-breaking (R2-06).
      */
     fun syncNow(
+        localStore: TripRecorderStore,
+        backend: SyncFolderBackend,
+        outboxStore: TripSyncOutboxStore? = null,
+        scopeId: String? = null,
+        nowSec: Double = System.currentTimeMillis() / 1000.0,
+        shouldAbort: () -> Boolean = { false }
+    ): TripFolderSyncReport {
+        val syncLease = BackupRestoreSyncGate.tryAcquireSync(localStore.storageDir)
+        if (syncLease == null) {
+            val reason = BackupRestoreSyncGate.blockedSyncReason(localStore.storageDir)
+                ?: "备份恢复事务正在进行中，已暂停云同步"
+            return TripFolderSyncReport(
+                failedCount = 1,
+                errors = listOf(reason),
+                syncedAt = nowSec
+            )
+        }
+        return syncLease.use {
+            syncNowWithLease(
+                localStore = localStore,
+                backend = backend,
+                outboxStore = outboxStore,
+                scopeId = scopeId,
+                nowSec = nowSec,
+                shouldAbort = shouldAbort
+            )
+        }
+    }
+
+    private fun syncNowWithLease(
         localStore: TripRecorderStore,
         backend: SyncFolderBackend,
         outboxStore: TripSyncOutboxStore? = null,

@@ -28,11 +28,12 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Android 底图数据源偏好（高清高德 scale=2 瓦片 / 原版高德静态图）
+ * Android 底图数据源偏好（高清高德 scale=2 瓦片 / 原版高德静态图 / 本地合法 MBTiles 栅格离线包）
  */
 enum class MapTileProviderMode(val rawValue: String, val title: String, val shortTitle: String) {
     AMAP_HD("amapHD", "高清高德瓦片 (2x)", "高清高德 2x"),
-    AMAP_STATIC("amapStatic", "高德静态图 (原版)", "高德静态图");
+    AMAP_STATIC("amapStatic", "高德静态图 (原版)", "高德静态图"),
+    LOCAL_MBTILES("localMBTiles", "本地离线地图包 (MBTiles)", "本地 MBTiles");
 
     companion object {
         fun fromRaw(raw: String?): MapTileProviderMode =
@@ -55,6 +56,14 @@ class AmapHDTileFetcher(private val appContext: Context) {
         val alignedPoints: List<Pair<Float, Float>>
     )
 
+    /** 带真实网络回执与实际传输网络归属的瓦片拉取结果（纯内存缓存命中时 performedRealNetworkRequest 为 false）。 */
+    data class AmapHDFetchResult(
+        val bitmap: Bitmap?,
+        val performedRealNetworkRequest: Boolean,
+        val errorCategory: String? = null,
+        val networkAttribution: com.zyfzsi.ninebotdash.core.custom.MapRequestNetworkAttribution? = null
+    )
+
     private val cacheLock = Any()
     private val tileCache = LinkedHashMap<String, Bitmap>(64, 0.75f, true)
     private val tileExecutor = Executors.newFixedThreadPool(4) { r ->
@@ -75,7 +84,13 @@ class AmapHDTileFetcher(private val appContext: Context) {
         cell: GeoCoordMath.QuantizedTileCell,
         sizePx: Int,
         styleMode: AndroidDarkMapTileManager.StyleMode
-    ): Bitmap? {
+    ): Bitmap? = fetchHDTileWithReceipt(cell, sizePx, styleMode).bitmap
+
+    fun fetchHDTileWithReceipt(
+        cell: GeoCoordMath.QuantizedTileCell,
+        sizePx: Int,
+        styleMode: AndroidDarkMapTileManager.StyleMode
+    ): AmapHDFetchResult {
         val z = cell.zoom
         val centerX = cell.centerWorldPx.x
         val centerY = cell.centerWorldPx.y
@@ -92,21 +107,57 @@ class AmapHDTileFetcher(private val appContext: Context) {
             maxWorldY = maxWorldY,
             zoom = z
         )
-        if (coords.isEmpty()) return null
+        if (coords.isEmpty()) return AmapHDFetchResult(null, performedRealNetworkRequest = false)
 
+        val didNetwork = java.util.concurrent.atomic.AtomicBoolean(false)
+        val lastErr = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val observedAttributions = java.util.Collections.synchronizedList(
+            ArrayList<com.zyfzsi.ninebotdash.core.custom.MapRequestNetworkAttribution>()
+        )
         val fetched = collectCompleteTilesOrNull(
             coords = coords,
             executor = tileExecutor,
             isUsable = { !it.isRecycled },
-            fetchOne = { tx, ty -> fetchSingleScale2Tile(tx, ty, z, styleMode) }
-        ) ?: return null
+            fetchOne = { tx, ty ->
+                val res = fetchSingleScale2TileWithReceipt(tx, ty, z, styleMode)
+                if (res.performedRealNetworkRequest) {
+                    didNetwork.set(true)
+                    res.networkAttribution?.let { observedAttributions.add(it) }
+                }
+                if (res.errorCategory != null) lastErr.compareAndSet(null, res.errorCategory)
+                res.bitmap
+            }
+        )
+        val consolidatedAttribution: com.zyfzsi.ninebotdash.core.custom.MapRequestNetworkAttribution? = synchronized(observedAttributions) {
+            if (!didNetwork.get() || observedAttributions.isEmpty()) {
+                null
+            } else {
+                val first = observedAttributions.first()
+                if (observedAttributions.all { it == first }) {
+                    first
+                } else {
+                    com.zyfzsi.ninebotdash.core.custom.MapRequestNetworkAttribution(
+                        com.zyfzsi.ninebotdash.core.custom.MapNetworkTransportKind.UNKNOWN,
+                        null
+                    )
+                }
+            }
+        }
+        if (fetched == null) {
+            return AmapHDFetchResult(
+                bitmap = null,
+                performedRealNetworkRequest = didNetwork.get(),
+                errorCategory = lastErr.get() ?: "tile_incomplete",
+                networkAttribution = consolidatedAttribution
+            )
+        }
 
         val renderScale = 2.0
         val outPx = sizePx * 2
         val outBmp = runCatching {
             Bitmap.createBitmap(outPx, outPx, Bitmap.Config.ARGB_8888)
-        }.getOrNull() ?: return null
-        return try {
+        }.getOrNull() ?: return AmapHDFetchResult(null, performedRealNetworkRequest = didNetwork.get(), errorCategory = "oom")
+        val stitched = try {
             val canvas = Canvas(outBmp)
             if (styleMode == AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT) {
                 canvas.drawColor(Color.rgb(9, 13, 20))
@@ -119,7 +170,7 @@ class AmapHDTileFetcher(private val appContext: Context) {
             for ((tx, ty, tileBmp) in fetched) {
                 if (tileBmp.isRecycled) {
                     if (!outBmp.isRecycled) outBmp.recycle()
-                    return null
+                    return AmapHDFetchResult(null, performedRealNetworkRequest = didNetwork.get(), errorCategory = "recycled")
                 }
                 val worldLeft = tx * 256.0
                 val worldTop = ty * 256.0
@@ -134,6 +185,12 @@ class AmapHDTileFetcher(private val appContext: Context) {
             if (!outBmp.isRecycled) outBmp.recycle()
             null
         }
+        return AmapHDFetchResult(
+            bitmap = stitched,
+            performedRealNetworkRequest = didNetwork.get(),
+            errorCategory = if (stitched == null) (lastErr.get() ?: "stitch_failed") else null,
+            networkAttribution = consolidatedAttribution
+        )
     }
 
     /**
@@ -186,40 +243,52 @@ class AmapHDTileFetcher(private val appContext: Context) {
         y: Int,
         z: Int,
         styleMode: AndroidDarkMapTileManager.StyleMode
-    ): Bitmap? {
+    ): Bitmap? = fetchSingleScale2TileWithReceipt(x, y, z, styleMode).bitmap
+
+    private fun fetchSingleScale2TileWithReceipt(
+        x: Int,
+        y: Int,
+        z: Int,
+        styleMode: AndroidDarkMapTileManager.StyleMode
+    ): AmapHDFetchResult {
         val key = "${styleMode.keyPrefix}_${z}_${x}_${y}"
-        lookupTile(key)?.let { return it }
+        lookupTile(key)?.let { return AmapHDFetchResult(it, performedRealNetworkRequest = false) }
 
         val shard = ((abs(x) + abs(y)) % 4) + 1
         val url = URL("https://webrd0$shard.is.autonavi.com/appmaptile?lang=zh_cn&size=1&scale=2&style=8&x=$x&y=$y&z=$z")
         var conn: java.net.HttpURLConnection? = null
+        var attr: com.zyfzsi.ninebotdash.core.custom.MapRequestNetworkAttribution? = null
         return try {
-            conn = AndroidDarkMapTileManager.openInternetConnection(appContext, url).apply {
+            val opened = AndroidDarkMapTileManager.openInternetConnectionWithAttribution(appContext, url)
+            attr = opened.attribution
+            conn = opened.connection.apply {
                 connectTimeout = 6_000
                 readTimeout = 8_000
                 requestMethod = "GET"
                 setRequestProperty("User-Agent", "Mozilla/5.0")
             }
-            if (conn.responseCode != 200) {
-                errorAggregator.recordError("http_${conn.responseCode}")
-                return null
+            val code = conn.responseCode
+            if (code != 200) {
+                val cat = "http_$code"
+                errorAggregator.recordError(cat)
+                return AmapHDFetchResult(null, performedRealNetworkRequest = true, errorCategory = cat, networkAttribution = attr)
             }
             val bytes = conn.inputStream.use { it.readBytes() }
             if (bytes.isEmpty()) {
                 errorAggregator.recordError("empty_body")
-                return null
+                return AmapHDFetchResult(null, performedRealNetworkRequest = true, errorCategory = "empty_body", networkAttribution = attr)
             }
             val opts = BitmapFactory.Options().apply {
                 inPreferredConfig = Bitmap.Config.ARGB_8888
             }
             val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: run {
                 errorAggregator.recordError("decode_failed")
-                return null
+                return AmapHDFetchResult(null, performedRealNetworkRequest = true, errorCategory = "decode_failed", networkAttribution = attr)
             }
             if (raw.width <= 0 || raw.height <= 0) {
                 raw.recycle()
                 errorAggregator.recordError("invalid_dim")
-                return null
+                return AmapHDFetchResult(null, performedRealNetworkRequest = true, errorCategory = "invalid_dim", networkAttribution = attr)
             }
             val styled = when (styleMode) {
                 AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT -> {
@@ -231,10 +300,11 @@ class AmapHDTileFetcher(private val appContext: Context) {
             }
             storeTile(key, styled)
             errorAggregator.recordSample()
-            styled
+            AmapHDFetchResult(styled, performedRealNetworkRequest = true, errorCategory = null, networkAttribution = attr)
         } catch (t: Throwable) {
-            errorAggregator.recordError(t.javaClass.simpleName)
-            null
+            val cat = t.javaClass.simpleName
+            errorAggregator.recordError(cat)
+            AmapHDFetchResult(null, performedRealNetworkRequest = true, errorCategory = cat, networkAttribution = attr)
         } finally {
             conn?.disconnect()
         }

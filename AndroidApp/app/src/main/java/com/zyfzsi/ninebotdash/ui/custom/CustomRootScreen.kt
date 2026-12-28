@@ -1354,6 +1354,12 @@ private fun CockpitTabContent(
             )
         }
 
+        // 4.5 F04 骑行中一键打点与 6 种快捷预设条
+        LiveManualMarkerBar(
+            state = state,
+            customStore = customStore
+        )
+
         // 5. 骑行记录异常/待恢复提示卡（常规入口已移至底栏「骑行」Tab，仅在有待恢复草稿或保存异常时显示）
         val pendingRecoveryCount = customState.recoverableTripDrafts.size + customState.pendingFailedTrips.size
         if (pendingRecoveryCount > 0 || customState.tripPersistenceErrorMessage != null) {
@@ -1588,30 +1594,69 @@ private fun NavigationTabContent(
             customStore = customStore
         )
 
-        // 1. 高清底图源切换卡
+        // 0.5 F02 导航目标剩余电量反推卡（与 F01 经济时速联动）
+        NavigationTargetSocCard(
+            state = state,
+            customState = customState,
+            customStore = customStore
+        )
+
+        // 1. 高清底图源切换卡（含 F08 本地 MBTiles 离线包入口与实时缺图提示）
+        var showOfflineMapCacheDialog by remember { mutableStateOf(false) }
+        val activeOfflinePack by customStore.activeOfflineMapPack.collectAsState()
+        val realtimeOfflineMissing by customStore.realtimeOfflineTileMissingReason.collectAsState()
+        val activeCap = com.zyfzsi.ninebotdash.core.custom.MapTileProviderOfflineCapability.forProvider(
+            com.zyfzsi.ninebotdash.core.custom.MapTileProviderCapabilityKey.fromRaw(customState.mapTileProvider.rawValue)
+        )
         CustomSectionCard {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                 Icon(Icons.Default.Map, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
-                Text("高清导航底图方案", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                Text("导航底图与离线包", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                TextButton(onClick = { showOfflineMapCacheDialog = true }) {
+                    Text("管理 MBTiles", fontSize = 12.sp)
+                }
             }
-            Spacer(Modifier.height(8.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Spacer(Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 MapTileProviderMode.entries.forEach { mode ->
                     val selected = customState.mapTileProvider == mode
                     FilterChip(
                         selected = selected,
                         onClick = { customStore.setMapTileProvider(mode) },
-                        label = { Text(mode.title, fontSize = 12.sp) },
+                        label = { Text(mode.shortTitle, fontSize = 11.5.sp) },
                         modifier = Modifier.weight(1f)
                     )
                 }
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "「高清高德瓦片 (2x)」采用 512px 视网膜瓦片拼接，2× 清晰度且免高德静态图配额；拉取失败时自动回退原版静态图。",
-                fontSize = 12.sp,
+                text = "${activeCap.badgeText} · ${activeCap.licenseNotice}",
+                fontSize = 11.5.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (customState.mapTileProvider == MapTileProviderMode.LOCAL_MBTILES) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = activeOfflinePack?.let { "当前离线包：${it.displayName}（${it.format.displayName} · ${it.zoomRangeSummary} · ${it.coordinateSystem.shortTitle}）" }
+                        ?: "未导入或未选择本地 MBTiles 离线包，请点击右上角「管理 MBTiles」导入。",
+                    fontSize = 11.5.sp,
+                    color = if (activeOfflinePack != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error
+                )
+                if (!realtimeOfflineMissing.isNullOrBlank()) {
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = realtimeOfflineMissing!!,
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+            }
+        }
+        if (showOfflineMapCacheDialog) {
+            OfflineMapCacheDialog(
+                customStore = customStore,
+                onDismiss = { showOfflineMapCacheDialog = false }
             )
         }
 
@@ -2520,20 +2565,32 @@ private fun SettingsTabContent(
             )
         }
 
-        // 3. 导航底图清晰度
+        // 3. 导航底图清晰度与本地 MBTiles 离线包入口
+        var showSettingsOfflineMapDialog by remember { mutableStateOf(false) }
         CustomSectionCard {
-            Text("导航底图", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-            Spacer(Modifier.height(8.dp))
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                Text("导航底图", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                TextButton(onClick = { showSettingsOfflineMapDialog = true }) {
+                    Text("管理离线包 (MBTiles)", fontSize = 12.sp)
+                }
+            }
+            Spacer(Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 MapTileProviderMode.entries.forEach { mode ->
                     FilterChip(
                         selected = customState.mapTileProvider == mode,
                         onClick = { customStore.setMapTileProvider(mode) },
-                        label = { Text(mode.title, fontSize = 12.sp) },
+                        label = { Text(mode.shortTitle, fontSize = 11.5.sp) },
                         modifier = Modifier.weight(1f)
                     )
                 }
             }
+        }
+        if (showSettingsOfflineMapDialog) {
+            OfflineMapCacheDialog(
+                customStore = customStore,
+                onDismiss = { showSettingsOfflineMapDialog = false }
+            )
         }
 
         // 3.5 电池规格与动态续航

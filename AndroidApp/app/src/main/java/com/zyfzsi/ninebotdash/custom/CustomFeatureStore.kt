@@ -80,6 +80,8 @@ data class CustomFeatureUiState(
     val dashboardLightModeEnabled: Boolean = false,
     val powerWaveformOverlayEnabled: Boolean = false,
     val navigationEnergyOverlayEnabled: Boolean = true,
+    val navigationTargetSocEnabled: Boolean = false,
+    val navigationTargetSocPercent: Double = 20.0,
     val electricityCostEnabled: Boolean = true,
     val electricityUnitPriceCny: Double = 0.6,
     val safetyGuardianEnabled: Boolean = true,
@@ -145,6 +147,160 @@ class CustomFeatureStore internal constructor(
 
     private val _metadataRevision = MutableStateFlow(0L)
     val metadataRevision: StateFlow<Long> = _metadataRevision.asStateFlow()
+
+    private val _manualMarkersRevision = MutableStateFlow(0L)
+    val manualMarkersRevision: StateFlow<Long> = _manualMarkersRevision.asStateFlow()
+
+    private val _parkingLocations = MutableStateFlow<List<com.zyfzsi.ninebotdash.core.custom.ParkingLocationRecord>>(emptyList())
+    val parkingLocations: StateFlow<List<com.zyfzsi.ninebotdash.core.custom.ParkingLocationRecord>> = _parkingLocations.asStateFlow()
+
+    private val _parkingStorageState = MutableStateFlow<com.zyfzsi.ninebotdash.core.custom.ParkingLocationStorageState>(
+        com.zyfzsi.ninebotdash.core.custom.ParkingLocationStorageState.Healthy
+    )
+    val parkingStorageState: StateFlow<com.zyfzsi.ninebotdash.core.custom.ParkingLocationStorageState> = _parkingStorageState.asStateFlow()
+
+    private val _privacyZones = MutableStateFlow<List<com.zyfzsi.ninebotdash.core.custom.PrivacyZone>>(emptyList())
+    val privacyZones: StateFlow<List<com.zyfzsi.ninebotdash.core.custom.PrivacyZone>> = _privacyZones.asStateFlow()
+
+    private val _privacyStorageState = MutableStateFlow<com.zyfzsi.ninebotdash.core.custom.PrivacyZoneStorageState>(
+        com.zyfzsi.ninebotdash.core.custom.PrivacyZoneStorageState.Healthy
+    )
+    val privacyStorageState: StateFlow<com.zyfzsi.ninebotdash.core.custom.PrivacyZoneStorageState> = _privacyStorageState.asStateFlow()
+
+    val ecoSpeedAnalyticsCache: com.zyfzsi.ninebotdash.core.custom.EcoSpeedAnalyticsCache =
+        com.zyfzsi.ninebotdash.core.custom.EcoSpeedAnalyticsCache()
+
+    private val _backupStartupRecoveryReport = MutableStateFlow<RestoreStartupRecoveryReport?>(null)
+    val backupStartupRecoveryReport: StateFlow<RestoreStartupRecoveryReport?> = _backupStartupRecoveryReport.asStateFlow()
+
+    // =========================================================================
+    // F08: Local MBTiles Offline Map Store, Corridor Warmup & Passive Network Tracker
+    // =========================================================================
+
+    sealed class OfflineMapImportState {
+        object Idle : OfflineMapImportState()
+        data class Importing(
+            val fileName: String,
+            val copiedBytes: Long,
+            val totalBytes: Long?
+        ) : OfflineMapImportState() {
+            val progress: Float
+                get() = if (totalBytes != null && totalBytes > 0L) {
+                    (copiedBytes.toDouble() / totalBytes.toDouble()).coerceIn(0.0, 1.0).toFloat()
+                } else 0f
+        }
+        data class Succeeded(val packName: String) : OfflineMapImportState()
+        data class Failed(val message: String, val canRetry: Boolean) : OfflineMapImportState()
+    }
+
+    val localMBTilesStore: LocalMBTilesStore = LocalMBTilesStore(
+        managedDir = File(appContext.filesDir, "OfflineMapPacks")
+    )
+    val mapNetworkReceiptTracker: com.zyfzsi.ninebotdash.core.custom.MapTileNetworkReceiptTracker =
+        com.zyfzsi.ninebotdash.core.custom.MapTileNetworkReceiptTracker()
+
+    val offlineCorridorWarmupEngine: OfflineRouteCorridorWarmupCore<android.graphics.Bitmap> =
+        OfflineRouteCorridorWarmupCore(
+            isPayloadUsable = { !it.isRecycled },
+            estimateBytes = { bmp, _ -> bmp.allocationByteCount.toLong() },
+            tileLoader = { pack, cell, sizePx, styleMode ->
+                localMBTilesStore.renderTileForCell(pack, cell, sizePx, styleMode)
+            }
+        ).apply {
+            onStatusChange = { st -> _offlineCorridorWarmupStatus.value = st }
+        }
+
+    private val _offlineMapPacks = MutableStateFlow<List<com.zyfzsi.ninebotdash.core.custom.LocalMBTilesPack>>(emptyList())
+    val offlineMapPacks: StateFlow<List<com.zyfzsi.ninebotdash.core.custom.LocalMBTilesPack>> = _offlineMapPacks.asStateFlow()
+
+    private val _activeOfflineMapPack = MutableStateFlow<com.zyfzsi.ninebotdash.core.custom.LocalMBTilesPack?>(null)
+    val activeOfflineMapPack: StateFlow<com.zyfzsi.ninebotdash.core.custom.LocalMBTilesPack?> = _activeOfflineMapPack.asStateFlow()
+
+    private val _offlineMapStorageState = MutableStateFlow<com.zyfzsi.ninebotdash.core.custom.LocalMBTilesStorageState>(
+        com.zyfzsi.ninebotdash.core.custom.LocalMBTilesStorageState.Healthy
+    )
+    val offlineMapStorageState: StateFlow<com.zyfzsi.ninebotdash.core.custom.LocalMBTilesStorageState> = _offlineMapStorageState.asStateFlow()
+
+    private val _offlineMapUsedBytes = MutableStateFlow(0L)
+    val offlineMapUsedBytes: StateFlow<Long> = _offlineMapUsedBytes.asStateFlow()
+
+    private val _offlineMapPendingCleanups = MutableStateFlow(0)
+    val offlineMapPendingCleanups: StateFlow<Int> = _offlineMapPendingCleanups.asStateFlow()
+
+    private val _offlineCorridorWarmupStatus = MutableStateFlow(
+        com.zyfzsi.ninebotdash.core.custom.OfflineCorridorWarmupStatus()
+    )
+    val offlineCorridorWarmupStatus: StateFlow<com.zyfzsi.ninebotdash.core.custom.OfflineCorridorWarmupStatus> =
+        _offlineCorridorWarmupStatus.asStateFlow()
+
+    private val _mapNetworkConnectivityState = MutableStateFlow<com.zyfzsi.ninebotdash.core.custom.MapNetworkConnectivityState>(
+        com.zyfzsi.ninebotdash.core.custom.MapNetworkConnectivityState.Offline
+    )
+    val mapNetworkConnectivityState: StateFlow<com.zyfzsi.ninebotdash.core.custom.MapNetworkConnectivityState> =
+        _mapNetworkConnectivityState.asStateFlow()
+
+    private val _offlineMapImportState = MutableStateFlow<OfflineMapImportState>(OfflineMapImportState.Idle)
+    val offlineMapImportState: StateFlow<OfflineMapImportState> = _offlineMapImportState.asStateFlow()
+
+    private val _realtimeOfflineTileMissingReason = MutableStateFlow<String?>(null)
+    val realtimeOfflineTileMissingReason: StateFlow<String?> = _realtimeOfflineTileMissingReason.asStateFlow()
+
+    private val importCancelFlag = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile
+    private var lastImportSourceUri: android.net.Uri? = null
+    @Volatile
+    private var lastImportFileName: String? = null
+    @Volatile
+    private var lastImportExpectedBytes: Long? = null
+    @Volatile
+    private var lastKnownNavRoute: com.zyfzsi.ninebotdash.core.navigation.NavigationRoute? = null
+    @Volatile
+    private var lastKnownNavFullScreen: Boolean = false
+    @Volatile
+    private var lastKnownNavStyle: AndroidDarkMapTileManager.StyleMode = AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT
+
+    @Volatile
+    private var startupContinuationCompleted = false
+
+    private fun runStartupRecoveryChainOnIO(): RestoreStartupRecoveryReport {
+        val backupRecovery = BackupRestorePreviewEngine.performStartupRecovery(
+            store = tripRecorderStore,
+            sidecarStore = rideSidecarStore,
+            manualMarkerStore = manualMarkerStore,
+            vehicleProfileStore = vehicleProfileRegistryStore
+        )
+        _backupStartupRecoveryReport.value = backupRecovery
+        if (backupRecovery.blockedTxIds.isNotEmpty() || backupRecovery.errors.isNotEmpty()) {
+            // Group 2: Halt startup continuation until unresolved backup recovery is cleared!
+            reloadRecordedTrips()
+            reloadParkingLocations()
+            reloadPrivacyZones()
+            return backupRecovery
+        }
+        if (!startupContinuationCompleted) {
+            startupContinuationCompleted = true
+            tripDraftCoordinator.performStartupRecoveryWithMarkersSync(manualMarkerStore)
+            reloadRecordedTrips()
+            reloadParkingLocations()
+            reloadPrivacyZones()
+            tripCloudFolderManager.start()
+        } else {
+            reloadRecordedTrips()
+        }
+        return backupRecovery
+    }
+
+    fun retryBackupStartupRecovery(onComplete: ((RestoreStartupRecoveryReport) -> Unit)? = null) {
+        storeScope.launch(Dispatchers.IO) {
+            val report = runStartupRecoveryChainOnIO()
+            onComplete?.let { cb -> postToMain { cb(report) } }
+        }
+    }
+
+    val manualMarkerStore: TripManualMarkerStore = TripManualMarkerStore(tripsDir)
+    val parkingLocationStore: ParkingLocationStore = ParkingLocationStore(tripsDir)
+    val privacyZoneStore: PrivacyZoneStore = PrivacyZoneStore(tripsDir)
+    val vehicleProfileRegistryStore: VehicleProfileRegistryStore = VehicleProfileRegistryStore(tripsDir)
 
     private val navEnergyBaselineGeneration = AtomicLong(0L)
     private var navEnergyBaselineJob: Job? = null
@@ -228,6 +384,11 @@ class CustomFeatureStore internal constructor(
         val savedNavEnergyOverlay = prefs.getBoolean(KEY_NAV_ENERGY_OVERLAY_ENABLED, true)
         _navigationEnergyOverlayEnabled.value = savedNavEnergyOverlay
         GlobalNavigationEnergyOverlay.isEnabled = savedNavEnergyOverlay
+        val savedNavTargetSocEnabled = prefs.getBoolean(KEY_NAV_TARGET_SOC_ENABLED, false)
+        val savedNavTargetSocPercent = prefs.getFloat(KEY_NAV_TARGET_SOC_PERCENT, 20.0f).toDouble()
+            .coerceIn(5.0, 90.0)
+        com.zyfzsi.ninebotdash.core.custom.GlobalNavigationTargetSocOverlay.isEnabled = savedNavTargetSocEnabled
+        com.zyfzsi.ninebotdash.core.custom.GlobalNavigationTargetSocOverlay.targetArrivalSocPercent = savedNavTargetSocPercent
         val savedElectricityCostEnabled = prefs.getBoolean(KEY_ELECTRICITY_COST_ENABLED, true)
         val savedElectricityUnitPrice = prefs.getFloat(KEY_ELECTRICITY_UNIT_PRICE_CNY, 0.6f).toDouble()
             .coerceIn(0.1, 5.0)
@@ -285,6 +446,8 @@ class CustomFeatureStore internal constructor(
                 dashboardLightModeEnabled = savedLightMode,
                 powerWaveformOverlayEnabled = savedWaveformOverlay,
                 navigationEnergyOverlayEnabled = savedNavEnergyOverlay,
+                navigationTargetSocEnabled = savedNavTargetSocEnabled,
+                navigationTargetSocPercent = savedNavTargetSocPercent,
                 electricityCostEnabled = savedElectricityCostEnabled,
                 electricityUnitPriceCny = savedElectricityUnitPrice,
                 safetyGuardianEnabled = savedSafetyEnabled,
@@ -327,23 +490,33 @@ class CustomFeatureStore internal constructor(
                 )
             }
         }
+        manualMarkerStore.onRevisionChanged = { rev ->
+            _manualMarkersRevision.value = rev
+        }
         tripDraftCoordinator.setOnTripSaved { savedTrip ->
             CustomRideSessionHub.shared.batterySnapshotCoordinator.consumeAndBindIfEligible(
                 sessionId = savedTrip.id,
                 into = rideSidecarStore
             )
             bindFrozenOdometerSnapshotIfAbsent(savedTrip.id)
+            // F04: Bind live manual markers strictly AFTER formal trip archive succeeds, serialized behind live writes.
+            manualMarkerStore.bindRideSessionBarrier(savedTrip.id, savedTrip.id)
+            // F05: Auto-record parking location from archived trip's tail valid GPS points (real horizontalAccuracyMeters only).
+            recordParkingFromArchivedTripAsync(savedTrip)
             _uiState.update { it.copy(lastAutoArchivedTrip = savedTrip.summary) }
             reloadRecordedTrips()
+        }
+        tripDraftCoordinator.setMarkerDetachHook { discardedSessionId ->
+            manualMarkerStore.detachMarkersForDiscardedSessionBarrier(discardedSessionId)
         }
         if (startBackgroundManagers) {
             tripCloudFolderManager.attachDraftCoordinator(tripDraftCoordinator)
             tripDraftCoordinator.startMonitoring()
-            tripDraftCoordinator.performStartupRecoveryAsync {
-                reloadRecordedTrips()
+            // Group 2: Single serialized startup chain; halts before draft recovery/cloud sync if backup recovery fails,
+            // and resumes through the exact same chain once `retryBackupStartupRecovery()` succeeds!
+            storeScope.launch(Dispatchers.IO) {
+                runStartupRecoveryChainOnIO()
             }
-            tripCloudFolderManager.start()
-            reloadRecordedTrips()
         }
     }
 
@@ -440,8 +613,33 @@ class CustomFeatureStore internal constructor(
         prefs.edit().putString(KEY_MAP_TILE_PROVIDER, mode.rawValue).apply()
         liveMapProvider = mode
         _uiState.update { it.copy(mapTileProvider = mode) }
+        _realtimeOfflineTileMissingReason.value = null
+        // Synchronously invalidate cache epoch BEFORE rebinding tile manager so in-flight tiles never pollute cache!
+        offlineCorridorWarmupEngine.invalidateCacheSynchronously()
         applyTileManagerBinding()
-        boundTileManagerRef?.get()?.clearCache()
+        if (mode == MapTileProviderMode.LOCAL_MBTILES) {
+            val active = localMBTilesStore.activePack()
+            val curRoute = lastKnownNavRoute
+            if (curRoute != null) {
+                val curPos = boundRuntimeRef?.get()?.currentFreshLocationForParking()?.let {
+                    com.zyfzsi.ninebotdash.core.navigation.GeoCoordMath.wgs84ToGcj02(
+                        com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint(it.latitude, it.longitude)
+                    )
+                }
+                // Switch provider within the SAME navigation: MUST preserve manual cancel flag!
+                offlineCorridorWarmupEngine.onProviderSwitchedToLocal(
+                    routeLabel = curRoute.destinationName,
+                    polylineGcj02 = extractRoutePolyline(curRoute),
+                    pack = active,
+                    currentPositionGcj02 = curPos,
+                    styleMode = lastKnownNavStyle,
+                    fullScreenCoverage = lastKnownNavFullScreen
+                )
+            }
+        } else {
+            // Pause warmup while preserving active nav session & manual cancel state!
+            offlineCorridorWarmupEngine.pauseForOnlineProvider()
+        }
     }
 
     fun setColorSchemePreference(pref: CustomColorSchemePreference) {
@@ -477,6 +675,19 @@ class CustomFeatureStore internal constructor(
         _navigationEnergyOverlayEnabled.value = enabled
         GlobalNavigationEnergyOverlay.isEnabled = enabled
         _uiState.update { it.copy(navigationEnergyOverlayEnabled = enabled) }
+    }
+
+    fun setNavigationTargetSocEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_NAV_TARGET_SOC_ENABLED, enabled).apply()
+        com.zyfzsi.ninebotdash.core.custom.GlobalNavigationTargetSocOverlay.isEnabled = enabled
+        _uiState.update { it.copy(navigationTargetSocEnabled = enabled) }
+    }
+
+    fun setNavigationTargetSocPercent(percent: Double) {
+        val clamped = if (percent.isFinite()) percent.coerceIn(5.0, 90.0) else 20.0
+        prefs.edit().putFloat(KEY_NAV_TARGET_SOC_PERCENT, clamped.toFloat()).apply()
+        com.zyfzsi.ninebotdash.core.custom.GlobalNavigationTargetSocOverlay.targetArrivalSocPercent = clamped
+        _uiState.update { it.copy(navigationTargetSocPercent = clamped) }
     }
 
     fun setElectricityCostEnabled(enabled: Boolean) {
@@ -791,9 +1002,16 @@ class CustomFeatureStore internal constructor(
                 activeDeviceUUID = activeDeviceId,
                 activeBatteryLabel = activeBatteryLabel
             )
+            val ecoReport = ecoSpeedAnalyticsCache.analyze(
+                trips = coreTrips,
+                storeMutationRevision = _tripsContentRevision.value * 1_000_000L + _metadataRevision.value,
+                metadataByTripId = metadataSnapshot,
+                config = com.zyfzsi.ninebotdash.core.custom.EcoSpeedAnalysisConfig.DEFAULT
+            )
             if (gen == navEnergyBaselineGeneration.get()) {
                 _cachedNavEnergyBaseline.value = computed
                 GlobalNavigationEnergyOverlay.cachedBaseline = computed
+                com.zyfzsi.ninebotdash.core.custom.GlobalNavigationTargetSocOverlay.cachedEcoSpeedReport = ecoReport
             }
         }
         synchronized(lock) {
@@ -834,7 +1052,13 @@ class CustomFeatureStore internal constructor(
                 var prevBmsConnected = false
                 var prevBmsDeviceId: String? = null
                 var bmsConnectionGeneration = 0L
+                var prevNetContextKey: String? = null
                 runtime.uiState.collect { ui ->
+                    val netContextKey = "${ui.isStreamingToNinebot}|${ui.bleState.isConnected}|${ui.activeStreamTargetIP ?: ui.manualTargetIp}"
+                    if (netContextKey != prevNetContextKey) {
+                        prevNetContextKey = netContextKey
+                        refreshMapNetworkConnectivity()
+                    }
                     val curBmsConnected = ui.bmsState.isConnected
                     val curBmsDeviceId = if (curBmsConnected) runtime.connectedBmsDeviceId else null
                     if (curBmsConnected && (!prevBmsConnected || curBmsDeviceId != prevBmsDeviceId)) {
@@ -947,8 +1171,150 @@ class CustomFeatureStore internal constructor(
         } else if (archived != null) {
             _uiState.update { it.copy(lastAutoArchivedTrip = archived) }
             persistRecordedTripAsync(RecordedTrip(summary = archived, trackPoints = emptyList()))
+        } else {
+            // F05: Confirmed power-off / BLE disconnect without an archived trip still attempts parking capture
+            // using real fresh GPS coordinates & accuracy.
+            recordParkingFromConfirmedPowerOffAsync(runtime, action.reason)
         }
     }
+
+    /** F05: Reloads persisted parking locations and storage health state on IO. */
+    fun reloadParkingLocations() {
+        storeScope.launch(Dispatchers.IO) {
+            val records = parkingLocationStore.allRecords()
+            val state = parkingLocationStore.storageState
+            _parkingLocations.value = records
+            _parkingStorageState.value = state
+        }
+    }
+
+    /**
+     * F05: Auto-records parking location from an archived trip on IO (real horizontalAccuracyMeters only).
+     * Uses persisted FROZEN real Vehicle BLE identity from `trip.summary.vehicleKey` (populated at ride
+     * session start and preserved across drafts, pending retries, and process restarts — NEVER falls back
+     * to vehicleName or whichever vehicle is currently connected at delayed retry time), and rejects
+     * unconfirmed `ble_disconnected` triggers.
+     */
+    fun recordParkingFromArchivedTripAsync(trip: RecordedTrip) {
+        storeScope.launch(Dispatchers.IO) {
+            val meta = rideSidecarStore.metadata(trip.id)
+            val resolvedKey = com.zyfzsi.ninebotdash.core.custom.ParkingLocationCaptureEngine
+                .normalizeVehicleKey(trip.summary.vehicleKey)
+            val resolvedName = meta.vehicleSnapshotName?.takeIf { it.isNotBlank() }
+            val trigger = when (trip.summary.archiveReason) {
+                "vehicle_powered_off" -> com.zyfzsi.ninebotdash.core.custom.ParkingCaptureTrigger.IGNITION_POWER_OFF
+                "ble_disconnected" -> com.zyfzsi.ninebotdash.core.custom.ParkingCaptureTrigger.TEMPORARY_DISCONNECT
+                else -> com.zyfzsi.ninebotdash.core.custom.ParkingCaptureTrigger.RIDE_ARCHIVED
+            }
+            val candidate = parkingCaptureCandidateFromRecordedTrip(
+                trip = trip,
+                vehicleKey = resolvedKey,
+                vehicleName = resolvedName
+            ) ?: return@launch
+            runCatching {
+                parkingLocationStore.recordFromCandidate(trigger = trigger, candidate = candidate)
+            }
+            _parkingLocations.value = parkingLocationStore.allRecords()
+            _parkingStorageState.value = parkingLocationStore.storageState
+        }
+    }
+
+    private fun recordParkingFromConfirmedPowerOffAsync(
+        runtime: DashboardRuntime,
+        reason: PowerOffAutoStopReason
+    ) {
+        // Group 6: Unconfirmed BLE_DISCONNECTED MUST NEVER overwrite real parking location!
+        val trigger = when (reason) {
+            PowerOffAutoStopReason.VEHICLE_POWERED_OFF ->
+                com.zyfzsi.ninebotdash.core.custom.ParkingCaptureTrigger.IGNITION_POWER_OFF
+            PowerOffAutoStopReason.BLE_DISCONNECTED ->
+                com.zyfzsi.ninebotdash.core.custom.ParkingCaptureTrigger.TEMPORARY_DISCONNECT
+        }
+        val fresh = runtime.currentFreshLocationForParking(maxAgeSec = 60.0) ?: return
+        val (rawVehicleId, vehicleName) = runtime.currentVehicleParkingIdentity()
+        val vehicleId = com.zyfzsi.ninebotdash.core.custom.ParkingLocationCaptureEngine.normalizeVehicleKey(rawVehicleId)
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val activeMeta = CustomRideSessionHub.shared.captureActiveDraftSnapshot()
+        val candidate = com.zyfzsi.ninebotdash.core.custom.ParkingCaptureCandidate(
+            vehicleKey = vehicleId,
+            vehicleName = vehicleName,
+            latitude = fresh.latitude,
+            longitude = fresh.longitude,
+            horizontalAccuracyMeters = fresh.horizontalAccuracyMeters,
+            capturedAt = nowSec,
+            fixTimestamp = fresh.fixTimestampSec,
+            tripDistanceMeters = (activeMeta?.distanceKm ?: 0.0) * 1000.0,
+            tripDurationSec = activeMeta?.accumulatedActiveDurationSec ?: 0.0,
+            speedKmh = fresh.speedKmh
+        )
+        storeScope.launch(Dispatchers.IO) {
+            runCatching {
+                parkingLocationStore.recordFromCandidate(trigger = trigger, candidate = candidate)
+            }
+            _parkingLocations.value = parkingLocationStore.allRecords()
+            _parkingStorageState.value = parkingLocationStore.storageState
+        }
+    }
+
+    /** F05: Manually records or overrides the current vehicle's parking location. */
+    fun recordManualParkingLocation(
+        note: String? = null,
+        floorHint: String? = null,
+        onComplete: ((Result<com.zyfzsi.ninebotdash.core.custom.ParkingLocationRecord>) -> Unit)? = null
+    ) {
+        val rt = boundRuntimeRef?.get()
+        val fresh = rt?.currentFreshLocationForParking(maxAgeSec = 60.0)
+        if (fresh == null) {
+            val err = IllegalStateException("当前无有效 GPS 定位或精度不可用，无法手动记录停车位")
+            onComplete?.let { cb -> postToMain { cb(Result.failure(err)) } }
+            return
+        }
+        val (rawVehicleId, vehicleName) = rt.currentVehicleParkingIdentity()
+        val vehicleId = com.zyfzsi.ninebotdash.core.custom.ParkingLocationCaptureEngine.normalizeVehicleKey(rawVehicleId)
+        val nowSec = System.currentTimeMillis() / 1000.0
+        val mergedNote = listOfNotNull(
+            floorHint?.trim()?.takeIf { it.isNotEmpty() }?.let { "[$it]" },
+            note?.trim()?.takeIf { it.isNotEmpty() }
+        ).joinToString(" ").takeIf { it.isNotEmpty() }
+        storeScope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                parkingLocationStore.saveManualOverride(
+                    vehicleKey = vehicleId,
+                    vehicleName = vehicleName,
+                    latitudeWGS84 = fresh.latitude,
+                    longitudeWGS84 = fresh.longitude,
+                    horizontalAccuracyMeters = fresh.horizontalAccuracyMeters,
+                    parkedAt = nowSec,
+                    note = mergedNote
+                )
+            }
+            _parkingLocations.value = parkingLocationStore.allRecords()
+            _parkingStorageState.value = parkingLocationStore.storageState
+            onComplete?.let { cb -> postToMain { cb(res) } }
+        }
+    }
+
+    /** F05: Deletes a saved parking record by vehicleId. */
+    fun deleteParkingLocation(
+        vehicleId: String,
+        onComplete: ((Result<Unit>) -> Unit)? = null
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val res = runCatching {
+                parkingLocationStore.deleteRecord(vehicleId)
+                Unit
+            }
+            _parkingLocations.value = parkingLocationStore.allRecords()
+            _parkingStorageState.value = parkingLocationStore.storageState
+            onComplete?.let { cb -> postToMain { cb(res) } }
+        }
+    }
+
+    /** F05: Returns current fresh WGS-84 coordinate for finder distance/bearing calculation. */
+    fun currentFreshLocationForParkingFinder(): Triple<Double, Double, Double>? =
+        boundRuntimeRef?.get()?.currentFreshLocationForParking(maxAgeSec = 60.0)?.let {
+            Triple(it.latitude, it.longitude, it.horizontalAccuracyMeters)
+        }
 
     /** Non-blocking lifecycle hook: flushes active ride draft on background/pause. */
     fun flushActiveTripDraftAsync() {
@@ -1013,8 +1379,67 @@ class CustomFeatureStore internal constructor(
 
     fun discardTripDraft(sessionId: String, forceDiscardWholeTrip: Boolean = false) {
         CustomRideSessionHub.shared.batterySnapshotCoordinator.discardSession(sessionId)
-        tripDraftCoordinator.discardDraftAsync(sessionId, forceDiscardWholeTrip = forceDiscardWholeTrip) {
+        tripDraftCoordinator.discardDraftAsync(sessionId, forceDiscardWholeTrip = forceDiscardWholeTrip) { res ->
+            res.onFailure { err ->
+                val pErr = TripPersistenceError.classify(err)
+                _uiState.update {
+                    it.copy(tripPersistenceErrorMessage = "放弃行程失败：${TripDraftCoordinator.deletionErrorDetail(pErr)}")
+                }
+            }
             reloadRecordedTrips()
+        }
+    }
+
+    /**
+     * F04: Creates a live manual marker bound to the active `rideSessionId` (never pre-bound to `tripId`).
+     * Captures current telemetry/GPS snapshot when available.
+     */
+    fun addLiveManualMarker(
+        kind: com.zyfzsi.ninebotdash.core.custom.TripManualMarkerKind,
+        note: String? = null,
+        snapshot: TelemetrySnapshot? = null,
+        completion: ((Result<com.zyfzsi.ninebotdash.core.custom.TripManualMarker>) -> Unit)? = null
+    ) {
+        val sessionId = CustomRideSessionHub.shared.currentSessionId
+        if (sessionId.isNullOrBlank()) {
+            val err = TripManualMarkerStore.MarkerStoreError.InvalidArgument("当前未在记录骑行行程，无法实时打点")
+            completion?.let { cb -> postToMain { cb(Result.failure(err)) } }
+            return
+        }
+        val rt = boundRuntimeRef?.get()
+        val snap = snapshot ?: rt?.currentTelemetrySnapshot()
+        val overlay = CustomRideSessionHub.shared.currentOverlaySnapshot(atMonotonicUptimeSec = nowUptimeSec())
+        val bms = if (overlay.bmsIsFresh && overlay.bmsConnected) overlay.bmsTelemetry else null
+        val coord = rt?.currentValidWgs84Coordinate()
+        val lat = coord?.first
+        val lon = coord?.second
+        val alt = snap?.altitudeMeters?.takeIf { it.isFinite() && snap.hasGPSFix }
+        val speedKmh = snap?.speedKmh?.takeIf { it.isFinite() && it >= 0.0 }
+        val voltageV = bms?.packVoltageVolts?.takeIf { it.isFinite() && it > 10.0 }
+            ?: snap?.vehicleBatteryVoltage?.takeIf { it.isFinite() && it > 10.0 }
+        val currentA = bms?.currentAmps?.takeIf { it.isFinite() }
+        val powerW = bms?.dischargePowerWatts?.takeIf { it.isFinite() }
+            ?: if (voltageV != null && currentA != null) {
+                voltageV * currentA
+            } else {
+                snap?.vehiclePowerWatts?.takeIf { it.isFinite() }
+            }
+        val socPct = bms?.socPercent ?: snap?.vehicleBatteryPercent
+
+        manualMarkerStore.addLiveMarkerAsync(
+            rideSessionId = sessionId,
+            kind = kind,
+            note = note,
+            latitude = lat,
+            longitude = lon,
+            speedKmh = speedKmh,
+            powerWatts = powerW,
+            socPercent = socPct,
+            voltageV = voltageV,
+            currentA = currentA,
+            altitudeMeters = alt
+        ) { result ->
+            completion?.let { cb -> postToMain { cb(result) } }
         }
     }
 
@@ -1045,6 +1470,81 @@ class CustomFeatureStore internal constructor(
         }
     }
 
+    /** F06: Reloads local-only privacy zones and storage health state on IO. */
+    fun reloadPrivacyZones() {
+        storeScope.launch(Dispatchers.IO) {
+            privacyZoneStore.reload()
+            _privacyZones.value = privacyZoneStore.allZones()
+            _privacyStorageState.value = privacyZoneStore.storageState
+        }
+    }
+
+    /** F06: Builds a fail-closed [PrivacyMaskingPolicy] reflecting current privacy zones & storage health. */
+    fun currentPrivacyPolicy(
+        maskStartEndRegion: Boolean = true,
+        startEndRadiusMeters: Double = com.zyfzsi.ninebotdash.core.custom.PrivacyZone.DEFAULT_RADIUS_METERS
+    ): com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy {
+        return privacyZoneStore.makePolicy(
+            maskStartEndRegion = maskStartEndRegion,
+            startEndRadiusMeters = startEndRadiusMeters
+        )
+    }
+
+    /** F06: Creates or updates a local privacy zone on IO. */
+    fun upsertPrivacyZone(
+        zone: com.zyfzsi.ninebotdash.core.custom.PrivacyZone,
+        onComplete: ((Result<com.zyfzsi.ninebotdash.core.custom.PrivacyZone>) -> Unit)? = null
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val res = runCatching { privacyZoneStore.upsertZone(zone) }
+            _privacyZones.value = privacyZoneStore.allZones()
+            _privacyStorageState.value = privacyZoneStore.storageState
+            onComplete?.let { cb -> postToMain { cb(res) } }
+        }
+    }
+
+    /** F06: Toggles enabled state of a local privacy zone on IO. */
+    fun setPrivacyZoneEnabled(
+        zoneId: String,
+        enabled: Boolean,
+        onComplete: ((Result<com.zyfzsi.ninebotdash.core.custom.PrivacyZone?>) -> Unit)? = null
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val res = runCatching { privacyZoneStore.setZoneEnabled(zoneId, enabled) }
+            _privacyZones.value = privacyZoneStore.allZones()
+            _privacyStorageState.value = privacyZoneStore.storageState
+            onComplete?.let { cb -> postToMain { cb(res) } }
+        }
+    }
+
+    /** F06: Deletes a local privacy zone on IO. */
+    fun deletePrivacyZone(
+        zoneId: String,
+        onComplete: ((Result<Boolean>) -> Unit)? = null
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val res = runCatching { privacyZoneStore.deleteZone(zoneId) }
+            _privacyZones.value = privacyZoneStore.allZones()
+            _privacyStorageState.value = privacyZoneStore.storageState
+            onComplete?.let { cb -> postToMain { cb(res) } }
+        }
+    }
+
+    /** F06: Fail-closed privacy-masked GPX / CSV export to `cacheDir/exports/` for FileProvider sharing. */
+    fun exportMaskedTripFile(
+        trip: RecordedTrip,
+        isGpx: Boolean,
+        maskStartEndRegion: Boolean = true
+    ): Result<File> {
+        val exportDir = File(appContext.cacheDir, "exports")
+        val policy = currentPrivacyPolicy(maskStartEndRegion = maskStartEndRegion)
+        return if (isGpx) {
+            tripRecorderStore.exportMaskedGPXFile(trip, policy, exportDir)
+        } else {
+            tripRecorderStore.exportMaskedCSVFile(trip, policy, exportDir)
+        }
+    }
+
     /** Exports a trip to `cacheDir/exports/` (covered by `file_paths.xml`) for FileProvider sharing. */
     fun exportTripFile(trip: RecordedTrip, isGpx: Boolean): File {
         val exportDir = File(appContext.cacheDir, "exports")
@@ -1061,10 +1561,91 @@ class CustomFeatureStore internal constructor(
         return TripArchiveTransfer.exportSingleTripFile(trip, exportDir)
     }
 
-    /** Exports all recorded trips + tombstones as `.ndtrips.json` backup bundle (`cacheDir/exports/`). */
+    /** Exports all recorded trips + tombstones + sidecars + manual markers as `.ndtrips.json` backup bundle (`cacheDir/exports/`). */
     fun exportBackupBundleFile(): File {
         val exportDir = File(appContext.cacheDir, "exports")
-        return TripArchiveTransfer.exportBackupBundleFile(tripRecorderStore, exportDir)
+        return TripArchiveTransfer.exportBackupBundleFile(
+            store = tripRecorderStore,
+            exportDir = exportDir,
+            sidecarStore = rideSidecarStore,
+            manualMarkerStore = manualMarkerStore,
+            vehicleProfiles = vehicleProfileRegistryStore.allProfiles(),
+            bundleVersion = ExtendedTripBackupBundle.MAX_SUPPORTED_BUNDLE_VERSION
+        )
+    }
+
+    /** F07: Read-only backup inspection from a SAF content [Uri] (JSON / `.ndtrips.json` / GPX / CSV). */
+    fun inspectBackupFromUri(
+        uri: Uri,
+        onComplete: (BackupRestorePreviewReport) -> Unit
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val report = try {
+                val fileName = resolveContentDisplayName(uri)
+                val bytes = appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                if (bytes == null) {
+                    BackupRestorePreviewEngine.inspectBackup(
+                        data = ByteArray(0),
+                        fileName = fileName,
+                        store = tripRecorderStore,
+                        sidecarStore = rideSidecarStore,
+                        manualMarkerStore = manualMarkerStore,
+                        outboxStore = tripCloudFolderManager.syncOutboxStore,
+                        activeSyncScopeId = tripCloudFolderManager.bindingState.currentScopeId()
+                    )
+                } else {
+                    BackupRestorePreviewEngine.inspectBackup(
+                        data = bytes,
+                        fileName = fileName,
+                        store = tripRecorderStore,
+                        sidecarStore = rideSidecarStore,
+                        manualMarkerStore = manualMarkerStore,
+                        outboxStore = tripCloudFolderManager.syncOutboxStore,
+                        activeSyncScopeId = tripCloudFolderManager.bindingState.currentScopeId()
+                    )
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                BackupRestorePreviewEngine.inspectBackup(
+                    data = ByteArray(0),
+                    fileName = null,
+                    store = tripRecorderStore,
+                    sidecarStore = rideSidecarStore,
+                    manualMarkerStore = manualMarkerStore
+                )
+            }
+            postToMain { onComplete(report) }
+        }
+    }
+
+    /** F07: Executes transactional restore for a previously inspected [BackupRestorePreviewReport]. */
+    fun executeBackupRestore(
+        preview: BackupRestorePreviewReport,
+        plan: BackupRestorePlan = BackupRestorePlan.DEFAULT_SAFE,
+        onProgress: ((BackupRestoreProgress) -> Unit)? = null,
+        onComplete: (BackupRestoreExecutionReport) -> Unit
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val report = BackupRestorePreviewEngine.executeRestore(
+                preview = preview,
+                plan = plan,
+                store = tripRecorderStore,
+                sidecarStore = rideSidecarStore,
+                manualMarkerStore = manualMarkerStore,
+                vehicleProfileStore = vehicleProfileRegistryStore,
+                outboxStore = tripCloudFolderManager.syncOutboxStore,
+                activeSyncScopeId = tripCloudFolderManager.bindingState.currentScopeId(),
+                onProgress = onProgress?.let { cb ->
+                    { progress -> postToMain { cb(progress) } }
+                }
+            )
+            if (report.committed) {
+                reloadRecordedTrips()
+                bumpMetadataRevision()
+            }
+            postToMain { onComplete(report) }
+        }
     }
 
     /** Imports single JSON / `.ndtrips.json` backup bundle / GPX 1.1 from a SAF content [Uri]. */
@@ -1138,9 +1719,50 @@ class CustomFeatureStore internal constructor(
         }
     }
 
+    private val networkCallbackRegistered = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private fun ensureNetworkPathCallbackRegistered() {
+        if (!networkCallbackRegistered.compareAndSet(false, true)) return
+        val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager ?: return
+        runCatching {
+            cm.registerDefaultNetworkCallback(object : android.net.ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: android.net.Network) {
+                    refreshMapNetworkConnectivity()
+                }
+
+                override fun onLost(network: android.net.Network) {
+                    refreshMapNetworkConnectivity()
+                }
+
+                override fun onCapabilitiesChanged(
+                    network: android.net.Network,
+                    networkCapabilities: android.net.NetworkCapabilities
+                ) {
+                    refreshMapNetworkConnectivity()
+                }
+
+                override fun onLinkPropertiesChanged(
+                    network: android.net.Network,
+                    linkProperties: android.net.LinkProperties
+                ) {
+                    refreshMapNetworkConnectivity()
+                }
+            })
+        }
+    }
+
     fun bind(tileManager: AndroidDarkMapTileManager) {
         boundTileManagerRef = WeakReference(tileManager)
+        tileManager.pathGenerationProvider = {
+            mapNetworkReceiptTracker.currentPathGeneration()
+        }
+        tileManager.onFetchReceipt = { receipt ->
+            handleTileFetchReceipt(receipt)
+        }
+        ensureNetworkPathCallbackRegistered()
+        refreshMapNetworkConnectivity()
         applyTileManagerBinding()
+        reloadOfflineMapPacks()
     }
 
     fun ensurePreinstalledThemes(hotThemeStore: com.zyfzsi.ninebotdash.renderer.hottheme.AndroidHotThemeStore) {
@@ -1155,15 +1777,420 @@ class CustomFeatureStore internal constructor(
         val manager = boundTileManagerRef?.get() ?: return
         when (liveMapProvider) {
             MapTileProviderMode.AMAP_STATIC -> {
-                manager.allowKeylessCustomTile = false
-                manager.customTileFetcher = null
+                manager.updateProviderConfig(
+                    allowKeylessCustomTile = false,
+                    forbidNetworkFallback = false,
+                    customFetcher = null
+                )
             }
             MapTileProviderMode.AMAP_HD -> {
-                manager.allowKeylessCustomTile = true
-                manager.customTileFetcher = { cell, sizePx, styleMode ->
-                    amapHDFetcher.fetchHDTile(cell, sizePx, styleMode)
+                manager.updateProviderConfig(
+                    allowKeylessCustomTile = true,
+                    forbidNetworkFallback = false,
+                    customFetcher = { cell, sizePx, styleMode ->
+                        val res = amapHDFetcher.fetchHDTileWithReceipt(cell, sizePx, styleMode)
+                        AndroidDarkMapTileManager.CustomFetchResult(
+                            payload = res.bitmap,
+                            performedRealNetworkRequest = res.performedRealNetworkRequest,
+                            errorCategory = res.errorCategory,
+                            networkAttribution = res.networkAttribution
+                        )
+                    }
+                )
+            }
+            MapTileProviderMode.LOCAL_MBTILES -> {
+                val activePack = localMBTilesStore.activePack()
+                manager.updateProviderConfig(
+                    allowKeylessCustomTile = true,
+                    forbidNetworkFallback = true,
+                    customFetcher = { cell, sizePx, styleMode ->
+                        if (activePack == null) {
+                            AndroidDarkMapTileManager.CustomFetchResult(
+                                payload = null,
+                                performedRealNetworkRequest = false,
+                                missingReason = "未选择本地 MBTiles 离线地图包（已禁止静默联网）",
+                                errorCategory = "no_active_pack"
+                            )
+                        } else {
+                            // 1. Capture cache epoch BEFORE lookup/read so a mid-flight CRS/pack switch rejects stale write-back!
+                            val epochBeforeFetch = offlineCorridorWarmupEngine.currentCacheEpoch()
+                            // 2. Check warmed LRU/TTL cache first (0ms hit; key includes coordinateSystem!)
+                            val cached = offlineCorridorWarmupEngine.lookupCachedTile(
+                                packId = activePack.id,
+                                coordinateSystem = activePack.coordinateSystem,
+                                cell = cell,
+                                sizePx = sizePx,
+                                styleMode = styleMode
+                            )
+                            if (cached != null) {
+                                AndroidDarkMapTileManager.CustomFetchResult(
+                                    payload = cached.payload,
+                                    performedRealNetworkRequest = false,
+                                    partialMissingSubTiles = cached.partialMissingSubTiles
+                                )
+                            } else {
+                                // 3. Real-time local SQLite render (preempts background corridor warmup)
+                                offlineCorridorWarmupEngine.beginRealtimeFetch()
+                                try {
+                                    when (val r = localMBTilesStore.renderTileForCell(activePack, cell, sizePx, styleMode)) {
+                                        is LocalMBTilesRenderResult.Hit -> {
+                                            offlineCorridorWarmupEngine.storeRealtimeTile(
+                                                packId = activePack.id,
+                                                coordinateSystem = activePack.coordinateSystem,
+                                                cell = cell,
+                                                sizePx = sizePx,
+                                                styleMode = styleMode,
+                                                hit = r,
+                                                expectedCacheEpoch = epochBeforeFetch
+                                            )
+                                            AndroidDarkMapTileManager.CustomFetchResult(
+                                                payload = r.payload,
+                                                performedRealNetworkRequest = false,
+                                                partialMissingSubTiles = r.partialMissingSubTiles
+                                            )
+                                        }
+                                        is LocalMBTilesRenderResult.Missing -> {
+                                            AndroidDarkMapTileManager.CustomFetchResult(
+                                                payload = null,
+                                                performedRealNetworkRequest = false,
+                                                missingReason = r.reason,
+                                                errorCategory = "offline_missing"
+                                            )
+                                        }
+                                    }
+                                } finally {
+                                    offlineCorridorWarmupEngine.endRealtimeFetch()
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        }
+    }
+
+    private fun handleTileFetchReceipt(receipt: AndroidDarkMapTileManager.TileFetchReceipt) {
+        if (receipt.performedRealNetworkRequest) {
+            // Strictly use the pathGeneration captured at REQUEST INITIATION time AND the actual OS Network attribution
+            // (so cellular fallback while on unverified Wi-Fi NEVER falsely verifies Wi-Fi!).
+            val updated = mapNetworkReceiptTracker.recordRealNetworkReceipt(
+                succeeded = receipt.hit,
+                uptimeSec = receipt.uptimeSec,
+                forPathGeneration = receipt.requestPathGeneration,
+                errorCategory = receipt.errorCategory,
+                actualNetworkAttribution = receipt.networkAttribution
+            )
+            _mapNetworkConnectivityState.value = updated
+        }
+        // Strictly update realtime missing banner ONLY from realtime (non-prefetch) receipts!
+        if (receipt.isRealtime) {
+            if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES) {
+                _realtimeOfflineTileMissingReason.value = when {
+                    !receipt.hit -> receipt.missingReason ?: "本地离线包缺少当前区域瓦片"
+                    receipt.partialMissingSubTiles > 0 -> "当前区域存在 ${receipt.partialMissingSubTiles} 块边缘离线瓦片缺失"
+                    else -> null
+                }
+            } else {
+                _realtimeOfflineTileMissingReason.value = null
+            }
+        }
+    }
+
+    // --- F08: Offline MBTiles Pack Management & Navigation Lifecycle ---
+
+    fun reloadOfflineMapPacks() {
+        storeScope.launch(Dispatchers.IO) {
+            localMBTilesStore.retryPendingCleanups()
+            val state = localMBTilesStore.reloadFromDisk()
+            _offlineMapStorageState.value = state
+            _offlineMapPacks.value = localMBTilesStore.allPacks()
+            _activeOfflineMapPack.value = localMBTilesStore.activePack()
+            _offlineMapUsedBytes.value = localMBTilesStore.usedManagedBytes()
+            _offlineMapPendingCleanups.value = localMBTilesStore.pendingCleanupCount()
+            if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES) {
+                applyTileManagerBinding()
+            }
+        }
+    }
+
+    fun importOfflineMapPackFromUri(uri: android.net.Uri, fileName: String, expectedSizeBytes: Long?) {
+        lastImportSourceUri = uri
+        lastImportFileName = fileName
+        lastImportExpectedBytes = expectedSizeBytes
+        importCancelFlag.set(false)
+        _offlineMapImportState.value = OfflineMapImportState.Importing(fileName, 0L, expectedSizeBytes)
+        storeScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                appContext.contentResolver.openInputStream(uri)
+                    ?: throw com.zyfzsi.ninebotdash.core.custom.LocalMBTilesError.SourceFileNotFound
+            }.fold(
+                onSuccess = { stream ->
+                    stream.use { inp ->
+                        localMBTilesStore.importPack(
+                            inputStream = inp,
+                            originalFileName = fileName,
+                            expectedSizeBytes = expectedSizeBytes,
+                            isCancelled = { importCancelFlag.get() },
+                            onProgress = { copied, total ->
+                                _offlineMapImportState.value = OfflineMapImportState.Importing(fileName, copied, total)
+                            }
+                        )
+                    }
+                },
+                onFailure = { Result.failure(it) }
+            )
+            _offlineMapStorageState.value = localMBTilesStore.storageState
+            _offlineMapPacks.value = localMBTilesStore.allPacks()
+            _activeOfflineMapPack.value = localMBTilesStore.activePack()
+            _offlineMapUsedBytes.value = localMBTilesStore.usedManagedBytes()
+            _offlineMapPendingCleanups.value = localMBTilesStore.pendingCleanupCount()
+            result.fold(
+                onSuccess = { pack ->
+                    _offlineMapImportState.value = OfflineMapImportState.Succeeded(pack.displayName)
+                    if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES) {
+                        applyTileManagerBinding()
+                        offlineCorridorWarmupEngine.onActivePackOrSettingsChanged(localMBTilesStore.activePack())
+                    }
+                },
+                onFailure = { err ->
+                    val canRetry = err !is com.zyfzsi.ninebotdash.core.custom.LocalMBTilesError.UnsupportedTileFormat &&
+                        err !is com.zyfzsi.ninebotdash.core.custom.LocalMBTilesError.InvalidSQLiteContainer
+                    _offlineMapImportState.value = OfflineMapImportState.Failed(
+                        message = err.message ?: "导入失败",
+                        canRetry = canRetry
+                    )
+                }
+            )
+        }
+    }
+
+    fun cancelOfflinePackImport() {
+        importCancelFlag.set(true)
+    }
+
+    fun retryLastOfflinePackImport() {
+        val uri = lastImportSourceUri ?: return
+        val name = lastImportFileName ?: "map.mbtiles"
+        importOfflineMapPackFromUri(uri, name, lastImportExpectedBytes)
+    }
+
+    fun selectActiveOfflineMapPack(packId: String, onError: ((String) -> Unit)? = null) {
+        storeScope.launch(Dispatchers.IO) {
+            val res = localMBTilesStore.selectActivePack(packId)
+            _activeOfflineMapPack.value = localMBTilesStore.activePack()
+            _offlineMapPacks.value = localMBTilesStore.allPacks()
+            res.fold(
+                onSuccess = { pack ->
+                    _realtimeOfflineTileMissingReason.value = null
+                    if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES) {
+                        offlineCorridorWarmupEngine.invalidateCacheSynchronously()
+                        applyTileManagerBinding()
+                        offlineCorridorWarmupEngine.onActivePackOrSettingsChanged(pack)
+                    }
+                },
+                onFailure = { err -> onError?.let { cb -> postToMain { cb(err.message ?: "切换失败") } } }
+            )
+        }
+    }
+
+    fun updateOfflineMapPackCrs(
+        packId: String,
+        crs: com.zyfzsi.ninebotdash.core.custom.MBTilesCoordinateSystem,
+        onError: ((String) -> Unit)? = null
+    ) {
+        storeScope.launch(Dispatchers.IO) {
+            val res = localMBTilesStore.updateCoordinateSystem(packId, crs)
+            _activeOfflineMapPack.value = localMBTilesStore.activePack()
+            _offlineMapPacks.value = localMBTilesStore.allPacks()
+            res.fold(
+                onSuccess = { updated ->
+                    if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES && localMBTilesStore.activePack()?.id == updated.id) {
+                        // Synchronously bump cache epoch & clear stale CRS tiles BEFORE rebinding tile manager!
+                        offlineCorridorWarmupEngine.invalidateCacheSynchronously()
+                        applyTileManagerBinding()
+                        offlineCorridorWarmupEngine.onActivePackOrSettingsChanged(updated)
+                    }
+                },
+                onFailure = { err -> onError?.let { cb -> postToMain { cb(err.message ?: "修改坐标系失败") } } }
+            )
+        }
+    }
+
+    fun deleteOfflineMapPack(packId: String, onResult: ((Result<Unit>) -> Unit)? = null) {
+        storeScope.launch(Dispatchers.IO) {
+            val res = localMBTilesStore.deletePack(packId)
+            val nextActive = localMBTilesStore.activePack()
+            _activeOfflineMapPack.value = nextActive
+            _offlineMapPacks.value = localMBTilesStore.allPacks()
+            _offlineMapUsedBytes.value = localMBTilesStore.usedManagedBytes()
+            _offlineMapPendingCleanups.value = localMBTilesStore.pendingCleanupCount()
+            offlineCorridorWarmupEngine.onPackDeleted(packId, nextActive)
+            if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES) {
+                applyTileManagerBinding()
+            }
+            onResult?.let { cb -> postToMain { cb(res) } }
+        }
+    }
+
+    fun retryOfflineMapPendingCleanups() {
+        storeScope.launch(Dispatchers.IO) {
+            localMBTilesStore.retryPendingCleanups()
+            _offlineMapUsedBytes.value = localMBTilesStore.usedManagedBytes()
+            _offlineMapPendingCleanups.value = localMBTilesStore.pendingCleanupCount()
+        }
+    }
+
+    fun cancelOfflineCorridorWarmup() {
+        offlineCorridorWarmupEngine.cancelManualWarmup()
+    }
+
+    private fun extractRoutePolyline(
+        route: com.zyfzsi.ninebotdash.core.navigation.NavigationRoute
+    ): List<com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint> {
+        val pts = ArrayList<com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint>()
+        for (step in route.steps) {
+            for (pt in step.polyline) {
+                val last = pts.lastOrNull()
+                if (last == null || kotlin.math.abs(last.latitude - pt.latitude) >= 1e-6 || kotlin.math.abs(last.longitude - pt.longitude) >= 1e-6) {
+                    pts.add(pt)
                 }
             }
+        }
+        return if (pts.size >= 2) pts else listOf(route.origin, route.destination)
+    }
+
+    fun onNavigationRouteStarted(
+        route: com.zyfzsi.ninebotdash.core.navigation.NavigationRoute,
+        currentGcj02: com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint?,
+        fullScreenCoverage: Boolean,
+        isLightAppearance: Boolean
+    ) {
+        val style = if (fullScreenCoverage && isLightAppearance) {
+            AndroidDarkMapTileManager.StyleMode.ORIGINAL_DAYLIGHT
+        } else {
+            AndroidDarkMapTileManager.StyleMode.DARK_COCKPIT
+        }
+        lastKnownNavRoute = route
+        lastKnownNavFullScreen = fullScreenCoverage
+        lastKnownNavStyle = style
+        if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES) {
+            offlineCorridorWarmupEngine.startNavigationWarmup(
+                routeLabel = route.destinationName,
+                polylineGcj02 = extractRoutePolyline(route),
+                pack = localMBTilesStore.activePack(),
+                currentPositionGcj02 = currentGcj02,
+                styleMode = style,
+                fullScreenCoverage = fullScreenCoverage
+            )
+        }
+    }
+
+    fun onNavigationRerouted(
+        route: com.zyfzsi.ninebotdash.core.navigation.NavigationRoute,
+        currentGcj02: com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint?
+    ) {
+        lastKnownNavRoute = route
+        if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES) {
+            offlineCorridorWarmupEngine.updateReroute(
+                routeLabel = route.destinationName,
+                polylineGcj02 = extractRoutePolyline(route),
+                currentPositionGcj02 = currentGcj02
+            )
+        }
+    }
+
+    /** Lock-free coalesced position submission from dashboard render frames (NEVER blocks rendering). */
+    fun onRenderFrameNavigationPosition(
+        gcj02: com.zyfzsi.ninebotdash.core.navigation.NavigationGeoPoint,
+        styleMode: AndroidDarkMapTileManager.StyleMode,
+        fullScreenCoverage: Boolean
+    ) {
+        lastKnownNavStyle = styleMode
+        lastKnownNavFullScreen = fullScreenCoverage
+        if (liveMapProvider == MapTileProviderMode.LOCAL_MBTILES) {
+            offlineCorridorWarmupEngine.submitRenderPositionSample(gcj02, styleMode, fullScreenCoverage)
+        }
+    }
+
+    fun onNavigationStopped() {
+        lastKnownNavRoute = null
+        _realtimeOfflineTileMissingReason.value = null
+        offlineCorridorWarmupEngine.stopNavigation()
+    }
+
+    /** Pure local clock expiry re-evaluation (ZERO network probes; ensures visible screen expires 180s receipts). */
+    fun refreshMapNetworkConnectivityExpiry() {
+        val nowSec = android.os.SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
+        _mapNetworkConnectivityState.value = mapNetworkReceiptTracker.currentState(nowSec)
+    }
+
+    /** Passively refreshes network/hotspot state from ConnectivityManager activeNetwork (ZERO external probe requests). */
+    fun refreshMapNetworkConnectivity() {
+        storeScope.launch(Dispatchers.IO) {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? android.net.ConnectivityManager
+            var hasWifi = false
+            var hasCellular = false
+            var satisfied = false
+            var isExpensive = false
+            var isConstrained = false
+            var wifiIPv4: String? = null
+            var activeNetworkId: String? = null
+            if (cm != null) {
+                runCatching {
+                    val activeNet = cm.activeNetwork
+                    val activeCaps = activeNet?.let { cm.getNetworkCapabilities(it) }
+                    if (activeNet != null && activeCaps != null) {
+                        activeNetworkId = activeNet.networkHandle.toString()
+                        val activeIsWifi = activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+                        val activeIsCell = activeCaps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+                        hasWifi = activeIsWifi
+                        hasCellular = activeIsCell
+                        if (activeIsWifi) {
+                            val lp = cm.getLinkProperties(activeNet)
+                            wifiIPv4 = lp?.linkAddresses
+                                ?.mapNotNull { it.address as? java.net.Inet4Address }
+                                ?.firstOrNull { !it.isLoopbackAddress }
+                                ?.hostAddress
+                        }
+                        satisfied = activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                        isExpensive = !activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+                        isConstrained = !activeCaps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_NOT_CONGESTED)
+
+                        // When active default route is Wi-Fi, only mark cellular fallback if an independent
+                        // validated cellular internet network is actually available (never blindly merge allNetworks).
+                        if (activeIsWifi && !hasCellular) {
+                            @Suppress("DEPRECATION")
+                            for (net in cm.allNetworks) {
+                                if (net == activeNet) continue
+                                val caps = cm.getNetworkCapabilities(net) ?: continue
+                                if (caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR) &&
+                                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                                    caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                                ) {
+                                    hasCellular = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            val rt = boundRuntimeRef?.get()
+            val rtState = rt?.uiState?.value
+            val snap = com.zyfzsi.ninebotdash.core.custom.MapNetworkPathSnapshot(
+                pathSatisfied = satisfied,
+                usesWifi = hasWifi,
+                usesCellular = hasCellular,
+                isExpensive = isExpensive,
+                isConstrained = isConstrained,
+                wifiIPv4 = wifiIPv4,
+                configuredDashboardTargetIP = rtState?.activeStreamTargetIP ?: rtState?.manualTargetIp,
+                activeNetworkId = activeNetworkId,
+                isDashboardStreamActive = rtState?.isStreamingToNinebot == true,
+                isVehicleBLEConnected = rtState?.bleState?.isConnected == true,
+                nowUptimeSec = android.os.SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
+            )
+            _mapNetworkConnectivityState.value = mapNetworkReceiptTracker.updatePath(snap)
         }
     }
 
@@ -1439,6 +2466,8 @@ class CustomFeatureStore internal constructor(
         private const val KEY_DASHBOARD_LIGHT_MODE = "custom.dashboardLightModeEnabled"
         private const val KEY_POWER_WAVEFORM_OVERLAY = "custom.powerWaveformOverlayEnabled"
         private const val KEY_NAV_ENERGY_OVERLAY_ENABLED = "custom.navigationEnergyOverlayEnabled"
+        private const val KEY_NAV_TARGET_SOC_ENABLED = "custom.navigationTargetSocEnabled"
+        private const val KEY_NAV_TARGET_SOC_PERCENT = "custom.navigationTargetSocPercent"
         private const val KEY_ELECTRICITY_COST_ENABLED = "custom.electricityCostEnabled"
         private const val KEY_ELECTRICITY_UNIT_PRICE_CNY = "custom.electricityUnitPriceCny"
         private const val KEY_SAFETY_GUARDIAN_ENABLED = "custom.safetyGuardianEnabled"

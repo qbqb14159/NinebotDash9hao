@@ -135,6 +135,8 @@ fun RidePeriodicReportScreen(
     val uiState by customStore.uiState.collectAsState()
     val tripsRevision by customStore.tripsContentRevision.collectAsState()
     val metadataRevision by customStore.metadataRevision.collectAsState()
+    val privacyZones by customStore.privacyZones.collectAsState()
+    val privacyStorageState by customStore.privacyStorageState.collectAsState()
 
     var selectedKind by remember { mutableStateOf(RideReportPeriodKind.WEEK) }
     var selectedPeriodKey by remember {
@@ -168,6 +170,9 @@ fun RidePeriodicReportScreen(
     // REPORT-02 / REPORT-06: Lightweight trigger key + monotonic requestGeneration guard.
     val electricityEnabled = uiState.electricityCostEnabled
     val electricityUnitPrice = uiState.electricityUnitPriceCny
+    val activePrivacyPolicy = remember(privacyZones, privacyStorageState) {
+        customStore.currentPrivacyPolicy(maskStartEndRegion = true)
+    }
     LaunchedEffect(
         tripsRevision,
         metadataRevision,
@@ -176,7 +181,8 @@ fun RidePeriodicReportScreen(
         selectedKind,
         selectedPeriodKey,
         selectedTag,
-        selectedBatteryProfileId
+        selectedBatteryProfileId,
+        activePrivacyPolicy
     ) {
         val gen = requestGeneration + 1L
         requestGeneration = gen
@@ -191,6 +197,7 @@ fun RidePeriodicReportScreen(
         )
         val targetPeriod = selectedPeriodKey
         val targetKind = selectedKind
+        val policySnapshot = activePrivacyPolicy
 
         val computed = withContext(Dispatchers.Default) {
             val coreTrips = tripsSnapshot.map { it.toCoreTrip() }
@@ -208,7 +215,8 @@ fun RidePeriodicReportScreen(
                 electricityPricePerKwh = electricityUnitPrice,
                 enableElectricityCost = electricityEnabled,
                 includeFootprint = true,
-                maskFootprintStartEnd = true
+                maskFootprintStartEnd = true,
+                privacyPolicy = policySnapshot
             )
             // REPORT-01: Strictly filter matchedTrips by report.matchedTripIds.
             val matchedIdSet = report.matchedTripIds.toHashSet()
@@ -256,7 +264,7 @@ fun RidePeriodicReportScreen(
     }
 
     val currentPayload = payload
-    val canShare = !isComputing && currentPayload != null
+    val canShare = !isComputing && currentPayload != null && privacyStorageState.isHealthy
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -609,6 +617,7 @@ fun RidePeriodicReportScreen(
         RidePeriodicSharePosterDialog(
             report = currentPayload.report,
             matchedTrips = currentPayload.matchedTrips,
+            customStore = customStore,
             electricityCostEnabled = electricityEnabled,
             filterSummary = filterSummary,
             onDismiss = { showSharePoster = false }
@@ -1034,17 +1043,23 @@ private fun PeriodicFootprintPreviewCard(
 private fun RidePeriodicSharePosterDialog(
     report: RidePeriodicReport,
     matchedTrips: List<RideAnalyticsTrip>,
+    customStore: CustomFeatureStore,
     electricityCostEnabled: Boolean,
     filterSummary: String?,
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val privacyZones by customStore.privacyZones.collectAsState()
+    val privacyStorageState by customStore.privacyStorageState.collectAsState()
     var maskStartEnd by remember { mutableStateOf(true) }
     var isDarkPoster by remember { mutableStateOf(true) }
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
     var isExporting by remember { mutableStateOf(false) }
     var exportError by remember { mutableStateOf<String?>(null) }
+    val posterPolicy = remember(maskStartEnd, privacyZones, privacyStorageState) {
+        customStore.currentPrivacyPolicy(maskStartEndRegion = maskStartEnd)
+    }
 
     DisposableEffect(Unit) {
         onDispose {
@@ -1053,7 +1068,7 @@ private fun RidePeriodicSharePosterDialog(
         }
     }
 
-    LaunchedEffect(report.periodKey.id, matchedTrips.size, maskStartEnd, isDarkPoster, electricityCostEnabled) {
+    LaunchedEffect(report.periodKey.id, matchedTrips.size, posterPolicy, isDarkPoster, electricityCostEnabled) {
         val old = previewBitmap
         val rendered = withContext(Dispatchers.Default) {
             RidePeriodicSharePosterRenderer.renderPeriodicPosterBitmap(
@@ -1064,7 +1079,8 @@ private fun RidePeriodicSharePosterDialog(
                 electricityCostEnabled = electricityCostEnabled,
                 filterSummary = filterSummary,
                 widthPx = 540,
-                heightPx = 840
+                heightPx = 840,
+                privacyPolicy = posterPolicy
             )
         }
         previewBitmap = rendered
@@ -1095,6 +1111,13 @@ private fun RidePeriodicSharePosterDialog(
                     Spacer(Modifier.width(6.dp))
                     Text("深色海报风格", fontSize = 13.sp, modifier = Modifier.weight(1f))
                     Switch(checked = isDarkPoster, onCheckedChange = { isDarkPoster = it })
+                }
+                if (!posterPolicy.isStorageHealthy) {
+                    Text(
+                        text = posterPolicy.storageFailureReason ?: "隐私区域存储异常，已阻止海报分享",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
                 }
 
                 val bmp = previewBitmap
@@ -1129,12 +1152,13 @@ private fun RidePeriodicSharePosterDialog(
         },
         confirmButton = {
             FilledTonalButton(
-                enabled = !isExporting,
+                enabled = !isExporting && posterPolicy.isStorageHealthy,
                 onClick = {
                     isExporting = true
                     exportError = null
                     val snapMask = maskStartEnd
                     val snapDark = isDarkPoster
+                    val snapPolicy = posterPolicy
                     scope.launch {
                         val result = withContext(Dispatchers.IO) {
                             runCatching {
@@ -1145,7 +1169,8 @@ private fun RidePeriodicSharePosterDialog(
                                     maskStartEnd = snapMask,
                                     isDarkTheme = snapDark,
                                     electricityCostEnabled = electricityCostEnabled,
-                                    filterSummary = filterSummary
+                                    filterSummary = filterSummary,
+                                    privacyPolicy = snapPolicy
                                 )
                             }
                         }

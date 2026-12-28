@@ -35,6 +35,7 @@ import androidx.compose.material.icons.filled.LocalOffer
 import androidx.compose.material.icons.filled.LocationOff
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.TableChart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -51,6 +52,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -124,8 +126,19 @@ fun TripDetailScreen(
     var exportError by remember { mutableStateOf<String?>(null) }
     var confirmDelete by remember { mutableStateOf(false) }
     var showSharePoster by remember { mutableStateOf(false) }
+    var showPrivacyZonesSheet by remember { mutableStateOf(false) }
+    var maskStartEndForExport by remember { mutableStateOf(true) }
     val customState by customStore.uiState.collectAsState()
+    val privacyZones by customStore.privacyZones.collectAsState()
+    val privacyStorageState by customStore.privacyStorageState.collectAsState()
     val metadataRevision by customStore.metadataRevision.collectAsState()
+    val manualMarkersRevision by customStore.manualMarkersRevision.collectAsState()
+    val tripMarkers = remember(currentTrip.id, manualMarkersRevision) {
+        customStore.manualMarkerStore.markersForTripId(currentTrip.id)
+    }
+    var highlightedRange by remember(trip.id) { mutableStateOf<Pair<Double, Double>?>(null) }
+    var markerRangeRequest by remember(trip.id) { mutableStateOf<TripRangeExternalRequest?>(null) }
+    var nextMarkerRangeRequestId by remember(trip.id) { mutableStateOf(0L) }
     val tripSidecarMeta = remember(currentTrip.id, metadataRevision) {
         customStore.tripMetadata(currentTrip.id)
     }
@@ -229,6 +242,7 @@ fun TripDetailScreen(
                         mode = heatmapMode,
                         maxSpeedKmh = max(20.0, summary.maxSpeedKmh),
                         peakPowerWatts = max(1200.0, summary.peakPowerWatts),
+                        highlightedRange = highlightedRange,
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(250.dp)
@@ -269,23 +283,61 @@ fun TripDetailScreen(
                 }
             }
 
-            // 2. 一键导出 GPX / CSV / JSON
+            // 2. 一键导出 GPX / CSV（F06 隐私脱敏）/ JSON（无损私有备份）
             DetailSectionCard {
-                Text("导出数据（视频 HUD 叠加 / 跨端备份）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
-                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "导出数据（视频 HUD 叠加 / 跨端备份）",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 15.sp,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = { showPrivacyZonesSheet = true }) {
+                        Icon(Icons.Default.Shield, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("隐私区 (${privacyZones.count { it.isEnabled }})", fontSize = 11.5.sp)
+                    }
+                }
                 Text(
-                    text = "导出标准 GPX 1.1、CSV 或无损 JSON（可跨 iOS / Android 导入与分享）。",
+                    text = "GPX / CSV 导出自动应用起终点与自定义隐私区屏蔽（fail-closed）；无损 JSON 为私有备份，保留完整轨迹。",
                     fontSize = 12.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.height(10.dp))
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("GPX / CSV 启用起终点 300m 脱敏", fontSize = 12.5.sp, modifier = Modifier.weight(1f))
+                    Switch(checked = maskStartEndForExport, onCheckedChange = { maskStartEndForExport = it })
+                }
+                if (!privacyStorageState.isHealthy) {
+                    Spacer(Modifier.height(6.dp))
+                    Text(
+                        text = privacyStorageState.failureMessage ?: "隐私区存储异常，已阻止 GPX / CSV 对外导出",
+                        fontSize = 11.5.sp,
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(
+                        enabled = privacyStorageState.isHealthy,
                         onClick = {
-                            runCatching {
-                                val file = customStore.exportTripFile(currentTrip, isGpx = true)
-                                shareExportedFile(context, file, "application/gpx+xml")
-                            }.onFailure { exportError = it.localizedMessage ?: "导出 GPX 失败" }
+                            customStore.exportMaskedTripFile(
+                                trip = currentTrip,
+                                isGpx = true,
+                                maskStartEndRegion = maskStartEndForExport
+                            ).onSuccess { file ->
+                                runCatching {
+                                    shareExportedFile(context, file, "application/gpx+xml")
+                                }.onFailure { exportError = it.localizedMessage ?: "分享 GPX 失败" }
+                            }.onFailure { err ->
+                                exportError = err.localizedMessage ?: "导出 GPX 失败"
+                            }
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
@@ -295,11 +347,19 @@ fun TripDetailScreen(
                         Text("GPX", fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
                     }
                     OutlinedButton(
+                        enabled = privacyStorageState.isHealthy,
                         onClick = {
-                            runCatching {
-                                val file = customStore.exportTripFile(currentTrip, isGpx = false)
-                                shareExportedFile(context, file, "text/csv")
-                            }.onFailure { exportError = it.localizedMessage ?: "导出 CSV 失败" }
+                            customStore.exportMaskedTripFile(
+                                trip = currentTrip,
+                                isGpx = false,
+                                maskStartEndRegion = maskStartEndForExport
+                            ).onSuccess { file ->
+                                runCatching {
+                                    shareExportedFile(context, file, "text/csv")
+                                }.onFailure { exportError = it.localizedMessage ?: "分享 CSV 失败" }
+                            }.onFailure { err ->
+                                exportError = err.localizedMessage ?: "导出 CSV 失败"
+                            }
                         },
                         modifier = Modifier.weight(1f),
                         shape = RoundedCornerShape(12.dp)
@@ -402,9 +462,29 @@ fun TripDetailScreen(
                 }
             }
 
-            // 5.5 Ride V3 双曲线图表、深度分析面板、仪表里程核验与独立时钟离线数值回放
+            // 5.5 F03 自定义区间分析、F04 手动打点管理 + Ride V3 双曲线图表与深度分析面板
             val activeV3 = v3Bundle
             if (activeV3 != null) {
+                TripRangeAnalysisSection(
+                    coreTrip = activeV3.coreTrip,
+                    manualMarkers = tripMarkers,
+                    externalRangeRequest = markerRangeRequest,
+                    onSelectedRangeChanged = { highlightedRange = it }
+                )
+                TripManualMarkerDetailSection(
+                    trip = currentTrip,
+                    coreTrip = activeV3.coreTrip,
+                    markers = tripMarkers,
+                    customStore = customStore,
+                    onAnalyzeRangeBetweenMarkers = { range ->
+                        nextMarkerRangeRequestId += 1L
+                        markerRangeRequest = TripRangeExternalRequest(
+                            requestId = nextMarkerRangeRequestId,
+                            startTimestamp = range.first,
+                            endTimestamp = range.second
+                        )
+                    }
+                )
                 RideV3DualCurveCard(rows = activeV3.chartRows)
                 RideV3AnalyticsTabsCard(bundle = activeV3)
                 odometerReport?.let { odoReport ->
@@ -654,7 +734,15 @@ fun TripDetailScreen(
     if (showSharePoster && shareV3 != null) {
         RideV3SharePosterDialog(
             coreTrip = shareV3.coreTrip,
+            customStore = customStore,
             onDismiss = { showSharePoster = false }
+        )
+    }
+
+    if (showPrivacyZonesSheet) {
+        PrivacyZonesSheet(
+            customStore = customStore,
+            onDismiss = { showPrivacyZonesSheet = false }
         )
     }
 
@@ -732,6 +820,7 @@ private fun TripHeatmapCanvas(
     mode: TripHeatmapMode,
     maxSpeedKmh: Double,
     peakPowerWatts: Double,
+    highlightedRange: Pair<Double, Double>? = null,
     modifier: Modifier = Modifier
 ) {
     val allPoints = remember(segments) { segments.flatten() }
@@ -800,13 +889,42 @@ private fun TripHeatmapCanvas(
                         maxSpeedKmh = maxSpeedKmh,
                         peakPowerWatts = peakPowerWatts
                     )
-                    drawLine(
-                        color = c,
-                        start = toOffset(p0),
-                        end = toOffset(p1),
-                        strokeWidth = strokePx,
-                        cap = StrokeCap.Round
-                    )
+                    val inHighlight = highlightedRange == null ||
+                        (p0.timestamp <= highlightedRange.second && p1.timestamp >= highlightedRange.first)
+                    val startPt = toOffset(p0)
+                    val endPt = toOffset(p1)
+                    if (highlightedRange != null && !inHighlight) {
+                        drawLine(
+                            color = c.copy(alpha = 0.25f),
+                            start = startPt,
+                            end = endPt,
+                            strokeWidth = strokePx * 0.85f,
+                            cap = StrokeCap.Round
+                        )
+                    } else if (highlightedRange != null) {
+                        drawLine(
+                            color = Color(0xFF38BDF8).copy(alpha = 0.35f),
+                            start = startPt,
+                            end = endPt,
+                            strokeWidth = strokePx * 2.1f,
+                            cap = StrokeCap.Round
+                        )
+                        drawLine(
+                            color = c,
+                            start = startPt,
+                            end = endPt,
+                            strokeWidth = strokePx * 1.45f,
+                            cap = StrokeCap.Round
+                        )
+                    } else {
+                        drawLine(
+                            color = c,
+                            start = startPt,
+                            end = endPt,
+                            strokeWidth = strokePx,
+                            cap = StrokeCap.Round
+                        )
+                    }
                 }
             }
 

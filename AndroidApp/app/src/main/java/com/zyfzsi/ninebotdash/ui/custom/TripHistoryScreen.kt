@@ -34,10 +34,12 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.LinkOff
+import androidx.compose.material.icons.filled.LocalParking
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Restore
 import androidx.compose.material.icons.filled.Save
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material.icons.filled.Warning
@@ -124,11 +126,18 @@ fun TripHistoryScreen(
     val recoverableDrafts = customState.recoverableTripDrafts
     val persistenceError = customState.tripPersistenceErrorMessage
     val syncState by customStore.tripCloudFolderManager.state.collectAsState()
+    val manualMarkersRevision by customStore.manualMarkersRevision.collectAsState()
+    val unassignedMarkers = remember(manualMarkersRevision) {
+        customStore.manualMarkerStore.unassignedMarkers()
+    }
 
     var selectedSection by remember { mutableStateOf(RideTopSection.HISTORY) }
     var pendingDeleteTrip by remember { mutableStateOf<RecordedTrip?>(null) }
     var pendingDiscardDraft by remember { mutableStateOf<RecoverableTripDraft?>(null) }
     var showOverflowMenu by remember { mutableStateOf(false) }
+    var showParkingSheet by remember { mutableStateOf(false) }
+    var showPrivacyZonesSheet by remember { mutableStateOf(false) }
+    var previewReport by remember { mutableStateOf<com.zyfzsi.ninebotdash.custom.BackupRestorePreviewReport?>(null) }
     var importResultReport by remember { mutableStateOf<TripImportReport?>(null) }
     var exportErrorMessage by remember { mutableStateOf<String?>(null) }
     var activeDistanceKm by remember { mutableStateOf(CustomRideSessionHub.shared.currentSessionDistanceKm) }
@@ -146,8 +155,8 @@ fun TripHistoryScreen(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
-            customStore.importTripsFromUri(uri, allowOverwrite = false) { report ->
-                importResultReport = report
+            customStore.inspectBackupFromUri(uri) { preview ->
+                previewReport = preview
             }
         }
     }
@@ -182,6 +191,9 @@ fun TripHistoryScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { showParkingSheet = true }) {
+                        Icon(Icons.Default.LocalParking, contentDescription = "停车定位与寻车")
+                    }
                     Box {
                         IconButton(onClick = { showOverflowMenu = true }) {
                             Icon(Icons.Default.MoreVert, contentDescription = "更多操作")
@@ -206,7 +218,7 @@ fun TripHistoryScreen(
                                 }
                             )
                             DropdownMenuItem(
-                                text = { Text("导入记录 (JSON / GPX)") },
+                                text = { Text("导入与恢复预览 (JSON / GPX / CSV)") },
                                 leadingIcon = {
                                     Icon(Icons.Default.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                                 },
@@ -218,9 +230,22 @@ fun TripHistoryScreen(
                                             "application/gpx+xml",
                                             "application/xml",
                                             "text/xml",
+                                            "text/csv",
+                                            "text/comma-separated-values",
                                             "*/*"
                                         )
                                     )
+                                }
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("自定义隐私区域 (${customStore.privacyZones.collectAsState().value.count { it.isEnabled }})") },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Shield, contentDescription = null, modifier = Modifier.size(18.dp))
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showPrivacyZonesSheet = true
                                 }
                             )
                             HorizontalDivider()
@@ -270,6 +295,7 @@ fun TripHistoryScreen(
             )
         }
     ) { innerPadding ->
+        val backupStartupReport by customStore.backupStartupRecoveryReport.collectAsState()
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -277,6 +303,38 @@ fun TripHistoryScreen(
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            val startupErr = backupStartupReport
+            if (startupErr != null && (startupErr.blockedTxIds.isNotEmpty() || startupErr.errors.isNotEmpty())) {
+                item(key = "backup_startup_recovery_banner") {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.8f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = "检测到未完成的备份恢复事务（已暂停云同步保护数据）",
+                                fontWeight = FontWeight.SemiBold,
+                                fontSize = 13.sp,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = startupErr.errors.take(2).joinToString("\n").ifBlank { "存在未决事务：${startupErr.blockedTxIds.joinToString()}" },
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.onErrorContainer
+                            )
+                            Row(horizontalArrangement = Arrangement.End, modifier = Modifier.fillMaxWidth()) {
+                                TextButton(onClick = { customStore.retryBackupStartupRecovery() }) {
+                                    Text("重试启动恢复", fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             // 顶部三级分段切换：历史行程 / 数据统计 / 车辆分析（Android Material 3 风格）
             item(key = "ride_top_switcher") {
                 Surface(
@@ -406,6 +464,12 @@ fun TripHistoryScreen(
                                 customStore = customStore
                             )
                         }
+                        item(key = "f01_eco_speed_panel") {
+                            EcoSpeedAnalyticsPanel(
+                                trips = trips,
+                                customStore = customStore
+                            )
+                        }
                     }
                 }
 
@@ -495,6 +559,17 @@ fun TripHistoryScreen(
                                 draft = draft,
                                 onRecover = { customStore.recoverTripDraft(draft.sessionId) },
                                 onDiscard = { pendingDiscardDraft = draft }
+                            )
+                        }
+                    }
+
+                    // 1.7 F04 未归属手动打点管理横幅
+                    if (unassignedMarkers.isNotEmpty()) {
+                        item(key = "unassigned_manual_markers") {
+                            UnassignedManualMarkersBanner(
+                                unassignedMarkers = unassignedMarkers,
+                                trips = trips,
+                                customStore = customStore
                             )
                         }
                     }
@@ -694,6 +769,32 @@ fun TripHistoryScreen(
                 TextButton(onClick = { exportErrorMessage = null }) {
                     Text("确定")
                 }
+            }
+        )
+    }
+
+    if (showParkingSheet) {
+        ParkingLocationSheet(
+            customStore = customStore,
+            onDismiss = { showParkingSheet = false }
+        )
+    }
+
+    if (showPrivacyZonesSheet) {
+        PrivacyZonesSheet(
+            customStore = customStore,
+            onDismiss = { showPrivacyZonesSheet = false }
+        )
+    }
+
+    val currentPreview = previewReport
+    if (currentPreview != null) {
+        BackupRestorePreviewSheet(
+            preview = currentPreview,
+            customStore = customStore,
+            onDismiss = { previewReport = null },
+            onRestoreFinished = {
+                customStore.reloadRecordedTrips()
             }
         )
     }

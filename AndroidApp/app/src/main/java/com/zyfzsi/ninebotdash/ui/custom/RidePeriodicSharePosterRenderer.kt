@@ -53,13 +53,15 @@ object RidePeriodicSharePosterRenderer {
     fun buildFootprintSegments(
         matchedTrips: List<RideAnalyticsTrip>,
         maskStartEnd: Boolean,
-        maxTracks: Int = RidePeriodicReportEngine.MAX_FOOTPRINT_TRACKS
+        maxTracks: Int = RidePeriodicReportEngine.MAX_FOOTPRINT_TRACKS,
+        privacyPolicy: com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy? = null
     ): List<List<Pair<Double, Double>>> {
-        // P2-04: Reuse RidePeriodicReportEngine.buildFootprint directly so poster and report share
-        // identical distance-priority Top-40 selection, 300m privacy masking, and independent segments.
+        // P2-04 / F06: Reuse RidePeriodicReportEngine.buildFootprint directly so poster and report share
+        // identical distance-priority Top-40 selection, custom privacy zones + 300m masking, and independent segments.
         val footprint = RidePeriodicReportEngine.buildFootprint(
             trips = matchedTrips,
-            maskStartEnd = maskStartEnd
+            maskStartEnd = maskStartEnd,
+            privacyPolicy = privacyPolicy
         )
         val tracks = if (maxTracks < footprint.tracks.size) {
             footprint.tracks.take(maxTracks.coerceAtLeast(0))
@@ -136,7 +138,8 @@ object RidePeriodicSharePosterRenderer {
         electricityCostEnabled: Boolean,
         filterSummary: String? = null,
         widthPx: Int = DEFAULT_WIDTH_PX,
-        heightPx: Int = DEFAULT_HEIGHT_PX
+        heightPx: Int = DEFAULT_HEIGHT_PX,
+        privacyPolicy: com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy? = null
     ): Bitmap {
         val safeW = widthPx.coerceIn(540, 2160)
         val safeH = heightPx.coerceIn(840, 3240)
@@ -152,7 +155,8 @@ object RidePeriodicSharePosterRenderer {
                 maskStartEnd = maskStartEnd,
                 isDarkTheme = isDarkTheme,
                 electricityCostEnabled = electricityCostEnabled,
-                filterSummary = filterSummary
+                filterSummary = filterSummary,
+                privacyPolicy = privacyPolicy
             )
             return bmp
         } catch (t: Throwable) {
@@ -172,8 +176,14 @@ object RidePeriodicSharePosterRenderer {
         maskStartEnd: Boolean,
         isDarkTheme: Boolean,
         electricityCostEnabled: Boolean,
-        filterSummary: String? = null
+        filterSummary: String? = null,
+        privacyPolicy: com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy? = null
     ): File {
+        if (privacyPolicy != null && !privacyPolicy.isStorageHealthy) {
+            throw com.zyfzsi.ninebotdash.core.custom.PrivacyMaskedExportError.StorageUnavailable(
+                privacyPolicy.storageFailureReason ?: "隐私区域存储不可用"
+            )
+        }
         val exportDir = File(context.cacheDir, "exports").apply { mkdirs() }
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
         val safePeriod = report.periodKey.id.replace(Regex("[^A-Za-z0-9_-]"), "")
@@ -185,7 +195,8 @@ object RidePeriodicSharePosterRenderer {
             maskStartEnd = maskStartEnd,
             isDarkTheme = isDarkTheme,
             electricityCostEnabled = electricityCostEnabled,
-            filterSummary = filterSummary
+            filterSummary = filterSummary,
+            privacyPolicy = privacyPolicy
         )
         try {
             FileOutputStream(outFile).use { fos ->
@@ -232,7 +243,8 @@ object RidePeriodicSharePosterRenderer {
         maskStartEnd: Boolean,
         isDarkTheme: Boolean,
         electricityCostEnabled: Boolean,
-        filterSummary: String?
+        filterSummary: String?,
+        privacyPolicy: com.zyfzsi.ninebotdash.core.custom.PrivacyMaskingPolicy? = null
     ) {
         val scale = widthPx / DEFAULT_WIDTH_PX.toFloat()
         fun dp(v: Float): Float = v * scale
@@ -326,7 +338,8 @@ object RidePeriodicSharePosterRenderer {
 
         val unwrappedSegments = buildFootprintSegments(
             matchedTrips = matchedTrips,
-            maskStartEnd = maskStartEnd
+            maskStartEnd = maskStartEnd,
+            privacyPolicy = privacyPolicy
         )
         val projectedSegments = projectSegmentsToCanvas(
             unwrappedSegments = unwrappedSegments,

@@ -324,11 +324,27 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
     val latestGpsSampleMetadata: LatestGpsSampleMetadata?
         get() = synchronized(lock) { latestGpsSample }
 
+    companion object {
+        fun resolveFreshValidCoordinate(
+            coord: LiveGpsCoordinate?,
+            atUptimeSec: Double,
+            maxAgeSec: Double = 3.0
+        ): LiveGpsCoordinate? {
+            if (coord == null) return null
+            if (!coord.latitude.isFinite() || !coord.longitude.isFinite()) return null
+            if (coord.latitude !in -90.0..90.0 || coord.longitude !in -180.0..180.0) return null
+            if (coord.latitude == 0.0 && coord.longitude == 0.0) return null
+            if (!atUptimeSec.isFinite() || !coord.fixUptimeSec.isFinite()) return null
+            val age = max(0.0, atUptimeSec - coord.fixUptimeSec)
+            if (age > maxAgeSec) return null
+            return coord
+        }
+    }
+
     fun freshCoordinate(atUptimeSec: Double, maxAgeSec: Double = 3.0): Pair<LiveGpsCoordinate, Double?>? = synchronized(lock) {
-        val coord = latestValidCoordinate ?: return@synchronized null
-        val age = max(0.0, atUptimeSec - coord.fixUptimeSec)
-        if (age > maxAgeSec) return@synchronized null
-        coord to latestGpsSample?.speedKmh
+        val valid = resolveFreshValidCoordinate(latestValidCoordinate, atUptimeSec = atUptimeSec, maxAgeSec = maxAgeSec)
+            ?: return@synchronized null
+        valid to latestGpsSample?.speedKmh
     }
 
     fun hasLocationPermission(): Boolean =

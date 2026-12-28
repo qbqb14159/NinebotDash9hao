@@ -266,13 +266,88 @@ class NavigationEnergyOverlayState {
 
     private val lock = Any()
     private val smoother = NavigationEnergyPredictionSmoother()
+    private val targetSocSmoother = NavigationTargetSocSmoother()
     private var lastDiagLogUptime: Double = Double.NEGATIVE_INFINITY
     private var lastDiagReason: NavigationEnergyUnavailableReason? = null
 
     fun reset() = synchronized(lock) {
         smoother.reset()
+        targetSocSmoother.reset()
         lastDiagLogUptime = Double.NEGATIVE_INFINITY
         lastDiagReason = null
+    }
+
+    /**
+     * Evaluates the target arrival SOC reverse solver when `GlobalNavigationTargetSocOverlay.isEnabled` is true.
+     * Strictly read-only on `GlobalNavigationEnergyOverlay` and decoupled from forward arrival prediction.
+     */
+    fun evaluateTargetSoc(
+        navigation: NavigationHUDState?,
+        batteryInput: LiveBatteryEnergyInput,
+        liveEnergy: LiveEnergyConsumptionInput,
+        primaryPrediction: NavigationEnergyPrediction?,
+        monotonicUptime: Double,
+        roadSpeedLimitKmh: Double? = null
+    ): NavigationTargetSocEvaluation? {
+        if (!GlobalNavigationTargetSocOverlay.isEnabled) return null
+        val nav = navigation ?: return null
+        if (nav.isDemoRoute) return null
+        if (nav.status != NavigationStatus.NAVIGATING &&
+            nav.status != NavigationStatus.REROUTING &&
+            nav.status != NavigationStatus.ARRIVED
+        ) {
+            return null
+        }
+
+        val forwardPred = primaryPrediction ?: run {
+            val initialDistM = GlobalNavigationEnergyOverlay.initialRouteTotalDistanceMeters
+            val hasRerouted = GlobalNavigationEnergyOverlay.hasRerouted
+            val totalDistM = GlobalNavigationEnergyOverlay.activeRouteTotalDistanceMeters
+            val target = NavigationRouteEnergyTarget(
+                isNavigating = true,
+                isArrived = nav.status == NavigationStatus.ARRIVED,
+                isRerouting = nav.status == NavigationStatus.REROUTING,
+                isDemoRoute = nav.isDemoRoute,
+                remainingDistanceMeters = nav.remainingDistanceMeters,
+                remainingDurationSeconds = if (nav.remainingDurationSeconds > 0.0) nav.remainingDurationSeconds else null,
+                routeTotalDistanceMeters = totalDistM,
+                initialRouteTotalDistanceMeters = initialDistM,
+                hasRerouted = hasRerouted,
+                trafficLightsCount = null,
+                travelMode = nav.travelMode,
+                usedLongDistanceFallback = false
+            )
+            NavigationEnergyPredictor.predict(
+                battery = batteryInput,
+                liveEnergy = liveEnergy,
+                baseline = GlobalNavigationEnergyOverlay.cachedBaseline,
+                target = target
+            )
+        }
+
+        val resolvedSourceKey = NavigationEnergyPredictor.resolvedBatterySourceCacheKey(batteryInput)
+        val routeKey = "${GlobalNavigationEnergyOverlay.navSessionID}|${nav.destinationName}|$resolvedSourceKey"
+        val targetSoc = GlobalNavigationTargetSocOverlay.targetArrivalSocPercent
+        val ecoReport = GlobalNavigationTargetSocOverlay.cachedEcoSpeedReport
+        val combinedRev = GlobalNavigationTargetSocOverlay.combinedContextRevision
+        val evaluation = synchronized(lock) {
+            targetSocSmoother.update(
+                contextRevision = combinedRev,
+                routeKey = routeKey,
+                uptimeSec = monotonicUptime,
+                isRerouting = nav.status == NavigationStatus.REROUTING,
+                battery = batteryInput,
+                liveEnergy = liveEnergy,
+                baseline = GlobalNavigationEnergyOverlay.cachedBaseline,
+                prediction = forwardPred,
+                targetArrivalSocPercent = targetSoc,
+                remainingDistanceMeters = nav.remainingDistanceMeters,
+                roadSpeedLimitKmh = roadSpeedLimitKmh,
+                ecoSpeedReport = ecoReport
+            )
+        }
+        GlobalNavigationTargetSocOverlay.latestEvaluation = evaluation
+        return evaluation
     }
 
     /**
@@ -440,6 +515,149 @@ class NavigationEnergyOverlayState {
                 }
             }
             return CompactPillPresentation("到 $approxPrefix$arrInt%", tone)
+        }
+
+        /** Computes secondary target-SOC pill bounds stacked cleanly below [primaryBounds]. */
+        fun targetSocPillBounds(
+            primaryBounds: PillBounds,
+            screenWidth: Double,
+            screenHeight: Double,
+            bottomInset: Double = 0.0,
+            textLength: Int
+        ): PillBounds {
+            val w = max(320.0, screenWidth)
+            val h = max(240.0, screenHeight)
+            val estimatedW = min(224.0, max(136.0, textLength.toDouble() * 8.0 + 24.0))
+            val pillH = 22.0
+            val marginRight = 14.0
+            val x = max(12.0, w - estimatedW - marginRight)
+            val y = primaryBounds.y + primaryBounds.height + 4.0
+            val maxY = max(y, h - pillH - max(12.0, bottomInset + 8.0))
+            return PillBounds(x = x, y = min(y, maxY), width = estimatedW, height = pillH)
+        }
+    }
+}
+
+// MARK: - Global Target Arrival SOC Overlay Context (F02, 1:1 with GlobalNavigationTargetSocOverlay in Swift)
+
+object GlobalNavigationTargetSocOverlay {
+    private val lock = Any()
+    private var _isEnabled: Boolean = false
+    private var _targetArrivalSocPercent: Double = 20.0
+    private var _cachedEcoSpeedReport: EcoSpeedAnalyticsReport? = null
+    private var _latestEvaluation: NavigationTargetSocEvaluation? = null
+    private var _targetContextRevision: Long = 0L
+
+    var isEnabled: Boolean
+        get() = synchronized(lock) { _isEnabled }
+        set(value) = synchronized(lock) {
+            if (_isEnabled != value) {
+                _isEnabled = value
+                _targetContextRevision += 1L
+                if (!value) {
+                    _latestEvaluation = null
+                }
+            }
+        }
+
+    var targetArrivalSocPercent: Double
+        get() = synchronized(lock) { _targetArrivalSocPercent }
+        set(value) = synchronized(lock) {
+            val clamped = if (value.isFinite()) min(90.0, max(5.0, value)) else 20.0
+            if (abs(_targetArrivalSocPercent - clamped) > 1e-6) {
+                _targetArrivalSocPercent = clamped
+                _targetContextRevision += 1L
+            }
+        }
+
+    var cachedEcoSpeedReport: EcoSpeedAnalyticsReport?
+        get() = synchronized(lock) { _cachedEcoSpeedReport }
+        set(value) = synchronized(lock) {
+            _cachedEcoSpeedReport = value
+            _targetContextRevision += 1L
+        }
+
+    var latestEvaluation: NavigationTargetSocEvaluation?
+        get() = synchronized(lock) { _latestEvaluation }
+        set(value) = synchronized(lock) { _latestEvaluation = value }
+
+    val targetContextRevision: Long
+        get() = synchronized(lock) { _targetContextRevision }
+
+    val combinedContextRevision: Long
+        get() = GlobalNavigationEnergyOverlay.contextRevision * 10_000L + targetContextRevision
+
+    fun bumpTargetContextRevision() = synchronized(lock) {
+        _targetContextRevision += 1L
+    }
+
+    fun reset() = synchronized(lock) {
+        _isEnabled = false
+        _targetArrivalSocPercent = 20.0
+        _cachedEcoSpeedReport = null
+        _latestEvaluation = null
+        _targetContextRevision += 1L
+    }
+
+    fun compactPillText(
+        evaluation: NavigationTargetSocEvaluation
+    ): NavigationEnergyOverlayState.CompactPillPresentation {
+        val targetInt = evaluation.targetArrivalSocPercent.roundToInt()
+        val range = evaluation.suggestedEcoSpeedRange
+        val allowed = evaluation.allowedWhPerKm
+        return when (evaluation.status) {
+            NavigationTargetSocStatus.UNREACHABLE ->
+                NavigationEnergyOverlayState.CompactPillPresentation(
+                    text = evaluation.compactDashboardHint ?: "目标 $targetInt% 难以达成",
+                    tone = NavigationEnergyOverlayState.PillTone.DANGER
+                )
+            NavigationTargetSocStatus.INSUFFICIENT_DATA ->
+                NavigationEnergyOverlayState.CompactPillPresentation(
+                    text = evaluation.compactDashboardHint ?: "目标 $targetInt% · 样本不足",
+                    tone = NavigationEnergyOverlayState.PillTone.MUTED
+                )
+            NavigationTargetSocStatus.NORMAL -> {
+                val text = evaluation.compactDashboardHint ?: when {
+                    range != null ->
+                        "稳住 ${range.minSpeedKmh.roundToInt()}-${range.maxSpeedKmh.roundToInt()} km/h → $targetInt%"
+                    allowed != null ->
+                        "限 ≤${allowed.roundToInt()} Wh/km → $targetInt%"
+                    else ->
+                        "当前可达目标 $targetInt%"
+                }
+                NavigationEnergyOverlayState.CompactPillPresentation(
+                    text = text,
+                    tone = NavigationEnergyOverlayState.PillTone.SAFE
+                )
+            }
+            NavigationTargetSocStatus.NEAR_BUDGET -> {
+                val text = evaluation.compactDashboardHint ?: when {
+                    range != null ->
+                        "接近预算 ${range.minSpeedKmh.roundToInt()}-${range.maxSpeedKmh.roundToInt()} km/h → $targetInt%"
+                    allowed != null ->
+                        "接近预算 ≤${allowed.roundToInt()} Wh/km → $targetInt%"
+                    else ->
+                        "接近预算 → 目标 $targetInt%"
+                }
+                NavigationEnergyOverlayState.CompactPillPresentation(
+                    text = text,
+                    tone = NavigationEnergyOverlayState.PillTone.WARNING
+                )
+            }
+            NavigationTargetSocStatus.OVER_BUDGET -> {
+                val text = evaluation.compactDashboardHint ?: when {
+                    range != null ->
+                        "控速 ${range.minSpeedKmh.roundToInt()}-${range.maxSpeedKmh.roundToInt()} km/h → $targetInt%"
+                    allowed != null ->
+                        "控耗 ≤${allowed.roundToInt()} Wh/km → $targetInt%"
+                    else ->
+                        "超出预算 → 目标 $targetInt%"
+                }
+                NavigationEnergyOverlayState.CompactPillPresentation(
+                    text = text,
+                    tone = NavigationEnergyOverlayState.PillTone.WARNING
+                )
+            }
         }
     }
 }

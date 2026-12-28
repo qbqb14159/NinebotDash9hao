@@ -387,6 +387,7 @@ object RidePeriodicReportEngine {
         enableElectricityCost: Boolean = true,
         includeFootprint: Boolean = true,
         maskFootprintStartEnd: Boolean = true,
+        privacyPolicy: PrivacyMaskingPolicy? = null,
         referenceTimestampSec: Double = System.currentTimeMillis() / 1000.0,
         timeZone: TimeZone = TimeZone.getDefault()
     ): RidePeriodicReport {
@@ -500,7 +501,7 @@ object RidePeriodicReportEngine {
         val personalRecords = buildPersonalRecords(curTrips, filteredAll, historyReport.calendarDays, zoneId)
 
         val footprint = if (includeFootprint) {
-            buildFootprint(curTrips, maskFootprintStartEnd)
+            buildFootprint(curTrips, maskFootprintStartEnd, privacyPolicy)
         } else {
             RidePeriodicFootprintSummary(
                 tracks = emptyList(),
@@ -1060,8 +1061,15 @@ object RidePeriodicReportEngine {
 
     fun buildFootprint(
         trips: List<RideAnalyticsTrip>,
-        maskStartEnd: Boolean
+        maskStartEnd: Boolean,
+        privacyPolicy: PrivacyMaskingPolicy? = null
     ): RidePeriodicFootprintSummary {
+        val effectivePolicy = privacyPolicy ?: PrivacyMaskingPolicy(
+            maskStartEndRegion = maskStartEnd,
+            startEndRadiusMeters = 300.0,
+            customZones = emptyList(),
+            isStorageHealthy = true
+        )
         val gpsCandidates = trips
             .filter { it.trackPoints.size >= 2 }
             .sortedWith { a, b ->
@@ -1072,6 +1080,21 @@ object RidePeriodicReportEngine {
                 }
             }
             .take(MAX_FOOTPRINT_TRACKS)
+
+        if (!effectivePolicy.isStorageHealthy) {
+            val hidden = gpsCandidates.count { trip ->
+                trip.trackPoints.count { RideAnalyticsGeoMath.isValidCoordinate(it.latitude, it.longitude) } >= 2
+            }
+            return RidePeriodicFootprintSummary(
+                tracks = emptyList(),
+                includedTripCount = 0,
+                privacyMaskedHiddenCount = hidden,
+                minLatitude = null,
+                maxLatitude = null,
+                minLongitude = null,
+                maxLongitude = null
+            )
+        }
 
         val tracks = mutableListOf<RidePeriodicFootprintTrack>()
         var hiddenByPrivacy = 0
@@ -1086,24 +1109,22 @@ object RidePeriodicReportEngine {
             }
             if (rawValid.size < 2) continue
 
-            val maskedSegments = RideSharePrivacyHelper.maskedSegments(
+            val maskedResult = RideSharePrivacyHelper.maskedSegments(
                 points = trip.trackPoints,
-                maskStartEndRegion = maskStartEnd,
-                maskRadiusMeters = 300.0
+                policy = effectivePolicy
             )
+            val maskedSegments = maskedResult.segments.map { seg ->
+                seg.map { Pair(it.latitude, it.longitude) }
+            }
             if (maskedSegments.isEmpty()) {
-                if (maskStartEnd) hiddenByPrivacy += 1
+                if (effectivePolicy.hasActiveMasking) hiddenByPrivacy += 1
                 continue
             }
 
-            val privacyCircles = if (maskStartEnd) {
-                listOf(
-                    Pair(rawValid.first().latitude, rawValid.first().longitude),
-                    Pair(rawValid.last().latitude, rawValid.last().longitude)
-                )
-            } else {
-                emptyList()
-            }
+            val privacyCirclesWithRadius = RideSharePrivacyHelper.buildCirclesForPolicy(
+                policy = effectivePolicy,
+                tripPointsForStartEnd = trip.trackPoints
+            )
 
             val totalRawPoints = maskedSegments.sumOf { it.size }
             var remainingBudget = MAX_POINTS_PER_FOOTPRINT_TRACK
@@ -1119,11 +1140,10 @@ object RidePeriodicReportEngine {
                     val share = seg.size.toDouble() / max(1, totalRawPoints).toDouble()
                     min(maxForThisSegment, max(2, (share * MAX_POINTS_PER_FOOTPRINT_TRACK.toDouble()).roundToInt()))
                 }
-                val safePieces = downsamplePrivacySafeSegment(
+                val safePieces = downsamplePrivacySafeSegmentWithRadii(
                     coords = seg,
                     maxPoints = proportionalBudget,
-                    privacyCircles = privacyCircles,
-                    maskRadiusMeters = 300.0
+                    privacyCircles = privacyCirclesWithRadius
                 )
                 for (piece in safePieces) {
                     if (piece.size < 2) continue
@@ -1138,7 +1158,7 @@ object RidePeriodicReportEngine {
                 }
             }
             if (sampledSegments.isEmpty()) {
-                if (maskStartEnd) hiddenByPrivacy += 1
+                if (effectivePolicy.hasActiveMasking) hiddenByPrivacy += 1
                 continue
             }
             tracks.add(RidePeriodicFootprintTrack.ofSegments(trip.id, sampledSegments))
@@ -1159,11 +1179,10 @@ object RidePeriodicReportEngine {
      * Downsamples a visible polyline segment within `maxPoints` while guaranteeing that no
      * emitted chord `(a, b)` enters any 300m privacy circle (REPORT-08).
      */
-    private fun downsamplePrivacySafeSegment(
+    private fun downsamplePrivacySafeSegmentWithRadii(
         coords: List<Pair<Double, Double>>,
         maxPoints: Int,
-        privacyCircles: List<Pair<Double, Double>>,
-        maskRadiusMeters: Double
+        privacyCircles: List<Pair<Pair<Double, Double>, Double>>
     ): List<List<RideFootprintCoord>> {
         if (coords.size < 2 || maxPoints < 2) return emptyList()
 
@@ -1194,12 +1213,12 @@ object RidePeriodicReportEngine {
         fun chordViolatesPrivacy(aIdx: Int, bIdx: Int): Boolean {
             val a = coords[aIdx]
             val b = coords[bIdx]
-            for (center in privacyCircles) {
+            for ((center, radius) in privacyCircles) {
                 if (RideSharePrivacyHelper.segmentViolatesPrivacyCircle(
                         segStart = a,
                         segEnd = b,
                         center = center,
-                        maskRadiusMeters = maskRadiusMeters
+                        maskRadiusMeters = radius
                     )
                 ) {
                     return true

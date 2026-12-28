@@ -4091,7 +4091,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 altitudeMeters = baseSnap.altitudeMeters,
                 fixUptimeSec = coord.fixUptimeSec,
                 sampleTimestampSec = gpsSampleMeta?.sampleTimestampSec,
-                isValidFix = true
+                isValidFix = true,
+                horizontalAccuracyMeters = coord.accuracyMeters.takeIf { it.isFinite() && it >= 0.0 }
             )
         }
         // QA-F1-02: 统计与轨迹入口严格固定零超前预测量，严禁把展示层超前量注入权威车速。
@@ -4613,6 +4614,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                             styleMode = tileStyle,
                             fullScreenCoverage = fullScreenMap,
                             effectiveScale = query.effectiveScale
+                        )
+                        CustomFeatureStore.get(appContext).onRenderFrameNavigationPosition(
+                            gcj02 = query.gcjPoint,
+                            styleMode = tileStyle,
+                            fullScreenCoverage = fullScreenMap
                         )
                         resolvedTileBitmap = tile?.bitmap
                         tile?.let {
@@ -7121,6 +7127,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
         decoupledNavDriver.resetSessionState()
         navEngine.startRoute(route, uptimeSec(), isReroute = false)
+        CustomFeatureStore.get(appContext).onNavigationRouteStarted(
+            route = route,
+            currentGcj02 = currentRiderGcj02(),
+            fullScreenCoverage = _uiState.value.activeThemeDescriptor.capabilities.usesFullScreenMap,
+            isLightAppearance = _uiState.value.activeThemeDescriptor.isLightAppearance
+        )
         GlobalNavigationEnergyOverlay.beginNavigationSession(
             sessionID = committedSessionId,
             destinationName = route.destinationName,
@@ -7260,6 +7272,12 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 activeDestinationPoi = poi
                 decoupledNavDriver.resetSessionState()
                 navEngine.startRoute(route, uptimeSec(), isReroute = false)
+                CustomFeatureStore.get(appContext).onNavigationRouteStarted(
+                    route = route,
+                    currentGcj02 = currentRiderGcj02(),
+                    fullScreenCoverage = _uiState.value.activeThemeDescriptor.capabilities.usesFullScreenMap,
+                    isLightAppearance = _uiState.value.activeThemeDescriptor.isLightAppearance
+                )
                 GlobalNavigationEnergyOverlay.beginNavigationSession(
                     sessionID = committedSessionId,
                     destinationName = route.destinationName,
@@ -7340,6 +7358,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         activeRouteFuture = null
         activeDestinationPoi = null
         navEngine.stopNavigation()
+        CustomFeatureStore.get(appContext).onNavigationStopped()
         decoupledNavDriver.resetSessionState()
         GlobalNavigationEnergyOverlay.endNavigationSession()
         voiceCoach.endSession(keepSpeaking = false)
@@ -7376,11 +7395,15 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 true
             }
         }
+        if (ended) {
+            CustomFeatureStore.get(appContext).onNavigationStopped()
+        }
         if (!ended) return
         activeRouteFuture?.cancel(true)
         activeRouteFuture = null
         activeDestinationPoi = null
         navEngine.stopNavigation()
+        CustomFeatureStore.get(appContext).onNavigationStopped()
         decoupledNavDriver.resetSessionState()
         GlobalNavigationEnergyOverlay.endNavigationSession()
         voiceCoach.announceArrival(destinationName)
@@ -7442,6 +7465,10 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     return@submit
                 }
                 navEngine.startRoute(route, uptimeSec(), isReroute = true)
+                CustomFeatureStore.get(appContext).onNavigationRerouted(
+                    route = route,
+                    currentGcj02 = currentRiderGcj02()
+                )
                 GlobalNavigationEnergyOverlay.markRerouted(rerouteToken.sessionID, route.totalDistanceMeters)
                 voiceCoach.beginSession(route.destinationName, route.totalDistanceMeters, isReroute = true)
                 appendLog(String.format(Locale.US, "偏航重算成功：新距离=%.0fm", route.totalDistanceMeters), "NAV")
@@ -7464,6 +7491,66 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 }
             }
         }
+    }
+
+    fun currentTelemetrySnapshot(): TelemetrySnapshot? = lastRenderedSnapshot
+
+    fun currentValidWgs84Coordinate(
+        atUptimeSec: Double = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0,
+        maxAgeSec: Double = 3.0
+    ): Pair<Double, Double>? {
+        val fresh = sensorProvider.freshCoordinate(atUptimeSec = atUptimeSec, maxAgeSec = maxAgeSec) ?: return null
+        val coord = fresh.first
+        if (!coord.latitude.isFinite() || !coord.longitude.isFinite()) return null
+        return coord.latitude to coord.longitude
+    }
+
+    /**
+     * F05: Returns fresh WGS-84 `(latitude, longitude, horizontalAccuracyMeters)` strictly when
+     * real horizontal accuracy is finite and `>= 0.0` (never fabricates default accuracy).
+     */
+    data class FreshParkingFix(
+        val latitude: Double,
+        val longitude: Double,
+        val horizontalAccuracyMeters: Double,
+        val fixTimestampSec: Double,
+        val speedKmh: Double?
+    )
+
+    fun currentFreshLocationForParking(
+        atUptimeSec: Double = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0,
+        nowWallSec: Double = System.currentTimeMillis() / 1000.0,
+        maxAgeSec: Double = 60.0
+    ): FreshParkingFix? {
+        val fresh = sensorProvider.freshCoordinate(atUptimeSec = atUptimeSec, maxAgeSec = maxAgeSec) ?: return null
+        val coord = fresh.first
+        if (!coord.latitude.isFinite() || !coord.longitude.isFinite()) return null
+        if (!coord.accuracyMeters.isFinite() || coord.accuracyMeters < 0.0) return null
+        val ageSec = max(0.0, atUptimeSec - coord.fixUptimeSec)
+        val realFixWallSec = nowWallSec - ageSec
+        return FreshParkingFix(
+            latitude = coord.latitude,
+            longitude = coord.longitude,
+            horizontalAccuracyMeters = coord.accuracyMeters,
+            fixTimestampSec = realFixWallSec,
+            speedKmh = fresh.second
+        )
+    }
+
+    /**
+     * F05: Resolves stable REAL Vehicle BLE identity for parking location attribution.
+     * Strictly uses vehicle BLE ID — NEVER falls back to BMS device ID (prevents cross-vehicle pollution
+     * when a battery pack is swapped or only BMS is connected).
+     */
+    fun currentVehicleParkingIdentity(): Pair<String, String?> {
+        val state = _uiState.value
+        val stableVehicleId = connectedVehicleBleDeviceId?.takeIf { it.isNotBlank() } ?: "default_vehicle"
+        val name = if (connectedVehicleBleDeviceId != null) {
+            state.vehicleProfile.preset.name.takeIf { it.isNotBlank() }
+        } else {
+            null
+        }
+        return stableVehicleId to name
     }
 
     private fun currentRiderGcj02(): NavigationGeoPoint? {

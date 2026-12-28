@@ -1,0 +1,217 @@
+{
+  "bundleVersion" : 2,
+  "deletedSessionIds" : [
+    "swift-deleted-tombstone-01"
+  ],
+  "exportedAt" : 1710200300,
+  "manualMarkers" : [
+    {
+      "createdAt" : 1710200030,
+      "currentA" : 8.6,
+      "elapsedSec" : 30,
+      "id" : "swift-mk-general",
+      "isHistoricalManual" : false,
+      "kind" : "general",
+      "latitude" : 31.234,
+      "longitude" : 121.472,
+      "note" : "Swift 实时打点",
+      "powerWatts" : 635,
+      "rideSessionId" : "ios-swift-roundtrip-trip-01",
+      "socPercent" : 84,
+      "speedKmh" : 29,
+      "tripId" : "ios-swift-roundtrip-trip-01",
+      "updatedAt" : 1710200030,
+      "voltageV" : 72.4
+    },
+    {
+      "createdAt" : 1710200120,
+      "elapsedSec" : 120,
+      "id" : "swift-mk-anomaly",
+      "isHistoricalManual" : true,
+      "kind" : "vehicle_anomaly",
+      "latitude" : 31.246,
+      "longitude" : 121.478,
+      "note" : "Swift 历史异常补点",
+      "powerWatts" : 680,
+      "socPercent" : 81,
+      "speedKmh" : 32,
+      "tripId" : "ios-swift-roundtrip-trip-01",
+      "updatedAt" : 1710200180
+    }
+  ],
+  "sidecars" : {
+    "ios-swift-roundtrip-trip-01" : {
+      "batteryCapacityAh" : 45,
+      "batteryDeviceUUID" : "BMS-SWIFT-UUID-99",
+      "batteryNominalVoltageV" : 72,
+      "batteryNominalWh" : 3240,
+      "batterySnapshotLabel" : "72V45Ah 铁锂",
+      "modTag" : "直驱控制器",
+      "tags" : [
+        "通勤",
+        "高速测试"
+      ],
+      "vehicleSnapshotName" : "九号 M95c Swift版"
+    }
+  },
+  "sourcePlatform" : "ios",
+  "trips" : [
+    {
+      "editLineage" : {
+        "editId" : "swift-edit-merge-777",
+        "editedAt" : 1710200220,
+        "kind" : "merged",
+        "siblingResultIds" : [
+          "ios-swift-roundtrip-trip-01"
+        ],
+        "sourceTripIds" : [
+          "orig-src-a",
+          "orig-src-b"
+        ]
+      },
+      "schemaVersion" : 2,
+      "segments" : [
+        {
+          "distanceKm" : 3.1,
+          "endedAt" : 1710200060,
+          "id" : "swift-seg-1",
+          "movingDurationSec" : 60,
+          "pointCount" : 3,
+          "pointStartIndex" : 0,
+          "sourceTripId" : "orig-src-a",
+          "startedAt" : 1710200000
+        },
+        {
+          "distanceKm" : 3.32,
+          "endedAt" : 1710200150,
+          "id" : "swift-seg-2",
+          "movingDurationSec" : 60,
+          "pointCount" : 3,
+          "pointStartIndex" : 3,
+          "sourceTripId" : "orig-src-b",
+          "startedAt" : 1710200090,
+          "stopGapBeforeSec" : 30
+        }
+      ],
+      "summary" : {
+        "archiveReason" : "vehicle_powered_off",
+        "avgSpeedKmh" : 30.5,
+        "avgWhPerKm" : 19.39,
+        "consumedWh" : 142.5,
+        "distanceKm" : 6.42,
+        "durationSec" : 150,
+        "elevationGainMeters" : 12,
+        "elevationLossMeters" : 4,
+        "endSocPercent" : 80,
+        "endVoltageV" : 71.8,
+        "endedAt" : 1710200150,
+        "id" : "ios-swift-roundtrip-trip-01",
+        "maxCellDeltaMv" : 14,
+        "maxCellTempC" : 31,
+        "maxMosTempC" : 42,
+        "maxSpeedKmh" : 33,
+        "movingAvgSpeedKmh" : 31.2,
+        "movingDurationSec" : 145,
+        "note" : "Swift 真实导出备注-含双段与打点",
+        "peakChargeCurrentA" : 2.1,
+        "peakDischargeCurrentA" : 9.8,
+        "peakPowerWatts" : 695,
+        "peakRegenWatts" : 120,
+        "regenWh" : 18,
+        "startSocPercent" : 85,
+        "startVoltageV" : 72.4,
+        "startedAt" : 1710200000,
+        "updatedAt" : 1710200200
+      },
+      "trackPoints" : [
+        {
+          "altitudeMeters" : 12.5,
+          "cellDeltaMv" : 14,
+          "currentA" : 8.6,
+          "gearRaw" : 3,
+          "horizontalAccuracyMeters" : 5.5,
+          "latitude" : 31.23,
+          "longitude" : 121.47,
+          "powerWatts" : 620,
+          "socPercent" : 85,
+          "speedKmh" : 28,
+          "timestamp" : 1710200000,
+          "voltageV" : 72.4
+        },
+        {
+          "altitudeMeters" : 13,
+          "cellDeltaMv" : 14,
+          "currentA" : 8.6,
+          "gearRaw" : 3,
+          "horizontalAccuracyMeters" : 6,
+          "latitude" : 31.234,
+          "longitude" : 121.472,
+          "powerWatts" : 635,
+          "socPercent" : 84,
+          "speedKmh" : 29,
+          "timestamp" : 1710200030,
+          "voltageV" : 72.4
+        },
+        {
+          "altitudeMeters" : 13.5,
+          "cellDeltaMv" : 14,
+          "currentA" : 8.6,
+          "gearRaw" : 3,
+          "horizontalAccuracyMeters" : 6.5,
+          "latitude" : 31.238,
+          "longitude" : 121.474,
+          "powerWatts" : 650,
+          "socPercent" : 83,
+          "speedKmh" : 30,
+          "timestamp" : 1710200060,
+          "voltageV" : 72.4
+        },
+        {
+          "altitudeMeters" : 14,
+          "cellDeltaMv" : 14,
+          "currentA" : 8.6,
+          "gearRaw" : 3,
+          "horizontalAccuracyMeters" : 7,
+          "latitude" : 31.242,
+          "longitude" : 121.476,
+          "powerWatts" : 665,
+          "socPercent" : 82,
+          "speedKmh" : 31,
+          "timestamp" : 1710200090,
+          "voltageV" : 72.4
+        },
+        {
+          "altitudeMeters" : 14.5,
+          "cellDeltaMv" : 14,
+          "currentA" : 8.6,
+          "gearRaw" : 3,
+          "horizontalAccuracyMeters" : 7.5,
+          "latitude" : 31.246,
+          "longitude" : 121.478,
+          "powerWatts" : 680,
+          "socPercent" : 81,
+          "speedKmh" : 32,
+          "timestamp" : 1710200120,
+          "voltageV" : 72.4
+        },
+        {
+          "altitudeMeters" : 15,
+          "cellDeltaMv" : 14,
+          "currentA" : 8.6,
+          "gearRaw" : 3,
+          "horizontalAccuracyMeters" : 8,
+          "latitude" : 31.25,
+          "longitude" : 121.48,
+          "powerWatts" : 695,
+          "socPercent" : 80,
+          "speedKmh" : 33,
+          "timestamp" : 1710200150,
+          "voltageV" : 72.4
+        }
+      ]
+    }
+  ],
+  "vehicleProfiles" : {
+    "VEH-SWIFT-01" : "九号 M95c Swift版"
+  }
+}

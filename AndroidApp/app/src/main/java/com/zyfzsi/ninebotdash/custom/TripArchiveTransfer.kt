@@ -99,8 +99,28 @@ object TripArchiveTransfer {
         store: TripRecorderStore,
         includeTombstones: Boolean = true,
         sourcePlatform: String = "android",
-        exportedAt: Double = System.currentTimeMillis() / 1000.0
+        exportedAt: Double = System.currentTimeMillis() / 1000.0,
+        sidecarStore: com.zyfzsi.ninebotdash.core.custom.RideTripSidecarStore? = null,
+        manualMarkerStore: TripManualMarkerStore? = null,
+        vehicleProfiles: Map<String, String>? = null,
+        bundleVersion: Int = if (sidecarStore != null || manualMarkerStore != null || !vehicleProfiles.isNullOrEmpty()) {
+            ExtendedTripBackupBundle.MAX_SUPPORTED_BUNDLE_VERSION
+        } else {
+            TripBackupBundle.CURRENT_BUNDLE_VERSION
+        }
     ): ByteArray {
+        if (sidecarStore != null || manualMarkerStore != null || !vehicleProfiles.isNullOrEmpty() || bundleVersion >= 2) {
+            return BackupRestorePreviewEngine.exportExtendedBackupBundleJson(
+                store = store,
+                sidecarStore = sidecarStore,
+                manualMarkerStore = manualMarkerStore,
+                vehicleProfiles = vehicleProfiles,
+                includeTombstones = includeTombstones,
+                sourcePlatform = sourcePlatform,
+                exportedAt = exportedAt,
+                bundleVersion = bundleVersion
+            )
+        }
         val trips = store.loadAll()
         val tombstones = if (includeTombstones) {
             when (val tombOutcome = TripFolderSyncEngine.readLocalTombstonesOutcome(store.storageDir, store.underlyingFileSystem)) {
@@ -127,7 +147,15 @@ object TripArchiveTransfer {
         includeTombstones: Boolean = true,
         sourcePlatform: String = "android",
         exportedAt: Double = System.currentTimeMillis() / 1000.0,
-        fileSystem: TripFileSystem = DefaultTripFileSystem()
+        fileSystem: TripFileSystem = DefaultTripFileSystem(),
+        sidecarStore: com.zyfzsi.ninebotdash.core.custom.RideTripSidecarStore? = null,
+        manualMarkerStore: TripManualMarkerStore? = null,
+        vehicleProfiles: Map<String, String>? = null,
+        bundleVersion: Int = if (sidecarStore != null || manualMarkerStore != null || !vehicleProfiles.isNullOrEmpty()) {
+            ExtendedTripBackupBundle.MAX_SUPPORTED_BUNDLE_VERSION
+        } else {
+            TripBackupBundle.CURRENT_BUNDLE_VERSION
+        }
     ): File {
         return try {
             fileSystem.createDirectory(exportDir, fileProtection = false)
@@ -140,7 +168,11 @@ object TripArchiveTransfer {
                 store = store,
                 includeTombstones = includeTombstones,
                 sourcePlatform = sourcePlatform,
-                exportedAt = exportedAt
+                exportedAt = exportedAt,
+                sidecarStore = sidecarStore,
+                manualMarkerStore = manualMarkerStore,
+                vehicleProfiles = vehicleProfiles,
+                bundleVersion = bundleVersion
             )
             fileSystem.writeAtomic(bytes, target, fileProtection = false)
             target
@@ -791,10 +823,15 @@ private object GpxTripParser {
             note = resolvedNote,
             updatedAt = endedAt
         )
+        val segmentDescriptors = TripSegmentDescriptor.buildFromSegmentIds(
+            points = trackPoints,
+            segmentIds = rawPoints.map { it.segmentIndex }
+        )
         return RecordedTrip(
             schemaVersion = RecordedTrip.CURRENT_SCHEMA_VERSION,
             summary = summary,
-            trackPoints = trackPoints
+            trackPoints = trackPoints,
+            segments = segmentDescriptors
         )
     }
 
