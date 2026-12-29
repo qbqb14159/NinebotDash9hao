@@ -108,8 +108,13 @@ data class RideAnalyticsTrackPoint(
     val frontTireBar: Double? = null,
     val rearTireBar: Double? = null,
     val gearRaw: Int? = null,
-    val cellDeltaSampleTimestamp: Double? = null
-)
+    val cellDeltaSampleTimestamp: Double? = null,
+    val horizontalAccuracyMeters: Double? = null
+) {
+    val hasValidCoordinate: Boolean get() = RideAnalyticsGeoMath.isValidCoordinate(latitude, longitude)
+    val hasValidSpeed: Boolean get() = speedKmh.isFinite() && speedKmh >= 0.0
+    val hasValidAltitude: Boolean get() = hasValidCoordinate && altitudeMeters.isFinite() && abs(altitudeMeters) > 0.01
+}
 
 /**
  * Pure-JVM summary model mirroring `CustomTripArchiveSummary` (V1/V2 schema zero-change).

@@ -252,10 +252,10 @@ class RideV3FullAnalyticsTest {
     fun v305_playbackEngineIndependentClockExactHitsAndGapTruncation() {
         val pts = listOf(
             RideAnalyticsTrackPoint(timestamp = 1010.0, latitude = 31.230, longitude = 121.470, speedKmh = 20.0, powerWatts = 500.0, socPercent = 80),
-            RideAnalyticsTrackPoint(timestamp = 1012.0, latitude = 31.231, longitude = 121.470, speedKmh = 30.0, powerWatts = 800.0, socPercent = 79),
+            RideAnalyticsTrackPoint(timestamp = 1012.0, latitude = 31.23012, longitude = 121.470, speedKmh = 30.0, powerWatts = 800.0, socPercent = 79),
             // 20-second interior gap (> 5s)
             RideAnalyticsTrackPoint(timestamp = 1032.0, latitude = 31.235, longitude = 121.470, speedKmh = 25.0, powerWatts = 600.0, socPercent = 78),
-            RideAnalyticsTrackPoint(timestamp = 1034.0, latitude = 31.236, longitude = 121.470, speedKmh = 25.0, powerWatts = 600.0, socPercent = 78)
+            RideAnalyticsTrackPoint(timestamp = 1034.0, latitude = 31.23512, longitude = 121.470, speedKmh = 25.0, powerWatts = 600.0, socPercent = 78)
         )
         val trip = RideAnalyticsTrip(
             summary = RideAnalyticsSummary(id = "pb-1", startedAt = 1000.0, endedAt = 1044.0, durationSec = 44.0, maxSpeedKmh = 30.0),
@@ -293,7 +293,7 @@ class RideV3FullAnalyticsTest {
         assertNull(midGap.sampleTimestamp)
         assertEquals(0.0, midGap.speedKmh, 1e-6)
         assertNull(midGap.powerWatts)
-        assertEquals(31.231, midGap.lastKnownLatitude ?: 0.0, 1e-6)
+        assertEquals(31.23012, midGap.lastKnownLatitude ?: 0.0, 1e-6)
         val snapGap = engine.makeTelemetrySnapshot(midGap)
         assertTrue(snapGap.isSimulated)
         assertFalse(snapGap.bleConnected)
@@ -309,7 +309,7 @@ class RideV3FullAnalyticsTest {
         val trailGap = engine.frame(atElapsed = 40.0)
         assertTrue(trailGap.isTelemetryGap)
         assertNull(trailGap.sampleTimestamp)
-        assertEquals(31.236, trailGap.lastKnownLatitude ?: 0.0, 1e-6)
+        assertEquals(31.23512, trailGap.lastKnownLatitude ?: 0.0, 1e-6)
     }
 
     // MARK: - V3-06: Dual-Curve Extrema & Gap-Break Preserving Downsampler

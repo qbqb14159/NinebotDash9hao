@@ -214,7 +214,13 @@ class RideRecordingRemediationCoreTest {
             trackPoints = points
         )
         val playback = RidePlaybackEngine(trip)
-        assertEquals(2, playback.routeCoordinateSegments.size)
+        // The privacy fixture jumps hundreds of metres per second within both runs.
+        assertTrue(playback.routeCoordinateSegments.isEmpty())
+        val realistic = points.mapIndexed { index, point ->
+            if (point.hasValidCoordinate) point.copy(latitude = 31.23 + index * 0.00008) else point
+        }
+        val route = RidePlaybackEngine(trip.copy(trackPoints = realistic)).routeCoordinateSegments
+        assertEquals(listOf(3, 3), route.map { it.size })
         val exactMissing = playback.frame(atElapsed = 4.0)
         assertEquals(0.0, exactMissing.speedKmh, 1e-6)
         val interpAcrossMissing = playback.frame(atElapsed = 4.5)

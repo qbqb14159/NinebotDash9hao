@@ -8,6 +8,9 @@ import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySnapshot
 import com.zyfzsi.ninebotdash.core.telemetry.TelemetrySource
 import com.zyfzsi.ninebotdash.core.telemetry.VehicleGearReading
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.sin
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
@@ -37,7 +40,11 @@ data class RidePlaybackFrame(
     val cellDeltaMv: Int?,
     val altitudeMeters: Double,
     val gearRaw: Int?,
-    val nearestTrackIndex: Int
+    val nearestTrackIndex: Int,
+    val isSegmentBreak: Boolean = false,
+    val hasValidAltitude: Boolean = false,
+    val headingDegrees: Double = 0.0,
+    val longitudinalG: Double = 0.0
 )
 
 class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
@@ -48,19 +55,28 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
     /** Continuous GPS polyline segments split at telemetry gaps (> 5s) or invalid coordinates (V3-05 Rev 2). */
     val routeCoordinateSegments: List<List<Pair<Double, Double>>>
 
+    companion object {
+        const val MAX_SINGLE_FIELD_CARRY_GAP_SEC = 2.5
+    }
+
+    private val segmentStarts = mutableSetOf<Int>()
     private val sortedPoints: List<RideAnalyticsTrackPoint>
     private val lastValidCoordAtOrBefore: List<Pair<Double, Double>?>
 
     init {
         val valid = ArrayList<RideAnalyticsTrackPoint>(trip.trackPoints.size)
         var lastTs: Double? = null
-        for (p in trip.trackPoints) {
+        var pendingBreak = false
+        for ((index, p) in trip.trackPoints.withIndex()) {
+            if (index in trip.segmentStartIndices) pendingBreak = true
             if (!p.timestamp.isFinite()) continue
             if (lastTs != null && p.timestamp <= lastTs) continue
+            if (pendingBreak && valid.isNotEmpty()) segmentStarts.add(valid.size)
+            pendingBreak = false
             lastTs = p.timestamp
             valid.add(p)
         }
-        sortedPoints = valid
+        sortedPoints = RideTrackCorrection.corrected(valid, segmentStarts, separateRuns = false)
 
         val summaryStart = trip.summary.startedAt.takeIf { it.isFinite() }
         val summaryDur = if (trip.summary.durationSec.isFinite() && trip.summary.durationSec > 0.0) {
@@ -101,21 +117,24 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
 
         for (i in valid.indices) {
             val p = valid[i]
-            val coordValid = RideAnalyticsGeoMath.isValidCoordinate(p.latitude, p.longitude)
+            val display = sortedPoints[i]
             if (i > 0) {
                 val prev = valid[i - 1]
                 val dt = p.timestamp - prev.timestamp
-                if (dt > 0.0 && dt <= maxGap) {
-                    if (prev.speedKmh.isFinite() && prev.speedKmh >= 0.0 && p.speedKmh.isFinite() && p.speedKmh >= 0.0) {
-                        acc += max(0.0, 0.5 * (prev.speedKmh + p.speedKmh) / 3600.0 * dt)
+                if (i !in segmentStarts && dt <= maxGap) {
+                    if (prev.hasValidSpeed && p.hasValidSpeed) {
+                        acc += (prev.speedKmh + p.speedKmh) * dt / 7200.0
+                    } else if (prev.hasValidCoordinate && p.hasValidCoordinate) {
+                        val step = RideAnalyticsGeoMath.haversineMeters(prev.latitude, prev.longitude, p.latitude, p.longitude)
+                        if (step * 3.6 <= dt * 160) acc += step / 1000.0
                     }
                 } else {
                     if (currentSeg.size >= 2) segments.add(currentSeg)
                     currentSeg = mutableListOf()
                 }
             }
-            if (coordValid) {
-                val c = Pair(p.latitude, p.longitude)
+            if (display.hasValidCoordinate) {
+                val c = Pair(display.latitude, display.longitude)
                 latestValidCoord = c
                 currentSeg.add(c)
             } else {
@@ -131,6 +150,13 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
         lastValidCoordAtOrBefore = lastCoords
         routeCoordinateSegments = segments
     }
+
+    /** Same sample order as the chart, but positions are for on-device display only. */
+    val displayPoints: List<RideAnalyticsTrackPoint> get() = sortedPoints
+
+    fun startsNewSegment(index: Int): Boolean = index in segmentStarts ||
+        (index > 0 && sortedPoints[index].timestamp - sortedPoints[index - 1].timestamp >
+            RideAnalyticsThresholds.DEFAULT.maxContinuousGapSec)
 
     val isPlayable: Boolean get() = sortedPoints.isNotEmpty() && totalDurationSec > 0.0
 
@@ -212,12 +238,13 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
 
         // Strictly inside open interval (a.timestamp, b.timestamp)
         val dt = b.timestamp - a.timestamp
-        if (dt > maxGap) {
+        if (hi in segmentStarts || dt > maxGap) {
             return makeGapFrame(
                 elapsedSec = clampedElapsed,
                 targetTs = targetTs,
                 distanceKm = cumulativeDistancesKm[lo],
                 gapDurationSec = dt,
+                isSegmentBreak = hi in segmentStarts,
                 lastKnown = lastValidCoordAtOrBefore[lo],
                 altitudeMeters = a.altitudeMeters,
                 nearestTrackIndex = lo
@@ -227,7 +254,12 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
         val frac = if (dt > 0.0) min(1.0, max(0.0, (targetTs - a.timestamp) / dt)) else 0.0
         fun lerp(x: Double, y: Double): Double = x + (y - x) * frac
         fun lerpOpt(x: Double?, y: Double?): Double? = when {
-            x != null && y != null -> lerp(x, y)
+            x != null && y != null && x.isFinite() && y.isFinite() -> lerp(x, y)
+            dt > MAX_SINGLE_FIELD_CARRY_GAP_SEC -> null
+            else -> (if (frac < 0.5) x else y)?.takeIf { it.isFinite() }
+        }
+        fun pick(x: Int?, y: Int?): Int? = when {
+            dt > MAX_SINGLE_FIELD_CARRY_GAP_SEC && (x == null || y == null) -> null
             frac < 0.5 -> x
             else -> y
         }
@@ -245,8 +277,9 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
         val bSpeedValid = b.speedKmh.isFinite() && b.speedKmh >= 0.0
         val resolvedSpeed = when {
             aSpeedValid && bSpeedValid -> max(0.0, lerp(a.speedKmh, b.speedKmh))
-            aSpeedValid -> a.speedKmh
-            bSpeedValid -> b.speedKmh
+            dt > MAX_SINGLE_FIELD_CARRY_GAP_SEC -> 0.0
+            aSpeedValid && frac < 0.5 -> a.speedKmh
+            bSpeedValid && frac >= 0.5 -> b.speedKmh
             else -> 0.0
         }
         val aAltValid = aCoordValid && a.altitudeMeters.isFinite() && abs(a.altitudeMeters) > 0.01
@@ -275,10 +308,13 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
             powerWatts = lerpOpt(a.powerWatts, b.powerWatts),
             voltageV = lerpOpt(a.voltageV, b.voltageV),
             currentA = lerpOpt(a.currentA, b.currentA),
-            socPercent = if (frac < 0.5) a.socPercent else (b.socPercent ?: a.socPercent),
-            cellDeltaMv = if (frac < 0.5) a.cellDeltaMv else (b.cellDeltaMv ?: a.cellDeltaMv),
+            socPercent = pick(a.socPercent, b.socPercent),
+            cellDeltaMv = pick(a.cellDeltaMv, b.cellDeltaMv),
             altitudeMeters = resolvedAlt,
-            gearRaw = if (frac < 0.5) a.gearRaw else (b.gearRaw ?: a.gearRaw),
+            hasValidAltitude = aAltValid || bAltValid,
+            headingDegrees = if (validCoord) bearing(a, b) else 0.0,
+            longitudinalG = acceleration(a, b),
+            gearRaw = pick(a.gearRaw, b.gearRaw),
             nearestTrackIndex = nearestIdx
         )
     }
@@ -302,6 +338,9 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
             tripDistanceKm = frame.distanceKm,
             tripDurationSec = frame.elapsedSec,
             altitudeMeters = frame.altitudeMeters,
+            hasValidAltitude = frame.hasValidAltitude,
+            headingDegrees = frame.headingDegrees,
+            longitudinalG = frame.longitudinalG,
             hasGPSFix = !frame.isTelemetryGap && frame.hasValidCoordinate,
             telemetrySource = TelemetrySource.DEMO,
             vehiclePowerWatts = if (frame.isTelemetryGap) null else frame.powerWatts,
@@ -315,6 +354,7 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
                 BatterySourceKind.NONE
             },
             bleConnected = false,
+            speedHistory = if (frame.isTelemetryGap) emptyList() else speedHistoryWindow(frame.elapsedSec),
             timestampMs = (frame.timestamp * 1000.0).toLong(),
             isSimulated = true,
             dashboardConnected = false,
@@ -325,6 +365,10 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
 
     private fun makeExactFrame(index: Int, elapsedSec: Double, playbackTs: Double): RidePlaybackFrame {
         val p = sortedPoints[index]
+        val previous = sortedPoints.getOrNull(index - 1)?.takeIf {
+            index !in segmentStarts && p.timestamp - it.timestamp > 0.05 &&
+                p.timestamp - it.timestamp <= RideAnalyticsThresholds.DEFAULT.maxContinuousGapSec
+        }
         val validCoord = RideAnalyticsGeoMath.isValidCoordinate(p.latitude, p.longitude)
         val lastKnown = if (validCoord) Pair(p.latitude, p.longitude) else lastValidCoordAtOrBefore[index]
         return RidePlaybackFrame(
@@ -348,8 +392,66 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
             cellDeltaMv = p.cellDeltaMv,
             altitudeMeters = p.altitudeMeters,
             gearRaw = p.gearRaw,
+            hasValidAltitude = p.hasValidAltitude,
+            headingDegrees = if (previous != null && previous.hasValidCoordinate && validCoord) bearing(previous, p) else 0.0,
+            longitudinalG = if (previous != null) acceleration(previous, p) else 0.0,
             nearestTrackIndex = index
         )
+    }
+
+    fun powerWaveformWindow(
+        endingAtElapsed: Double, windowSec: Double = 15.0, sampleStepSec: Double = 0.25
+    ): List<Double> = historyWindow(endingAtElapsed, 60, sampleStepSec, windowSec) {
+        it.powerWatts?.takeIf(Double::isFinite)
+    }
+
+    fun speedHistoryWindow(
+        endingAtElapsed: Double, maxCount: Int = 60, sampleStepSec: Double = 0.5
+    ): List<Double> = historyWindow(endingAtElapsed, maxCount.coerceIn(1, 60), sampleStepSec, Double.MAX_VALUE) {
+        it.speedKmh
+    }
+
+    private inline fun historyWindow(
+        elapsed: Double, limit: Int, interval: Double, window: Double, value: (RidePlaybackFrame) -> Double?
+    ): List<Double> {
+        val end = frame(elapsed)
+        if (end.isTelemetryGap) return emptyList()
+        val step = interval.coerceAtLeast(0.1)
+        val samples = ArrayList<Double>(limit)
+        var later = end
+        for (i in 0 until limit) {
+            val offset = i * step
+            if (offset > end.elapsedSec || offset > max(0.0, window) + 1e-6) break
+            val sample = if (i == 0) end else frame(end.elapsedSec - offset)
+            if (sample.isTelemetryGap) break
+            // A large step may skip a whole gap, including a short explicit break.
+            for (j in sample.nearestTrackIndex + 1..later.nearestTrackIndex) {
+                if (j in segmentStarts || sortedPoints[j].timestamp - sortedPoints[j - 1].timestamp >
+                    RideAnalyticsThresholds.DEFAULT.maxContinuousGapSec) {
+                    samples.reverse()
+                    return samples
+                }
+            }
+            samples.add(value(sample) ?: break)
+            later = sample
+        }
+        samples.reverse()
+        return samples
+    }
+
+    private fun bearing(a: RideAnalyticsTrackPoint, b: RideAnalyticsTrackPoint): Double {
+        val from = Math.toRadians(a.latitude)
+        val to = Math.toRadians(b.latitude)
+        val delta = Math.toRadians(b.longitude - a.longitude)
+        val y = sin(delta) * cos(to)
+        val x = cos(from) * sin(to) - sin(from) * cos(to) * cos(delta)
+        return (Math.toDegrees(atan2(y, x)) + 360.0) % 360.0
+    }
+
+    private fun acceleration(a: RideAnalyticsTrackPoint, b: RideAnalyticsTrackPoint): Double {
+        val dt = b.timestamp - a.timestamp
+        if (!a.hasValidSpeed || !b.hasValidSpeed || dt <= 0.05) return 0.0
+        return ((b.speedKmh - a.speedKmh) / 3.6 / dt / 9.80665).coerceIn(-1.0, 1.0)
     }
 
     private fun makeGapFrame(
@@ -359,8 +461,10 @@ class RidePlaybackEngine(val trip: RideAnalyticsTrip) {
         gapDurationSec: Double?,
         lastKnown: Pair<Double, Double>?,
         altitudeMeters: Double,
-        nearestTrackIndex: Int
+        nearestTrackIndex: Int,
+        isSegmentBreak: Boolean = false
     ): RidePlaybackFrame = RidePlaybackFrame(
+        isSegmentBreak = isSegmentBreak,
         elapsedSec = elapsedSec,
         totalDurationSec = totalDurationSec,
         timestamp = targetTs,

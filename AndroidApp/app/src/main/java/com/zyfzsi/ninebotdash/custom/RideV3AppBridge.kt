@@ -56,6 +56,7 @@ fun TripTrackPoint.toCoreTrackPoint(): RideAnalyticsTrackPoint =
         socPercent = socPercent,
         cellDeltaMv = cellDeltaMv,
         cellDeltaSampleTimestamp = cellDeltaSampleTimestamp,
+        horizontalAccuracyMeters = horizontalAccuracyMeters,
         gearRaw = gearRaw
     )
 

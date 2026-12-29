@@ -1749,23 +1749,22 @@ data class RideChartSampleRow(
 )
 
 object RideChartDownsampler {
-    fun buildRows(raw: List<RideAnalyticsTrackPoint>): List<RideChartSampleRow> {
-        val pts = ArrayList<RideAnalyticsTrackPoint>(raw.size)
-        var lastTs: Double? = null
-        for (p in raw) {
-            if (!p.timestamp.isFinite()) continue
-            if (lastTs != null && p.timestamp <= lastTs) continue
-            lastTs = p.timestamp
-            pts.add(p)
-        }
-        val firstTs = pts.firstOrNull()?.timestamp ?: return emptyList()
-        val rows = ArrayList<RideChartSampleRow>(pts.size)
+    fun buildRows(
+        raw: List<RideAnalyticsTrackPoint>, segmentStartIndices: Set<Int> = emptySet()
+    ): List<RideChartSampleRow> {
+        val rows = ArrayList<RideChartSampleRow>(raw.size)
+        var previous: RideAnalyticsTrackPoint? = null
+        var pendingBreak = false
         var accDistKm = 0.0
         var accWh = 0.0
 
-        for (i in pts.indices) {
-            val p = pts[i]
-            var isGap = false
+        for ((i, p) in raw.withIndex()) {
+            if (i in segmentStartIndices) pendingBreak = true
+            val prev = previous
+            if (!p.timestamp.isFinite() || (prev != null && p.timestamp <= prev.timestamp)) continue
+            previous = p
+            var isGap = pendingBreak && prev != null
+            pendingBreak = false
             var accel: Double? = null
             var gradePct: Double? = null
 
@@ -1773,8 +1772,7 @@ object RideChartDownsampler {
             val curAltValid = RideAnalyticsGeoMath.isValidCoordinate(p.latitude, p.longitude) &&
                 p.altitudeMeters.isFinite() && abs(p.altitudeMeters) > 0.01
 
-            if (i > 0) {
-                val prev = pts[i - 1]
+            if (prev != null && !isGap) {
                 val dt = p.timestamp - prev.timestamp
                 if (dt > RideAnalyticsThresholds.DEFAULT.maxContinuousGapSec) {
                     isGap = true
@@ -1824,7 +1822,7 @@ object RideChartDownsampler {
             rows.add(
                 RideChartSampleRow(
                     timestamp = p.timestamp,
-                    elapsedSec = max(0.0, p.timestamp - firstTs),
+                    elapsedSec = p.timestamp - (rows.firstOrNull()?.timestamp ?: p.timestamp),
                     distanceKm = accDistKm,
                     isGapBreakBefore = isGap,
                     values = vals
