@@ -647,9 +647,11 @@ final class RideRecordingRemediationTests: XCTestCase {
         XCTAssertNil(chartRows[4].values[.speed])
         XCTAssertEqual(chartRows[5].values[.speed], 36.0)
 
-        // 6. Playback engine splits routeCoordinateSegments into 2 segments
+        // These privacy-test coordinates move hundreds of metres per second. Only raw export
+        // retains those lines; playback must suppress both while retaining the telemetry.
         let playback = RidePlaybackEngine(trip: roundTripped)
-        XCTAssertEqual(playback.routeCoordinateSegments.count, 2)
+        XCTAssertTrue(playback.routeCoordinateSegments.isEmpty)
+        XCTAssertEqual(playback.frame(atElapsed: 2).speedKmh, 32.0)
 
         // 7. Data quality reflects 60% valid GPS and 100% power/voltage coverage
         let dq = RideDataQualityAnalyzer.analyze(trip: roundTripped)

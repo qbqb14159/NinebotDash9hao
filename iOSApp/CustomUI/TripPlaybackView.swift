@@ -22,6 +22,7 @@ final class TripDashboardReplayViewModel: ObservableObject {
     @Published var lightAppearanceOverride: Bool? = nil // nil = follow theme default
 
     let session: RideDashboardReplaySession
+    let routeSegments: [[CLLocationCoordinate2D]]
     private let renderQueue = DispatchQueue(label: "NinebotDash.offlineReplay", qos: .userInitiated)
     private let stateLock = NSLock()
     private var pendingRequest: RenderRequest?
@@ -48,6 +49,12 @@ final class TripDashboardReplayViewModel: ObservableObject {
         _ = CustomPreinstalledThemeInstaller.installBundledIfNeeded(into: isolatedHotStore)
         let replaySession = RideDashboardReplaySession(trip: trip, hotThemeStore: isolatedHotStore)
         self.session = replaySession
+        self.routeSegments = replaySession.playbackEngine.routeCoordinateSegments.map { segment in
+            segment.map { point in
+                let d = TripGeoMath.toDisplayCoordinate(latitude: point.latitude, longitude: point.longitude)
+                return CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
+            }
+        }
         let themes = replaySession.availableThemes()
         self.availableThemes = themes
 
@@ -155,7 +162,6 @@ struct TripPlaybackView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @StateObject private var replayVM: TripDashboardReplayViewModel
-    private let routeSegments: [[CLLocationCoordinate2D]]
     private let manualMarkers: [TripManualMarker]
     private let speedRates: [Double] = [0.5, 1.0, 2.0, 4.0, 8.0]
 
@@ -176,14 +182,7 @@ struct TripPlaybackView: View {
         self.timelineEvents = timelineEvents
         self.onRequestSplitAtTimestamp = onRequestSplitAtTimestamp
         self.manualMarkers = TripManualMarkerStore.shared.markers(forTripId: trip.id)
-        let vm = TripDashboardReplayViewModel(trip: trip, initialSelection: initialThemeSelection)
-        _replayVM = StateObject(wrappedValue: vm)
-        self.routeSegments = vm.session.playbackEngine.routeCoordinateSegments.map { seg in
-            seg.map { pt in
-                let d = TripGeoMath.toDisplayCoordinate(latitude: pt.latitude, longitude: pt.longitude)
-                return CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
-            }
-        }
+        _replayVM = StateObject(wrappedValue: TripDashboardReplayViewModel(trip: trip, initialSelection: initialThemeSelection))
     }
 
     private var engine: RidePlaybackEngine { replayVM.session.playbackEngine }
@@ -450,22 +449,17 @@ struct TripPlaybackView: View {
 
     @ViewBuilder
     private func mapPanel(frame: RidePlaybackFrame) -> some View {
-        if !routeSegments.isEmpty {
+        if !replayVM.routeSegments.isEmpty {
             let pinCoord: CLLocationCoordinate2D? = {
                 if frame.hasValidCoordinate {
                     let d = TripGeoMath.toDisplayCoordinate(latitude: frame.latitude, longitude: frame.longitude)
                     return CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
                 }
-                if let lat = frame.lastKnownLatitude, let lon = frame.lastKnownLongitude {
-                    let d = TripGeoMath.toDisplayCoordinate(latitude: lat, longitude: lon)
-                    return CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude)
-                }
                 return nil
             }()
             PlaybackMapView(
-                routeSegments: routeSegments,
-                cursorCoord: pinCoord,
-                isTelemetryGap: frame.isTelemetryGap
+                routeSegments: replayVM.routeSegments,
+                cursorCoord: pinCoord
             )
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
         } else {
@@ -682,7 +676,6 @@ private struct ReplayThemePickerSheet: View {
 private struct PlaybackMapView: UIViewRepresentable {
     let routeSegments: [[CLLocationCoordinate2D]]
     let cursorCoord: CLLocationCoordinate2D?
-    let isTelemetryGap: Bool
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -705,17 +698,18 @@ private struct PlaybackMapView: UIViewRepresentable {
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
         if let cursorCoord {
-            let title = isTelemetryGap ? "断连前最后已知位置" : "当前位置"
             if let existing = context.coordinator.cursorAnnotation {
                 existing.coordinate = cursorCoord
-                existing.title = title
             } else {
                 let pin = MKPointAnnotation()
                 pin.coordinate = cursorCoord
-                pin.title = title
+                pin.title = "当前位置"
                 context.coordinator.cursorAnnotation = pin
                 mapView.addAnnotation(pin)
             }
+        } else if let pin = context.coordinator.cursorAnnotation {
+            mapView.removeAnnotation(pin)
+            context.coordinator.cursorAnnotation = nil
         }
     }
 

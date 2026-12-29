@@ -32,22 +32,36 @@ enum TripHeatmapMode: String, CaseIterable, Identifiable {
     }
 }
 
-private struct TripCursorIndex: Sendable {
+private struct TripCursorSource: Equatable, Sendable {
     let points: [TripTrackPoint]
+    let segments: [TripSegmentDescriptor]?
+    let peak: TripTrackPoint?
+}
+
+private struct TripCursorIndex: Sendable {
+    let source: TripCursorSource
+    let displayPoints: [TripTrackPoint]
+    let displayPeak: TripTrackPoint?
+    let rawValidCount: Int
     let indices: [Int]
     let geometry: TripHeatmapGeometry
     let chartRows: [RideChartSampleRow]
     let chartMetrics: [RideChartMetricKind]
 
-    init(_ points: [TripTrackPoint]) {
-        self.points = points
-        var valid = points.indices.filter { points[$0].hasValidCoordinate }
-        if zip(valid, valid.dropFirst()).contains(where: { points[$0.0].timestamp > points[$0.1].timestamp }) {
-            valid.sort { points[$0].timestamp < points[$1].timestamp }
+    init(_ source: TripCursorSource) {
+        self.source = source
+        let points = RideTrackCorrection.displayPoints(source.points, segments: source.segments)
+        displayPoints = points
+        displayPeak = source.peak.flatMap { source.points.firstIndex(of: $0) }.map { points[$0] }
+        rawValidCount = source.points.lazy.filter(\.hasValidCoordinate).count
+        // Keep missing fixes in the time index so a cursor in a dropout cannot snap across it.
+        var ordered = points.indices.filter { points[$0].timestamp.isFinite }
+        if zip(ordered, ordered.dropFirst()).contains(where: { points[$0.0].timestamp > points[$0.1].timestamp }) {
+            ordered.sort { points[$0].timestamp < points[$1].timestamp }
         }
-        indices = valid
-        geometry = TripHeatmapGeometry(points: points)
-        let rows = RideChartDownsampler.buildRows(from: points)
+        indices = ordered
+        geometry = TripHeatmapGeometry(points: points, segments: source.segments)
+        let rows = RideChartDownsampler.buildRows(from: source.points)
         chartRows = rows
         chartMetrics = RideChartMetricKind.allCases.filter { metric in
             rows.contains { $0.values[metric] != nil }
@@ -55,16 +69,21 @@ private struct TripCursorIndex: Sendable {
     }
 
     func nearest(to time: TimeInterval) -> TripTrackPoint? {
-        guard !indices.isEmpty else { return nil }
+        let points = displayPoints
+        guard let first = indices.first, let last = indices.last,
+              time >= points[first].timestamp, time <= points[last].timestamp else { return nil }
         var low = 0, high = indices.count
         while low < high {
             let mid = (low + high) / 2
             if points[indices[mid]].timestamp < time { low = mid + 1 } else { high = mid }
         }
-        if low == 0 { return points[indices[0]] }
-        let previous = points[indices[low - 1]]
-        if low == indices.count { return previous }
         let next = points[indices[low]]
+        guard next.hasValidCoordinate else { return nil }
+        if next.timestamp == time { return next }
+        let previous = points[indices[low - 1]]
+        guard previous.hasValidCoordinate, indices[low] == indices[low - 1] + 1,
+              !geometry.segmentStarts.contains(indices[low]),
+              next.timestamp - previous.timestamp <= RideAnalyticsThresholds.default.maxContinuousGapSec else { return nil }
         return time - previous.timestamp <= next.timestamp - time ? previous : next
     }
 }
@@ -182,7 +201,10 @@ struct TripDetailView: View {
     }
 
     private var summary: CustomTripArchiveSummary { analyzedTrip.summary }
-    private var validPointCount: Int { cursorIndex?.indices.count ?? 0 }
+    private var cursorSource: TripCursorSource {
+        TripCursorSource(points: currentTrip.trackPoints, segments: currentTrip.segments, peak: cellDeltaPeak?.sample)
+    }
+    private var validPointCount: Int { cursorIndex?.geometry.validPointCount ?? 0 }
 
     private var isPeakSelected: Bool {
         guard let sample = cellDeltaPeak?.sample else { return false }
@@ -190,12 +212,9 @@ struct TripDetailView: View {
     }
 
     private var selectedCoordinate: CLLocationCoordinate2D? {
-        // The general cursor skips GPS gaps; never substitute a nearby fix for a peak.
-        if isPeakSelected, let sample = cellDeltaPeak?.sample {
-            guard sample.hasValidCoordinate else { return nil }
-            return CLLocationCoordinate2D(latitude: sample.latitude, longitude: sample.longitude)
-        }
-        guard let ts = selectedTimestamp, let pt = cursorIndex?.nearest(to: ts) else { return nil }
+        guard let ts = selectedTimestamp, let index = cursorIndex,
+              let pt = isPeakSelected ? index.displayPeak : index.nearest(to: ts),
+              pt.hasValidCoordinate else { return nil }
         return CLLocationCoordinate2D(latitude: pt.latitude, longitude: pt.longitude)
     }
 
@@ -304,11 +323,11 @@ struct TripDetailView: View {
                 }
             }
         }
-        .task(id: currentTrip.trackPoints) {
-            let points = currentTrip.trackPoints
-            guard cursorIndex?.points != points else { return }
-            let index = await Task.detached(priority: .userInitiated) { TripCursorIndex(points) }.value
-            guard !Task.isCancelled, points == currentTrip.trackPoints else { return }
+        .task(id: cursorSource) {
+            let source = cursorSource
+            guard cursorIndex?.source != source else { return }
+            let index = await Task.detached(priority: .userInitiated) { TripCursorIndex(source) }.value
+            guard !Task.isCancelled, source == cursorSource else { return }
             cursorIndex = index
         }
         .task(id: splitTaskKey) {
@@ -625,7 +644,7 @@ struct TripDetailView: View {
                     .padding(.vertical, 8)
             }
             .buttonStyle(.bordered)
-            .disabled(validPointCount < 4)
+            .disabled((cursorIndex?.rawValidCount ?? 0) < 4)
         }
     }
 
@@ -645,7 +664,8 @@ struct TripDetailView: View {
                     Label("\(peak.category) · 全程峰值 \(peak.millivolts) mV", systemImage: "scope")
                         .font(.subheadline.bold().monospacedDigit())
                         .foregroundStyle(.indigo)
-                    Text(peak.details).font(.caption).foregroundStyle(.secondary)
+                    let displayPeak = TripCellDeltaPeak(event: peak.event, millivolts: peak.millivolts, sample: cursorIndex?.displayPeak)
+                    Text(cursorIndex == nil ? peak.details : displayPeak.details).font(.caption).foregroundStyle(.secondary)
                     if let sample = peak.sample, !isPeakSelected || heatmapMode != .cellDelta {
                         Button("返回压差峰值") {
                             selectedTimestamp = sample.timestamp
@@ -664,13 +684,11 @@ struct TripDetailView: View {
             }
             .pickerStyle(.segmented)
 
-            if cursorIndex?.points != currentTrip.trackPoints {
+            if cursorIndex?.source != cursorSource {
                 ProgressView("正在整理轨迹…")
-            } else if let index = cursorIndex, validPointCount >= 2 || cellDeltaPeak?.sample?.hasValidCoordinate == true {
-                // Pass full trackPoints so TripHeatmapOverlay preserves (0,0) GPS dropout boundaries without straight-line bridging.
+            } else if let index = cursorIndex, validPointCount >= 2 || index.displayPeak?.hasValidCoordinate == true {
                 TripHeatmapMapView(
-                    points: currentTrip.trackPoints,
-                    geometry: index.geometry,
+                    index: index,
                     mode: heatmapMode,
                     maxSpeedKmh: max(20.0, summary.maxSpeedKmh),
                     peakPowerWatts: max(1200.0, summary.peakPowerWatts),
@@ -771,7 +789,7 @@ struct TripDetailView: View {
                 trailingText: "拖动联动地图",
                 tint: .indigo
             )
-            if let index = cursorIndex, index.points == currentTrip.trackPoints {
+            if let index = cursorIndex, index.source == cursorSource {
                 TripAnalyticsChartsView(
                     rows: index.chartRows,
                     availableMetrics: index.chartMetrics,
@@ -1361,8 +1379,7 @@ private extension String {
 // MARK: - MapKit 分段热力着色渲染器（支持 5 模式 + 游标点 + 停车点 + 分段高亮）
 
 private struct TripHeatmapMapView: UIViewRepresentable {
-    let points: [TripTrackPoint]
-    let geometry: TripHeatmapGeometry
+    let index: TripCursorIndex
     let mode: TripHeatmapMode
     let maxSpeedKmh: Double
     let peakPowerWatts: Double
@@ -1386,12 +1403,13 @@ private struct TripHeatmapMapView: UIViewRepresentable {
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
         let coordinator = context.coordinator
-        let needsRefit = coordinator.lastPoints != points
+        let points = index.displayPoints
+        let needsRefit = coordinator.lastSource != index.source
         if needsRefit || coordinator.overlay?.mode != mode || coordinator.overlay?.maxSpeedKmh != maxSpeedKmh || coordinator.overlay?.peakPowerWatts != peakPowerWatts {
             if let old = coordinator.overlay { mapView.removeOverlay(old) }
-            coordinator.lastPoints = points
+            coordinator.lastSource = index.source
             let overlay = TripHeatmapOverlay(
-                geometry: geometry, mode: mode, maxSpeedKmh: maxSpeedKmh,
+                geometry: index.geometry, mode: mode, maxSpeedKmh: maxSpeedKmh,
                 peakPowerWatts: peakPowerWatts, highlightRange: highlightRange
             )
             coordinator.overlay = overlay
@@ -1427,8 +1445,8 @@ private struct TripHeatmapMapView: UIViewRepresentable {
                 ))
             }
             for (idx, stop) in stopEvents.prefix(12).enumerated() {
-                if let lat = stop.latitude, let lon = stop.longitude {
-                    let d = TripGeoMath.toDisplayCoordinate(latitude: lat, longitude: lon)
+                if let point = index.nearest(to: stop.startTimestamp) {
+                    let d = TripGeoMath.toDisplayCoordinate(latitude: point.latitude, longitude: point.longitude)
                     mapView.addAnnotation(TripEndpointAnnotation(
                         coordinate: CLLocationCoordinate2D(latitude: d.latitude, longitude: d.longitude),
                         title: "停车 #\(idx + 1) (\(Int(stop.durationSec.rounded()))s)", kind: .stop
@@ -1475,7 +1493,7 @@ private struct TripHeatmapMapView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
-        var lastPoints: [TripTrackPoint] = []
+        var lastSource: TripCursorSource?
         var overlay: TripHeatmapOverlay?
         var lastStops: [RideStopEvent] = []
         var lastMarkers: [TripManualMarker] = []
@@ -1570,7 +1588,9 @@ private final class TripHeatmapOverlay: NSObject, MKOverlay {
 }
 
 private struct TripHeatmapGeometry: Sendable {
-    let segments: [[TripTrackPoint]]
+    let segments: [ArraySlice<TripTrackPoint>]
+    let segmentStarts: Set<Int>
+    let validPointCount: Int
     let segmentMapPoints: [[MKMapPoint]]
     let minVoltage: Double, maxVoltage: Double
     let maxCellDelta: Double
@@ -1578,10 +1598,26 @@ private struct TripHeatmapGeometry: Sendable {
     let boundingMapRect: MKMapRect
     let coordinate: CLLocationCoordinate2D
 
-    init(points: [TripTrackPoint]) {
-        // Split across mid-track (0,0) telemetry gaps so GPS dropouts never draw straight-line bridges.
-        let splitSegs = TripGeoMath.splitIntoValidCoordinateSegments(points)
+    init(points: [TripTrackPoint], segments: [TripSegmentDescriptor]?) {
+        let starts = Set((segments ?? []).dropFirst().map(\.pointStartIndex))
+        segmentStarts = starts
+        var splitSegs: [ArraySlice<TripTrackPoint>] = []
+        var start = 0
+        for i in points.indices {
+            if !points[i].hasValidCoordinate {
+                if start < i { splitSegs.append(points[start..<i]) }
+                start = i + 1
+            } else if start < i {
+                let dt = points[i].timestamp - points[i - 1].timestamp
+                if starts.contains(i) || !(dt > 0 && dt <= RideAnalyticsThresholds.default.maxContinuousGapSec) {
+                    splitSegs.append(points[start..<i])
+                    start = i
+                }
+            }
+        }
+        if start < points.count { splitSegs.append(points[start...]) }
         self.segments = splitSegs
+        validPointCount = splitSegs.reduce(0) { $0 + $1.count }
 
         let volts = points.compactMap(\.voltageV).filter { $0 >= 10 && $0.isFinite }
         self.minVoltage = volts.min() ?? 60.0
@@ -1652,7 +1688,7 @@ private final class TripHeatmapOverlayRenderer: MKOverlayRenderer {
             let pts = segPts[segIdx]
             guard mps.count >= 2 else { continue }
             for i in 0..<(mps.count - 1) {
-                let a = pts[i], b = pts[i + 1]
+                let a = pts[pts.startIndex + i], b = pts[pts.startIndex + i + 1]
                 let inHighlight: Bool = {
                     guard let hr = highlightRange else { return true }
                     return b.timestamp >= hr.lowerBound && a.timestamp <= hr.upperBound

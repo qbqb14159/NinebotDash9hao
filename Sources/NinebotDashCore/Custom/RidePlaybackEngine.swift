@@ -138,7 +138,7 @@ public final class RidePlaybackEngine: Sendable {
             lastTs = p.timestamp
             valid.append(p)
         }
-        self.sortedPoints = valid
+        self.sortedPoints = RideTrackCorrection.corrected(valid, breaks: segStarts, separateRuns: false)
         self.explicitSegmentStartIndices = segStarts
 
         let summaryStart = trip.summary.startedAt.isFinite ? trip.summary.startedAt : nil
@@ -179,7 +179,7 @@ public final class RidePlaybackEngine: Sendable {
 
         for i in 0..<valid.count {
             let p = valid[i]
-            let coordValid = TripGeoMath.isValidCoordinate(latitude: p.latitude, longitude: p.longitude)
+            let display = sortedPoints[i]
             let isExplicitBreak = segStarts.contains(i)
             if i > 0 {
                 let prev = valid[i - 1]
@@ -198,8 +198,8 @@ public final class RidePlaybackEngine: Sendable {
                     currentSeg.removeAll(keepingCapacity: true)
                 }
             }
-            if coordValid {
-                let c = (p.latitude, p.longitude)
+            if display.hasValidCoordinate {
+                let c = (display.latitude, display.longitude)
                 latestValidCoord = c
                 currentSeg.append(c)
             } else {

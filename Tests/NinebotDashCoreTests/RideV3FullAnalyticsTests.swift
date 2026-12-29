@@ -555,11 +555,11 @@ final class RideV3FullAnalyticsTests: XCTestCase {
         // 3. Multiple consecutive gaps & segmented map coordinates (no cross-gap bridging)
         let segPts = [
             TripTrackPoint(timestamp: base + 0, latitude: 31.230, longitude: 121.470, altitudeMeters: 10, speedKmh: 20),
-            TripTrackPoint(timestamp: base + 1, latitude: 31.231, longitude: 121.471, altitudeMeters: 10, speedKmh: 22),
+            TripTrackPoint(timestamp: base + 1, latitude: 31.23004, longitude: 121.47004, altitudeMeters: 10, speedKmh: 22),
             TripTrackPoint(timestamp: base + 20, latitude: 31.240, longitude: 121.480, altitudeMeters: 10, speedKmh: 25),
-            TripTrackPoint(timestamp: base + 21, latitude: 31.241, longitude: 121.481, altitudeMeters: 10, speedKmh: 26),
+            TripTrackPoint(timestamp: base + 21, latitude: 31.24005, longitude: 121.48005, altitudeMeters: 10, speedKmh: 26),
             TripTrackPoint(timestamp: base + 50, latitude: 31.250, longitude: 121.490, altitudeMeters: 10, speedKmh: 18),
-            TripTrackPoint(timestamp: base + 51, latitude: 31.251, longitude: 121.491, altitudeMeters: 10, speedKmh: 15)
+            TripTrackPoint(timestamp: base + 51, latitude: 31.25003, longitude: 121.49003, altitudeMeters: 10, speedKmh: 15)
         ]
         let segTrip = makeTrip(id: "pbSeg", startedAt: base, durationSec: 51, distanceKm: 1.0, points: segPts)
         let segEngine = RidePlaybackEngine(trip: segTrip)
