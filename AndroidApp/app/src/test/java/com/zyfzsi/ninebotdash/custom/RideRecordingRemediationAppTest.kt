@@ -516,14 +516,14 @@ class RideRecordingRemediationAppTest {
         val baseTs = 1_766_590_000.0
         val points = listOf(
             TripTrackPoint(timestamp = baseTs + 0, latitude = 0.0, longitude = 0.0, altitudeMeters = 0.0, speedKmh = 20.0, powerWatts = 800.0, voltageV = 74.0),
-            TripTrackPoint(timestamp = baseTs + 1, latitude = 31.2300, longitude = 121.4700, altitudeMeters = 12.0, speedKmh = 30.0, powerWatts = 1000.0, voltageV = 74.0),
-            TripTrackPoint(timestamp = baseTs + 2, latitude = 31.2350, longitude = 121.4700, altitudeMeters = 12.5, speedKmh = 32.0, powerWatts = 1100.0, voltageV = 73.9),
-            TripTrackPoint(timestamp = baseTs + 3, latitude = 31.2380, longitude = 121.4700, altitudeMeters = 13.0, speedKmh = 34.0, powerWatts = 1150.0, voltageV = 73.8),
+            TripTrackPoint(timestamp = baseTs + 1, latitude = 31.2300, longitude = 121.4700, altitudeMeters = 12.0, speedKmh = 30.0, powerWatts = 1000.0, voltageV = 74.0, horizontalAccuracyMeters = 5.0),
+            TripTrackPoint(timestamp = baseTs + 2, latitude = 31.23008, longitude = 121.4700, altitudeMeters = 12.5, speedKmh = 32.0, powerWatts = 1100.0, voltageV = 73.9),
+            TripTrackPoint(timestamp = baseTs + 3, latitude = 31.23016, longitude = 121.4700, altitudeMeters = 13.0, speedKmh = 34.0, powerWatts = 1150.0, voltageV = 73.8),
             TripTrackPoint(timestamp = baseTs + 4, latitude = 0.0, longitude = 0.0, altitudeMeters = 0.0, speedKmh = TripTrackPoint.MISSING_SPEED_SENTINEL, powerWatts = 1200.0, voltageV = 73.7),
             TripTrackPoint(timestamp = baseTs + 5, latitude = 0.0, longitude = 0.0, altitudeMeters = 0.0, speedKmh = 36.0, powerWatts = 1250.0, voltageV = 73.6),
             TripTrackPoint(timestamp = baseTs + 6, latitude = 31.2420, longitude = 121.4700, altitudeMeters = 14.0, speedKmh = 35.0, powerWatts = 1100.0, voltageV = 73.5),
-            TripTrackPoint(timestamp = baseTs + 7, latitude = 31.2460, longitude = 121.4700, altitudeMeters = 14.5, speedKmh = 33.0, powerWatts = 1050.0, voltageV = 73.4),
-            TripTrackPoint(timestamp = baseTs + 8, latitude = 31.2510, longitude = 121.4700, altitudeMeters = 15.0, speedKmh = 30.0, powerWatts = 950.0, voltageV = 73.3),
+            TripTrackPoint(timestamp = baseTs + 7, latitude = 31.24208, longitude = 121.4700, altitudeMeters = 14.5, speedKmh = 33.0, powerWatts = 1050.0, voltageV = 73.4),
+            TripTrackPoint(timestamp = baseTs + 8, latitude = 31.24216, longitude = 121.4700, altitudeMeters = 15.0, speedKmh = 30.0, powerWatts = 950.0, voltageV = 73.3),
             TripTrackPoint(timestamp = baseTs + 9, latitude = 0.0, longitude = 0.0, altitudeMeters = 0.0, speedKmh = 0.0, powerWatts = 50.0, voltageV = 73.2)
         )
 
@@ -579,6 +579,7 @@ class RideRecordingRemediationAppTest {
         assertNull(chartRows[4].values[RideChartMetricKind.SPEED])
         assertEquals(36.0, chartRows[5].values[RideChartMetricKind.SPEED]!!, 1e-6)
 
+        assertEquals(5.0, coreTrip.trackPoints[1].horizontalAccuracyMeters!!, 1e-6)
         val playback = RidePlaybackEngine(coreTrip)
         assertEquals(2, playback.routeCoordinateSegments.size)
 
@@ -1260,6 +1261,88 @@ class RideRecordingRemediationAppTest {
         assertEquals(3.4, trip.summary.elevationLossMeters ?: 0.0, 0.05)
         assertEquals(trip.summary.elevationGainMeters ?: 0.0, splitGain, 0.05)
         assertEquals(trip.summary.elevationLossMeters ?: 0.0, splitLoss, 0.05)
+    }
+
+    private fun historyTrip(vararg samples: Triple<Int, Double, Int>) = RecordedTrip(
+        schemaVersion = 1,
+        summary = CustomTripArchiveSummary(
+            id = "history", startedAt = 0.0, endedAt = 60.0, distanceKm = 0.3, durationSec = 60.0,
+            maxSpeedKmh = 66.8, avgSpeedKmh = 18.0, peakPowerWatts = 500.0, peakRegenWatts = 0.0,
+            consumedWh = 3.0, regenWh = 0.0, avgWhPerKm = 10.0, maxCellDeltaMv = 55,
+            maxCellTempC = null, maxMosTempC = null, archiveReason = "manual",
+            elevationGainMeters = 99.0, elevationLossMeters = 88.0, note = "original", updatedAt = 70.0
+        ),
+        trackPoints = samples.map { (time, speed, altitude) ->
+            TripTrackPoint(time.toDouble(), 31.0, 121.0, altitude.toDouble(), speed, cellDeltaMv = 55)
+        }
+    )
+
+    @Test
+    fun historyRepairsIsolatedSpikesWithoutChangingArchiveOrTelemetry() {
+        for (index in 0..2) {
+            val samples = Array(3) { Triple(it, 20.0, 100) }
+            samples[index] = Triple(index, 66.8, if (index == 2) 90 else 110)
+            val original = historyTrip(*samples).copy(
+                editLineage = TripEditLineage("edit", "split", 60.0, listOf("source"))
+            )
+            val digest = TripRecorderStore.localPersistenceDigestHexThrowing(original)
+            val repaired = original.recalculatingHistoryMetrics()
+            assertEquals(original.copy(summary = original.summary.copy(
+                maxSpeedKmh = 20.0, elevationGainMeters = 0.0, elevationLossMeters = 0.0
+            )), repaired)
+            assertTrue(original.trackPoints === repaired.trackPoints)
+            assertEquals(repaired, repaired.recalculatingHistoryMetrics())
+            assertEquals(digest, TripRecorderStore.localPersistenceDigestHexThrowing(original))
+        }
+    }
+
+    @Test
+    fun historyNeverBorrowsSpikeWitnessesAcrossEditBoundaries() {
+        val trip = historyTrip(
+            Triple(0, 20.0, 100), Triple(1, 20.0, 100), Triple(2, 66.8, 108),
+            Triple(3, 66.8, 108), Triple(4, 20.0, 116), Triple(5, 20.0, 116)
+        ).copy(segments = listOf(
+            TripSegmentDescriptor("a", null, 0.0, 2.0, 0, 3, 0.1, 2.0),
+            TripSegmentDescriptor("b", null, 3.0, 5.0, 3, 3, 0.2, 2.0)
+        ))
+        val repaired = trip.recalculatingHistoryMetrics()
+        assertEquals(20.0, repaired.summary.maxSpeedKmh, 0.0)
+        assertEquals(0.0, repaired.summary.elevationGainMeters)
+        assertEquals(0.0, repaired.summary.elevationLossMeters)
+        assertEquals(trip.segments, repaired.segments)
+    }
+
+    @Test
+    fun historyKeepsSustainedPeakAndRespectsStopsAndGaps() {
+        val trip = historyTrip(
+            Triple(0, 20.0, 10), Triple(1, 66.8, 11), Triple(2, 65.0, 14), Triple(3, 20.0, 15),
+            Triple(4, 20.0, 25), Triple(5, 20.0, 21), Triple(6, 0.0, 20), Triple(7, 20.0, 16),
+            Triple(21, 20.0, 26), Triple(22, 20.0, 29)
+        ).copy(segments = listOf(
+            TripSegmentDescriptor("a", null, 0.0, 3.0, 0, 4, 0.1, 3.0),
+            TripSegmentDescriptor("b", null, 4.0, 22.0, 4, 6, 0.2, 4.0)
+        ))
+        val summary = trip.recalculatingHistoryMetrics().summary
+        assertEquals(66.8, summary.maxSpeedKmh, 0.0)
+        assertEquals(7.0, summary.elevationGainMeters)
+        assertEquals(4.0, summary.elevationLossMeters)
+    }
+
+    @Test
+    fun historyPreservesUnsupportedMetricsAndRebuildsElevationWithoutSpeed() {
+        for (trip in listOf(
+            historyTrip(), historyTrip(Triple(0, 20.0, 100)),
+            historyTrip(Triple(0, 66.8, 0), Triple(1, 20.0, 0)),
+            historyTrip(Triple(0, 20.0, 100), Triple(1, -1.0, 0), Triple(2, 20.0, 110)),
+            historyTrip(Triple(0, 20.0, 100), Triple(10, 21.0, 110), Triple(10, 22.0, 115))
+        )) assertEquals(trip, trip.recalculatingHistoryMetrics())
+
+        val summary = historyTrip(
+            Triple(0, -1.0, 20), Triple(1, -1.0, 4), Triple(2, -1.0, 24), Triple(3, -1.0, 21)
+        ).recalculatingHistoryMetrics().summary
+        assertEquals(66.8, summary.maxSpeedKmh, 0.0)
+        assertEquals(4.0, summary.elevationGainMeters)
+        assertEquals(3.0, summary.elevationLossMeters)
     }
 
     // MARK: - Suite 13: P2-4 Multi-<trkseg> GPX Export -> Import Regression

@@ -3,6 +3,8 @@
 
 package com.zyfzsi.ninebotdash.custom
 
+import com.zyfzsi.ninebotdash.core.custom.RideHistoryMetrics
+import com.zyfzsi.ninebotdash.core.custom.RideHistorySample
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -36,11 +38,11 @@ import kotlin.math.sqrt
  * Sampled at >= 1 Hz or >= 5 m displacement by [CustomRideSessionHub].
  */
 data class TripTrackPoint(
-    val timestamp: Double,
+    override val timestamp: Double,
     val latitude: Double,
     val longitude: Double,
-    val altitudeMeters: Double = 0.0,
-    val speedKmh: Double,
+    override val altitudeMeters: Double = 0.0,
+    override val speedKmh: Double,
     val powerWatts: Double? = null,
     val cellDeltaMv: Int? = null,
     val voltageV: Double? = null,
@@ -49,7 +51,7 @@ data class TripTrackPoint(
     val gearRaw: Int? = null,
     val horizontalAccuracyMeters: Double? = null,
     val cellDeltaSampleTimestamp: Double? = null
-) {
+) : RideHistorySample {
     val hasValidCoordinate: Boolean
         get() = TripGeoMath.isValidCoordinate(latitude, longitude)
 
@@ -166,6 +168,23 @@ data class RecordedTrip(
 ) {
     val id: String get() = summary.id
 
+    // Not part of the data class constructor, persistence, digest or edit lineage.
+    internal val historyView: RecordedTrip by lazy {
+        if (trackPoints.size < 2) return@lazy this
+        val metrics = RideHistoryMetrics.analyze(
+            trackPoints, segments?.mapTo(mutableSetOf()) { it.pointStartIndex }.orEmpty(),
+            summary.maxSpeedKmh, summary.elevationGainMeters, summary.elevationLossMeters
+        )
+        if (metrics.maxSpeedKmh == summary.maxSpeedKmh &&
+            metrics.elevationGainMeters == summary.elevationGainMeters &&
+            metrics.elevationLossMeters == summary.elevationLossMeters
+        ) this else copy(summary = summary.copy(
+            maxSpeedKmh = metrics.maxSpeedKmh,
+            elevationGainMeters = metrics.elevationGainMeters,
+            elevationLossMeters = metrics.elevationLossMeters
+        ))
+    }
+
     /**
      * Returns disjoint track point segments honoring explicit [segments] boundaries when present and valid.
      */
@@ -200,6 +219,9 @@ data class RecordedTrip(
         const val CURRENT_SCHEMA_VERSION: Int = 2
     }
 }
+
+/** Display and reporting only. Keep the receiver for edits, sync, backup and raw exports. */
+fun RecordedTrip.recalculatingHistoryMetrics(): RecordedTrip = historyView
 
 /**
  * A sequenced wrapper for a [TripTrackPoint] persisted in `track.jsonl`.

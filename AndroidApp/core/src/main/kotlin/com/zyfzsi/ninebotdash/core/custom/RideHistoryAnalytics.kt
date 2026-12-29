@@ -8,6 +8,7 @@ import java.util.Calendar
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -150,6 +151,112 @@ data class RideCommonRouteCluster(
     val rideCount: Int get() = entries.size
     val fastestDurationSec: Double? get() = entries.minOfOrNull { it.durationSec }
     val bestWhPerKm: Double? get() = entries.mapNotNull { it.avgWhPerKm }.minOrNull()
+}
+
+/** Read the archived samples in place without copying telemetry into analytics models. */
+interface RideHistorySample {
+    val timestamp: Double
+    val speedKmh: Double
+    val altitudeMeters: Double
+}
+
+data class RideHistoryMetrics(
+    val maxSpeedKmh: Double,
+    val elevationGainMeters: Double?,
+    val elevationLossMeters: Double?
+) {
+    companion object {
+        private const val SPEED_JUMP_KMH = 15.0
+        private const val BAND = RideElevationAccumulator.DEFAULT_ELEVATION_HYSTERESIS_METERS
+        private const val EXCURSION = 2 * BAND
+
+        fun analyze(
+            points: List<RideHistorySample>,
+            segmentStarts: Set<Int>,
+            archivedPeak: Double,
+            archivedGain: Double?,
+            archivedLoss: Double?
+        ): RideHistoryMetrics {
+            val elevation = RideElevationAccumulator()
+            var hasElevationInterval = false
+            var peak = 0.0
+            var hasSpeedWindow = false
+            var rejectedSpeed = false
+
+            // Preserve archive order. Pauses, edits and repeated timestamps end a run.
+            var start = 0
+            while (start < points.size) {
+                var end = start
+                while (end < points.lastIndex) {
+                    val dt = points[end + 1].timestamp - points[end].timestamp
+                    if (!(dt > 0 && dt <= RideElevationAccumulator.DEFAULT_MAX_CONTINUOUS_GAP_SEC) ||
+                        (segmentStarts.isNotEmpty() && end + 1 in segmentStarts)
+                    ) break
+                    end++
+                }
+                elevation.breakContinuity()
+                var lastAltitude: Double? = null
+                for (i in start..end) {
+                    val point = points[i]
+                    if (!point.timestamp.isFinite()) continue
+                    // At a boundary both witnesses must come from the same side.
+                    val first = if (i == start) i + 1 else i - 1
+                    val second = when (i) {
+                        start -> i + 2
+                        end -> i - 2
+                        else -> i + 1
+                    }
+                    val a = if (end - start >= 2) points[first] else null
+                    val b = if (end - start >= 2) points[second] else null
+                    var speed = point.speedKmh
+                    if (speed.isFinite() && speed >= 0) {
+                        if (a != null && b != null && a.speedKmh.isFinite() && a.speedKmh >= 0 &&
+                            b.speedKmh.isFinite() && b.speedKmh >= 0
+                        ) {
+                            hasSpeedWindow = true
+                            val supported = max(a.speedKmh, b.speedKmh)
+                            if (speed - supported > SPEED_JUMP_KMH) {
+                                rejectedSpeed = true
+                                speed = supported
+                            }
+                        }
+                        peak = max(peak, speed)
+                    }
+
+                    var altitude = point.altitudeMeters
+                    if (!RideElevationAccumulator.isValidAltitude(altitude)) {
+                        elevation.breakContinuity()
+                        lastAltitude = null
+                        continue
+                    }
+                    val left = if (i == start) a?.altitudeMeters else lastAltitude
+                    val right = b?.altitudeMeters
+                    if (left != null && right != null &&
+                        RideElevationAccumulator.isValidAltitude(left) && RideElevationAccumulator.isValidAltitude(right) &&
+                        abs(altitude - left) >= EXCURSION && abs(altitude - right) >= EXCURSION &&
+                        (altitude - left) * (altitude - right) > 0 &&
+                        ((i != start && i != end) || abs(left - right) <= BAND)
+                    ) altitude = left
+                    if (lastAltitude != null) {
+                        if (abs(altitude - lastAltitude) > 2 * EXCURSION) elevation.breakContinuity()
+                        else hasElevationInterval = true
+                    }
+                    elevation.ingest(altitude, speedKmh = speed, timestamp = point.timestamp)
+                    lastAltitude = altitude
+                }
+                start = end + 1
+            }
+
+            // Preserve plausible live peaks lost to downsampling, and unsupported archive fields.
+            val replacePeak = hasSpeedWindow &&
+                (rejectedSpeed || archivedPeak - peak > SPEED_JUMP_KMH || peak > archivedPeak)
+            return RideHistoryMetrics(
+                if (replacePeak) peak else archivedPeak,
+                if (hasElevationInterval) elevation.gainMeters else archivedGain,
+                if (hasElevationInterval) elevation.lossMeters else archivedLoss
+            )
+        }
+    }
 }
 
 // MARK: - Analyzer

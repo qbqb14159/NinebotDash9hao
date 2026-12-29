@@ -3,13 +3,17 @@
 
 package com.zyfzsi.ninebotdash.ui.custom
 
+import com.zyfzsi.ninebotdash.core.custom.RideCellDeltaCategory
 import com.zyfzsi.ninebotdash.core.custom.RideHistoryPeriod
+import com.zyfzsi.ninebotdash.core.custom.RideTripSidecarMetadata
 import com.zyfzsi.ninebotdash.custom.CustomTripArchiveSummary
 import com.zyfzsi.ninebotdash.custom.RecordedTrip
 import com.zyfzsi.ninebotdash.custom.TripTrackPoint
 import com.zyfzsi.ninebotdash.custom.toCoreTrip
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Calendar
@@ -178,6 +182,61 @@ class RideV3TripPanelsAnalyticsTest {
             trackPointCurrentOnlyBmsTrip
         )
         assertEquals(6, countTripsWithBmsTelemetry(allTrips))
+    }
+
+    @Test
+    fun batteryFilterKeepsAlertsAndVehicleStatisticsOnTheSameOriginalTrips() {
+        val start = 1_700_000_000.0
+        val samples = (0..2).map { index ->
+            val time = start + index * 2.0
+            TripTrackPoint(time, 31.0 + index * 0.001, 121.0, speedKmh = 20.0,
+                cellDeltaMv = if (index == 0) 50 else 70, cellDeltaSampleTimestamp = time)
+        }
+        val sustained = RecordedTrip(
+            summary = makeSummary("sustained", start, maxCellDeltaMv = 70),
+            trackPoints = samples
+        )
+        fun spike(id: String, offset: Double, peak: Int) = RecordedTrip(
+            summary = makeSummary(id, start + offset, maxCellDeltaMv = peak),
+            trackPoints = emptyList()
+        )
+        val trips = listOf(spike("older", 700.0, 50), sustained, spike("other", 1400.0, 95),
+            spike("newer", 2100.0, 60), spike("unbound", 2800.0, 100))
+        val metadata = listOf("older", "newer", "sustained").associateWith {
+            RideTripSidecarMetadata(batterySnapshotLabel = " A ")
+        } + ("other" to RideTripSidecarMetadata(batterySnapshotLabel = "B"))
+        val filtered = computeVehicleAnalysis(trips, metadata, "A")
+        assertEquals(listOf("A", "B"), filtered.availableBatteries)
+        assertEquals(3, filtered.tripsWithBmsCount)
+        assertEquals(70, filtered.maxCellDeltaObservedMv)
+        assertEquals(listOf("newer", "older"), filtered.alerts.getValue(RideCellDeltaCategory.SPIKE).map { it.trip.id })
+        val alert = filtered.alerts.getValue(RideCellDeltaCategory.SUSTAINED).single()
+        assertSame(sustained, alert.trip)
+        assertSame(samples[1], alert.peak.sample)
+        val all = computeVehicleAnalysis(trips, metadata, null)
+        assertEquals(listOf("unbound", "newer", "other", "older"),
+            all.alerts.getValue(RideCellDeltaCategory.SPIKE).map { it.trip.id })
+    }
+
+    @Test
+    fun missingPeakOrLocationNeverBorrowsAnotherSamplesCoordinates() {
+        val start = 1_700_000_000.0
+        val nearby = TripTrackPoint(start, 31.0, 121.0, speedKmh = 20.0, cellDeltaMv = 55)
+        val noGps = nearby.copy(timestamp = start + 2, latitude = 0.0, longitude = 0.0, cellDeltaMv = 65)
+        val trip = RecordedTrip(
+            summary = makeSummary("no-gps", start, maxCellDeltaMv = 65),
+            trackPoints = listOf(nearby, noGps, nearby.copy(timestamp = start + 4, cellDeltaMv = 65))
+        )
+        val missing = trip.copy(
+            summary = makeSummary("missing", start + 700, maxCellDeltaMv = 80),
+            trackPoints = listOf(nearby.copy(timestamp = 0.0, cellDeltaMv = 80), nearby.copy(timestamp = start + 701))
+        )
+        val alerts = computeVehicleAnalysis(listOf(trip, missing), emptyMap(), null)
+            .alerts.getValue(RideCellDeltaCategory.SPIKE)
+        assertEquals(80, alerts.first().peak.millivolts)
+        assertNull(alerts.first().peak.sample)
+        assertSame(noGps, alerts.last().peak.sample)
+        assertTrue(alerts.last().peak.details.contains("无定位"))
     }
 
     @Test

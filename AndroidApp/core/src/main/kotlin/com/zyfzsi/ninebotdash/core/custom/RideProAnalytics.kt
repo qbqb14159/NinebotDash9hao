@@ -82,6 +82,7 @@ data class RideBatteryLongTermHealthPoint(
     val tripId: String,
     val startedAt: Double,
     val maxCellDeltaMv: Int?,
+    val cellDeltaCategory: RideCellDeltaCategory,
     val maxCellTempC: Double?,
     val avgWhPerKm: Double?,
     val estimatedResistanceMilliOhm: Double?
@@ -110,7 +111,6 @@ object RideProAnalyzer {
         var count = 0
         var firstSample = 0.0
         var lastSample = 0.0
-        var lastObservation = 0.0
         var previousTrackTime = 0.0
         var lastDelta = 0
         var timestamped = false
@@ -120,24 +120,25 @@ object RideProAnalyzer {
             val trackTime = point.timestamp
             val frameTime = point.cellDeltaSampleTimestamp
             val sample = frameTime ?: trackTime
-            if (delta == null || delta < thresholdMv || !trackTime.isFinite() || !sample.isFinite()) {
+            if (delta == null || delta !in thresholdMv..5000 ||
+                !trackTime.isFinite() || trackTime <= 0.0 || !sample.isFinite() || sample <= 0.0) {
                 count = 0
                 continue
             }
             if (count > 0 && ((segmented && index in trip.segmentStartIndices) ||
-                    trackTime < previousTrackTime || timestamped != (frameTime != null) || sample < lastSample)) {
+                    trackTime <= previousTrackTime || trackTime - previousTrackTime > MAX_CELL_SAMPLE_GAP_SEC ||
+                    timestamped != (frameTime != null) || sample < lastSample)) {
                 count = 0
             }
             previousTrackTime = trackTime
             // A cached frame is not a new measurement. Legacy tracks have only changes as evidence.
             if (count > 0 && (sample == lastSample || (frameTime == null && delta == lastDelta))) continue
-            if (trackTime - lastObservation > MAX_CELL_SAMPLE_GAP_SEC || sample - lastSample > MAX_CELL_SAMPLE_GAP_SEC) {
+            if (sample - lastSample > MAX_CELL_SAMPLE_GAP_SEC) {
                 count = 0
             }
             if (count == 0) firstSample = sample
             count++
             lastSample = sample
-            lastObservation = trackTime
             lastDelta = delta
             timestamped = frameTime != null
             if (count >= 3 && sample - firstSample >= 4.0) return RideCellDeltaCategory.SUSTAINED
@@ -231,7 +232,8 @@ object RideProAnalyzer {
                 hasMissingHistoricalCapacity = true
             }
 
-            when (assessCellDelta(trip, weakCellThresholdMv)) {
+            val category = assessCellDelta(trip, weakCellThresholdMv)
+            when (category) {
                 RideCellDeltaCategory.SUSTAINED -> weakCount++
                 RideCellDeltaCategory.SPIKE -> spikeCount++
                 RideCellDeltaCategory.NONE -> Unit
@@ -243,6 +245,7 @@ object RideProAnalyzer {
                     tripId = trip.id,
                     startedAt = s.startedAt,
                     maxCellDeltaMv = s.maxCellDeltaMv,
+                    cellDeltaCategory = category,
                     maxCellTempC = s.maxCellTempC,
                     avgWhPerKm = s.avgWhPerKm,
                     estimatedResistanceMilliOhm = rEst

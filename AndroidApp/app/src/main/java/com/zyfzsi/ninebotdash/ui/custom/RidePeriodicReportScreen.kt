@@ -95,6 +95,7 @@ import com.zyfzsi.ninebotdash.core.custom.RidePeriodicReportIndexItem
 import com.zyfzsi.ninebotdash.core.custom.RideReportPeriodKey
 import com.zyfzsi.ninebotdash.core.custom.RideReportPeriodKind
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
+import com.zyfzsi.ninebotdash.custom.recalculatingHistoryMetrics
 import com.zyfzsi.ninebotdash.custom.toCoreTrip
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -200,7 +201,7 @@ fun RidePeriodicReportScreen(
         val policySnapshot = activePrivacyPolicy
 
         val computed = withContext(Dispatchers.Default) {
-            val coreTrips = tripsSnapshot.map { it.toCoreTrip() }
+            val coreTrips = tripsSnapshot.map { it.recalculatingHistoryMetrics().toCoreTrip() }
             val periods = RidePeriodicReportEngine.availablePeriods(
                 trips = coreTrips,
                 kind = targetKind,
