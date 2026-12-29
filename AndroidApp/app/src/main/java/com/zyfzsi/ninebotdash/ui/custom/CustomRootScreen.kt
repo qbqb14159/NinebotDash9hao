@@ -194,7 +194,7 @@ fun CustomRootScreen(
     var showP2pScanner by remember { mutableStateOf(false) }
     var showDeviceConnections by remember { mutableStateOf(false) }
     var showYYBMSHealth by remember { mutableStateOf(false) }
-    var selectedTrip by remember { mutableStateOf<RecordedTrip?>(null) }
+    var selectedTrip by remember { mutableStateOf<Pair<RecordedTrip, TripCellDeltaPeak?>?>(null) }
     var confirmResetTrip by remember { mutableStateOf(false) }
 
     val selectedTab = CustomTab.entries[selectedTabIndex.coerceIn(0, CustomTab.entries.lastIndex)]
@@ -333,7 +333,8 @@ fun CustomRootScreen(
                     customState = customState,
                     customStore = customStore,
                     onBack = {},
-                    onSelectTrip = { selectedTrip = it },
+                    onSelectTrip = { selectedTrip = it to null },
+                    onSelectPeak = { trip, peak -> selectedTrip = trip to peak },
                     showBackButton = false,
                     applyStatusBarInsets = applyRideStatusInsets,
                     bottomContentPadding = rideBottomPadding
@@ -596,7 +597,8 @@ fun CustomRootScreen(
         if (activeTrip != null) {
             Surface(modifier = Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 TripDetailScreen(
-                    trip = activeTrip,
+                    trip = activeTrip.first,
+                    cellDeltaPeak = activeTrip.second,
                     customStore = customStore,
                     onBack = { selectedTrip = null }
                 )

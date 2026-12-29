@@ -71,6 +71,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -86,13 +87,82 @@ import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomTripArchiveSummary
 import com.zyfzsi.ninebotdash.custom.RecordedTrip
 import com.zyfzsi.ninebotdash.custom.TripGeoMath
-import com.zyfzsi.ninebotdash.custom.TripTrackPoint
+import com.zyfzsi.ninebotdash.core.custom.RideAnalyticsTrackPoint
+import com.zyfzsi.ninebotdash.core.custom.RidePlaybackEngine
+import com.zyfzsi.ninebotdash.custom.recalculatingHistoryMetrics
+import com.zyfzsi.ninebotdash.custom.toCoreTrip
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.roundToInt
+
+internal class RouteProjection(
+    private val minLat: Double, maxLat: Double, private val minLon: Double, maxLon: Double,
+    private val cosLat: Double, val spanMeters: Double
+) {
+    private val spanX = max(1e-6, (maxLon - minLon) * cosLat).toFloat()
+    private val spanY = max(1e-6, maxLat - minLat).toFloat()
+
+    inner class Viewport(size: androidx.compose.ui.geometry.Size, pad: Float) {
+        private val scale = minOf(
+            (size.width - 2 * pad).coerceAtLeast(1f) / spanX,
+            (size.height - 2 * pad).coerceAtLeast(1f) / spanY
+        )
+        private val left = (size.width - spanX * scale) / 2
+        private val bottom = (size.height + spanY * scale) / 2
+
+        fun offset(latitude: Double, longitude: Double) = Offset(
+            left + ((longitude - minLon) * cosLat).toFloat() * scale,
+            bottom - (latitude - minLat).toFloat() * scale
+        )
+    }
+}
+
+private class DetailRoute(val engine: RidePlaybackEngine, val summary: CustomTripArchiveSummary) {
+    val segments = ArrayList<List<RideAnalyticsTrackPoint>>()
+    var count = 0
+        private set
+    val projection: RouteProjection
+
+    init {
+        val points = engine.displayPoints
+        var start = -1
+        var minLat = 90.0
+        var maxLat = -90.0
+        var minLon = 180.0
+        var maxLon = -180.0
+        var sumLat = 0.0
+        for ((i, point) in points.withIndex()) {
+            val valid = point.hasValidCoordinate
+            if (start >= 0 && (!valid || engine.startsNewSegment(i))) {
+                segments.add(points.subList(start, i))
+                start = -1
+            }
+            if (!valid) continue
+            if (start < 0) start = i
+            count++
+            sumLat += point.latitude
+            minLat = minOf(minLat, point.latitude)
+            maxLat = maxOf(maxLat, point.latitude)
+            minLon = minOf(minLon, point.longitude)
+            maxLon = maxOf(maxLon, point.longitude)
+        }
+        if (start >= 0) segments.add(points.subList(start, points.size))
+        val cosLat = cos(sumLat / max(1, count) * PI / 180.0).coerceAtLeast(0.1)
+        val span = if (count == 0) 0.0 else TripGeoMath.haversineMeters(minLat, minLon, maxLat, maxLon)
+        projection = RouteProjection(minLat, maxLat, minLon, maxLon, cosLat, max(10.0, span))
+    }
+
+    fun positionAt(timestamp: Double): RideAnalyticsTrackPoint? {
+        val points = engine.displayPoints
+        val index = points.binarySearchBy(timestamp) { it.timestamp }
+        return points.getOrNull(index)?.takeIf { it.hasValidCoordinate }
+    }
+}
 
 enum class TripHeatmapMode(val title: String) {
     SPEED("车速着色"),
@@ -110,17 +180,26 @@ enum class TripHeatmapMode(val title: String) {
 fun TripDetailScreen(
     trip: RecordedTrip,
     customStore: CustomFeatureStore,
+    cellDeltaPeak: TripCellDeltaPeak? = null,
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
-    var currentTrip by remember(trip.id) { mutableStateOf(trip) }
-    val summary = currentTrip.summary
-    val validSegments = remember(currentTrip.trackPoints) {
-        TripGeoMath.splitIntoValidCoordinateSegments(currentTrip.trackPoints)
+    var currentTrip by remember(trip) { mutableStateOf(trip) }
+    var route by remember(trip) { mutableStateOf<DetailRoute?>(null) }
+    LaunchedEffect(trip) {
+        route = withContext(Dispatchers.Default) {
+            val history = trip.recalculatingHistoryMetrics()
+            DetailRoute(RidePlaybackEngine(history.toCoreTrip()), history.summary)
+        }
     }
-    val validPoints = remember(validSegments) {
-        validSegments.flatten()
+    val loaded = route
+    val summary = loaded?.summary ?: currentTrip.summary
+    val peakPoint = remember(loaded, cellDeltaPeak) {
+        cellDeltaPeak?.sample?.takeIf { it.hasValidCoordinate }?.let { sample ->
+            loaded?.positionAt(sample.timestamp)?.takeIf { it.cellDeltaMv == sample.cellDeltaMv }
+        }
     }
+    val cursor = remember(loaded) { mutableStateOf<RideAnalyticsTrackPoint?>(null) }
 
     var heatmapMode by remember { mutableStateOf(TripHeatmapMode.SPEED) }
     var exportError by remember { mutableStateOf<String?>(null) }
@@ -152,12 +231,13 @@ fun TripDetailScreen(
     var noteDraft by remember(trip.id) { mutableStateOf(trip.summary.note.orEmpty()) }
     var isSavingNote by remember(trip.id) { mutableStateOf(false) }
     var noteFeedback by remember(trip.id) { mutableStateOf<String?>(null) }
-    var v3Bundle by remember(trip.id) { mutableStateOf<RideV3TripDetailBundle?>(null) }
+    var v3Bundle by remember(trip) { mutableStateOf<RideV3TripDetailBundle?>(null) }
     var odometerReport by remember(trip.id) { mutableStateOf<OdometerCalibrationReport?>(null) }
 
-    LaunchedEffect(currentTrip.id, currentTrip.trackPoints.size, customState.effectiveOdometerMultiplier, metadataRevision) {
+    LaunchedEffect(loaded, customState.effectiveOdometerMultiplier, metadataRevision) {
+        val engine = loaded?.engine ?: return@LaunchedEffect
         val sidecarMeta = customStore.rideSidecarStore.metadata(currentTrip.id)
-        val bundle = computeRideV3TripDetailBundle(currentTrip, sidecarMeta)
+        val bundle = computeRideV3TripDetailBundle(engine, sidecarMeta)
         v3Bundle = bundle
         odometerReport = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
             OdometerCalibrationAnalyzer.analyze(
@@ -217,7 +297,7 @@ fun TripDetailScreen(
                 ) {
                     Text("热力轨迹复盘", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
                     Text(
-                        text = "${validPoints.size} 点",
+                        text = loaded?.let { "${it.count} 点" } ?: "加载中…",
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -236,9 +316,21 @@ fun TripDetailScreen(
                 }
                 Spacer(Modifier.height(10.dp))
 
-                if (validPoints.size >= 2) {
+                if (cellDeltaPeak != null) {
+                    Text("${cellDeltaPeak.title} · ${cellDeltaPeak.millivolts} mV", fontWeight = FontWeight.SemiBold)
+                    Text(cellDeltaPeak.details, fontSize = 12.sp)
+                    if (loaded != null && cellDeltaPeak.sample != null) {
+                        Text(if (peakPoint == null) "无可靠定位，未标记峰值" else "紫色标记为峰值位置（纠偏后）", fontSize = 12.sp)
+                    }
+                    Spacer(Modifier.height(8.dp))
+                }
+                if (loaded == null) {
+                    Spacer(Modifier.height(250.dp))
+                } else if (loaded.count > 0) {
                     TripHeatmapCanvas(
-                        segments = validSegments,
+                        route = loaded,
+                        peak = peakPoint,
+                        cursor = { cursor.value },
                         mode = heatmapMode,
                         maxSpeedKmh = max(20.0, summary.maxSpeedKmh),
                         peakPowerWatts = max(1200.0, summary.peakPowerWatts),
@@ -280,6 +372,13 @@ fun TripDetailScreen(
                             )
                         }
                     }
+                }
+            }
+
+            val activeV3 = v3Bundle
+            if (activeV3 != null && loaded != null) {
+                RideV3DualCurveCard(rows = activeV3.chartRows) { index ->
+                    cursor.value = loaded.engine.displayPoints[index].takeIf { it.hasValidCoordinate }
                 }
             }
 
@@ -462,9 +561,8 @@ fun TripDetailScreen(
                 }
             }
 
-            // 5.5 F03 自定义区间分析、F04 手动打点管理 + Ride V3 双曲线图表与深度分析面板
-            val activeV3 = v3Bundle
-            if (activeV3 != null) {
+            // 5.5 F03 自定义区间分析、F04 手动打点管理 + Ride V3 深度分析面板
+            if (activeV3 != null && loaded != null) {
                 TripRangeAnalysisSection(
                     coreTrip = activeV3.coreTrip,
                     manualMarkers = tripMarkers,
@@ -485,7 +583,6 @@ fun TripDetailScreen(
                         )
                     }
                 )
-                RideV3DualCurveCard(rows = activeV3.chartRows)
                 RideV3AnalyticsTabsCard(bundle = activeV3)
                 odometerReport?.let { odoReport ->
                     RideV3OdometerCalibrationCard(
@@ -496,7 +593,7 @@ fun TripDetailScreen(
                         }
                     )
                 }
-                RideV3OfflinePlaybackCard(coreTrip = activeV3.coreTrip)
+                RideV3OfflinePlaybackCard(loaded.engine, loaded.projection)
             }
 
             // 5.8 标签与车辆配置快照（与 iOS TripDetailView 1:1 对齐）
@@ -816,44 +913,25 @@ private fun buildExtendedV2Cells(s: CustomTripArchiveSummary): List<Pair<String,
 
 @Composable
 private fun TripHeatmapCanvas(
-    segments: List<List<TripTrackPoint>>,
+    route: DetailRoute,
+    peak: RideAnalyticsTrackPoint?,
+    cursor: () -> RideAnalyticsTrackPoint?,
     mode: TripHeatmapMode,
     maxSpeedKmh: Double,
     peakPowerWatts: Double,
     highlightedRange: Pair<Double, Double>? = null,
     modifier: Modifier = Modifier
 ) {
-    val allPoints = remember(segments) { segments.flatten() }
-    val projection = remember(allPoints) {
-        val avgLatRad = (allPoints.sumOf { it.latitude } / max(1, allPoints.size)) * PI / 180.0
-        val cosLat = cos(avgLatRad).coerceAtLeast(0.1)
-        val xs = allPoints.map { it.longitude * cosLat }
-        val ys = allPoints.map { it.latitude }
-        val minX = xs.minOrNull() ?: 0.0
-        val maxX = xs.maxOrNull() ?: 0.0
-        val minY = ys.minOrNull() ?: 0.0
-        val maxY = ys.maxOrNull() ?: 0.0
-        val spanMeters = if (allPoints.isNotEmpty()) {
-            TripGeoMath.haversineMeters(minY, allPoints.minOf { it.longitude }, maxY, allPoints.maxOf { it.longitude })
-        } else {
-            0.0
-        }
-        Triple(
-            Pair(minX to maxX, minY to maxY),
-            cosLat,
-            max(10.0, spanMeters)
-        )
-    }
+    val segments = route.segments
+    val projection = route.projection
 
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(12.dp))
             .background(Color(0xFF0D111A))
     ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val pad = 26.dp.toPx()
-            val drawW = (size.width - pad * 2f).coerceAtLeast(1f)
-            val drawH = (size.height - pad * 2f).coerceAtLeast(1f)
+        Canvas(modifier = Modifier.fillMaxSize().graphicsLayer()) {
+            val viewport = projection.Viewport(size, 26.dp.toPx())
 
             val gridColor = Color.White.copy(alpha = 0.06f)
             for (i in 1..4) {
@@ -863,19 +941,7 @@ private fun TripHeatmapCanvas(
                 drawLine(gridColor, Offset(0f, gy), Offset(size.width, gy), strokeWidth = 1f)
             }
 
-            val (xRange, yRange) = projection.first
-            val cosLat = projection.second
-            val spanX = max(1e-6, xRange.second - xRange.first)
-            val spanY = max(1e-6, yRange.second - yRange.first)
-            val scale = minOf(drawW / spanX.toFloat(), drawH / spanY.toFloat())
-            val offsetX = pad + (drawW - spanX.toFloat() * scale) / 2f
-            val offsetY = pad + (drawH - spanY.toFloat() * scale) / 2f
-
-            fun toOffset(pt: TripTrackPoint): Offset {
-                val x = offsetX + ((pt.longitude * cosLat - xRange.first).toFloat() * scale)
-                val y = size.height - (offsetY + ((pt.latitude - yRange.first).toFloat() * scale))
-                return Offset(x, y)
-            }
+            fun toOffset(pt: RideAnalyticsTrackPoint) = viewport.offset(pt.latitude, pt.longitude)
 
             val strokePx = 4.dp.toPx()
             for (seg in segments) {
@@ -928,13 +994,17 @@ private fun TripHeatmapCanvas(
                 }
             }
 
-            if (allPoints.isNotEmpty()) {
-                val startOff = toOffset(allPoints.first())
-                val endOff = toOffset(allPoints.last())
+            if (segments.isNotEmpty()) {
+                val startOff = toOffset(segments.first().first())
+                val endOff = toOffset(segments.last().last())
                 drawCircle(Color.White, radius = 7.dp.toPx(), center = startOff)
                 drawCircle(Color(0xFF34C759), radius = 5.dp.toPx(), center = startOff)
                 drawCircle(Color.White, radius = 7.dp.toPx(), center = endOff)
                 drawCircle(Color(0xFFFF3B30), radius = 5.dp.toPx(), center = endOff)
+            }
+            peak?.let {
+                drawCircle(Color.White, 9.dp.toPx(), toOffset(it))
+                drawCircle(Color(0xFFAF52DE), 7.dp.toPx(), toOffset(it))
             }
         }
 
@@ -958,10 +1028,18 @@ private fun TripHeatmapCanvas(
             }
         }
 
-        val spanText = if (projection.third >= 1000.0) {
-            String.format(Locale.US, "跨度 %.2f km", projection.third / 1000.0)
+        // The cursor invalidates only this overlay; the full heatmap stays cached.
+        Canvas(Modifier.fillMaxSize()) {
+            val point = cursor() ?: return@Canvas
+            val center = projection.Viewport(size, 26.dp.toPx()).offset(point.latitude, point.longitude)
+            drawCircle(Color.White, 7.dp.toPx(), center)
+            drawCircle(Color(0xFF0A84FF), 5.dp.toPx(), center)
+        }
+
+        val spanText = if (projection.spanMeters >= 1000.0) {
+            String.format(Locale.US, "跨度 %.2f km", projection.spanMeters / 1000.0)
         } else {
-            String.format(Locale.US, "跨度 %.0f m", projection.third)
+            String.format(Locale.US, "跨度 %.0f m", projection.spanMeters)
         }
         Text(
             text = spanText,
@@ -978,17 +1056,23 @@ private fun TripHeatmapCanvas(
     }
 }
 
+private val speedStops = listOf(
+    Color(0xFF0A84FF), Color(0xFF32D2FF), Color(0xFF34C759),
+    Color(0xFFFFD60A), Color(0xFFFF9500), Color(0xFFFF3B30)
+)
+private val powerStops = listOf(Color(0xFF32D2FF), Color(0xFF0A84FF), Color(0xFFFF9500), Color(0xFFFF3B30))
+
 private fun segmentHeatColor(
-    p0: TripTrackPoint,
-    p1: TripTrackPoint,
+    p0: RideAnalyticsTrackPoint,
+    p1: RideAnalyticsTrackPoint,
     mode: TripHeatmapMode,
     maxSpeedKmh: Double,
     peakPowerWatts: Double
 ): Color {
     return when (mode) {
         TripHeatmapMode.SPEED -> {
-            val s0 = p0.validSpeedKmh
-            val s1 = p1.validSpeedKmh
+            val s0 = p0.speedKmh.takeIf { p0.hasValidSpeed }
+            val s1 = p1.speedKmh.takeIf { p1.hasValidSpeed }
             val avgSpeed = when {
                 s0 != null && s1 != null -> (s0 + s1) * 0.5
                 s0 != null -> s0
@@ -996,38 +1080,17 @@ private fun segmentHeatColor(
                 else -> 0.0
             }
             val t = (avgSpeed / max(10.0, maxSpeedKmh)).coerceIn(0.0, 1.0).toFloat()
-            interpolateGradient(
-                t = t,
-                stops = listOf(
-                    Color(0xFF0A84FF),
-                    Color(0xFF32D2FF),
-                    Color(0xFF34C759),
-                    Color(0xFFFFD60A),
-                    Color(0xFFFF9500),
-                    Color(0xFFFF3B30)
-                )
-            )
+            interpolateGradient(t, speedStops)
         }
         TripHeatmapMode.POWER -> {
-            val pwr = when {
-                p0.powerWatts != null && p1.powerWatts != null -> (p0.powerWatts + p1.powerWatts) * 0.5
-                p0.powerWatts != null -> p0.powerWatts
-                p1.powerWatts != null -> p1.powerWatts
-                else -> 0.0
-            }
+            val a = p0.powerWatts
+            val b = p1.powerWatts
+            val pwr = if (a != null && b != null) (a + b) * 0.5 else a ?: b ?: 0.0
             if (pwr < -15.0) {
                 Color(0xFF34C759)
             } else {
                 val t = (pwr / max(500.0, peakPowerWatts)).coerceIn(0.0, 1.0).toFloat()
-                interpolateGradient(
-                    t = t,
-                    stops = listOf(
-                        Color(0xFF32D2FF),
-                        Color(0xFF0A84FF),
-                        Color(0xFFFF9500),
-                        Color(0xFFFF3B30)
-                    )
-                )
+                interpolateGradient(t, powerStops)
             }
         }
     }

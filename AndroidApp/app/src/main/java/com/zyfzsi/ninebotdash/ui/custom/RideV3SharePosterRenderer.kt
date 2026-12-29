@@ -61,6 +61,12 @@ internal class PosterBackdropRequestGuard {
 }
 
 internal object RideV3SharePosterRenderer {
+    suspend fun <T : Any> loadBackdrop(fetch: (Int, Int) -> T?): T? {
+        fetch(960, 540)?.let { return it }
+        kotlinx.coroutines.yield()
+        return fetch(640, 360)
+    }
+
     const val DEFAULT_POSTER_WIDTH_PX = 1080
     const val DEFAULT_POSTER_HEIGHT_PX = 1440
     private const val MAX_CACHED_POSTER_FILES = 3

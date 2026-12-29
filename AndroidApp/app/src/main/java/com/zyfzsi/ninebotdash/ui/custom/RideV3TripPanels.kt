@@ -63,6 +63,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -144,10 +149,10 @@ data class RideV3TripDetailBundle(
  * Uses strictly the trip's historical sidecar battery snapshot (V3-03), never falling back to live settings.
  */
 suspend fun computeRideV3TripDetailBundle(
-    trip: RecordedTrip,
+    engine: RidePlaybackEngine,
     sidecarMeta: RideTripSidecarMetadata
 ): RideV3TripDetailBundle = withContext(Dispatchers.Default) {
-    val coreTrip = trip.toCoreTrip()
+    val coreTrip = engine.trip
     val histSnap = RideBatterySnapshotResolver.resolvedHistoricalCapacity(sidecarMeta)
     val behavior = RideBehaviorAnalyzer.analyze(coreTrip)
     val powerEnergy = RidePowerEnergyAnalyzer.analyze(coreTrip)
@@ -157,7 +162,7 @@ suspend fun computeRideV3TripDetailBundle(
     val pro = RideProAnalyzer.analyze(coreTrip, nominalPackWh = histSnap?.nominalWh)
     val quality = RideDataQualityAnalyzer.analyze(coreTrip, powerEnergy, battery)
     val timeline = RideEventTimelineBuilder.build(coreTrip, behavior, powerEnergy, battery, pro)
-    val chartRows = RideChartDownsampler.buildRows(coreTrip.trackPoints)
+    val chartRows = RideChartDownsampler.buildRows(coreTrip.trackPoints, coreTrip.segmentStartIndices)
     RideV3TripDetailBundle(
         coreTrip = coreTrip,
         behavior = behavior,
@@ -176,7 +181,7 @@ suspend fun computeRideV3TripDetailBundle(
  * V3-06: Dual-curve downsampled telemetry chart preserving per-bucket primary/secondary extrema and gap breaks.
  */
 @Composable
-fun RideV3DualCurveCard(rows: List<RideChartSampleRow>) {
+fun RideV3DualCurveCard(rows: List<RideChartSampleRow>, onCursor: (Int) -> Unit) {
     var primaryMetric by remember { mutableStateOf(RideChartMetricKind.SPEED) }
     var secondaryMetric by remember { mutableStateOf<RideChartMetricKind?>(RideChartMetricKind.POWER) }
 
@@ -195,14 +200,8 @@ fun RideV3DualCurveCard(rows: List<RideChartSampleRow>) {
         null
     )
 
-    val primarySeries = remember(rows, primaryMetric) {
-        RideChartDownsampler.downsamplePreservingExtrema(rows, primaryMetric, maxPoints = 220)
-    }
-    val secondarySeries = remember(rows, secondaryMetric) {
-        secondaryMetric?.let { m ->
-            RideChartDownsampler.downsamplePreservingExtrema(rows, m, maxPoints = 220)
-        } ?: emptyList()
-    }
+    val primarySeries = chartSeries(rows, primaryMetric)
+    val secondarySeries = chartSeries(rows, secondaryMetric)
 
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -282,7 +281,7 @@ fun RideV3DualCurveCard(rows: List<RideChartSampleRow>) {
                         .clip(RoundedCornerShape(12.dp))
                         .background(Color(0xFF0D111A))
                 ) {
-                    Canvas(modifier = Modifier.fillMaxSize()) {
+                    Canvas(modifier = Modifier.fillMaxSize().graphicsLayer()) {
                         val padX = 12.dp.toPx()
                         val padY = 16.dp.toPx()
                         val w = (size.width - padX * 2f).coerceAtLeast(1f)
@@ -327,6 +326,7 @@ fun RideV3DualCurveCard(rows: List<RideChartSampleRow>) {
                         }
                         drawSeries(primarySeries, primaryMetric, pMin, pMax, Color(0xFF0A84FF), 2.4f)
                     }
+                    TripChartCursor(rows, maxElapsed, primaryMetric, secondaryMetric, onCursor)
 
                     Text(
                         text = String.format(Locale.US, "%s %.1f..%.1f %s", primaryMetric.title, pMin, pMax, primaryMetric.unit),
@@ -352,6 +352,67 @@ fun RideV3DualCurveCard(rows: List<RideChartSampleRow>) {
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun chartSeries(rows: List<RideChartSampleRow>, metric: RideChartMetricKind?): List<RideChartSampleRow> {
+    if (metric == null) return emptyList()
+    if (rows.size <= 220) return rows
+    var result by remember(rows, metric) { mutableStateOf<List<RideChartSampleRow>>(emptyList()) }
+    LaunchedEffect(rows, metric) {
+        result = withContext(Dispatchers.Default) {
+            RideChartDownsampler.downsamplePreservingExtrema(rows, metric, maxPoints = 220)
+        }
+    }
+    return result
+}
+
+@Composable
+private fun TripChartCursor(
+    rows: List<RideChartSampleRow>, maxElapsed: Double, primary: RideChartMetricKind,
+    secondary: RideChartMetricKind?, onCursor: (Int) -> Unit
+) {
+    var index by remember(rows) { mutableIntStateOf(-1) }
+    val callback by androidx.compose.runtime.rememberUpdatedState(onCursor)
+    fun select(x: Float, width: Int, padding: Float) {
+        val elapsed = ((x - padding) / (width - 2 * padding).coerceAtLeast(1f)).coerceIn(0f, 1f) * maxElapsed
+        val hit = rows.binarySearchBy(elapsed) { it.elapsedSec }
+        val right = -hit - 1
+        val next = when {
+            hit >= 0 -> hit
+            right == 0 -> 0
+            right >= rows.size -> rows.lastIndex
+            elapsed - rows[right - 1].elapsedSec < rows[right].elapsedSec - elapsed -> right - 1
+            else -> right
+        }
+        if (next != index) {
+            index = next
+            callback(next)
+        }
+    }
+    Box(Modifier.fillMaxSize()
+        .pointerInput(rows) { detectTapGestures { select(it.x, size.width, 12.dp.toPx()) } }
+        .pointerInput(rows) {
+            detectHorizontalDragGestures { change, _ -> select(change.position.x, size.width, 12.dp.toPx()) }
+        }
+    ) {
+        val row = rows.getOrNull(index) ?: return@Box
+        Canvas(Modifier.fillMaxSize()) {
+            val pad = 12.dp.toPx()
+            val x = pad + (row.elapsedSec / maxElapsed).toFloat() * (size.width - 2 * pad)
+            drawLine(Color.White, Offset(x, 0f), Offset(x, size.height), 1.dp.toPx())
+        }
+        fun label(metric: RideChartMetricKind): String {
+            val value = row.values[metric]?.let { String.format(Locale.US, "%.1f", it) } ?: "--"
+            return "${metric.title} $value ${metric.unit}"
+        }
+        Text(
+            TripFormatUtils.formatDuration(row.elapsedSec) + "  " + label(primary) +
+                (secondary?.let { "  " + label(it) } ?: ""),
+            color = Color.White, fontSize = 11.sp,
+            modifier = Modifier.align(Alignment.BottomCenter).background(Color.Black.copy(alpha = 0.8f)).padding(4.dp)
+        )
     }
 }
 
@@ -659,17 +720,20 @@ private fun QualityTimelinePanel(q: RideDataQualityReport, timeline: List<RideTi
  * V3-05: Independent-clock offline numeric playback panel with segmented route polyline canvas.
  */
 @Composable
-fun RideV3OfflinePlaybackCard(coreTrip: RideAnalyticsTrip) {
-    val engine = remember(coreTrip.id, coreTrip.trackPoints.size) { RidePlaybackEngine(coreTrip) }
+internal fun RideV3OfflinePlaybackCard(engine: RidePlaybackEngine, projection: RouteProjection) {
+    val coreTrip = engine.trip
     var elapsedSec by remember(coreTrip.id) { mutableDoubleStateOf(0.0) }
     var isPlaying by remember(coreTrip.id) { mutableStateOf(false) }
     var speedMultiplier by remember(coreTrip.id) { mutableIntStateOf(2) }
 
-    LaunchedEffect(isPlaying, speedMultiplier, coreTrip.id) {
+    LaunchedEffect(isPlaying, speedMultiplier, engine) {
         if (!isPlaying || !engine.isPlayable) return@LaunchedEffect
+        var lastTick = android.os.SystemClock.elapsedRealtime()
         while (isPlaying) {
             delay(100L)
-            val next = elapsedSec + 0.1 * speedMultiplier.toDouble()
+            val tick = android.os.SystemClock.elapsedRealtime()
+            val next = elapsedSec + (tick - lastTick) * speedMultiplier / 1000.0
+            lastTick = tick
             if (next >= engine.totalDurationSec) {
                 elapsedSec = engine.totalDurationSec
                 isPlaying = false
@@ -704,15 +768,16 @@ fun RideV3OfflinePlaybackCard(coreTrip: RideAnalyticsTrip) {
 
             // Segmented route polyline canvas (V3-05: never bridges telemetry gaps)
             if (engine.routeCoordinateSegments.isNotEmpty()) {
-                SegmentedRouteCanvas(
-                    segments = engine.routeCoordinateSegments,
-                    cursorLat = if (frame.hasValidCoordinate) frame.latitude else frame.lastKnownLatitude,
-                    cursorLon = if (frame.hasValidCoordinate) frame.longitude else frame.lastKnownLongitude,
-                    isGap = frame.isTelemetryGap,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(140.dp)
-                )
+                Box(Modifier.fillMaxWidth().height(140.dp).clip(RoundedCornerShape(12.dp)).background(Color(0xFF0D111A))) {
+                    PlaybackRouteLayer(engine, projection)
+                    Canvas(Modifier.fillMaxSize()) {
+                        val lat = frame.lastKnownLatitude ?: return@Canvas
+                        val lon = frame.lastKnownLongitude ?: return@Canvas
+                        val center = projection.Viewport(size, 16.dp.toPx()).offset(lat, lon)
+                        drawCircle(Color.White, 6.dp.toPx(), center)
+                        drawCircle(if (frame.hasValidCoordinate) Color(0xFF34C759) else Color(0xFFFF9500), 4.dp.toPx(), center)
+                    }
+                }
             }
 
             if (frame.isTelemetryGap) {
@@ -724,7 +789,8 @@ fun RideV3OfflinePlaybackCard(coreTrip: RideAnalyticsTrip) {
                     Text(
                         text = String.format(
                             Locale.US,
-                            "遥测缺口（跨度 %.1f 秒）：已截断插值，不伪造车速/功率/坐标",
+                            if (frame.isSegmentBreak) "行程分段（跨度 %.1f 秒）：已截断插值" else
+                                "遥测缺口（跨度 %.1f 秒）：已截断插值，不伪造车速/功率/坐标",
                             frame.gapDurationSec ?: 0.0
                         ),
                         fontSize = 11.5.sp,
@@ -786,6 +852,25 @@ fun RideV3OfflinePlaybackCard(coreTrip: RideAnalyticsTrip) {
             }
         }
     }
+}
+
+@Composable
+private fun PlaybackRouteLayer(engine: RidePlaybackEngine, projection: RouteProjection) {
+    val layer = remember(engine, projection) {
+        Modifier.fillMaxSize().graphicsLayer().drawWithCache {
+            val viewport = projection.Viewport(size, 16.dp.toPx())
+            val path = androidx.compose.ui.graphics.Path()
+            for (segment in engine.routeCoordinateSegments) {
+                for ((i, point) in segment.withIndex()) {
+                    val offset = viewport.offset(point.first, point.second)
+                    if (i == 0) path.moveTo(offset.x, offset.y) else path.lineTo(offset.x, offset.y)
+                }
+            }
+            val stroke = androidx.compose.ui.graphics.drawscope.Stroke(3.dp.toPx(), cap = StrokeCap.Round)
+            onDrawBehind { drawPath(path, Color(0xFF32D2FF), style = stroke) }
+        }
+    }
+    Spacer(layer)
 }
 
 @Composable
@@ -1093,7 +1178,9 @@ fun RideV3SharePosterDialog(
     }
     val flatGeoCoords = remember(maskedSegments) { maskedSegments.flatten() }
     val requestGuard = remember(coreTrip.id) { PosterBackdropRequestGuard() }
-    var mapBackdrop by remember(coreTrip.id) { mutableStateOf<AmapHDTileFetcher.PosterMapBackdrop?>(null) }
+    var mapBackdrop by remember(coreTrip.id, privacyPolicy, showMapBackdrop) {
+        mutableStateOf<AmapHDTileFetcher.PosterMapBackdrop?>(null)
+    }
     var isLoadingBackdrop by remember(coreTrip.id) { mutableStateOf(false) }
     var isExporting by remember(coreTrip.id) { mutableStateOf(false) }
     var exportError by remember(coreTrip.id) { mutableStateOf<String?>(null) }
@@ -1118,12 +1205,9 @@ fun RideV3SharePosterDialog(
         }
         isLoadingBackdrop = true
         val fetched = withContext(Dispatchers.IO) {
-            AmapHDTileFetcher.fetchPosterDarkMapBackdrop(
-                context = context,
-                wgsCoords = flatGeoCoords,
-                widthPx = 960,
-                heightPx = 540
-            )
+            RideV3SharePosterRenderer.loadBackdrop { width, height ->
+                AmapHDTileFetcher.fetchPosterDarkMapBackdrop(context, flatGeoCoords, width, height)
+            }
         }
         if (requestGuard.isCurrent(requestId, showMapBackdrop = showMapBackdrop && privacyPolicy.isStorageHealthy, coordsCount = flatGeoCoords.size)) {
             mapBackdrop = fetched
@@ -1290,6 +1374,9 @@ fun RideV3SharePosterDialog(
                     }
                 }
 
+                if (showMapBackdrop && !isLoadingBackdrop && renderMode == PosterRenderMode.VECTOR_FALLBACK) {
+                    Text("地图加载失败，仍可分享纯轨迹海报。", fontSize = 12.sp)
+                }
                 V3StatRow(
                     "总里程" to String.format(Locale.US, "%.2f km", s.distanceKm),
                     "骑行时长" to TripFormatUtils.formatDuration(s.durationSec)
@@ -1533,56 +1620,54 @@ fun RideV3HistoryStatsPanel(
     }
 }
 
-/**
- * V3-03: Background-computed Vehicle & Battery Long-Term Health panel for the 「车辆分析」 tab.
- */
+internal data class VehicleBundle(
+    val batteryHealth: RideBatteryLongTermHealthSummary,
+    val availableBatteries: List<String>,
+    val alerts: Map<RideCellDeltaCategory, List<TripCellDeltaAlert>>,
+    val maxCellDeltaObservedMv: Int?,
+    val maxCellTempObservedC: Double?,
+    val peakPowerObservedW: Double?,
+    val tripsWithBmsCount: Int
+)
+
+internal fun computeVehicleAnalysis(
+    trips: List<RecordedTrip>,
+    metadata: Map<String, RideTripSidecarMetadata>,
+    selectedBatteryLabel: String?
+): VehicleBundle {
+    fun label(trip: RecordedTrip) =
+        RideBatterySnapshotResolver.normalizedLabel(metadata[trip.id]?.batterySnapshotLabel)
+
+    val batteries = trips.asSequence().mapNotNull(::label).distinct().sorted().toList()
+    val filtered = if (selectedBatteryLabel == null) trips else trips.filter { label(it) == selectedBatteryLabel }
+    val health = RideProAnalyzer.analyzeBatteryLongTermHealth(
+        trips = filtered.map { it.toCoreTrip() },
+        metadataByTripId = metadata
+    )
+    return VehicleBundle(
+        health, batteries, cellDeltaAlerts(filtered, health),
+        health.points.asSequence().mapNotNull { it.maxCellDeltaMv }.maxOrNull(),
+        filtered.asSequence().mapNotNull { it.summary.maxCellTempC }.maxOrNull(),
+        filtered.asSequence().map { it.summary.peakPowerWatts }.filter { it > 0.0 }.maxOrNull(),
+        countTripsWithBmsTelemetry(filtered)
+    )
+}
+
 @Composable
 fun RideV3VehicleAnalysisPanel(
     trips: List<RecordedTrip>,
-    customStore: CustomFeatureStore
+    customStore: CustomFeatureStore,
+    onSelectPeak: (RecordedTrip, TripCellDeltaPeak) -> Unit
 ) {
     var selectedBatteryLabel by remember { mutableStateOf<String?>(null) }
-
-    data class VehicleBundle(
-        val batteryHealth: RideBatteryLongTermHealthSummary,
-        val availableBatteries: List<String>,
-        val maxCellDeltaObservedMv: Int?,
-        val maxCellTempObservedC: Double?,
-        val peakPowerObservedW: Double?,
-        val tripsWithBmsCount: Int
-    )
-
-    var bundle by remember { mutableStateOf<VehicleBundle?>(null) }
-    var isComputing by remember { mutableStateOf(false) }
-
-    LaunchedEffect(trips, selectedBatteryLabel) {
-        isComputing = true
-        val computed = withContext(Dispatchers.Default) {
-            val coreTrips = trips.map { it.toCoreTrip() }
-            val metaMap = customStore.rideSidecarStore.allMetadata()
-            val batteries = metaMap.values.mapNotNull {
-                RideBatterySnapshotResolver.normalizedLabel(it.batterySnapshotLabel)
-            }.distinct().sorted()
-            val health = RideProAnalyzer.analyzeBatteryLongTermHealth(
-                trips = coreTrips,
-                metadataByTripId = metaMap,
-                selectedBatteryLabel = selectedBatteryLabel
-            )
-            val filteredTrips = if (selectedBatteryLabel == null) {
-                trips
-            } else {
-                trips.filter { t ->
-                    RideBatterySnapshotResolver.normalizedLabel(metaMap[t.id]?.batterySnapshotLabel) == selectedBatteryLabel
-                }
-            }
-            val maxDelta = health.points.asSequence().mapNotNull { it.maxCellDeltaMv }.maxOrNull()
-            val maxTemp = filteredTrips.mapNotNull { it.summary.maxCellTempC }.maxOrNull()
-            val peakPower = filteredTrips.map { it.summary.peakPowerWatts }.filter { it > 0.0 }.maxOrNull()
-            val bmsCount = countTripsWithBmsTelemetry(filteredTrips)
-            VehicleBundle(health, batteries, maxDelta, maxTemp, peakPower, bmsCount)
+    val filter = selectedBatteryLabel
+    val metadataRevision by customStore.metadataRevision.collectAsState()
+    val tripsRevision by customStore.tripsContentRevision.collectAsState()
+    var bundle by remember(trips, tripsRevision, metadataRevision, filter) { mutableStateOf<VehicleBundle?>(null) }
+    LaunchedEffect(trips, tripsRevision, metadataRevision, filter) {
+        bundle = withContext(Dispatchers.Default) {
+            computeVehicleAnalysis(trips, customStore.rideSidecarStore.allMetadata(), filter)
         }
-        bundle = computed
-        isComputing = false
     }
 
     Card(
@@ -1593,13 +1678,17 @@ fun RideV3VehicleAnalysisPanel(
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Text("电池长期健康与车辆分析（单电池隔离）", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, modifier = Modifier.weight(1f))
-                if (isComputing) {
+                if (bundle == null) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                 }
             }
 
             val b = bundle
             if (b != null) {
+                if (filter != null && filter !in b.availableBatteries) {
+                    LaunchedEffect(filter) { selectedBatteryLabel = null }
+                    return@Column
+                }
                 if (b.availableBatteries.isNotEmpty()) {
                     Row(
                         modifier = Modifier
@@ -1614,8 +1703,8 @@ fun RideV3VehicleAnalysisPanel(
                         )
                         b.availableBatteries.forEach { label ->
                             FilterChip(
-                                selected = selectedBatteryLabel == label,
-                                onClick = { selectedBatteryLabel = label },
+                                selected = filter == label,
+                                onClick = { selectedBatteryLabel = if (filter == label) null else label },
                                 label = { Text(label, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
                             )
                         }
@@ -1625,9 +1714,11 @@ fun RideV3VehicleAnalysisPanel(
                     "等效满循环" to (b.batteryHealth.equivalentFullCycles?.let { String.format(Locale.US, "%.2f 次", it) } ?: "--"),
                     "高温预警" to "${b.batteryHealth.highTempAlertCount} 趟"
                 )
-                V3StatRow(
-                    "压差持续异常" to "${b.batteryHealth.weakCellAlertCount} 趟",
-                    "压差尖峰（未确认持续）" to "${b.batteryHealth.cellDeltaSpikeCount} 趟"
+                CellDeltaAlertLinks(b.alerts, filter, onSelectPeak)
+                Text(
+                    "压差 ≥50 mV：连续至少 3 次独立读数、跨度至少 4 秒才计入持续高压差。其余计入尖峰，同一趟只计一次。",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 V3StatRow(
                     "历史最大压差" to (b.maxCellDeltaObservedMv?.let { "$it mV" } ?: "--"),
@@ -1708,11 +1799,12 @@ internal fun countTripsWithBmsTelemetry(trips: List<RecordedTrip>): Int =
 @Composable
 fun RideV3HistoryAnalyticsSection(
     trips: List<RecordedTrip>,
-    customStore: CustomFeatureStore
+    customStore: CustomFeatureStore,
+    onSelectPeak: (RecordedTrip, TripCellDeltaPeak) -> Unit
 ) {
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         RideV3HistoryStatsPanel(trips = trips, customStore = customStore)
-        RideV3VehicleAnalysisPanel(trips = trips, customStore = customStore)
+        RideV3VehicleAnalysisPanel(trips = trips, customStore = customStore, onSelectPeak = onSelectPeak)
     }
 }
 

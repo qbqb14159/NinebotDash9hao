@@ -87,11 +87,16 @@ import androidx.core.content.FileProvider
 import com.zyfzsi.ninebotdash.custom.CustomFeatureStore
 import com.zyfzsi.ninebotdash.custom.CustomFeatureUiState
 import com.zyfzsi.ninebotdash.custom.CustomRideSessionHub
+import com.zyfzsi.ninebotdash.custom.CustomTripArchiveSummary
 import com.zyfzsi.ninebotdash.custom.PendingRetryTripRecord
 import com.zyfzsi.ninebotdash.custom.RecordedTrip
 import com.zyfzsi.ninebotdash.custom.RecoverableTripDraft
 import com.zyfzsi.ninebotdash.custom.TripCloudFolderState
 import com.zyfzsi.ninebotdash.custom.TripImportReport
+import com.zyfzsi.ninebotdash.custom.recalculatingHistoryMetrics
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -116,6 +121,7 @@ fun TripHistoryScreen(
     customStore: CustomFeatureStore,
     onBack: () -> Unit,
     onSelectTrip: (RecordedTrip) -> Unit,
+    onSelectPeak: (RecordedTrip, TripCellDeltaPeak) -> Unit,
     showBackButton: Boolean = true,
     applyStatusBarInsets: Boolean = false,
     bottomContentPadding: Dp = 0.dp
@@ -161,10 +167,16 @@ fun TripHistoryScreen(
         }
     }
 
-    LaunchedEffect(Unit) {
-        customStore.reloadRecordedTrips()
-        activeDistanceKm = CustomRideSessionHub.shared.currentSessionDistanceKm
-        activeTrackCount = CustomRideSessionHub.shared.currentSessionTrackPointCount
+    // Startup and archive mutations already refresh the store. Reopening this tab must
+    // not rescan every file. Keep original trips for navigation, edits and exports.
+    var historyTrips by remember(trips) { mutableStateOf<List<RecordedTrip>?>(null) }
+    LaunchedEffect(trips) {
+        historyTrips = withContext(Dispatchers.Default) {
+            trips.map {
+                ensureActive()
+                it.recalculatingHistoryMetrics()
+            }
+        }
     }
 
     val totalDistanceKm = remember(trips) { trips.sumOf { it.summary.distanceKm } }
@@ -459,10 +471,15 @@ fun TripHistoryScreen(
                         }
                     } else {
                         item(key = "v3_stats_panel") {
-                            RideV3HistoryStatsPanel(
-                                trips = trips,
-                                customStore = customStore
-                            )
+                            val analyzed = historyTrips
+                            if (analyzed == null) {
+                                Text("正在分析历史行程…")
+                            } else {
+                                RideV3HistoryStatsPanel(
+                                    trips = analyzed,
+                                    customStore = customStore
+                                )
+                            }
                         }
                         item(key = "f01_eco_speed_panel") {
                             EcoSpeedAnalyticsPanel(
@@ -496,7 +513,8 @@ fun TripHistoryScreen(
                         item(key = "v3_vehicle_panel") {
                             RideV3VehicleAnalysisPanel(
                                 trips = trips,
-                                customStore = customStore
+                                customStore = customStore,
+                                onSelectPeak = onSelectPeak
                             )
                         }
                     }
@@ -648,9 +666,12 @@ fun TripHistoryScreen(
                             }
                         }
                     } else {
-                        items(trips, key = { it.id }) { trip ->
+                        items(trips.size, key = { trips[it].id }, contentType = { "trip" }) { index ->
+                            val trip = trips[index]
                             TripRowCard(
-                                trip = trip,
+                                s = historyTrips?.get(index)?.summary ?: trip.summary,
+                                pointCount = trip.trackPoints.size,
+                                analyzing = historyTrips == null && trip.trackPoints.size >= 2,
                                 onClick = { onSelectTrip(trip) },
                                 onRequestDelete = { pendingDeleteTrip = trip }
                             )
@@ -1054,11 +1075,12 @@ private fun SummaryStatColumn(label: String, value: String) {
 
 @Composable
 private fun TripRowCard(
-    trip: RecordedTrip,
+    s: CustomTripArchiveSummary,
+    pointCount: Int,
+    analyzing: Boolean,
     onClick: () -> Unit,
     onRequestDelete: () -> Unit
 ) {
-    val s = trip.summary
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -1072,7 +1094,7 @@ private fun TripRowCard(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = TripFormatUtils.formatDateHeader(s.startedAt),
+                    text = remember(s.startedAt) { TripFormatUtils.formatDateHeader(s.startedAt) },
                     fontWeight = FontWeight.SemiBold,
                     fontSize = 14.sp,
                     modifier = Modifier.weight(1f)
@@ -1109,7 +1131,7 @@ private fun TripRowCard(
                 verticalAlignment = Alignment.Bottom
             ) {
                 Text(
-                    text = String.format(Locale.US, "%.2f", s.distanceKm),
+                    text = remember(s.distanceKm) { String.format(Locale.US, "%.2f", s.distanceKm) },
                     fontSize = 26.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
@@ -1123,7 +1145,9 @@ private fun TripRowCard(
                 )
                 Spacer(Modifier.weight(1f))
                 Text(
-                    text = "${TripFormatUtils.formatDuration(s.durationSec)} · 均速 ${String.format(Locale.US, "%.1f", s.avgSpeedKmh)} km/h",
+                    text = remember(s.durationSec, s.avgSpeedKmh) {
+                        "${TripFormatUtils.formatDuration(s.durationSec)} · 均速 ${String.format(Locale.US, "%.1f", s.avgSpeedKmh)} km/h"
+                    },
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1137,10 +1161,13 @@ private fun TripRowCard(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                val whText = s.avgWhPerKm?.let { "${it.roundToInt()} Wh/km" } ?: "-- Wh/km"
-                val trackText = if (trip.trackPoints.size >= 2) "${trip.trackPoints.size} 个轨迹点" else "仅统计摘要"
                 Text(
-                    text = "能耗 $whText · 极速 ${String.format(Locale.US, "%.1f", s.maxSpeedKmh)} km/h · $trackText",
+                    text = remember(s, pointCount, analyzing) {
+                        val whText = s.avgWhPerKm?.let { "${it.roundToInt()} Wh/km" } ?: "-- Wh/km"
+                        val trackText = if (pointCount >= 2) "$pointCount 个轨迹点" else "仅统计摘要"
+                        val peak = if (analyzing) "--" else String.format(Locale.US, "%.1f", s.maxSpeedKmh)
+                        "能耗 $whText · 极速 $peak km/h · $trackText"
+                    },
                     fontSize = 11.sp,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.weight(1f)

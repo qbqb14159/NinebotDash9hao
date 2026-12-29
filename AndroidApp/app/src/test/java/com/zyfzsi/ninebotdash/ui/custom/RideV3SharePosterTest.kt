@@ -16,6 +16,22 @@ import java.nio.file.Files
 import kotlin.math.abs
 
 class RideV3SharePosterTest {
+    @Test
+    fun posterRetriesOnlyMissingMapsAndStopsAfterFallback() = kotlinx.coroutines.runBlocking {
+        val calls = mutableListOf<Pair<Int, Int>>()
+        val fallback = RideV3SharePosterRenderer.loadBackdrop { width, height ->
+            calls.add(width to height)
+            if (width <= 640) "map" else null
+        }
+        assertEquals("map", fallback)
+        assertEquals(listOf(960 to 540, 640 to 360), calls)
+        calls.clear()
+        assertNull(RideV3SharePosterRenderer.loadBackdrop<String> { w, h -> calls.add(w to h); null })
+        assertEquals(2, calls.size)
+        calls.clear()
+        assertEquals("first", RideV3SharePosterRenderer.loadBackdrop { w, h -> calls.add(w to h); "first" })
+        assertEquals(1, calls.size)
+    }
 
     @Test
     fun computePosterBackdropPlanAlignsGcj02MercatorPoints1To1() {
