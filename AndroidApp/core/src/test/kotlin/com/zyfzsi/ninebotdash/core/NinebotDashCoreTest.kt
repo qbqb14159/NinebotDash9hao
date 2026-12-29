@@ -4026,6 +4026,33 @@ class NinebotDashCoreTest {
     }
 
     @Test
+    fun fusionWithoutImuExpiresFromSampleNotCallback() {
+        val fusion = SpeedFusionEngine()
+        fusion.ingestGPSSpeed(10.0, 1.0, 2.0, 10.0)
+        fusion.expireGPSOnlySpeed(11.0)
+        assertEquals(36.0, fusion.speedKmh, 0.001)
+        fusion.expireGPSOnlySpeed(11.1)
+        assertEquals(0.0, fusion.speedKmh, 0.001)
+    }
+
+    @Test
+    fun rejectedSpeedDoesNotKeepGpsOnlyDisplayMoving() {
+        val fusion = SpeedFusionEngine().apply { fusionEnabled = false }
+        fusion.ingestGPSSpeed(10.0, 1.0, 0.0, 10.0)
+        fusion.ingestHorizontalWorldAccel(0.0, 0.0, 0.0, 10.98)
+        fusion.ingestGPSSpeed(12.0, 1.0, 0.0, 11.0)
+        fusion.expireGPSOnlySpeed(14.0)
+        assertEquals(36.0, fusion.speedKmh, 0.001)
+        fusion.expireGPSOnlySpeed(14.1)
+        fusion.ingestHorizontalWorldAccel(0.0, 0.0, 0.0, 14.12)
+        fusion.ingestHorizontalWorldAccel(0.0, 0.0, 0.0, 14.14)
+        assertEquals(0.0, fusion.speedKmh, 0.001)
+        assertEquals(0.0, fusion.latestRawGpsSpeedKmh, 0.001)
+        fusion.ingestGPSSpeed(5.0, 1.0, 0.0, 14.2)
+        assertEquals(18.0, fusion.speedKmh, 0.001)
+    }
+
+    @Test
     fun gpsOnlySpeedDiscardsPendingCorrectionAfterMotionSamplesStop() {
         val fusion = SpeedFusionEngine()
         fusion.fusionEnabled = false

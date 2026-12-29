@@ -73,6 +73,12 @@ class SpeedFusionEngine {
     private data class AccelSample(val t: Double, val a: Double)
     private val fwdAccelTrace = ArrayList<AccelSample>(300)
 
+    /** Fix callbacks without usable speed must not keep a GPS-only estimate alive. */
+    fun expireGPSOnlySpeed(nowUptime: Double) {
+        if (hasValidGPS && nowUptime - lastGPSTimestamp > 3.0 &&
+            (!fusionEnabled || lastIMUTimestamp <= 0.0 || nowUptime - lastIMUTimestamp >= 0.25)) reset()
+    }
+
     fun reset() {
         speedKmh = 0.0
         forwardG = 0.0
@@ -315,7 +321,7 @@ class SpeedFusionEngine {
             diagnostics.postFusionKmh = hypot(vx, vy) * 3.6
             prevGPSSpeedMps = lastGPSSpeedMps
             lastGPSSpeedMps = clampedGPS
-            lastGPSTimestamp = uptime
+            lastGPSTimestamp = uptime - max(0.0, fixAgeSeconds)
             recordGPSCourse(validCourseDeg, uptime)
             hasValidGPS = true
             val kmh = hypot(vx, vy) * 3.6
@@ -334,7 +340,7 @@ class SpeedFusionEngine {
             diagnostics.postFusionKmh = hypot(vx, vy) * 3.6
             prevGPSSpeedMps = clampedGPS
             lastGPSSpeedMps = clampedGPS
-            lastGPSTimestamp = uptime
+            lastGPSTimestamp = uptime - max(0.0, fixAgeSeconds)
             recordGPSCourse(validCourseDeg, uptime)
             hasValidGPS = true
             val kmh = hypot(vx, vy) * 3.6
@@ -426,7 +432,7 @@ class SpeedFusionEngine {
             diagnostics.postFusionKmh = 0.0
             prevGPSSpeedMps = lastGPSSpeedMps
             lastGPSSpeedMps = clampedGPS
-            lastGPSTimestamp = uptime
+            lastGPSTimestamp = uptime - max(0.0, fixAgeSeconds)
             recordGPSCourse(validCourseDeg, uptime)
             speedKmh = 0.0
             return
@@ -479,7 +485,7 @@ class SpeedFusionEngine {
 
         prevGPSSpeedMps = lastGPSSpeedMps
         lastGPSSpeedMps = clampedGPS
-        lastGPSTimestamp = uptime
+        lastGPSTimestamp = uptime - max(0.0, fixAgeSeconds)
         recordGPSCourse(validCourseDeg, uptime)
         hasValidGPS = true
 

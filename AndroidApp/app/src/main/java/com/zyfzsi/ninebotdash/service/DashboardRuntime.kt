@@ -144,6 +144,7 @@ import com.zyfzsi.ninebotdash.renderer.AndroidDashboardRenderer
 import com.zyfzsi.ninebotdash.renderer.DashScreenProfile
 import com.zyfzsi.ninebotdash.renderer.screenProfile
 import com.zyfzsi.ninebotdash.sensor.AndroidLocationMotionProvider
+import com.zyfzsi.ninebotdash.sensor.GpsContext
 import com.zyfzsi.ninebotdash.storage.AndroidCustomWallpaperStore
 import com.zyfzsi.ninebotdash.stream.AndroidH264Encoder
 import com.zyfzsi.ninebotdash.stream.AndroidNetworkAddress
@@ -4084,6 +4085,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
         val calParams = customStore.liveCalibrationParams()
         val freshCoordPair = sensorProvider.freshCoordinate(now)
         val gpsSampleMeta = sensorProvider.latestGpsSampleMetadata
+        val speedAge = sensorProvider.recordingSpeedAge(now)
         val coordSample = freshCoordPair?.let { (coord, _) ->
             LiveTrackCoordinateSample(
                 latitude = coord.latitude,
@@ -4122,8 +4124,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 onlineBmsDeviceId = if (bmsConnected) connectedBmsDeviceId else null,
                 ninebotSpeedMultiplier = calParams.multiplier,
                 ninebotSpeedLeadDeltaKmh = 0.0,
-                gpsSpeedValid = baseSnap.hasGPSFix,
-                gpsAgeSeconds = gpsSampleMeta?.ageSeconds(now),
+                gpsSpeedValid = baseSnap.hasGPSFix && gpsSampleMeta?.hasValidFix == true && speedAge != null,
+                gpsAgeSeconds = speedAge,
                 coordinateSample = coordSample,
                 stableDeviceId = activeOnlineDeviceId
             )
@@ -5330,6 +5332,27 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             }
         }
 
+        // Read the raw wheel at callback time, never the arbitrated display or watchdog speed.
+        sensorProvider.gpsContext = { uptime ->
+            val state = _uiState.value
+            val p2p = state.p2pState
+            val connected = bleClient.state.isConnected
+            val wheel = if (connected) bleClient.telemetry else null
+            GpsContext(
+                dashboardWiFi = when {
+                    !p2p.isGroupFormed || p2p.groupOwnerAddress.isNullOrBlank() -> GpsContext.WiFi.notDetected
+                    p2p.isVerifiedNinebotGo -> GpsContext.WiFi.dashboard
+                    else -> GpsContext.WiFi.ambiguous
+                },
+                streaming = state.isStreamingToNinebot,
+                streamReady = state.isStreamingToNinebot && streamer.acceptsVideoFrames,
+                background = !appForeground,
+                bleConnected = connected,
+                bleKmh = wheel?.speedKmh,
+                bleAgeSec = wheel?.lastSpeedUpdatedUptimeSec?.let { uptime - it }
+                    ?: wheel?.lastSpeedUpdatedMs?.let { (System.currentTimeMillis() - it) / 1000.0 }
+            )
+        }
         sensorProvider.onLog = { msg -> appendLog(msg, "GPS") }
 
         blePairingClient.connectedDeviceIDProvider = { bleTransport.connectedDeviceAddress }

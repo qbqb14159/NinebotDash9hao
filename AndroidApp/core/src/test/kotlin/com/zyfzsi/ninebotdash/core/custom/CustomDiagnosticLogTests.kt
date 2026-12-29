@@ -64,7 +64,7 @@ class CustomDiagnosticLogTests {
         assertEquals(512 * 1024, CustomDiagnosticConstants.SEGMENT_MAX_BYTES)
         assertEquals(5, CustomDiagnosticConstants.SEGMENT_COUNT)
         assertEquals(86_400.0, CustomDiagnosticConstants.DEBUG_TTL_SECONDS, 1e-6)
-        assertEquals(10, CustomDiagModule.entries.size)
+        assertEquals(CustomDiagModule.GPS, CustomDiagModule.fromWireName("GPS"))
     }
 
     @Test

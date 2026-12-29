@@ -12,6 +12,7 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.location.GnssStatus
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
@@ -159,10 +160,18 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
     private var maxSpeedKmh = 0.0
     private var tripDistanceMeters = 0.0
     private var tripStartedMs: Long? = null
-    private var lastValidLocation: Location? = null
+    private val speedMonitor = GpsSpeedMonitor<Location> { a, b -> a.distanceTo(b).toDouble() }
+    private val gpsDiagnostics = GpsDiagnostics()
+    internal var gpsContext: ((Double) -> GpsContext)? = null
+    private var gnssCallback: GnssStatus.Callback? = null
+    private var gnssSignal: GnssSignal? = null
     private var lastCourseAnchorLocation: Location? = null
     private var latestValidCoordinate: LiveGpsCoordinate? = null
     private var latestGpsSample: LatestGpsSampleMetadata? = null
+    private var recordingSpeedTime: Double? = null
+    fun recordingSpeedAge(now: Double): Double? = synchronized(lock) {
+        if (latestGpsSample == null) null else recordingSpeedTime?.let { now - it }
+    }
     private val altitudeFilter = AltitudeFusionFilter()
     private var baroBaseAltitudeMeters: Double? = null
     private var altitudeMeters = 0.0
@@ -296,8 +305,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                     !started || pausedForBackground -> skipReason = "定位服务未运行或已暂停"
                     !hasLocationPermission() -> skipReason = "缺少定位权限"
                     else -> {
-                        runCatching { locationManager?.removeUpdates(this) }
-                        locationListening = false
+                        stopGpsUpdates()
                         startGpsUpdates()
                         restarted = true
                     }
@@ -428,8 +436,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 didPauseActiveSensors = true
             }
             if (locationListening) {
-                runCatching { locationManager?.removeUpdates(this) }
-                locationListening = false
+                stopGpsUpdates()
                 didPauseActiveSensors = true
             }
             if (watchdogRunning) {
@@ -439,7 +446,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
         }
         synchronized(lock) {
             fusion.reset()
-            lastValidLocation = null
+            speedMonitor.reset()
             lastCourseAnchorLocation = null
             latestValidCoordinate = null
             latestGpsSample = null
@@ -500,8 +507,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 imuListening = false
             }
             if (locationListening) {
-                runCatching { locationManager?.removeUpdates(this) }
-                locationListening = false
+                stopGpsUpdates()
             }
             if (watchdogRunning) {
                 watchdogRunning = false
@@ -511,6 +517,13 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             sensorThread = null
         }
         synchronized(lock) {
+            fusion.reset()
+            speedMonitor.reset()
+            lastCourseAnchorLocation = null
+            latestValidCoordinate = null
+            latestGpsSample = null
+            hasGpsFix = false
+            gpsAccuracyMeters = -1.0
             altitudeFilter.reset()
             baroBaseAltitudeMeters = null
             altitudeMeters = 0.0
@@ -532,7 +545,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             maxSpeedKmh = 0.0
             tripDistanceMeters = 0.0
             tripStartedMs = System.currentTimeMillis()
-            lastValidLocation = null
+            speedMonitor.reset()
             lastCourseAnchorLocation = null
             altitudeFilter.reset()
             baroBaseAltitudeMeters = null
@@ -572,6 +585,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
         val durationSec = tripStartedMs?.let { max(0.0, (nowMs - it) / 1000.0) } ?: 0.0
         val tripKm = tripDistanceMeters / 1000.0
         val avgKmh = if (durationSec >= 5.0) (tripKm / (durationSec / 3600.0)) else 0.0
+        fusion.expireGPSOnlySpeed(nowUptimeSec)
         val currentSpeed = fusion.speedKmh
         if (currentSpeed > maxSpeedKmh) maxSpeedKmh = currentSpeed
         val gpsFresh = hasGpsFix && (latestGpsSample?.ageSeconds(nowUptimeSec)?.let { it <= 5.0 } ?: false)
@@ -613,12 +627,63 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 200L, 0f, this, looper)
                 locationListening = true
+                startGnssStatus(lm, looper)
             } else {
                 onLog?.invoke("系统 GPS 开关未开启，请在下拉菜单开启位置信息")
             }
         } catch (t: Throwable) {
             onLog?.invoke("启动 GPS 监听失败：${t.message}")
         }
+    }
+
+    // The status listener uses the same fine-location grant and lifetime as GPS updates.
+    @SuppressLint("MissingPermission")
+    @Suppress("DEPRECATION")
+    private fun startGnssStatus(lm: LocationManager, looper: Looper) {
+        val callback = object : GnssStatus.Callback() {
+            override fun onStopped() {
+                synchronized(lock) { if (gnssCallback === this) gnssSignal = null }
+            }
+
+            override fun onSatelliteStatusChanged(status: GnssStatus) {
+                var used = 0
+                var count = 0
+                var sum = 0.0
+                for (i in 0 until status.satelliteCount) {
+                    if (status.usedInFix(i)) used++
+                    val cn0 = status.getCn0DbHz(i)
+                    if (cn0.isFinite() && cn0 > 0f) {
+                        sum += cn0
+                        count++
+                    }
+                }
+                val signal = GnssSignal(SystemClock.elapsedRealtimeNanos() / 1e9, status.satelliteCount,
+                    used, if (count == 0) null else sum / count)
+                synchronized(lock) { if (gnssCallback === this) gnssSignal = signal }
+            }
+        }
+        // Some devices support GPS fixes but not satellite status reporting.
+        try {
+            if (lm.registerGnssStatusCallback(callback, Handler(looper))) {
+                synchronized(lock) { gnssCallback = callback }
+            }
+        } catch (_: SecurityException) {
+            onLog?.invoke("无权读取 GNSS 卫星状态")
+        } catch (_: UnsupportedOperationException) {
+            onLog?.invoke("设备不支持 GNSS 卫星状态")
+        }
+    }
+
+    private fun stopGpsUpdates() {
+        val callback = synchronized(lock) {
+            val old = gnssCallback
+            gnssCallback = null
+            gnssSignal = null
+            old
+        }
+        if (callback != null) runCatching { locationManager?.unregisterGnssStatusCallback(callback) }
+        runCatching { locationManager?.removeUpdates(this) }
+        locationListening = false
     }
 
     private fun startImuSensors(thread: HandlerThread) {
@@ -751,18 +816,31 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
     override fun onLocationChanged(loc: Location) {
-        if (pausedForBackground) return
+        if (pausedForBackground || !locationListening) return
         val acc = if (loc.hasAccuracy()) loc.accuracy.toDouble() else -1.0
-        val validFix = acc >= 0.0 && acc <= 65.0
-        val uptimeSec = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
-        val fixAgeSec = max(0.0, (SystemClock.elapsedRealtimeNanos() - loc.elapsedRealtimeNanos) / 1_000_000_000.0)
-
+        val point = loc.takeIf { it.latitude in -90.0..90.0 && it.longitude in -180.0..180.0 }
+        val uptimeSec = SystemClock.elapsedRealtimeNanos() / 1e9
+        val timestamp = loc.elapsedRealtimeNanos / 1e9
+        val age = uptimeSec - timestamp
+        val fixAgeSec = max(0.0, age)
+        val context = gpsContext?.invoke(uptimeSec) ?: GpsContext()
+        val systemMps = if (loc.hasSpeed()) loc.speed.toDouble() else null
+        val speedAcc = if (loc.hasSpeedAccuracy()) loc.speedAccuracyMetersPerSecond.toDouble() else null
+        val decision: GpsSpeedDecision
+        val interval: Double?
+        val step: Double?
+        val signal: GnssSignal?
+        var reportedSpeed: Double
         var diagLog: String? = null
-        var dropLog: String? = null
-        var recoveryLog: String? = null
-        var dropped = false
+        val recoveryLog: String?
         synchronized(lock) {
-            if (pausedForBackground) return
+            if (pausedForBackground || !locationListening) return
+            decision = speedMonitor.observe(point, timestamp, age, acc, systemMps, speedAcc, context)
+            interval = speedMonitor.dtSec
+            step = speedMonitor.stepM
+            signal = gnssSignal
+            fusion.expireGPSOnlySpeed(uptimeSec)
+            reportedSpeed = fusion.speedKmh
             recoveryLog = watchdogState.recordLocationCallback(
                 receivedAtUptime = uptimeSec,
                 accuracyMeters = acc,
@@ -770,8 +848,9 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 consumeRecoveryLog = true
             )
             gpsAccuracyMeters = acc
-            hasGpsFix = validFix
-            if (!validFix) {
+            hasGpsFix = decision.reason != "invalid_fix"
+            if (!hasGpsFix) {
+                lastCourseAnchorLocation = null
                 latestValidCoordinate = null
                 latestGpsSample = null
                 val invalidAlt = altitudeFilter.markGPSInvalid(uptimeSec)
@@ -783,51 +862,17 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                     hasValidAltitude = false
                     altitudeSource = RideAltitudeSource.UNKNOWN
                 }
-                dropped = true
-                if (!lastAccuracyDropLogUptime.isFinite() || (uptimeSec - lastAccuracyDropLogUptime) >= 10.0) {
+                if (uptimeSec - lastAccuracyDropLogUptime >= 10.0) {
                     lastAccuracyDropLogUptime = uptimeSec
-                    dropLog = String.format(Locale.US, "丢弃低精度定位：acc=%.1fm fixAge=%.1fs", acc, fixAgeSec)
+                    diagLog = String.format(Locale.US, "丢弃低精度定位：acc=%.1fm fixAge=%.1fs", acc, fixAgeSec)
                 }
+                return@synchronized
             }
-        }
-        recoveryLog?.let { onLog?.invoke(it) }
-        if (dropped) {
-            dropLog?.let { onLog?.invoke(it) }
-            return
-        }
-        synchronized(lock) {
-            if (pausedForBackground) return
-
             if (tripStartedMs == null) tripStartedMs = System.currentTimeMillis()
-
-            var measuredSpeedMps: Double? = null
-            var fallbackSpeedAccuracyMps: Double? = null
-            if (loc.hasSpeed() && loc.speed >= 0f) {
-                measuredSpeedMps = loc.speed.toDouble()
-            } else {
-                val prev = lastValidLocation
-                if (prev != null && acc <= 35.0 && prev.accuracy <= 35f) {
-                    val dt = (loc.elapsedRealtimeNanos - prev.elapsedRealtimeNanos) / 1_000_000_000.0
-                    if (dt in 0.4..3.0) {
-                        val dist = loc.distanceTo(prev).toDouble()
-                        if (dist in 2.0..90.0) {
-                            measuredSpeedMps = dist / dt
-                            fallbackSpeedAccuracyMps = max(3.0, max(acc, prev.accuracy.toDouble()) / 5.0)
-                        } else if (dist < 1.2 && acc <= 20.0 && prev.accuracy <= 20f) {
-                            measuredSpeedMps = 0.0
-                            fallbackSpeedAccuracyMps = 1.5
-                        }
-                    }
-                }
-            }
-
+            val measuredSpeedMps = decision.mps
+            if (measuredSpeedMps != null) recordingSpeedTime = timestamp
+            else if (decision.reason != "delta_wait") recordingSpeedTime = null
             if (measuredSpeedMps != null) {
-                val spdAcc = fallbackSpeedAccuracyMps
-                    ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
-                        loc.speedAccuracyMetersPerSecond.toDouble()
-                    } else {
-                        1.0
-                    }
                 val courseDeg = if (loc.hasBearing()) loc.bearing.toDouble() else null
                 val courseAccDeg = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasBearingAccuracy()) {
                     loc.bearingAccuracyDegrees.toDouble()
@@ -836,7 +881,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 }
                 fusion.ingestGPSSpeed(
                     gpsSpeedMps = measuredSpeedMps,
-                    speedAccuracyMps = spdAcc,
+                    speedAccuracyMps = decision.accuracy ?: 1.0,
                     fixAgeSeconds = fixAgeSec,
                     uptime = uptimeSec,
                     courseDegrees = courseDeg,
@@ -845,6 +890,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
             }
 
             val fusedKmh = fusion.speedKmh
+            reportedSpeed = fusedKmh
             maxSpeedKmh = max(maxSpeedKmh, fusedKmh)
             val rawAlt = if (loc.hasAltitude()) loc.altitude else Double.NaN
             val vAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasVerticalAccuracy()) {
@@ -906,12 +952,7 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 headingDegrees = reliableBearingDeg
             }
 
-            val prev = lastValidLocation
-            if (prev != null && acc <= 35.0) {
-                val delta = loc.distanceTo(prev).toDouble()
-                if (delta in 1.2..120.0) tripDistanceMeters += delta
-            }
-            lastValidLocation = loc
+            tripDistanceMeters += speedMonitor.tripStepM
             latestValidCoordinate = LiveGpsCoordinate(
                 latitude = loc.latitude,
                 longitude = loc.longitude,
@@ -919,18 +960,13 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 bearingDegrees = reliableBearingDeg,
                 fixUptimeSec = max(0.0, uptimeSec - max(0.0, fixAgeSec))
             )
-            val speedAcc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && loc.hasSpeedAccuracy()) {
-                loc.speedAccuracyMetersPerSecond.toDouble()
-            } else {
-                null
-            }
             latestGpsSample = LatestGpsSampleMetadata(
-                sampleTimestampSec = loc.elapsedRealtimeNanos / 1_000_000_000.0,
+                sampleTimestampSec = timestamp,
                 receivedUptimeSec = uptimeSec,
                 initialFixAgeSec = fixAgeSec,
                 speedKmh = measuredSpeedMps?.times(3.6),
                 horizontalAccuracyMeters = acc,
-                speedAccuracyMps = speedAcc,
+                speedAccuracyMps = decision.accuracy,
                 hasValidFix = true
             )
 
@@ -965,6 +1001,9 @@ class AndroidLocationMotionProvider(private val appContext: Context) : SensorEve
                 )
             }
         }
+        recoveryLog?.let { onLog?.invoke(it) }
+        gpsDiagnostics.report(context, uptimeSec, age, interval, step, acc, systemMps, speedAcc,
+            decision, reportedSpeed, signal)
         diagLog?.let { onLog?.invoke(it) }
     }
 

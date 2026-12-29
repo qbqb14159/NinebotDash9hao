@@ -32,7 +32,7 @@ enum class CustomDiagLevel(val wireName: String, val rank: Int) {
     }
 }
 
-/** The 10 custom domain modules tracked by the diagnostic system (aligned 1:1 with iOS). */
+/** Custom domain modules tracked by the diagnostic system (aligned with iOS). */
 enum class CustomDiagModule(val wireName: String, val displayName: String) {
     SCHED("SCHED", "调度"),
     RIDE_HUB("RIDE_HUB", "骑行中枢"),
@@ -43,6 +43,7 @@ enum class CustomDiagModule(val wireName: String, val displayName: String) {
     GUARD_HUD("GUARD_HUD", "安全守护"),
     CAST_BOOT("CAST_BOOT", "投屏启动"),
     NAV_TILE("NAV_TILE", "导航瓦片"),
+    GPS("GPS", "定位与速度"),
     THEME_EXT("THEME_EXT", "主题扩展");
 
     companion object {
