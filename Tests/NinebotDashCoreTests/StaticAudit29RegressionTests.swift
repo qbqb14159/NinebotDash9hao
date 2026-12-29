@@ -235,9 +235,11 @@ final class StaticAudit29RegressionTests: XCTestCase {
         XCTAssertThrowsError(try FluxValue.double(.infinity).asInt(line: 1))
         XCTAssertThrowsError(try FluxValue.double(1e30).asInt(line: 1))
         XCTAssertEqual(try FluxValue.double(42.9).asInt(line: 1), 42)
-        XCTAssertEqual(roundInt(.nan), 0)
-        XCTAssertEqual(ceilInt(.infinity), Int.max)
-        XCTAssertEqual(floorInt(-.infinity), Int.min)
+        for fn in [FluxHostFunc.roundInt, .ceilInt, .floorInt, .toInt] {
+            for value in [Double.nan, .infinity, -.infinity, 1e30] {
+                XCTAssertThrowsError(try FluxHostBindings.evalHostFunc(fn, args: [.double(value)], line: 1))
+            }
+        }
     }
 
     func test11_fluxCompilerRejectsDuplicateStructFieldWithoutCrashing() {
