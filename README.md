@@ -1,6 +1,6 @@
 <div align="center">
   <h1>九号仪表投屏 · NinebotDash9hao</h1>
-  <p><strong>iOS / Android 非官方定制版 · 双端统一 <code>v1.7.3-custom.3</code>（Build 58）· 2026-12-28 更新</strong></p>
+  <p><strong>iOS / Android 非官方定制版 · 双端统一 <code>v1.7.3-custom.4</code>（Build 59）· 2026-12-29 更新</strong></p>
   <p>
     <a href="https://github.com/qbqb14159/NinebotDash9hao/releases/latest">
       <img src="https://img.shields.io/github/v/release/qbqb14159/NinebotDash9hao?label=NinebotDash9hao%20Release&color=0ea5e9&style=flat-square" alt="NinebotDash9hao Latest Release" />
@@ -17,11 +17,17 @@
 
 | 平台 | 安装包 | 安装方式 |
 | --- | --- | --- |
-| **Android** | [Android 正式签名 APK（Build 58）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.3/NinebotDash9hao-Android-1.7.3-custom.3-build58-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
-| **iOS** | [iOS 未签名 IPA（Build 58）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.3/NinebotDash9hao-1.7.3-custom.3-build58-unsigned.ipa) | 下载后使用 SideStore / AltStore / Feather 等自行签名安装 |
-| **校验与说明** | [v1.7.3-custom.3 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.3-custom.3) | 含安装包 `.sha256` 校验文件与更新说明 |
+| **Android** | [Android 正式签名 APK（Build 59）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.4/NinebotDash9hao-Android-1.7.3-custom.4-build59-release.apk) | 固定正式签名（V1+V2+V3），可直接覆盖安装升级 |
+| **iOS** | [iOS 未签名 IPA（Build 59）](https://github.com/qbqb14159/NinebotDash9hao/releases/download/v1.7.3-custom.4/NinebotDash9hao-1.7.3-custom.4-build59-unsigned.ipa) | 下载后使用 SideStore / AltStore / Feather 等自行签名安装 |
+| **校验与说明** | [v1.7.3-custom.4 Release 页面](https://github.com/qbqb14159/NinebotDash9hao/releases/tag/v1.7.3-custom.4) | 含安装包 `.sha256` 校验文件与更新说明 |
 
-## 本版更新（v1.7.3-custom.3 / Build 58）
+## 本版更新（v1.7.3-custom.4 / Build 59）
+
+- **双端骑行轨迹**：详情与回放识别定位冻结、停车漂移和异常跳点，只估算短时间直行缺口，其余断开显示。原始记录保留。
+- **定位排查**：在定制诊断中筛选 GPS，对照车速、定位质量、仪表 Wi-Fi 和投屏状态。Android 在可用时还显示卫星数量与信号强度。
+- **Android 骑行复盘**：优化列表、轨迹和图表游标，支持查看电池压差异常行程和峰值，重新分析历史极速与爬升，分享海报底图加载失败时自动重试一次。
+
+### 历史更新（Build 58）
 
 - **彦阳保护板**：骑行时优先查询总电压、电流，利用空闲时间读取单体电压，最快每 2 秒一次。通信不稳定时降低频率，停车时仍按 10 秒间隔查询。全程只读。
 - **电芯压差**：按趟分开统计尖峰与持续高压差。连续至少 3 次独立读数达到 50 mV，首末跨度至少 4 秒、相邻间隔不超过 12 秒才计入持续高压差。中间缺测或低于阈值则重新计数。其他达到阈值的行程计入尖峰，包含只有峰值、缺少持续证据的旧记录。
