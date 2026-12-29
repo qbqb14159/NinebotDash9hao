@@ -367,8 +367,8 @@ private final class RenderPipeline {
         let bmsTel = smartBMSClient.telemetry
         let calParams = CustomFeatureStore.shared.liveCalibrationParams()
         let gpsSample = sensorProvider.latestGPSSampleMetadata
-        let gpsAge = gpsSample?.ageSeconds(atUptime: now)
-        let gpsValid = (gpsSample?.hasValidFix ?? false) && baseSnap.hasGPSFix
+        let gpsAge = sensorProvider.recordingSpeedAge(atUptime: now)
+        let gpsValid = gpsAge != nil && gpsSample?.hasValidFix == true && baseSnap.hasGPSFix
         let coordSample: LiveTrackCoordinateSample? = sensorProvider
             .freshCoordinate(atUptime: now, maxAgeSec: CustomRideSessionHub.shared.config.maxGPSAgeForDistanceSec)
             .map { fresh in
@@ -4750,6 +4750,26 @@ final class DashboardController: ObservableObject {
             Task { @MainActor in
                 self?.appendLog(msg, category: "SYS")
             }
+        }
+        // CLLocationManager is created on main. Take the context at delivery, not on the
+        // render/telemetry tick: the latter may be paused or already using GPS as its source.
+        sensorProvider.gpsContext = { [weak self] uptime in
+            guard let self else { return .init() }
+            let connected = self.bleClient.state.isConnected
+            let ble = self.bleClient.telemetry
+            let age = ble.lastSpeedUpdatedUptime.map { uptime - $0 }
+                ?? ble.lastSpeedUpdatedAt.map { Date().timeIntervalSince($0) }
+            return .init(
+                dashboardWiFi: self.detectedDashboardWiFi.map {
+                    $0.isUnambiguousDashboardSubnet ? .dashboard : .ambiguous
+                } ?? .notDetected,
+                streaming: self.isStreamingToNinebot,
+                streamReady: self.isStreamingToNinebot && self.streamer.acceptsVideoFrames,
+                background: self.isInBackgroundState,
+                bleConnected: connected,
+                bleKmh: connected ? ble.speedKmh : nil,
+                bleAgeSec: connected ? age : nil
+            )
         }
         sensorProvider.onLog = { [weak self] msg in
             Task { @MainActor in

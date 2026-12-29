@@ -27,9 +27,10 @@ public enum CustomDiagLevel: String, Codable, CaseIterable, Comparable, Sendable
     }
 }
 
-/// The 10 custom domain modules tracked by the diagnostic system (aligned 1:1 with Android).
+/// Custom domain modules tracked by the diagnostic system.
 public enum CustomDiagModule: String, Codable, CaseIterable, Sendable, Identifiable {
     case sched = "SCHED"
+    case gps = "GPS"
     case rideHub = "RIDE_HUB"
     case tripIO = "TRIP_IO"
     case cloudSync = "CLOUD_SYNC"
@@ -45,6 +46,7 @@ public enum CustomDiagModule: String, Codable, CaseIterable, Sendable, Identifia
     public var displayName: String {
         switch self {
         case .sched: return "调度"
+        case .gps: return "定位与速度"
         case .rideHub: return "骑行中枢"
         case .tripIO: return "轨迹存储"
         case .cloudSync: return "云同步"

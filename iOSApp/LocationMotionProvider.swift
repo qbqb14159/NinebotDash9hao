@@ -56,9 +56,14 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var tripDistanceMeters: Double = 0
     private var tripStartedAt: Date?
     private var lastValidLocation: CLLocation?
+    private var previousCallbackLocation: CLLocation?
     private var lastCourseAnchorLocation: CLLocation?
     private var latestValidCoordinate: LiveGPSCoordinate?
     private var latestGPSSample: LatestGPSSampleMetadata?
+    private var recordingSpeedTime: TimeInterval?
+    func recordingSpeedAge(atUptime now: TimeInterval) -> TimeInterval? {
+        lock.withLock { latestGPSSample == nil ? nil : recordingSpeedTime.map { now - $0 } }
+    }
     private var altitudeMeters: Double = 0
     private var hasValidAltitude: Bool = false
     private var altitudeSource: RideAltitudeSource = .unknown
@@ -76,6 +81,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var lastHistoryRecordedAt: TimeInterval = 0
     private var lastGPSDiagLogAt: TimeInterval = 0
     private var lastAccuracyDropLogUptime: TimeInterval = 0
+    private var lastAcceptedSpeed: (timestamp: Date, kmh: Double)?
+    private var pendingDelta: (origin: CLLocation, kmh: Double)?
+    private var lastGPSReport: (uptime: TimeInterval, state: GPSReportState)?
     private var externalVehicleSpeedKmh: Double = 0
     private var externalVehicleSpeedUptime: TimeInterval = 0
     private var watchdogState = BackgroundGPSWatchdogState()
@@ -102,6 +110,37 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var backgroundActivitySession: AnyObject?
 
     var onLog: ((String) -> Void)?
+
+    struct GPSContext {
+        enum WiFi: String { case notDetected, ambiguous, dashboard }
+        var dashboardWiFi: WiFi = .notDetected
+        var streaming = false
+        var streamReady = false
+        var background = false
+        var bleConnected = false
+        var bleKmh: Double?
+        var bleAgeSec: Double?
+
+        // A raw wheel sample, never a GPS-derived watchdog value. Only compare nearly
+        // simultaneous observations; a still-arbitrable six-second-old speed is too old.
+        var freshBLE: Double? {
+            guard bleConnected, let age = bleAgeSec, (0...1.5).contains(age),
+                  let speed = bleKmh, speed.isFinite, speed >= 0 else { return nil }
+            return speed
+        }
+    }
+
+    var gpsContext: ((TimeInterval) -> GPSContext)?
+
+    private struct GPSReportState: Equatable {
+        let wifi: GPSContext.WiFi
+        let streaming: Bool
+        let ready: Bool
+        let background: Bool
+        let freshBLE: Bool
+        let reason: String
+        let source: String
+    }
 
     var imuFusionEnabled: Bool {
         get { lock.withLock { fusion.fusionEnabled } }
@@ -304,6 +343,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             tripDistanceMeters = 0
             tripStartedAt = Date()
             lastValidLocation = nil
+            previousCallbackLocation = nil
+            lastAcceptedSpeed = nil
+            pendingDelta = nil
             lastCourseAnchorLocation = nil
             maxLeftLeanDeg = 0
             maxRightLeanDeg = 0
@@ -339,6 +381,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             let duration = tripStartedAt.map { now.timeIntervalSince($0) } ?? 0
             let tripKm = tripDistanceMeters / 1000.0
             let avgKmh = duration >= 5 ? (tripKm / (duration / 3600.0)) : 0
+            fusion.expireGPSOnlySpeed(atUptime: ProcessInfo.processInfo.systemUptime)
             let currentSpeed = fusion.speedKmh
             if currentSpeed > maxSpeedKmh {
                 maxSpeedKmh = currentSpeed
@@ -390,13 +433,139 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         }
     }
 
+    private struct SpeedDecision {
+        var mps: Double?
+        var accuracy: Double = -1
+        var source = "none"
+        var reason = "ok"
+    }
+
+    // Keep speed validation independent from the coordinate sent to the recorder.
+    // Called with lock held. Never anchor continuity to a rejected speed.
+    private func selectSpeed(
+        _ loc: CLLocation, age: Double, dt: Double?, distance: Double?, context: GPSContext
+    ) -> SpeedDecision {
+        let pending = pendingDelta
+        pendingDelta = nil
+        guard (-1...3).contains(age) else { return .init(reason: "fix_age") }
+        if let dt, dt <= 0 { return .init(reason: "time_order") }
+        let ceiling = OdometerCalibrationConstants.maxPlausibleGpsSpeedKmh
+        let wheel = context.freshBLE
+        func implausible(_ kmh: Double) -> Bool {
+            guard kmh.isFinite, kmh <= ceiling else { return true }
+            // Allow Hall scaling, short sampling skew and braking. A disconnected or stale
+            // wheel must never veto an otherwise plausible GNSS observation.
+            if let wheel, abs(kmh - wheel) > max(20, wheel * 0.45) + 18 * abs(age - (context.bleAgeSec ?? 0)) {
+                return true
+            }
+            if let last = lastAcceptedSpeed {
+                let elapsed = loc.timestamp.timeIntervalSince(last.timestamp)
+                if (0...3).contains(elapsed), kmh - last.kmh > 8 + 18 * elapsed {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var result = SpeedDecision()
+        if !loc.speed.isFinite || loc.speed >= 0 {
+            guard loc.speed.isFinite, !implausible(loc.speed * 3.6) else {
+                return .init(reason: "system_speed")
+            }
+            guard loc.speedAccuracy.isFinite, loc.speedAccuracy <= 5 else {
+                return .init(reason: "speed_accuracy")
+            }
+            result = .init(mps: loc.speed, accuracy: loc.speedAccuracy, source: "system")
+        }
+        guard let dt, let distance, let prev = lastValidLocation else {
+            return result.mps == nil ? .init(reason: "no_anchor") : result
+        }
+        guard dt <= 3 else {
+            result.reason = "gap"
+            return result
+        }
+        let deltaKmh = distance / dt * 3.6
+        let jump = !deltaKmh.isFinite || deltaKmh > ceiling
+            || (dt >= 0.4 && distance >= 5 && (implausible(deltaKmh)
+                || result.mps.map { abs(deltaKmh - $0 * 3.6) > 25 } == true))
+        if jump {
+            // A bad coordinate does not by itself invalidate an independent system speed.
+            result.reason = "position_jump"
+            return result
+        }
+        if result.mps != nil { return result }
+        let acc = max(loc.horizontalAccuracy, prev.horizontalAccuracy)
+        guard dt >= 0.4, acc <= 35, distance <= 90 else { return .init(reason: "delta_quality") }
+        if distance < 1.2, acc <= 20, (wheel ?? 0) < 5 {
+            return .init(mps: 0, accuracy: 1.5, source: "delta_zero")
+        }
+        guard distance >= 2, !implausible(deltaKmh) else { return .init(reason: "delta_rejected") }
+        // Without any contemporaneous reference, don't turn a single noisy displacement
+        // into a high-speed start. A later system speed can always reacquire immediately.
+        let recent = lastAcceptedSpeed.map { loc.timestamp.timeIntervalSince($0.timestamp) <= 3 } ?? false
+        if wheel == nil, !recent, deltaKmh > 30 {
+            // Confirm on a second leg with similar speed and net forward progress.
+            // A jump followed by a snap-back has similar leg lengths but little net motion.
+            guard let pending, abs(pending.kmh - deltaKmh) <= 15,
+                  loc.distance(from: pending.origin) > max(distance, prev.distance(from: pending.origin)) else {
+                pendingDelta = (prev, deltaKmh)
+                return .init(reason: "delta_unconfirmed")
+            }
+        }
+        return .init(mps: distance / dt, accuracy: max(3, acc / 5), source: "delta")
+    }
+
+    private func reportGPS(
+        context: GPSContext, uptime: Double, age: Double, dt: Double?, distance: Double?,
+        accuracy: Double, systemMps: Double, speedAccuracy: Double, decision: SpeedDecision, fusedKmh: Double
+    ) {
+        let state = GPSReportState(
+            wifi: context.dashboardWiFi, streaming: context.streaming, ready: context.streamReady,
+            background: context.background, freshBLE: context.freshBLE != nil,
+            reason: decision.reason, source: decision.source
+        )
+        let abnormal = decision.reason != "ok"
+        if let last = lastGPSReport, last.state == state, uptime - last.uptime < (abnormal ? 1 : 10) { return }
+        lastGPSReport = (uptime, state)
+        func number(_ value: Double?) -> String {
+            guard let value, value.isFinite else { return "-" }
+            return String(format: "%.2f", value)
+        }
+        let deltaKmh: Double? = dt.flatMap { interval in
+            interval > 0 ? distance.map { $0 / interval * 3.6 } : nil
+        }
+        // Explicit allowlist even when the user disables export-time redaction.
+        let fields = [
+            "dashWiFi": state.wifi.rawValue, "streaming": String(state.streaming),
+            "streamReady": String(state.ready), "background": String(state.background),
+            "dtSec": number(dt), "ageSec": number(age), "accuracyM": number(accuracy),
+            "stepM": number(distance), "deltaKmh": number(deltaKmh),
+            "systemKmh": number(systemMps >= 0 ? systemMps * 3.6 : nil),
+            "speedAccuracyMps": number(speedAccuracy), "source": decision.source,
+            "acceptedKmh": number(decision.mps.map { $0 * 3.6 }), "fusedKmh": number(fusedKmh),
+            "bleConnected": String(context.bleConnected), "bleKmh": number(context.bleKmh),
+            "bleAgeSec": number(context.bleAgeSec), "bleFresh": String(state.freshBLE),
+            "reason": decision.reason, "action": decision.mps == nil ? "skip_speed" : "fuse"
+        ]
+        _ = CustomDiagnosticLogStore.shared.log(
+            level: abnormal ? .warn : .info, module: .gps, event: abnormal ? "gps_anomaly" : "gps_sample",
+            message: "GPS \(decision.reason) / \(decision.source)", kv: fields
+        )
+    }
+
     func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
         guard !isPausedForBackground || backgroundLocationEnabled else { return }
         guard let loc = locations.last else { return }
         let acc = loc.horizontalAccuracy
-        let validFix = acc >= 0 && acc <= 65
+        let validFix = acc >= 0 && acc <= 65 && CLLocationCoordinate2DIsValid(loc.coordinate)
         let uptime = ProcessInfo.processInfo.systemUptime
-        let fixAge = max(0, Date().timeIntervalSince(loc.timestamp))
+        let age = Date().timeIntervalSince(loc.timestamp)
+        let fixAge = max(0, age)
+        let context = gpsContext?(uptime) ?? GPSContext()
+        var dt: Double?
+        var distance: Double?
+        var decision = SpeedDecision(reason: "invalid_fix")
+        var reportedFusedKmh = 0.0
 
         var diagLog: String?
         var recoveryLog: String?
@@ -408,11 +577,24 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 fixAgeSeconds: fixAge,
                 consumeRecoveryLog: true
             )
+            // Keep both legs of a jump observable even if the first leg broke speed continuity.
+            dt = previousCallbackLocation.map { loc.timestamp.timeIntervalSince($0.timestamp) }
+            if CLLocationCoordinate2DIsValid(loc.coordinate), let prev = previousCallbackLocation,
+               CLLocationCoordinate2DIsValid(prev.coordinate) {
+                distance = loc.distance(from: prev)
+            }
+            let sameAnchor = lastValidLocation === previousCallbackLocation
+            previousCallbackLocation = loc
+            fusion.expireGPSOnlySpeed(atUptime: uptime)
+            reportedFusedKmh = fusion.speedKmh
             gpsAccuracyMeters = acc
             hasGPSFix = validFix
             guard validFix else {
                 latestValidCoordinate = nil
                 latestGPSSample = nil
+                lastValidLocation = nil
+                pendingDelta = nil
+                lastCourseAnchorLocation = nil
                 let altOut = altitudeFilter.markGPSInvalid(at: uptime)
                 altitudeMeters = altOut.isValid ? altOut.altitudeMeters : 0
                 hasValidAltitude = altOut.isValid
@@ -432,27 +614,23 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 tripStartedAt = loc.timestamp
             }
 
-            // Primary: hardware GNSS Doppler `loc.speed` (>= 0)
-            // Fallback when `loc.speed < 0` (e.g. startup or weak sky view): coordinate delta / dt
-            var measuredSpeedMps: Double?
-            var effectiveSpeedAccuracyMps: Double = loc.speedAccuracy
-            if loc.speed >= 0 {
-                measuredSpeedMps = loc.speed
-            } else if let prev = lastValidLocation, acc <= 35, prev.horizontalAccuracy <= 35 {
-                let dt = loc.timestamp.timeIntervalSince(prev.timestamp)
-                if dt >= 0.4 && dt <= 3.0 {
-                    let dist = loc.distance(from: prev)
-                    if dist >= 2.0 && dist <= 90 {
-                        measuredSpeedMps = dist / dt
-                        effectiveSpeedAccuracyMps = max(3.0, max(acc, prev.horizontalAccuracy) / 5.0)
-                    } else if dist < 1.2 && acc <= 20 && prev.horizontalAccuracy <= 20 {
-                        measuredSpeedMps = 0
-                        effectiveSpeedAccuracyMps = 1.5
-                    }
-                }
+            let window = lastValidLocation.map { loc.timestamp.timeIntervalSince($0.timestamp) }
+            let travel = sameAnchor ? distance : lastValidLocation.map { loc.distance(from: $0) }
+            if let dt, dt > 0, let window, window > 0, let travel,
+               loc.speed < 0, acc <= 35, (-1...3).contains(age),
+               window < 0.4 || (window < 0.95 && travel < 2),
+               travel / window * 3.6 <= OdometerCalibrationConstants.maxPlausibleGpsSpeedKmh {
+                decision = SpeedDecision(reason: "delta_wait")
+            } else {
+                decision = selectSpeed(
+                    loc, age: age, dt: dt.flatMap { $0 <= 0 ? $0 : window }, distance: travel, context: context
+                )
+                recordingSpeedTime = decision.mps == nil ? nil : uptime - fixAge
             }
-
+            let measuredSpeedMps = decision.mps
+            let effectiveSpeedAccuracyMps = decision.accuracy
             if let speedMps = measuredSpeedMps {
+                lastAcceptedSpeed = (loc.timestamp, speedMps * 3.6)
                 let courseDeg: Double? = loc.course >= 0 ? loc.course : nil
                 fusion.ingestGPSSpeed(
                     gpsSpeedMps: speedMps,
@@ -475,6 +653,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             )
 
             let fusedKmh = fusion.speedKmh
+            reportedFusedKmh = fusedKmh
             maxSpeedKmh = max(maxSpeedKmh, fusedKmh)
 
             let altOut = altitudeFilter.ingestGPS(
@@ -519,13 +698,19 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 headingDegrees = reliableCourseDeg
             }
 
-            if let prev = lastValidLocation, acc <= 35 {
-                let delta = loc.distance(from: prev)
-                if delta >= 1.2 && delta <= 120 {
-                    tripDistanceMeters += delta
+            // Keep the speed anchor across short intervals; diagnostic steps remain per callback.
+            switch decision.reason {
+            case "delta_wait":
+                break
+            case "fix_age", "time_order", "position_jump", "system_speed", "speed_accuracy":
+                lastValidLocation = nil
+            default:
+                if let travel, acc <= 35, travel >= 1.2, travel <= 120,
+                   let window, window > 0, travel / window * 3.6 <= OdometerCalibrationConstants.maxPlausibleGpsSpeedKmh {
+                    tripDistanceMeters += travel
                 }
+                lastValidLocation = loc
             }
-            lastValidLocation = loc
             latestValidCoordinate = LiveGPSCoordinate(
                 latitude: loc.coordinate.latitude,
                 longitude: loc.coordinate.longitude,
@@ -567,6 +752,11 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             }
         }
 
+        reportGPS(
+            context: context, uptime: uptime, age: age, dt: dt, distance: distance,
+            accuracy: acc, systemMps: loc.speed, speedAccuracy: loc.speedAccuracy,
+            decision: decision, fusedKmh: reportedFusedKmh
+        )
         if let recoveryLog {
             onLog?(recoveryLog)
         }
@@ -625,6 +815,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             latestValidCoordinate = nil
             latestGPSSample = nil
             lastValidLocation = nil
+            previousCallbackLocation = nil
+            lastAcceptedSpeed = nil
+            pendingDelta = nil
             lastCourseAnchorLocation = nil
             imuRateWindowStart = 0
             imuRateWindowCount = 0

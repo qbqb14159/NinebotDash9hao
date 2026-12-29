@@ -97,6 +97,15 @@ public final class SpeedFusionEngine {
 
     public init() {}
 
+    /// Location callbacks can continue without any usable speed. In GPS-only mode
+    /// there is no inertial estimate to carry through that interval.
+    public func expireGPSOnlySpeed(atUptime now: TimeInterval) {
+        if hasValidGPS, now - lastGPSTimestamp > 3,
+           !fusionEnabled || lastIMUTimestamp <= 0 || now - lastIMUTimestamp >= 0.25 {
+            reset()
+        }
+    }
+
     public func reset() {
         speedKmh = 0
         forwardG = 0
@@ -386,7 +395,7 @@ public final class SpeedFusionEngine {
             diagnostics.postFusionKmh = hypot(vx, vy) * 3.6
             prevGPSSpeedMps = lastGPSSpeedMps
             lastGPSSpeedMps = clampedGPS
-            lastGPSTimestamp = uptime
+            lastGPSTimestamp = uptime - max(0, fixAgeSeconds)
             recordGPSCourse(validCourseDeg, uptime: uptime)
             hasValidGPS = true
             let kmh = hypot(vx, vy) * 3.6
@@ -406,7 +415,7 @@ public final class SpeedFusionEngine {
             diagnostics.postFusionKmh = hypot(vx, vy) * 3.6
             prevGPSSpeedMps = clampedGPS
             lastGPSSpeedMps = clampedGPS
-            lastGPSTimestamp = uptime
+            lastGPSTimestamp = uptime - max(0, fixAgeSeconds)
             recordGPSCourse(validCourseDeg, uptime: uptime)
             hasValidGPS = true
             let kmh = hypot(vx, vy) * 3.6
@@ -502,7 +511,7 @@ public final class SpeedFusionEngine {
             diagnostics.postFusionKmh = 0
             prevGPSSpeedMps = lastGPSSpeedMps
             lastGPSSpeedMps = clampedGPS
-            lastGPSTimestamp = uptime
+            lastGPSTimestamp = uptime - max(0, fixAgeSeconds)
             recordGPSCourse(validCourseDeg, uptime: uptime)
             speedKmh = 0
             return
@@ -570,7 +579,7 @@ public final class SpeedFusionEngine {
 
         prevGPSSpeedMps = lastGPSSpeedMps
         lastGPSSpeedMps = clampedGPS
-        lastGPSTimestamp = uptime
+        lastGPSTimestamp = uptime - max(0, fixAgeSeconds)
         recordGPSCourse(validCourseDeg, uptime: uptime)
         hasValidGPS = true
 
