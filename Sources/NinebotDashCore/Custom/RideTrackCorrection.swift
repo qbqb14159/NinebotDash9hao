@@ -7,40 +7,43 @@ import Foundation
 public enum RideTrackCorrection {
     public static func displayPoints(_ points: [TripTrackPoint], segments: [TripSegmentDescriptor]? = nil) -> [TripTrackPoint] {
         let starts = Set((segments ?? []).dropFirst().map(\.pointStartIndex))
-        return corrected(points, breaks: starts, separateRuns: true)
+        return corrected(points, breaks: starts, separateRuns: false)
     }
 
-    /// Playback already splits at time and edit boundaries; a plain map needs a missing point there.
+    /// Playback and map polylines split at time and edit boundaries; preserve valid segment-start coordinates.
     static func corrected(_ points: [TripTrackPoint], breaks: Set<Int>, separateRuns: Bool) -> [TripTrackPoint] {
         var output = points
         var lastGood: Int?
         var recoveryStart: Int?
         var runStart = 0
+        var freezeOrigin: Int?
+        var freezeExpected = 0.0
         let maxGap = RideAnalyticsThresholds.default.maxContinuousGapSec
         for i in points.indices {
             let p = points[i]
             guard p.hasValidCoordinate, p.timestamp.isFinite else {
                 lastGood = nil
                 recoveryStart = nil
+                freezeOrigin = nil
+                freezeExpected = 0
                 if p.hasValidCoordinate { output[i] = replacingPosition(p) }
                 continue
             }
             guard let anchor = lastGood else {
                 lastGood = i
                 runStart = i
+                freezeOrigin = i
+                freezeExpected = 0
                 continue
             }
             let prev = points[i - 1]
             let dt = p.timestamp - prev.timestamp
             if breaks.contains(i) || dt <= 0 || dt > maxGap {
                 recoveryStart = nil
-                if separateRuns {
-                    output[i] = replacingPosition(p)
-                    lastGood = nil
-                } else {
-                    runStart = i
-                    lastGood = i
-                }
+                runStart = i
+                lastGood = i
+                freezeOrigin = i
+                freezeExpected = 0
                 continue
             }
 
@@ -51,11 +54,39 @@ public enum RideTrackCorrection {
                     output[i] = replacingPosition(p, latitude: a.latitude, longitude: a.longitude)
                 }
                 lastGood = i
+                freezeOrigin = i
+                freezeExpected = 0
                 continue
             }
             if recoveryStart == nil && plausible(a, p) {
-                lastGood = i
-                continue
+                var cumulativeFreeze = false
+                if a.hasValidSpeed && p.hasValidSpeed {
+                    let originIdx = freezeOrigin ?? anchor
+                    let origin = output[originIdx]
+                    let stepExpected = travel(a, p)
+                    let netDist = distance(origin, p)
+                    let nextExpected = freezeExpected + stepExpected
+                    if nextExpected > 0 && netDist < max(1.0, nextExpected * 0.18) {
+                        freezeExpected = nextExpected
+                        let freezeDt = p.timestamp - origin.timestamp
+                        let avgSpeedKmh = freezeDt > 0 ? (freezeExpected / freezeDt * 3.6) : max(a.speedKmh, p.speedKmh)
+                        let noise = min(15.0, max(6.0, max(origin.horizontalAccuracyMeters ?? 12.0, p.horizontalAccuracyMeters ?? 12.0)))
+                        let minExpected = avgSpeedKmh >= 8.0 ? 3.0 : max(8.0, noise)
+                        if freezeExpected >= minExpected && netDist < freezeExpected * 0.18 {
+                            cumulativeFreeze = true
+                        }
+                    } else {
+                        freezeOrigin = i
+                        freezeExpected = 0
+                    }
+                } else {
+                    freezeOrigin = i
+                    freezeExpected = 0
+                }
+                if !cumulativeFreeze {
+                    lastGood = i
+                    continue
+                }
             }
 
             // Some receivers alternate between a nearly frozen fix and a double step.
@@ -68,6 +99,8 @@ public enum RideTrackCorrection {
                    bridge(points, from: anchor, to: i + 1, runStart: runStart, output: &output,
                           allowInitialCourse: true) {
                     lastGood = i
+                    freezeOrigin = i
+                    freezeExpected = 0
                     continue
                 }
             }
@@ -89,6 +122,8 @@ public enum RideTrackCorrection {
             for j in first...i { output[j] = points[j] }
             recoveryStart = nil
             lastGood = i
+            freezeOrigin = i
+            freezeExpected = 0
         }
         return output
     }

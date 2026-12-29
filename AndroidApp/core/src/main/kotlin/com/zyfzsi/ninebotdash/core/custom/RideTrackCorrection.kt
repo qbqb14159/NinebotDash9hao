@@ -11,9 +11,9 @@ object RideTrackCorrection {
     fun displayPoints(
         points: List<RideAnalyticsTrackPoint>,
         segmentStartIndices: Set<Int> = emptySet()
-    ): List<RideAnalyticsTrackPoint> = corrected(points, segmentStartIndices, separateRuns = true)
+    ): List<RideAnalyticsTrackPoint> = corrected(points, segmentStartIndices, separateRuns = false)
 
-    // Plain polylines need a missing fix at each break. Playback splits its own runs.
+    // Playback and map polylines split at time and edit boundaries; preserve valid segment-start coordinates.
     internal fun corrected(
         points: List<RideAnalyticsTrackPoint>, breaks: Set<Int>, separateRuns: Boolean
     ): List<RideAnalyticsTrackPoint> {
@@ -25,6 +25,8 @@ object RideTrackCorrection {
         var anchor = -1
         var recovery = -1
         var runStart = 0
+        var freezeOrigin = -1
+        var freezeExpected = 0.0
         val maxGap = RideAnalyticsThresholds.DEFAULT.maxContinuousGapSec
 
         // Only bridge short, straight gaps with speed evidence and a confirmed endpoint.
@@ -66,25 +68,26 @@ object RideTrackCorrection {
             if (!p.hasValidCoordinate || !p.timestamp.isFinite()) {
                 anchor = -1
                 recovery = -1
+                freezeOrigin = -1
+                freezeExpected = 0.0
                 if (p.hasValidCoordinate) replace(i)
                 continue
             }
             if (anchor < 0) {
                 anchor = i
                 runStart = i
+                freezeOrigin = i
+                freezeExpected = 0.0
                 continue
             }
             val prev = points[i - 1]
             val dt = p.timestamp - prev.timestamp
             if (dt <= 0 || dt > maxGap || i in breaks) {
                 recovery = -1
-                if (separateRuns) {
-                    replace(i)
-                    anchor = -1
-                } else {
-                    runStart = i
-                    anchor = i
-                }
+                runStart = i
+                anchor = i
+                freezeOrigin = i
+                freezeExpected = 0.0
                 continue
             }
             val a = (output ?: points)[anchor]
@@ -92,12 +95,40 @@ object RideTrackCorrection {
                 if (prev.hasValidSpeed && p.hasValidSpeed && max(prev.speedKmh, p.speedKmh) < 1.5) {
                     if (p.latitude != a.latitude || p.longitude != a.longitude) replace(i, a.latitude, a.longitude)
                     anchor = i
+                    freezeOrigin = i
+                    freezeExpected = 0.0
                     continue
                 }
                 val step = distance(a, p)
                 if (plausible(a, p, step)) {
-                    anchor = i
-                    continue
+                    var cumulativeFreeze = false
+                    if (a.hasValidSpeed && p.hasValidSpeed) {
+                        val originIdx = if (freezeOrigin >= 0) freezeOrigin else anchor
+                        val origin = (output ?: points)[originIdx]
+                        val stepExpected = travel(a, p)
+                        val netDist = distance(origin, p)
+                        val nextExpected = freezeExpected + stepExpected
+                        if (nextExpected > 0.0 && netDist < max(1.0, nextExpected * 0.18)) {
+                            freezeExpected = nextExpected
+                            val freezeDt = p.timestamp - origin.timestamp
+                            val avgSpeedKmh = if (freezeDt > 0.0) (freezeExpected / freezeDt * 3.6) else max(a.speedKmh, p.speedKmh)
+                            val noise = max(origin.horizontalAccuracyMeters ?: 12.0, p.horizontalAccuracyMeters ?: 12.0).coerceIn(6.0, 15.0)
+                            val minExpected = if (avgSpeedKmh >= 8.0) 3.0 else max(8.0, noise)
+                            if (freezeExpected >= minExpected && netDist < freezeExpected * 0.18) {
+                                cumulativeFreeze = true
+                            }
+                        } else {
+                            freezeOrigin = i
+                            freezeExpected = 0.0
+                        }
+                    } else {
+                        freezeOrigin = i
+                        freezeExpected = 0.0
+                    }
+                    if (!cumulativeFreeze) {
+                        anchor = i
+                        continue
+                    }
                 }
                 // A frozen fix followed by a double step can still form a credible pair.
                 if (i < points.lastIndex && i + 1 !in breaks && a.hasValidSpeed && p.hasValidSpeed &&
@@ -105,6 +136,8 @@ object RideTrackCorrection {
                     val next = points[i + 1]
                     if (next.hasValidCoordinate && next.timestamp > p.timestamp && bridge(i + 1, true)) {
                         anchor = i
+                        freezeOrigin = i
+                        freezeExpected = 0.0
                         continue
                     }
                 }
@@ -122,6 +155,8 @@ object RideTrackCorrection {
             for (j in first..i) result[j] = points[j]
             recovery = -1
             anchor = i
+            freezeOrigin = i
+            freezeExpected = 0.0
         }
         return output ?: points
     }

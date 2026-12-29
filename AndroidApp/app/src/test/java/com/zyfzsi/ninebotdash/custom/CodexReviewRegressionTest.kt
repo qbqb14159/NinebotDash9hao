@@ -701,14 +701,21 @@ class CodexReviewRegressionTest {
         )
         assertEquals("Golden Vector 3 mismatch", "gpx-ba6f023bd48f39ac", v3Id)
 
-        // 2. Timed GPX backward compatibility (v1 format)
-        val timedId = GpxDeterministicFingerprint.sessionId(
+        // 2. Timed GPX legacy v1 format & v2 collision-resistant sessionId
+        val timedPts = listOf(
+            GpxDeterministicFingerprint.Point(31.23, 121.47, 10.0, 1780300800.0),
+            GpxDeterministicFingerprint.Point(31.24, 121.48, 12.0, 1780300920.0)
+        )
+        val legacyTimedId = GpxDeterministicFingerprint.legacyV1SessionId(timedPts)
+        assertEquals("gpx-${GpxDeterministicFingerprint.fnv1a64Hex("31.23000_121.47000_1780300800_1780300920_2")}", legacyTimedId)
+        val timedIdA = GpxDeterministicFingerprint.sessionId(timedPts)
+        val timedIdB = GpxDeterministicFingerprint.sessionId(
             listOf(
                 GpxDeterministicFingerprint.Point(31.23, 121.47, 10.0, 1780300800.0),
-                GpxDeterministicFingerprint.Point(31.24, 121.48, 12.0, 1780300920.0)
+                GpxDeterministicFingerprint.Point(31.29, 121.55, 12.0, 1780300920.0)
             )
         )
-        assertEquals("gpx-${GpxDeterministicFingerprint.fnv1a64Hex("31.23000_121.47000_1780300800_1780300920_2")}", timedId)
+        assertTrue(timedIdA != timedIdB)
 
         // 3. Repeated import across wall-clock tick produces 0 duplicates
         val localDir = makeTempDir("P202GpxNoTime")

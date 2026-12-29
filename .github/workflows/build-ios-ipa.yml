@@ -245,7 +245,7 @@ jobs:
             --expected-release-tag "${EFFECTIVE_RELEASE_TAG}"
 
           cp "dist/${IPA_NAME}" dist/NinebotDash9hao-unsigned.ipa
-          shasum -a 256 "dist/${IPA_NAME}" > "dist/${IPA_NAME}.sha256"
+          (cd dist && shasum -a 256 "${IPA_NAME}" > "${IPA_NAME}.sha256")
           ls -lh dist/
           cat "dist/${IPA_NAME}.sha256"
 

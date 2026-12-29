@@ -141,8 +141,9 @@ internal class GpsSpeedMonitor<P : Any>(private val distance: (P, P) -> Double) 
             anchorPoint = point
             anchorTime = timestamp
             anchorAccuracy = accuracy
-            if (previousAccuracy != null && accuracy <= 35 && step != null && step in 1.2..120.0 &&
-                dt != null && step / dt * 3.6 <= MAX_PLAUSIBLE_GPS_SPEED_KMH) tripStepM = step
+            if (result.reason == "ok" && previousAccuracy != null && accuracy <= 35 && step != null &&
+                step in 1.2..120.0 && dt != null && dt > 0.0 && dt <= 3.0 &&
+                step / dt * 3.6 <= MAX_PLAUSIBLE_GPS_SPEED_KMH) tripStepM = step
         }
         result.mps?.let {
             acceptedTime = timestamp

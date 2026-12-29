@@ -96,10 +96,22 @@ public enum FluxValue {
         throw FluxVMError.runtimeError(line: line, message: "期望 Bool 类型值")
     }
 
+    public static func safeInt(from d: Double, line: Int) throws -> Int {
+        guard d.isFinite else {
+            throw FluxVMError.runtimeError(line: line, message: "数值非有限，无法转换为 Int")
+        }
+        let minBound = Double(Int.min)
+        let maxBound = Double(Int.max).nextDown
+        guard d >= minBound && d <= maxBound else {
+            throw FluxVMError.runtimeError(line: line, message: "数值超出 Int 范围")
+        }
+        return Int(d)
+    }
+
     public func asInt(line: Int) throws -> Int {
         switch self {
         case .int(let i): return i
-        case .double(let d): return Int(d)
+        case .double(let d): return try Self.safeInt(from: d, line: line)
         default: throw FluxVMError.runtimeError(line: line, message: "期望 Int 类型值")
         }
     }
@@ -540,13 +552,13 @@ public enum FluxHostBindings {
             if denom == 0.0 { return .double(0.0) }
             return .double(dRem(try args[0].asDouble(line: line), denom))
         case .roundInt:
-            return .int(roundInt(try args[0].asDouble(line: line)))
+            return .int(try FluxValue.safeInt(from: (try args[0].asDouble(line: line)).rounded(), line: line))
         case .ceilInt:
-            return .int(ceilInt(try args[0].asDouble(line: line)))
+            return .int(try FluxValue.safeInt(from: (try args[0].asDouble(line: line)).rounded(.up), line: line))
         case .ceilDouble:
             return .double(ceilDouble(try args[0].asDouble(line: line)))
         case .floorInt:
-            return .int(floorInt(try args[0].asDouble(line: line)))
+            return .int(try FluxValue.safeInt(from: floor(try args[0].asDouble(line: line)), line: line))
         case .toDouble:
             return .double(try args[0].asDouble(line: line))
         case .toInt:

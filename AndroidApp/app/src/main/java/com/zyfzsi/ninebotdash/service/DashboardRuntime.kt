@@ -2114,7 +2114,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                 )
             )
         }
-        val currentVer = BuildConfig.VERSION_NAME
+        val currentVer = AppUpdateChecker.resolveEffectiveCurrentVersion(
+            customReleaseTag = BuildConfig.CUSTOM_RELEASE_TAG,
+            fallbackVersion = BuildConfig.VERSION_NAME
+        )
+        val displayCurrentVer = if (currentVer.startsWith("v", ignoreCase = true)) currentVer else "v$currentVer"
         updateCheckExecutor.execute {
             try {
                 val result = AppUpdateChecker.checkLatestRelease(currentVersion = currentVer)
@@ -2133,7 +2137,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                             )
                         }
                         appendLog(
-                            "发现新版本 ${latest.tagName}（当前 v$currentVer，源：${latest.sourceName}），请前往 GitHub 下载：${latest.releaseUrl}",
+                            "发现新版本 ${latest.tagName}（当前 $displayCurrentVer，源：${latest.sourceName}），请前往 GitHub 下载：${latest.releaseUrl}",
                             "UPD"
                         )
                         UpdateNotificationHelper.showUpdateNotification(

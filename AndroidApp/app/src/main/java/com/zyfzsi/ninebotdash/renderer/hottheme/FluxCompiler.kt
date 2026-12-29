@@ -79,6 +79,12 @@ object FluxCompiler {
                 if (structMap.containsKey(s.name)) {
                     throw FluxVMException(FluxVMException.Kind.COMPILE_ERROR, "第 ${s.line} 行编译错误：重复定义的结构体/类 ${s.name}")
                 }
+                val seenFields = HashSet<String>()
+                for (f in s.fields) {
+                    if (!seenFields.add(f.name)) {
+                        throw FluxVMException(FluxVMException.Kind.COMPILE_ERROR, "第 ${s.line} 行编译错误：结构体/类 ${s.name} 存在重复字段 ${f.name}")
+                    }
+                }
                 val stored = s.fields.filter { it.computedBody == null }
                 val fIdx = stored.withIndex().associate { it.value.name to it.index }
                 structMap[s.name] = StructInfo(idx, s, stored, fIdx)

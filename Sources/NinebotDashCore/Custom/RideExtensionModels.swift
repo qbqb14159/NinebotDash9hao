@@ -2115,6 +2115,19 @@ public struct RideManualRouteDefinition: Codable, Sendable, Equatable, Identifia
 }
 
 public struct RideMaintenanceReminder: Codable, Sendable, Equatable, Identifiable {
+    public static let minIntervalKm: Double = 50.0
+    public static let maxIntervalKm: Double = 1_000_000.0
+
+    public static func sanitizedIntervalKm(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 1000.0 }
+        return min(maxIntervalKm, max(minIntervalKm, raw))
+    }
+
+    public static func sanitizedOdometerKm(_ raw: Double) -> Double {
+        guard raw.isFinite else { return 0.0 }
+        return min(100_000_000.0, max(0.0, raw))
+    }
+
     public let id: String
     public var title: String
     public var intervalKm: Double
@@ -2130,18 +2143,39 @@ public struct RideMaintenanceReminder: Codable, Sendable, Equatable, Identifiabl
     ) {
         self.id = id
         self.title = title
-        self.intervalKm = max(50.0, intervalKm)
-        self.lastServiceOdometerKm = max(0.0, lastServiceOdometerKm)
+        self.intervalKm = Self.sanitizedIntervalKm(intervalKm)
+        self.lastServiceOdometerKm = Self.sanitizedOdometerKm(lastServiceOdometerKm)
         self.notes = notes
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case id, title, intervalKm, lastServiceOdometerKm, notes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.title = try c.decode(String.self, forKey: .title)
+        let rawInterval = try c.decode(Double.self, forKey: .intervalKm)
+        let rawOdo = try c.decodeIfPresent(Double.self, forKey: .lastServiceOdometerKm) ?? 0.0
+        self.intervalKm = Self.sanitizedIntervalKm(rawInterval)
+        self.lastServiceOdometerKm = Self.sanitizedOdometerKm(rawOdo)
+        self.notes = try c.decodeIfPresent(String.self, forKey: .notes) ?? ""
+    }
+
     public func remainingKm(currentCumulativeKm: Double) -> Double {
-        (lastServiceOdometerKm + intervalKm) - max(0.0, currentCumulativeKm)
+        let safeOdo = Self.sanitizedOdometerKm(lastServiceOdometerKm)
+        let safeInterval = Self.sanitizedIntervalKm(intervalKm)
+        let safeCurrent = currentCumulativeKm.isFinite ? max(0.0, currentCumulativeKm) : 0.0
+        return (safeOdo + safeInterval) - safeCurrent
     }
 
     public func progressRatio(currentCumulativeKm: Double) -> Double {
-        let elapsed = max(0.0, currentCumulativeKm - lastServiceOdometerKm)
-        return min(1.0, elapsed / max(1.0, intervalKm))
+        let safeOdo = Self.sanitizedOdometerKm(lastServiceOdometerKm)
+        let safeInterval = Self.sanitizedIntervalKm(intervalKm)
+        let safeCurrent = currentCumulativeKm.isFinite ? max(0.0, currentCumulativeKm) : 0.0
+        let elapsed = max(0.0, safeCurrent - safeOdo)
+        return min(1.0, elapsed / max(1.0, safeInterval))
     }
 
     public static let defaultReminders: [RideMaintenanceReminder] = [

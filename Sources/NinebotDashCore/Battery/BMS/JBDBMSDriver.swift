@@ -236,6 +236,10 @@ public final class JBDBMSDriver: BMSDriver {
         telemetry.detectedProtocolLabel = useDeciScale ? "嘉佰达 JBD (大电流 v\(swStr))" : "嘉佰达 / 小象 JBD (v\(swStr))"
         telemetry.lastUpdatedAt = now
         telemetry.lastUpdatedUptime = uptime
+        telemetry.powerUpdatedUptime = uptime
+        telemetry.socUpdatedUptime = uptime
+        telemetry.remainingCapacityUpdatedUptime = uptime
+        telemetry.isRemainingCapacityDerivedFromSoc = false
         telemetry.refreshDerivedMetrics()
 
         result.validFrames += 1
@@ -264,6 +268,7 @@ public final class JBDBMSDriver: BMSDriver {
         }
         guard !cells.isEmpty else { return }
         telemetry.cellVoltagesVolts = cells
+        telemetry.cellDeltaSampleTimestamp = now.timeIntervalSince1970
         if telemetry.cellCount == nil {
             telemetry.cellCount = cells.count
         }

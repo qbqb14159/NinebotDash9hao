@@ -221,20 +221,28 @@ class MainActivity : ComponentActivity() {
         when (intent.action) {
             Intent.ACTION_SEND -> {
                 val sharedText = intent.getStringExtra(Intent.EXTRA_TEXT)
-                if (!sharedText.isNullOrBlank()) {
-                    runtime.importExternalRouteText(sharedText, openSheet = true)
-                    intent.removeExtra(Intent.EXTRA_TEXT)
-                    return
-                }
                 @Suppress("DEPRECATION")
                 val streamUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
                 } else {
                     intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
-                if (streamUri != null) {
+                val mime = intent.type?.lowercase().orEmpty()
+                val streamIsImage = mime.startsWith("image/")
+                val textLooksLikeRouteLink = !sharedText.isNullOrBlank() &&
+                    ExternalRouteImporter.looksLikeExternalRouteLink(sharedText)
+                // Prefer GPX/KML/file attachment over caption/description EXTRA_TEXT,
+                // while still prioritizing a genuine map link if EXTRA_STREAM is just a preview image.
+                if (streamUri != null && !(streamIsImage && textLooksLikeRouteLink)) {
                     importRouteFromContentUri(streamUri)
                     intent.removeExtra(Intent.EXTRA_STREAM)
+                    intent.removeExtra(Intent.EXTRA_TEXT)
+                    return
+                }
+                if (!sharedText.isNullOrBlank()) {
+                    runtime.importExternalRouteText(sharedText, openSheet = true)
+                    intent.removeExtra(Intent.EXTRA_TEXT)
+                    return
                 }
             }
             Intent.ACTION_VIEW -> {

@@ -117,6 +117,62 @@ public struct TripSegmentDescriptor: Codable, Equatable, Sendable, Identifiable 
         self.movingDurationSec = movingDurationSec
         self.stopGapBeforeSec = stopGapBeforeSec
     }
+
+    public static func buildFromSegmentIds(
+        points: [TripTrackPoint],
+        segmentIds: [Int]
+    ) -> [TripSegmentDescriptor]? {
+        guard !points.isEmpty, points.count == segmentIds.count else { return nil }
+        var runs: [(start: Int, count: Int)] = []
+        var runStart = 0
+        for i in 1..<points.count {
+            if segmentIds[i] != segmentIds[i - 1] {
+                runs.append((runStart, i - runStart))
+                runStart = i
+            }
+        }
+        runs.append((runStart, points.count - runStart))
+        guard runs.count > 1 else { return nil }
+
+        var out: [TripSegmentDescriptor] = []
+        out.reserveCapacity(runs.count)
+        var prevEndTs: TimeInterval? = nil
+        for (idx, run) in runs.enumerated() {
+            let slice = points[run.start..<(run.start + run.count)]
+            let segStartTs = slice.first?.timestamp ?? 0
+            let segEndTs = max(segStartTs, slice.last?.timestamp ?? segStartTs)
+            var distM = 0.0
+            var movingSec = 0.0
+            if run.count > 1 {
+                for j in (run.start + 1)..<(run.start + run.count) {
+                    let a = points[j - 1]
+                    let b = points[j]
+                    let d = TripGeoMath.haversineMeters(lat1: a.latitude, lon1: a.longitude, lat2: b.latitude, lon2: b.longitude)
+                    if d.isFinite && d < 5000.0 { distM += d }
+                    let dt = b.timestamp - a.timestamp
+                    if dt.isFinite && dt > 0 && dt <= 60.0 && (b.validSpeedKmh ?? 0.0) >= 2.0 {
+                        movingSec += dt
+                    }
+                }
+            }
+            let gap = prevEndTs.map { max(0.0, segStartTs - $0) }
+            out.append(
+                TripSegmentDescriptor(
+                    id: "seg-\(idx + 1)",
+                    sourceTripId: nil,
+                    startedAt: segStartTs,
+                    endedAt: segEndTs,
+                    pointStartIndex: run.start,
+                    pointCount: run.count,
+                    distanceKm: distM / 1000.0,
+                    movingDurationSec: movingSec,
+                    stopGapBeforeSec: gap
+                )
+            )
+            prevEndTs = segEndTs
+        }
+        return out
+    }
 }
 
 public enum TripEditKind: String, Codable, Equatable, Sendable {
@@ -185,6 +241,21 @@ public struct RecordedTrip: Codable, Equatable, Sendable, Identifiable {
         self.trackPoints = trackPoints
         self.segments = segments
         self.editLineage = editLineage
+    }
+
+    public func segmentedTrackPoints() -> [[TripTrackPoint]] {
+        guard let segs = segments, !segs.isEmpty else { return [trackPoints] }
+        var out: [[TripTrackPoint]] = []
+        out.reserveCapacity(segs.count)
+        let total = trackPoints.count
+        for seg in segs {
+            let start = seg.pointStartIndex
+            let count = seg.pointCount
+            if start >= 0 && count > 0 && start <= total && count <= total - start {
+                out.append(Array(trackPoints[start..<(start + count)]))
+            }
+        }
+        return out.isEmpty ? [trackPoints] : out
     }
 
     public func updatingNote(
@@ -345,7 +416,9 @@ public enum TripExportFormatter {
         lines.append("  </metadata>")
         lines.append("  <trk>")
         lines.append("    <name>\(name)</name>")
-        let segments = TripGeoMath.splitIntoValidCoordinateSegments(trip.trackPoints)
+        let segments = trip.segmentedTrackPoints().flatMap { seg in
+            TripGeoMath.splitIntoValidCoordinateSegments(seg)
+        }
         if segments.isEmpty {
             lines.append("    <trkseg>")
             lines.append("    </trkseg>")

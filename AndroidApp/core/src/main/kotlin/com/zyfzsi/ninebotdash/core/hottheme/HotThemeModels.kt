@@ -230,7 +230,9 @@ data class InstalledHotTheme(
     val commitSha: String? = null,
     val sourceSha256: String,
     val installedAtEpochSec: Double,
-    val packageByteSize: Int
+    val packageByteSize: Int,
+    /** Optional UUID transaction identifier paired with `<themeDir>/.install_tx_id` (null on legacy records). */
+    val installTxId: String? = null
 ) {
     fun toJsonMap(): Map<String, Any?> = linkedMapOf(
         "installId" to installId,
@@ -242,7 +244,8 @@ data class InstalledHotTheme(
         "commitSha" to commitSha,
         "sourceSha256" to sourceSha256,
         "installedAtEpochSec" to installedAtEpochSec,
-        "packageByteSize" to packageByteSize
+        "packageByteSize" to packageByteSize,
+        "installTxId" to installTxId
     )
 }
 

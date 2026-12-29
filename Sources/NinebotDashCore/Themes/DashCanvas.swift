@@ -669,12 +669,19 @@ public func dSin(_ rad: Double) -> Double { sin(rad) }
 public func dCos(_ rad: Double) -> Double { cos(rad) }
 public func dExp(_ v: Double) -> Double { exp(v) }
 public func dRem(_ a: Double, _ b: Double) -> Double { a.truncatingRemainder(dividingBy: b) }
-public func roundInt(_ v: Double) -> Int { Int(v.rounded()) }
-public func ceilInt(_ v: Double) -> Int { Int(v.rounded(.up)) }
+private func clampedSafeInt(_ v: Double) -> Int {
+    guard !v.isNaN else { return 0 }
+    if v >= Double(Int.max).nextDown { return Int.max }
+    if v <= Double(Int.min) { return Int.min }
+    return Int(v)
+}
+
+public func roundInt(_ v: Double) -> Int { clampedSafeInt(v.rounded()) }
+public func ceilInt(_ v: Double) -> Int { clampedSafeInt(v.rounded(.up)) }
 public func ceilDouble(_ v: Double) -> Double { v.rounded(.up) }
-public func floorInt(_ v: Double) -> Int { Int(floor(v)) }
+public func floorInt(_ v: Double) -> Int { clampedSafeInt(floor(v)) }
 public func toDouble(_ v: Int) -> Double { Double(v) }
-public func toInt(_ v: Double) -> Int { Int(v) }
+public func toInt(_ v: Double) -> Int { clampedSafeInt(v) }
 
 public func fmt0(_ v: Double) -> String { String(format: "%.0f", v) }
 public func fmt1(_ v: Double) -> String { String(format: "%.1f", v) }

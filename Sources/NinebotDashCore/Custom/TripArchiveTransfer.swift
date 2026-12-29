@@ -434,6 +434,32 @@ public enum TripArchiveTransfer {
                 }
 
             case .notFound:
+                if detectedFormat == "gpx",
+                   let legacyId = GPXDeterministicFingerprint.legacyV1SessionId(from: trip.trackPoints),
+                   legacyId != trip.id,
+                   case .valid(let existingLegacy) = store.findValidFormalTrip(sessionId: legacyId),
+                   GPXDeterministicFingerprint.matchesSameTrajectory(trip, existingLegacy) {
+                    if allowOverwrite {
+                        if let bindingState, let initialBinding, bindingState.currentEpoch() != initialBinding.epoch {
+                            let remaining = trips.count - index
+                            failedCount += remaining
+                            errors.append("同步目录绑定状态在导入写入前发生变化，已中止剩余 \(remaining) 条行程导入")
+                            break
+                        }
+                        do {
+                            let updatedLegacy = GPXDeterministicFingerprint.replacingTripId(trip, with: legacyId)
+                            _ = try store.save(updatedLegacy, bypassMinimumDistance: true)
+                            updatedCount += 1
+                            importedIds.append(legacyId)
+                        } catch {
+                            failedCount += 1
+                            errors.append("更新行程失败(\(legacyId)): \(error.localizedDescription)")
+                        }
+                    } else {
+                        skippedDuplicateCount += 1
+                    }
+                    continue
+                }
                 if let bindingState, let initialBinding, bindingState.currentEpoch() != initialBinding.epoch {
                     let remaining = trips.count - index
                     failedCount += remaining
@@ -534,39 +560,113 @@ public enum GPXDeterministicFingerprint {
         sessionId(points: points)
     }
 
+    private static func formatFixedHalfEven(_ value: Double, decimals: Int) -> String {
+        let clean = (value == 0.0) ? 0.0 : value
+        return String(format: "%.\(decimals)f", locale: posixLocale, clean)
+    }
+
     public static func sessionId(
         points: [(lat: Double, lon: Double, ele: Double?, time: TimeInterval?)]
     ) -> String {
-        guard let first = points.first, let last = points.last else {
+        guard !points.isEmpty else {
             return "gpx-empty"
-        }
-        let allHaveTime = points.allSatisfy { $0.time != nil }
-        if allHaveTime, let firstT = first.time, let lastT = last.time {
-            let startedAt = firstT
-            let endedAt = max(startedAt, lastT)
-            let legacy = String(
-                format: "%.5f_%.5f_%.0f_%.0f_%d",
-                locale: posixLocale,
-                first.lat,
-                first.lon,
-                startedAt,
-                endedAt,
-                points.count
-            )
-            return "gpx-\(fnv1a64Hex(legacy))"
         }
 
         var parts: [String] = []
         parts.reserveCapacity(points.count)
         for pt in points {
-            let latStr = String(format: "%.5f", locale: posixLocale, pt.lat)
-            let lonStr = String(format: "%.5f", locale: posixLocale, pt.lon)
-            let eleStr = pt.ele.map { String(format: "%.1f", locale: posixLocale, $0) } ?? ""
-            let timeStr = pt.time.map { String(format: "%.3f", locale: posixLocale, $0) } ?? ""
+            let latStr = formatFixedHalfEven(pt.lat.isFinite ? pt.lat : 0.0, decimals: 5)
+            let lonStr = formatFixedHalfEven(pt.lon.isFinite ? pt.lon : 0.0, decimals: 5)
+            let eleStr = pt.ele.flatMap { $0.isFinite ? formatFixedHalfEven($0, decimals: 1) : nil } ?? ""
+            let timeStr = pt.time.flatMap { $0.isFinite ? formatFixedHalfEven($0, decimals: 3) : nil } ?? ""
             parts.append("\(latStr),\(lonStr),\(eleStr),\(timeStr)")
         }
         let canonical = "v2|n=\(points.count)|\(parts.joined(separator: ";"))"
         return "gpx-\(fnv1a64Hex(canonical))"
+    }
+
+    public static func legacyV1SessionId(
+        points: [(lat: Double, lon: Double, ele: Double?, time: TimeInterval?)]
+    ) -> String? {
+        guard let first = points.first, let last = points.last else { return nil }
+        guard points.allSatisfy({ $0.time?.isFinite == true }),
+              let firstT = first.time, let lastT = last.time else {
+            return nil
+        }
+        let startedAt = firstT
+        let endedAt = max(startedAt, lastT)
+        let legacy = String(
+            format: "%.5f_%.5f_%.0f_%.0f_%d",
+            locale: posixLocale,
+            first.lat,
+            first.lon,
+            startedAt,
+            endedAt,
+            points.count
+        )
+        return "gpx-\(fnv1a64Hex(legacy))"
+    }
+
+    public static func legacyV1SessionId(from trackPoints: [TripTrackPoint]) -> String? {
+        let pts = trackPoints.map { (lat: $0.latitude, lon: $0.longitude, ele: Optional($0.altitudeMeters), time: Optional($0.timestamp)) }
+        return legacyV1SessionId(points: pts)
+    }
+
+    public static func matchesSameTrajectory(_ a: RecordedTrip, _ b: RecordedTrip) -> Bool {
+        guard a.trackPoints.count == b.trackPoints.count, !a.trackPoints.isEmpty else { return false }
+        for (pa, pb) in zip(a.trackPoints, b.trackPoints) {
+            if abs(pa.latitude - pb.latitude) > 1e-5 { return false }
+            if abs(pa.longitude - pb.longitude) > 1e-5 { return false }
+            if abs(pa.altitudeMeters - pb.altitudeMeters) > 0.15 { return false }
+            if abs(pa.timestamp - pb.timestamp) > 0.002 { return false }
+        }
+        return true
+    }
+
+    public static func replacingTripId(_ trip: RecordedTrip, with newId: String) -> RecordedTrip {
+        let s = trip.summary
+        let updatedSummary = CustomTripArchiveSummary(
+            id: newId,
+            startedAt: s.startedAt,
+            endedAt: s.endedAt,
+            distanceKm: s.distanceKm,
+            durationSec: s.durationSec,
+            maxSpeedKmh: s.maxSpeedKmh,
+            avgSpeedKmh: s.avgSpeedKmh,
+            peakPowerWatts: s.peakPowerWatts,
+            peakRegenWatts: s.peakRegenWatts,
+            consumedWh: s.consumedWh,
+            regenWh: s.regenWh,
+            avgWhPerKm: s.avgWhPerKm,
+            maxCellDeltaMv: s.maxCellDeltaMv,
+            maxCellTempC: s.maxCellTempC,
+            maxMosTempC: s.maxMosTempC,
+            archiveReason: s.archiveReason,
+            movingDurationSec: s.movingDurationSec,
+            movingAvgSpeedKmh: s.movingAvgSpeedKmh,
+            elevationGainMeters: s.elevationGainMeters,
+            elevationLossMeters: s.elevationLossMeters,
+            startSocPercent: s.startSocPercent,
+            endSocPercent: s.endSocPercent,
+            startVoltageV: s.startVoltageV,
+            endVoltageV: s.endVoltageV,
+            peakDischargeCurrentA: s.peakDischargeCurrentA,
+            peakChargeCurrentA: s.peakChargeCurrentA,
+            minFrontTireBar: s.minFrontTireBar,
+            minRearTireBar: s.minRearTireBar,
+            weatherText: s.weatherText,
+            ambientTempC: s.ambientTempC,
+            bmsConsumedAhDelta: s.bmsConsumedAhDelta,
+            note: s.note,
+            updatedAt: s.updatedAt
+        )
+        return RecordedTrip(
+            schemaVersion: trip.schemaVersion,
+            summary: updatedSummary,
+            trackPoints: trip.trackPoints,
+            segments: trip.segments,
+            editLineage: trip.editLineage
+        )
     }
 
     public static func fnv1a64Hex(_ input: String) -> String {
@@ -725,7 +825,11 @@ internal final class GPXTripParser: NSObject, XMLParserDelegate {
 
     private func buildRecordedTrip(fileName: String?) -> RecordedTrip {
         let fallbackStart = Date().timeIntervalSince1970 - Double(rawPoints.count)
-        let baseStart = rawPoints.first?.time ?? fallbackStart
+        let resolvedTimestamps = Self.resolveTimestamps(
+            rawTimes: rawPoints.map(\.time),
+            fallbackStart: fallbackStart
+        )
+        let baseStart = resolvedTimestamps.first ?? fallbackStart
 
         var trackPoints: [TripTrackPoint] = []
         trackPoints.reserveCapacity(rawPoints.count)
@@ -750,7 +854,7 @@ internal final class GPXTripParser: NSObject, XMLParserDelegate {
             }
             prevSegmentIndex = raw.segmentIndex
 
-            let ts = raw.time ?? (baseStart + Double(idx))
+            let ts = resolvedTimestamps[idx]
             var speedKmh = raw.speedKmh ?? 0.0
 
             if let prev = prevPoint {
@@ -873,11 +977,57 @@ internal final class GPXTripParser: NSObject, XMLParserDelegate {
             note: resolvedNote,
             updatedAt: endedAt
         )
+        let segmentDescriptors = TripSegmentDescriptor.buildFromSegmentIds(
+            points: trackPoints,
+            segmentIds: rawPoints.map(\.segmentIndex)
+        )
         return RecordedTrip(
             schemaVersion: RecordedTrip.currentSchemaVersion,
             summary: summary,
-            trackPoints: trackPoints
+            trackPoints: trackPoints,
+            segments: segmentDescriptors
         )
+    }
+
+    private static func resolveTimestamps(rawTimes: [TimeInterval?], fallbackStart: TimeInterval) -> [TimeInterval] {
+        guard !rawTimes.isEmpty else { return [] }
+        guard let firstTimedIdx = rawTimes.firstIndex(where: { $0?.isFinite == true }),
+              let firstTime = rawTimes[firstTimedIdx] else {
+            return rawTimes.indices.map { fallbackStart + Double($0) }
+        }
+        var out = Array(repeating: 0.0, count: rawTimes.count)
+        for i in 0..<firstTimedIdx {
+            out[i] = firstTime - Double(firstTimedIdx - i)
+        }
+        var lastTimedIdx = firstTimedIdx
+        out[firstTimedIdx] = firstTime
+        var i = firstTimedIdx + 1
+        while i < rawTimes.count {
+            if let t = rawTimes[i], t.isFinite {
+                out[i] = t
+                lastTimedIdx = i
+                i += 1
+            } else {
+                var nextTimedIdx = i + 1
+                while nextTimedIdx < rawTimes.count {
+                    if let nt = rawTimes[nextTimedIdx], nt.isFinite { break }
+                    nextTimedIdx += 1
+                }
+                let prevTime = out[lastTimedIdx]
+                if nextTimedIdx < rawTimes.count, let nextTime = rawTimes[nextTimedIdx], nextTime > prevTime {
+                    let span = Double(nextTimedIdx - lastTimedIdx)
+                    for j in i..<nextTimedIdx {
+                        out[j] = prevTime + (nextTime - prevTime) * Double(j - lastTimedIdx) / span
+                    }
+                } else {
+                    for j in i..<nextTimedIdx {
+                        out[j] = prevTime + Double(j - lastTimedIdx)
+                    }
+                }
+                i = nextTimedIdx
+            }
+        }
+        return out
     }
 
     private static func stripNamespace(_ name: String) -> String {

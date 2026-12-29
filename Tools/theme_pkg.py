@@ -20,6 +20,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -244,7 +245,20 @@ def validate_package(target: Path, subpath: str = "") -> Dict[str, object]:
         if f"func {nitro_entry.strip()}(" not in swift_text:
             raise ValueError(f"源码 {entry_file} 中未找到氮气入口函数 `func {nitro_entry.strip()}(...`")
 
-    # Validate images & RGBA decoded memory budget
+    # Resolve preview image path identically to iOS/Android HotThemePackageParser & build_registry.py
+    preview_rel: Optional[str] = None
+    manifest_preview = manifest.get("preview")
+    if isinstance(manifest_preview, str) and manifest_preview.strip():
+        preview_rel = manifest_preview.strip()
+        if preview_rel not in files:
+            raise ValueError(f"theme.json 声明的预览图文件缺失：{preview_rel}")
+    else:
+        preview_rel = next(
+            (p for p in ("preview.jpg", "preview.jpeg", "preview.png", "preview.webp") if p in files),
+            None,
+        )
+
+    # Validate images & RGBA decoded memory budget (preview image is validated for size/dims, excluded from sprite RGBA budget)
     total_rgba = 0
     image_count = 0
     declared_assets = manifest.get("assets")
@@ -265,7 +279,7 @@ def validate_package(target: Path, subpath: str = "") -> Dict[str, object]:
         w, h, _ = dims
         if w > MAX_IMAGE_DIMENSION or h > MAX_IMAGE_DIMENSION:
             raise ValueError(f"图片尺寸超限：{path} ({w}x{h} > {MAX_IMAGE_DIMENSION}x{MAX_IMAGE_DIMENSION})")
-        if not Path(path).name.startswith("preview."):
+        if path != preview_rel:
             total_rgba += w * h * 4
             image_count += 1
             if total_rgba > MAX_TOTAL_RGBA_BYTES:
@@ -458,15 +472,23 @@ def cmd_pack(args: argparse.Namespace) -> int:
 
     out_path = Path(args.output) if args.output else src_dir.parent / f"{summary['id']}-v{summary['version']}.ndtheme"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
-        for rel in sorted(files.keys()):
-            zf.writestr(rel, files[rel])
+    fd, tmp_name = tempfile.mkstemp(dir=str(out_path.parent), prefix=".tmp_", suffix=".ndtheme")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
+            for rel in sorted(files.keys()):
+                zf.writestr(rel, files[rel])
 
-    size = out_path.stat().st_size
-    if size > MAX_ZIP_BYTES:
-        out_path.unlink(missing_ok=True)
-        print(f"[FAIL] 生成的压缩包超出 12 MB 上限（{size / (1024 * 1024):.2f} MB）", file=sys.stderr)
-        return 1
+        size = tmp_path.stat().st_size
+        if size > MAX_ZIP_BYTES:
+            tmp_path.unlink(missing_ok=True)
+            print(f"[FAIL] 生成的压缩包超出 12 MB 上限（{size / (1024 * 1024):.2f} MB）", file=sys.stderr)
+            return 1
+        os.replace(tmp_path, out_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
     print(f"[OK] 已打包：{out_path} ({size / 1024:.1f} KB, {len(files)} 文件)")
     return 0
 

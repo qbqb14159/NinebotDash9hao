@@ -1132,6 +1132,49 @@ public enum BackupRestorePreviewEngine {
             }
 
             var localTrip = localById[trip.id]
+            // Legacy v1 GPX & CSV compatibility: match existing legacy-ID record only when full trajectory matches.
+            if localTrip == nil, parsed.detectedFormat == "gpx",
+               let legacyId = GPXDeterministicFingerprint.legacyV1SessionId(from: trip.trackPoints),
+               legacyId != trip.id,
+               let legacyTrip = localById[legacyId],
+               GPXDeterministicFingerprint.matchesSameTrajectory(trip, legacyTrip) {
+                exactDuplicates.append(
+                    BackupPreviewItem(
+                        id: trip.id,
+                        indexInBackup: entry.index,
+                        category: .exactDuplicate,
+                        trip: trip,
+                        estimatedBytes: entry.estimatedBytes,
+                        reason: "与本地旧版 GPX 记录轨迹完全一致",
+                        sidecar: backupSidecar,
+                        manualMarkers: backupMarkers
+                    )
+                )
+                continue
+            }
+            if localTrip == nil, parsed.detectedFormat == "csv",
+               let legacyGpxId = GPXDeterministicFingerprint.legacyV1SessionId(from: trip.trackPoints) {
+                let segCount = max(1, trip.segments?.count ?? 1)
+                let legacyCsvId = "csv-\(GPXDeterministicFingerprint.fnv1a64Hex("\(legacyGpxId)|\(segCount)"))"
+                if legacyCsvId != trip.id,
+                   let legacyTrip = localById[legacyCsvId],
+                   max(1, legacyTrip.segments?.count ?? 1) == segCount,
+                   GPXDeterministicFingerprint.matchesSameTrajectory(trip, legacyTrip) {
+                    exactDuplicates.append(
+                        BackupPreviewItem(
+                            id: trip.id,
+                            indexInBackup: entry.index,
+                            category: .exactDuplicate,
+                            trip: trip,
+                            estimatedBytes: entry.estimatedBytes,
+                            reason: "与本地旧版 CSV 记录轨迹完全一致",
+                            sidecar: backupSidecar,
+                            manualMarkers: backupMarkers
+                        )
+                    )
+                    continue
+                }
+            }
             // Fail-Closed: `loadAll()` skips corrupted or unreadable formal trip files; explicitly probe disk.
             if localTrip == nil {
                 switch store.findValidFormalTrip(sessionId: trip.id) {
@@ -3351,7 +3394,7 @@ public enum BackupRestorePreviewEngine {
             return nil
         }
 
-        guard let tsIdx = colIndex(["timestamp", "time", "timestamp_sec", "ts"]),
+        guard let tsIdx = colIndex(["timestamp", "timestamp_unix", "timestamp_iso", "time", "timestamp_sec", "ts"]),
               let latIdx = colIndex(["lat", "latitude", "lat_wgs84"]),
               let lonIdx = colIndex(["lon", "lng", "longitude", "lon_wgs84"]) else {
             return .failure(CSVParseFailure(message: "CSV 缺少必需列（timestamp, latitude, longitude）"))
@@ -3426,7 +3469,7 @@ public enum BackupRestorePreviewEngine {
                 latitude: lat,
                 longitude: lon,
                 altitudeMeters: optDouble(altIdx) ?? 0.0,
-                speedKmh: optDouble(speedIdx) ?? 0.0,
+                speedKmh: optDouble(speedIdx).flatMap { $0 >= 0 ? $0 : nil } ?? -1.0,
                 powerWatts: optDouble(powerIdx),
                 cellDeltaMv: optInt(deltaIdx),
                 voltageV: optDouble(voltIdx),

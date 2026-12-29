@@ -505,36 +505,51 @@ public final class NinebotStreamer {
            let ratio = CastStartupDiagnostics.computeNonWhitePixelRatio(pixelBuffer: pixelBuffer) {
             startupDiagnostics.recordFirstFrameNonWhiteRatio(ratio)
         }
-        let shouldDispatch: Bool = lock.withLock {
-            guard active && _acceptsVideoFrames else { return false }
+        let dispatchGen: UInt64? = lock.withLock {
+            guard active && _acceptsVideoFrames else { return nil }
             if isProcessingFrame {
                 if pendingFrame != nil { droppedStaleFrames += 1 }
                 pendingFrame = pixelBuffer
-                return false
+                return nil
             }
             isProcessingFrame = true
             pendingFrame = pixelBuffer
-            return true
+            return startGeneration
         }
-        guard shouldDispatch else { return }
+        guard let expectedGen = dispatchGen else { return }
         queue.async { [weak self] in
-            self?.drainFramesOnQueue()
+            self?.drainOneFrameOnQueue(expectedGen: expectedGen)
         }
     }
 
-    private func drainFramesOnQueue() {
-        while true {
-            let next: CVPixelBuffer? = lock.withLock {
-                guard active, let frame = pendingFrame else {
-                    pendingFrame = nil
-                    isProcessingFrame = false
-                    return nil
-                }
+    /// Processes at most ONE video frame per serial queue turn and re-enqueues to the tail of `queue`
+    /// when newer frames are waiting, so slow encoding/sending never starves 1Hz heartbeats or `stop()`.
+    private func drainOneFrameOnQueue(expectedGen: UInt64) {
+        let next: CVPixelBuffer? = lock.withLock {
+            guard startGeneration == expectedGen else { return nil }
+            guard active && _acceptsVideoFrames, let frame = pendingFrame else {
                 pendingFrame = nil
-                return frame
+                isProcessingFrame = false
+                return nil
             }
-            guard let frame = next else { return }
-            processFrameOnQueue(frame)
+            pendingFrame = nil
+            return frame
+        }
+        guard let frame = next else { return }
+        processFrameOnQueue(frame)
+        let shouldReenqueue: Bool = lock.withLock {
+            guard startGeneration == expectedGen else { return false }
+            if active && _acceptsVideoFrames && pendingFrame != nil {
+                return true
+            }
+            pendingFrame = nil
+            isProcessingFrame = false
+            return false
+        }
+        if shouldReenqueue {
+            queue.async { [weak self] in
+                self?.drainOneFrameOnQueue(expectedGen: expectedGen)
+            }
         }
     }
 

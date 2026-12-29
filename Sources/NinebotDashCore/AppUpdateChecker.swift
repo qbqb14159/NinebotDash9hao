@@ -11,9 +11,14 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
     public let patch: Int
     public let revision: Int
     public let prereleaseIdentifiers: [String]
+    public let customRevision: Int?
 
     public var isPrerelease: Bool {
         !prereleaseIdentifiers.isEmpty
+    }
+
+    public var isCustomRelease: Bool {
+        customRevision != nil
     }
 
     public var coreString: String {
@@ -21,18 +26,29 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
     }
 
     public var normalizedTag: String {
+        if let customRevision {
+            return "v\(coreString)-custom.\(customRevision)"
+        }
         if prereleaseIdentifiers.isEmpty {
             return "v\(coreString)"
         }
         return "v\(coreString)-\(prereleaseIdentifiers.joined(separator: "."))"
     }
 
-    public init(major: Int, minor: Int, patch: Int, revision: Int = 0, prereleaseIdentifiers: [String] = []) {
+    public init(
+        major: Int,
+        minor: Int,
+        patch: Int,
+        revision: Int = 0,
+        prereleaseIdentifiers: [String] = [],
+        customRevision: Int? = nil
+    ) {
         self.major = max(0, major)
         self.minor = max(0, minor)
         self.patch = max(0, patch)
         self.revision = max(0, revision)
         self.prereleaseIdentifiers = prereleaseIdentifiers
+        self.customRevision = customRevision.flatMap { $0 > 0 ? $0 : nil }
     }
 
     /// Parses strings like `"v1.3.5"`, `"1.6.7.1"`, `"1.3"`, `"v1.3.1-beta.5"`, `"1.3.5+14"`.
@@ -70,6 +86,7 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
         }
 
         var preIDs: [String] = []
+        var customRev: Int? = nil
         if let pre = prereleasePart {
             let parts = pre.split(separator: ".", omittingEmptySubsequences: false)
             guard !parts.isEmpty else { return nil }
@@ -79,6 +96,13 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
                 }
                 preIDs.append(String(p))
             }
+            if preIDs.count == 2,
+               preIDs[0].lowercased() == "custom",
+               preIDs[1].allSatisfy({ $0.isASCII && $0.isNumber }),
+               let rev = Int(preIDs[1]), rev > 0 {
+                customRev = rev
+                preIDs.removeAll()
+            }
         }
 
         return AppSemanticVersion(
@@ -86,7 +110,8 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
             minor: nums[1],
             patch: nums.count >= 3 ? nums[2] : 0,
             revision: nums.count >= 4 ? nums[3] : 0,
-            prereleaseIdentifiers: preIDs
+            prereleaseIdentifiers: preIDs,
+            customRevision: customRev
         )
     }
 
@@ -96,12 +121,17 @@ public struct AppSemanticVersion: Equatable, Comparable, Hashable, Sendable {
         if lhs.patch != rhs.patch { return lhs.patch < rhs.patch }
         if lhs.revision != rhs.revision { return lhs.revision < rhs.revision }
 
+        // Ordering within same core version: prerelease < stable < custom.N
+        let lhsRank = lhs.isPrerelease ? 0 : (lhs.customRevision != nil ? 2 : 1)
+        let rhsRank = rhs.isPrerelease ? 0 : (rhs.customRevision != nil ? 2 : 1)
+        if lhsRank != rhsRank { return lhsRank < rhsRank }
+
+        if let lc = lhs.customRevision, let rc = rhs.customRevision {
+            return lc < rc
+        }
         if lhs.prereleaseIdentifiers.isEmpty && rhs.prereleaseIdentifiers.isEmpty {
             return false
         }
-        // Stable version is always greater than prerelease of same core version.
-        if lhs.prereleaseIdentifiers.isEmpty { return false }
-        if rhs.prereleaseIdentifiers.isEmpty { return true }
 
         let count = min(lhs.prereleaseIdentifiers.count, rhs.prereleaseIdentifiers.count)
         for idx in 0..<count {
@@ -242,8 +272,27 @@ public enum AppUpdateChecker {
         return raw
     }
 
+    /// Resolves the effective current app version string for update checks:
+    /// prefers an injected `CustomReleaseTag` (e.g. `v1.7.3-custom.4`) when non-empty and valid,
+    /// otherwise falls back to the short version string (e.g. `1.7.3`).
+    public static func resolveEffectiveCurrentVersion(
+        customReleaseTag: String?,
+        fallbackVersion: String
+    ) -> String {
+        if let rawTag = customReleaseTag?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTag.isEmpty,
+           AppSemanticVersion.parse(rawTag) != nil {
+            return rawTag
+        }
+        return fallbackVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     public static func isNewer(remote: AppSemanticVersion, thanCurrent currentRaw: String) -> Bool {
         guard let current = AppSemanticVersion.parse(currentRaw) else {
+            return false
+        }
+        // Do not guess across channels when current lacks an explicit custom channel suffix.
+        if remote.isCustomRelease && !current.isCustomRelease {
             return false
         }
         return remote > current
@@ -473,7 +522,7 @@ public enum AppUpdateChecker {
                     allowPrerelease: allowPrerelease,
                     sourceName: endpoint.name
                 ) {
-                    let hasUpdate = currentSemver.map { release.version > $0 } ?? false
+                    let hasUpdate = isNewer(remote: release.version, thanCurrent: currentVersion)
                     return AppUpdateCheckResult(
                         currentVersion: currentVersion,
                         latestRelease: release,

@@ -18,17 +18,19 @@ data class AppSemanticVersion(
     val minor: Int,
     val patch: Int,
     val revision: Int = 0,
-    val prereleaseIdentifiers: List<String> = emptyList()
+    val prereleaseIdentifiers: List<String> = emptyList(),
+    val customRevision: Int? = null
 ) : Comparable<AppSemanticVersion> {
 
     val isPrerelease: Boolean get() = prereleaseIdentifiers.isNotEmpty()
+    val isCustomRelease: Boolean get() = customRevision != null
     val coreString: String
         get() = if (revision > 0) "$major.$minor.$patch.$revision" else "$major.$minor.$patch"
     val normalizedTag: String
-        get() = if (prereleaseIdentifiers.isEmpty()) {
-            "v$coreString"
-        } else {
-            "v$coreString-${prereleaseIdentifiers.joinToString(".")}"
+        get() = when {
+            customRevision != null -> "v$coreString-custom.$customRevision"
+            prereleaseIdentifiers.isEmpty() -> "v$coreString"
+            else -> "v$coreString-${prereleaseIdentifiers.joinToString(".")}"
         }
 
     override fun compareTo(other: AppSemanticVersion): Int {
@@ -37,10 +39,15 @@ data class AppSemanticVersion(
         if (patch != other.patch) return patch.compareTo(other.patch)
         if (revision != other.revision) return revision.compareTo(other.revision)
 
+        // Ordering within same core version: prerelease < stable < custom.N
+        val lhsRank = if (isPrerelease) 0 else if (customRevision != null) 2 else 1
+        val rhsRank = if (other.isPrerelease) 0 else if (other.customRevision != null) 2 else 1
+        if (lhsRank != rhsRank) return lhsRank.compareTo(rhsRank)
+
+        if (customRevision != null && other.customRevision != null) {
+            return customRevision.compareTo(other.customRevision)
+        }
         if (prereleaseIdentifiers.isEmpty() && other.prereleaseIdentifiers.isEmpty()) return 0
-        // Stable version is always greater than prerelease of the same core version.
-        if (prereleaseIdentifiers.isEmpty()) return 1
-        if (other.prereleaseIdentifiers.isEmpty()) return -1
 
         val count = minOf(prereleaseIdentifiers.size, other.prereleaseIdentifiers.size)
         for (idx in 0 until count) {
@@ -96,6 +103,7 @@ data class AppSemanticVersion(
             }
 
             val preIds = ArrayList<String>()
+            var customRev: Int? = null
             if (prereleasePart != null) {
                 val parts = prereleasePart.split('.')
                 if (parts.isEmpty()) return null
@@ -105,6 +113,16 @@ data class AppSemanticVersion(
                     }
                     preIds.add(p)
                 }
+                if (preIds.size == 2 &&
+                    preIds[0].equals("custom", ignoreCase = true) &&
+                    preIds[1].all { it in '0'..'9' }
+                ) {
+                    val rev = preIds[1].toIntOrNull()
+                    if (rev != null && rev > 0) {
+                        customRev = rev
+                        preIds.clear()
+                    }
+                }
             }
 
             return AppSemanticVersion(
@@ -112,7 +130,8 @@ data class AppSemanticVersion(
                 minor = nums[1],
                 patch = if (nums.size >= 3) nums[2] else 0,
                 revision = if (nums.size >= 4) nums[3] else 0,
-                prereleaseIdentifiers = preIds
+                prereleaseIdentifiers = preIds,
+                customRevision = customRev
             )
         }
     }
@@ -213,8 +232,26 @@ object AppUpdateChecker {
         }.getOrDefault(DEFAULT_RELEASES_PAGE_URL)
     }
 
+    /**
+     * Resolves the effective current app version string for update checks:
+     * prefers an injected `BuildConfig.CUSTOM_RELEASE_TAG` (e.g. `v1.7.3-custom.4`) when non-empty
+     * and valid, otherwise falls back to `BuildConfig.VERSION_NAME` (e.g. `1.7.3`).
+     */
+    fun resolveEffectiveCurrentVersion(
+        customReleaseTag: String?,
+        fallbackVersion: String
+    ): String {
+        val trimmedTag = customReleaseTag?.trim().orEmpty()
+        if (trimmedTag.isNotEmpty() && AppSemanticVersion.parse(trimmedTag) != null) {
+            return trimmedTag
+        }
+        return fallbackVersion.trim()
+    }
+
     fun isNewer(remote: AppSemanticVersion, currentRaw: String): Boolean {
         val current = AppSemanticVersion.parse(currentRaw) ?: return false
+        // Do not guess across channels when current lacks an explicit custom channel suffix.
+        if (remote.isCustomRelease && !current.isCustomRelease) return false
         return remote > current
     }
 
@@ -406,7 +443,7 @@ object AppUpdateChecker {
                     sourceName = endpoint.name
                 )
                 if (release != null) {
-                    val hasUpdate = currentSemver != null && release.version > currentSemver
+                    val hasUpdate = isNewer(release.version, currentVersion)
                     return AppUpdateCheckResult(
                         currentVersion = currentVersion,
                         latestRelease = release,

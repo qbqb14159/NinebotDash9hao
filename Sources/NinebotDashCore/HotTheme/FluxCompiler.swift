@@ -82,6 +82,12 @@ public enum FluxCompiler {
                 if structMap[s.name] != nil {
                     throw FluxVMError.compileError(line: s.line, message: "重复定义的结构体/类：\(s.name)")
                 }
+                var seenFields: Set<String> = []
+                for f in s.fields {
+                    if !seenFields.insert(f.name).inserted {
+                        throw FluxVMError.compileError(line: s.line, message: "结构体/类 \(s.name) 存在重复字段：\(f.name)")
+                    }
+                }
                 let stored = s.fields.filter { $0.computedBody == nil }
                 var fIdx: [String: Int] = [:]
                 for (i, f) in stored.enumerated() { fIdx[f.name] = i }
@@ -223,12 +229,16 @@ public enum FluxCompiler {
         ) throws -> FluxCompiledFunc {
             let builder = FuncScopeBuilder()
             let selfSlot = builder.declare("self")
+            var selfFieldMap: [String: Int] = [:]
+            for (idx, f) in storedFields.enumerated() {
+                selfFieldMap[f.name] = idx
+            }
             // Also bind stored field names directly as implicit `self.<field>` inside computed property body.
             let bodyExpr = try resolveExpr(
                 field.computedBody!,
                 scope: builder,
                 expectedEnumType: enumTypeFor(field.typeName),
-                implicitSelfFields: (selfSlot, Dictionary(uniqueKeysWithValues: storedFields.enumerated().map { ($1.name, $0) }))
+                implicitSelfFields: (selfSlot, selfFieldMap)
             )
             return FluxCompiledFunc(
                 name: "\(structName).\(field.name)",

@@ -14,8 +14,15 @@ import Foundation
 ///   - `<installId>/preview.<ext>` (optional)
 ///   - `<installId>/assets/<spriteKey>.<ext>` (optional)
 public final class HotThemeStore: @unchecked Sendable {
+    private static let txNamespaceName = ".tx"
+    private static let txIdFileName = ".install_tx_id"
+
     private let baseDirectory: URL
+    private let txRootURL: URL
+    private let txStagingRootURL: URL
+    private let txBackupsRootURL: URL
     private let indexFileURL: URL
+    private let indexBackupURL: URL
     private let lock = NSLock()
     private var installedMap: [String: InstalledHotTheme] = [:]
     private var installedOrder: [String] = []
@@ -25,6 +32,12 @@ public final class HotThemeStore: @unchecked Sendable {
 
     /// Optional callback invoked when a theme is installed, updated, or removed (passes `installId`).
     public var onChange: ((String) -> Void)?
+
+    /// Optional test-only fault hooks for transactional failure & crash-recovery verification.
+    internal var faultBeforeStagingWrite: (() throws -> Void)?
+    internal var faultBeforeBackupMove: (() throws -> Void)?
+    internal var faultBeforeTargetMove: (() throws -> Void)?
+    internal var faultBeforeIndexCommit: (() throws -> Void)?
 
     public static func defaultDirectory() -> URL {
         let fm = FileManager.default
@@ -41,8 +54,15 @@ public final class HotThemeStore: @unchecked Sendable {
 
     public init(baseDirectory: URL = HotThemeStore.defaultDirectory()) {
         self.baseDirectory = baseDirectory
+        self.txRootURL = baseDirectory.appendingPathComponent(Self.txNamespaceName, isDirectory: true)
+        self.txStagingRootURL = txRootURL.appendingPathComponent("staging", isDirectory: true)
+        self.txBackupsRootURL = txRootURL.appendingPathComponent("backups", isDirectory: true)
         self.indexFileURL = baseDirectory.appendingPathComponent("installed_index.json")
+        self.indexBackupURL = txRootURL.appendingPathComponent("index.bak")
         try? FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: txStagingRootURL, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: txBackupsRootURL, withIntermediateDirectories: true)
+        recoverPendingTransactionsOnStartup()
         loadIndexFromDisk()
     }
 
@@ -322,37 +342,79 @@ public final class HotThemeStore: @unchecked Sendable {
             throw smokeErr
         }
 
-        // 2. Stage files cleanly into a temporary directory then swap atomically.
+        // 2. Stage files cleanly inside reserved `.tx/staging/<txId>` without touching targetDir.
         let fm = FileManager.default
-        let stagingDir = baseDirectory.appendingPathComponent(".stage_\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: stagingDir) }
+        let txId = UUID().uuidString
+        let stagingDir = txStagingRootURL.appendingPathComponent(txId, isDirectory: true)
+        let targetDir = themeDir(for: installId)
+        let backupDir = backupDir(for: installId)
+        do {
+            try fm.createDirectory(at: txStagingRootURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: txBackupsRootURL, withIntermediateDirectories: true)
+            try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+            try faultBeforeStagingWrite?()
+            try Data(txId.utf8).write(to: stagingDir.appendingPathComponent(Self.txIdFileName), options: .atomic)
+            let manifestBytes = try JSONEncoder().encode(manifest)
+            try manifestBytes.write(to: stagingDir.appendingPathComponent("theme.json"), options: .atomic)
+            try Data(parsed.swiftSource.utf8).write(to: stagingDir.appendingPathComponent("theme.swift"), options: .atomic)
+            if let cacheBytes = try? program.encodeCacheData() {
+                try cacheBytes.write(to: stagingDir.appendingPathComponent("program.fluxbc"), options: .atomic)
+            }
+            if let preview = parsed.previewData {
+                let ext = ImageHeaderInspector.inspect(preview)?.format ?? "jpg"
+                try preview.write(to: stagingDir.appendingPathComponent("preview.\(ext)"), options: .atomic)
+            }
+            if !parsed.assets.isEmpty {
+                let assetsDir = stagingDir.appendingPathComponent("assets", isDirectory: true)
+                try fm.createDirectory(at: assetsDir, withIntermediateDirectories: true)
+                for (spriteKey, item) in parsed.assets {
+                    let ext = (item.relativePath as NSString).pathExtension.lowercased()
+                    let safeExt = HotThemeQuota.allowedImageExtensions.contains(ext) ? ext : "png"
+                    try item.data.write(to: assetsDir.appendingPathComponent("\(spriteKey).\(safeExt)"), options: .atomic)
+                }
+            }
+        } catch {
+            try? fm.removeItem(at: stagingDir)
+            throw error
+        }
 
-        let manifestBytes = try JSONEncoder().encode(manifest)
-        try manifestBytes.write(to: stagingDir.appendingPathComponent("theme.json"), options: .atomic)
-        try Data(parsed.swiftSource.utf8).write(to: stagingDir.appendingPathComponent("theme.swift"), options: .atomic)
-        if let cacheBytes = try? program.encodeCacheData() {
-            try cacheBytes.write(to: stagingDir.appendingPathComponent("program.fluxbc"), options: .atomic)
-        }
-        if let preview = parsed.previewData {
-            let ext = ImageHeaderInspector.inspect(preview)?.format ?? "jpg"
-            try preview.write(to: stagingDir.appendingPathComponent("preview.\(ext)"), options: .atomic)
-        }
-        if !parsed.assets.isEmpty {
-            let assetsDir = stagingDir.appendingPathComponent("assets", isDirectory: true)
-            try fm.createDirectory(at: assetsDir, withIntermediateDirectories: true)
-            for (spriteKey, item) in parsed.assets {
-                let ext = (item.relativePath as NSString).pathExtension.lowercased()
-                let safeExt = HotThemeQuota.allowedImageExtensions.contains(ext) ? ext : "png"
-                try item.data.write(to: assetsDir.appendingPathComponent("\(spriteKey).\(safeExt)"), options: .atomic)
+        // 3. Atomically move existing targetDir into reserved `.tx/backups/<safeId>`.
+        // If backup fails, abort immediately without touching targetDir.
+        var movedOldToBackup = false
+        if fm.fileExists(atPath: targetDir.path) {
+            if fm.fileExists(atPath: backupDir.path) {
+                let committedTxId = lock.withLock { installedMap[installId]?.installTxId }
+                if isDirectoryCommitted(targetDir, expectedTxId: committedTxId) {
+                    try fm.removeItem(at: backupDir)
+                } else {
+                    try? fm.removeItem(at: stagingDir)
+                    throw CocoaError(.fileWriteFileExists)
+                }
+            }
+            do {
+                try faultBeforeBackupMove?()
+                try fm.moveItem(at: targetDir, to: backupDir)
+                movedOldToBackup = true
+            } catch {
+                try? fm.removeItem(at: stagingDir)
+                throw error
             }
         }
 
-        let targetDir = themeDir(for: installId)
-        if fm.fileExists(atPath: targetDir.path) {
-            try fm.removeItem(at: targetDir)
+        // 4. Atomically move stagingDir into targetDir. Roll back to backupDir on failure; never delete surviving backup if restore fails.
+        do {
+            try faultBeforeTargetMove?()
+            try fm.moveItem(at: stagingDir, to: targetDir)
+        } catch {
+            try? fm.removeItem(at: stagingDir)
+            if fm.fileExists(atPath: targetDir.path) {
+                try? fm.removeItem(at: targetDir)
+            }
+            if movedOldToBackup && fm.fileExists(atPath: backupDir.path) {
+                try? fm.moveItem(at: backupDir, to: targetDir)
+            }
+            throw error
         }
-        try fm.moveItem(at: stagingDir, to: targetDir)
 
         let record = InstalledHotTheme(
             installId: installId,
@@ -364,18 +426,61 @@ public final class HotThemeStore: @unchecked Sendable {
             commitSha: commitSha,
             sourceSha256: program.sourceSha256,
             installedAtEpochSec: Date().timeIntervalSince1970,
-            packageByteSize: parsed.totalPackageBytes
+            packageByteSize: parsed.totalPackageBytes,
+            installTxId: txId
         )
 
-        lock.withLock {
-            if installedMap[installId] == nil {
-                installedOrder.append(installId)
+        // 5. Commit index durably; on failure roll back in-memory state and restore backupDir -> targetDir.
+        do {
+            try lock.withLock {
+                let prevRecord = installedMap[installId]
+                let prevOrder = installedOrder
+                let prevInstance = runtimeInstances[installId]
+                let prevAssets = assetURLCache[installId]
+                let prevError = lastErrors[installId]
+
+                if prevRecord == nil {
+                    installedOrder.append(installId)
+                }
+                installedMap[installId] = record
+                runtimeInstances[installId] = instance
+                assetURLCache.removeValue(forKey: installId)
+                lastErrors.removeValue(forKey: installId)
+                do {
+                    try faultBeforeIndexCommit?()
+                    try saveIndexLockedThrowing()
+                } catch {
+                    installedOrder = prevOrder
+                    if let prevRecord {
+                        installedMap[installId] = prevRecord
+                    } else {
+                        installedMap.removeValue(forKey: installId)
+                    }
+                    if let prevInstance {
+                        runtimeInstances[installId] = prevInstance
+                    } else {
+                        runtimeInstances.removeValue(forKey: installId)
+                    }
+                    if let prevAssets {
+                        assetURLCache[installId] = prevAssets
+                    }
+                    if let prevError {
+                        lastErrors[installId] = prevError
+                    }
+                    throw error
+                }
             }
-            installedMap[installId] = record
-            runtimeInstances[installId] = instance
-            assetURLCache.removeValue(forKey: installId)
-            lastErrors.removeValue(forKey: installId)
-            saveIndexLocked()
+        } catch {
+            if fm.fileExists(atPath: targetDir.path) {
+                try? fm.removeItem(at: targetDir)
+            }
+            if movedOldToBackup && fm.fileExists(atPath: backupDir.path) {
+                try? fm.moveItem(at: backupDir, to: targetDir)
+            }
+            throw error
+        }
+        if movedOldToBackup && fm.fileExists(atPath: backupDir.path) {
+            try? fm.removeItem(at: backupDir)
         }
         onChange?(installId)
         return record
@@ -397,9 +502,88 @@ public final class HotThemeStore: @unchecked Sendable {
 
     // MARK: - Helpers
 
+    private func safeDirName(for installId: String) -> String {
+        installId.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
+    }
+
     private func themeDir(for installId: String) -> URL {
-        let safe = installId.replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "..", with: "_")
-        return baseDirectory.appendingPathComponent(safe, isDirectory: true)
+        baseDirectory.appendingPathComponent(safeDirName(for: installId), isDirectory: true)
+    }
+
+    internal func backupDir(for installId: String) -> URL {
+        txBackupsRootURL.appendingPathComponent(safeDirName(for: installId), isDirectory: true)
+    }
+
+    private func readDirectoryTxId(_ dir: URL) -> String? {
+        let marker = dir.appendingPathComponent(Self.txIdFileName)
+        guard let raw = try? String(contentsOf: marker, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func isDirectoryCommitted(_ dir: URL, expectedTxId: String?) -> Bool {
+        guard let expected = expectedTxId, !expected.isEmpty,
+              let actual = readDirectoryTxId(dir) else {
+            return false
+        }
+        return actual == expected
+    }
+
+    /// Recovers from interrupted theme replacements or index writes on startup.
+    /// Uses explicit transaction IDs (`<themeDir>/.install_tx_id` vs `installed_index.json.installTxId`)
+    /// and a reserved `.tx/` namespace so legitimate themes are never mistaken for backups and
+    /// same-source asset/manifest upgrades are never falsely treated as committed before index write.
+    private func recoverPendingTransactionsOnStartup() {
+        let fm = FileManager.default
+        // 1. Recover index if main index is missing but backup exists.
+        if !fm.fileExists(atPath: indexFileURL.path), fm.fileExists(atPath: indexBackupURL.path) {
+            try? fm.moveItem(at: indexBackupURL, to: indexFileURL)
+        }
+
+        // 2. Clean up orphaned staging directories inside reserved `.tx/staging/`.
+        if let staged = try? fm.contentsOfDirectory(at: txStagingRootURL, includingPropertiesForKeys: nil, options: []) {
+            for entry in staged {
+                try? fm.removeItem(at: entry)
+            }
+        }
+
+        // 3. Load committed index transaction IDs to distinguish committed vs uncommitted swaps.
+        var committedTxByDirName: [String: String?] = [:]
+        if let data = try? Data(contentsOf: indexFileURL),
+           let list = try? JSONDecoder().decode([InstalledHotTheme].self, from: data) {
+            for item in list {
+                committedTxByDirName[safeDirName(for: item.installId)] = item.installTxId
+            }
+        }
+
+        // 4. Recover backups inside reserved `.tx/backups/<safeId>`.
+        guard let backups = try? fm.contentsOfDirectory(
+            at: txBackupsRootURL,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: []
+        ) else { return }
+
+        for backupEntry in backups {
+            let targetName = backupEntry.lastPathComponent
+            let targetURL = baseDirectory.appendingPathComponent(targetName, isDirectory: true)
+            if !fm.fileExists(atPath: targetURL.path) {
+                // Process crashed after moving targetDir -> backupDir and before moving stagingDir -> targetDir.
+                // Never delete backupEntry if restore fails.
+                try? fm.moveItem(at: backupEntry, to: targetURL)
+            } else {
+                let committedTxId = committedTxByDirName[targetName] ?? nil
+                if isDirectoryCommitted(targetURL, expectedTxId: committedTxId) {
+                    // Transaction already committed to index; safe to remove old backup.
+                    try? fm.removeItem(at: backupEntry)
+                } else {
+                    // Transaction did NOT commit to index; roll back uncommitted targetDir and restore backupEntry.
+                    // Never delete backupEntry if restore fails.
+                    if (try? fm.removeItem(at: targetURL)) != nil {
+                        try? fm.moveItem(at: backupEntry, to: targetURL)
+                    }
+                }
+            }
+        }
     }
 
     private func loadIndexFromDisk() {
@@ -422,9 +606,35 @@ public final class HotThemeStore: @unchecked Sendable {
     }
 
     private func saveIndexLocked() {
+        try? saveIndexLockedThrowing()
+    }
+
+    private func saveIndexLockedThrowing() throws {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: indexFileURL.path, isDirectory: &isDir), isDir.boolValue {
+            throw CocoaError(.fileWriteUnknown)
+        }
         let list = installedOrder.compactMap { installedMap[$0] }
-        if let data = try? JSONEncoder().encode(list) {
-            try? data.write(to: indexFileURL, options: .atomic)
+        let data = try JSONEncoder().encode(list)
+        let hadIndex = fm.fileExists(atPath: indexFileURL.path)
+        if hadIndex {
+            if fm.fileExists(atPath: indexBackupURL.path) {
+                try? fm.removeItem(at: indexBackupURL)
+            }
+            try? fm.copyItem(at: indexFileURL, to: indexBackupURL)
+        }
+        do {
+            try data.write(to: indexFileURL, options: .atomic)
+            if fm.fileExists(atPath: indexBackupURL.path) {
+                try? fm.removeItem(at: indexBackupURL)
+            }
+        } catch {
+            // Preserve indexBackupURL if indexFileURL is missing; never delete the only surviving backup.
+            if !fm.fileExists(atPath: indexFileURL.path), fm.fileExists(atPath: indexBackupURL.path) {
+                try? fm.moveItem(at: indexBackupURL, to: indexFileURL)
+            }
+            throw error
         }
     }
 

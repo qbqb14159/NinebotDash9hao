@@ -705,8 +705,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             case "fix_age", "time_order", "position_jump", "system_speed", "speed_accuracy":
                 lastValidLocation = nil
             default:
-                if let travel, acc <= 35, travel >= 1.2, travel <= 120,
-                   let window, window > 0, travel / window * 3.6 <= OdometerCalibrationConstants.maxPlausibleGpsSpeedKmh {
+                if decision.reason == "ok", let travel, acc <= 35, travel >= 1.2, travel <= 120,
+                   let window, window > 0, window <= 3,
+                   travel / window * 3.6 <= OdometerCalibrationConstants.maxPlausibleGpsSpeedKmh {
                     tripDistanceMeters += travel
                 }
                 lastValidLocation = loc

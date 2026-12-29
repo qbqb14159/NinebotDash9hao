@@ -257,6 +257,9 @@ public struct InstalledHotTheme: Codable, Equatable, Sendable, Identifiable {
     public let sourceSha256: String
     public let installedAtEpochSec: Double
     public let packageByteSize: Int
+    /// Optional monotonic/UUID transaction identifier paired with `<themeDir>/.install_tx_id`
+    /// for crash-safe commit verification (nil on legacy records).
+    public let installTxId: String?
 
     public var id: String { installId }
 
@@ -270,7 +273,8 @@ public struct InstalledHotTheme: Codable, Equatable, Sendable, Identifiable {
         commitSha: String? = nil,
         sourceSha256: String,
         installedAtEpochSec: Double,
-        packageByteSize: Int
+        packageByteSize: Int,
+        installTxId: String? = nil
     ) {
         self.installId = installId
         self.manifest = manifest
@@ -282,6 +286,7 @@ public struct InstalledHotTheme: Codable, Equatable, Sendable, Identifiable {
         self.sourceSha256 = sourceSha256
         self.installedAtEpochSec = installedAtEpochSec
         self.packageByteSize = packageByteSize
+        self.installTxId = installTxId
     }
 }
 

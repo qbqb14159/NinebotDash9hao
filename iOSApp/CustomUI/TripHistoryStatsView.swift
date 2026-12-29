@@ -743,7 +743,7 @@ struct TripVehicleExtensionsView: View {
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 80)
                     Button("添加") {
-                        let km = Double(newMaintInterval) ?? 1000
+                        let km = RideMaintenanceReminder.sanitizedIntervalKm(Double(newMaintInterval) ?? 1000)
                         extStore.addMaintenanceReminder(title: newMaintTitle, intervalKm: km, currentCumulativeKm: cumulativeKm, notes: "")
                         newMaintTitle = ""
                         showAddMaint = false
@@ -767,7 +767,7 @@ struct TripVehicleExtensionsView: View {
                     ProgressView(value: prog)
                         .tint(rem <= 0 ? .red : (rem < 150 ? .orange : .blue))
                     HStack {
-                        Text(item.notes.isEmpty ? "周期 \(Int(item.intervalKm)) km" : item.notes)
+                        Text(item.notes.isEmpty ? String(format: "周期 %.0f km", RideMaintenanceReminder.sanitizedIntervalKm(item.intervalKm)) : item.notes)
                             .font(.caption2).foregroundStyle(.secondary)
                         Spacer()
                         Button("标记已保养") {
@@ -803,8 +803,9 @@ private struct MultiTripFootprintMapView: UIViewRepresentable {
     }
 
     func updateUIView(_ mapView: MKMapView, context: Context) {
-        guard context.coordinator.lastTripCount != trips.count else { return }
-        context.coordinator.lastTripCount = trips.count
+        let signature = trips.map { "\($0.id)|\($0.summary.updatedAt ?? $0.summary.endedAt)|\($0.trackPoints.count)" }
+        guard context.coordinator.lastTripSignature != signature else { return }
+        context.coordinator.lastTripSignature = signature
         mapView.removeOverlays(mapView.overlays)
 
         var unionRect = MKMapRect.null
@@ -833,7 +834,7 @@ private struct MultiTripFootprintMapView: UIViewRepresentable {
     }
 
     final class Coordinator: NSObject, MKMapViewDelegate {
-        var lastTripCount = -1
+        var lastTripSignature: [String] = []
         func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
             if let poly = overlay as? MKPolyline {
                 let r = MKPolylineRenderer(polyline: poly)

@@ -527,6 +527,59 @@ object BackupRestorePreviewEngine {
             val sc = parsed.sidecars[trip.id]
             val mks = markersByTripId[trip.id].orEmpty()
             val localTrip = localById[trip.id]
+            if (localTrip == null && parsed.detectedFormat == "gpx") {
+                val legacyId = GpxDeterministicFingerprint.legacyV1SessionIdFromTrackPoints(trip.trackPoints)
+                val legacyTrip = if (legacyId != null && legacyId != trip.id) localById[legacyId] else null
+                if (legacyTrip != null && GpxDeterministicFingerprint.matchesSameTrajectory(trip, legacyTrip)) {
+                    exactDuplicates.add(
+                        BackupPreviewItem(
+                            id = trip.id,
+                            indexInBackup = entry.index,
+                            category = BackupPreviewCategory.EXACT_DUPLICATE,
+                            trip = trip,
+                            estimatedBytes = entry.estimatedBytes,
+                            reason = "与本地旧版 GPX 记录轨迹完全一致",
+                            sidecar = sc,
+                            manualMarkers = mks
+                        )
+                    )
+                    continue
+                }
+            }
+            if (localTrip == null && parsed.detectedFormat == "csv") {
+                val segCount = max(1, trip.segments?.size ?: 1)
+                val legacyCandidates = LinkedHashSet<String>()
+                // 1. Legacy Android CSV ID format: "${pts.size}|$startedAt|$endedAt|$segCount"
+                legacyCandidates.add(
+                    "csv-${GpxDeterministicFingerprint.fnv1a64Hex("${trip.trackPoints.size}|${trip.summary.startedAt}|${trip.summary.endedAt}|$segCount")}"
+                )
+                // 2. Legacy iOS CSV ID format: "${legacyV1GpxId}|$segCount"
+                GpxDeterministicFingerprint.legacyV1SessionIdFromTrackPoints(trip.trackPoints)?.let { legacyGpxId ->
+                    legacyCandidates.add("csv-${GpxDeterministicFingerprint.fnv1a64Hex("$legacyGpxId|$segCount")}")
+                }
+                val matchedLegacy = legacyCandidates.firstNotNullOfOrNull { candId ->
+                    if (candId == trip.id) null
+                    else localById[candId]?.takeIf { existing ->
+                        max(1, existing.segments?.size ?: 1) == segCount &&
+                            GpxDeterministicFingerprint.matchesSameTrajectory(trip, existing)
+                    }
+                }
+                if (matchedLegacy != null) {
+                    exactDuplicates.add(
+                        BackupPreviewItem(
+                            id = trip.id,
+                            indexInBackup = entry.index,
+                            category = BackupPreviewCategory.EXACT_DUPLICATE,
+                            trip = trip,
+                            estimatedBytes = entry.estimatedBytes,
+                            reason = "与本地旧版 CSV 记录轨迹完全一致",
+                            sidecar = sc,
+                            manualMarkers = mks
+                        )
+                    )
+                    continue
+                }
+            }
             val isDeleted = trip.id in deletedIds
 
             localSnapshots[trip.id] = BackupLocalItemSnapshot(
@@ -2148,7 +2201,7 @@ object BackupRestorePreviewEngine {
                     latitude = lat,
                     longitude = lon,
                     altitudeMeters = optD(altIdx) ?: 0.0,
-                    speedKmh = optD(speedIdx) ?: 0.0,
+                    speedKmh = optD(speedIdx)?.takeIf { it >= 0.0 } ?: -1.0,
                     powerWatts = optD(powerIdx),
                     cellDeltaMv = optI(deltaIdx),
                     voltageV = optD(voltIdx),
@@ -2187,7 +2240,17 @@ object BackupRestorePreviewEngine {
         val durationSec = max(1.0, activeDurationSec)
         val distKm = distMeters / 1000.0
         val avgSpeed = (distKm / durationSec) * 3600.0
-        val tripId = "csv-${GpxDeterministicFingerprint.fnv1a64Hex("${pts.size}|$startedAt|$endedAt|${segIds.distinct().size}")}"
+        val segmentDescriptors = TripSegmentDescriptor.buildFromSegmentIds(pts, segIds)
+        val segmentRunCount = segmentDescriptors?.size ?: 1
+        val fpPoints = pts.map { pt ->
+            GpxDeterministicFingerprint.Point(
+                latitude = pt.latitude,
+                longitude = pt.longitude,
+                altitudeMeters = pt.altitudeMeters,
+                timestamp = pt.timestamp
+            )
+        }
+        val tripId = "csv-${GpxDeterministicFingerprint.fnv1a64Hex("${GpxDeterministicFingerprint.sessionId(fpPoints)}|$segmentRunCount")}"
         val summary = CustomTripArchiveSummary(
             id = tripId,
             startedAt = startedAt,
@@ -2208,7 +2271,6 @@ object BackupRestorePreviewEngine {
             note = fileName?.let { "CSV 导入：$it" } ?: "CSV 导入",
             updatedAt = endedAt
         )
-        val segmentDescriptors = TripSegmentDescriptor.buildFromSegmentIds(pts, segIds)
         return Result.success(
             RecordedTrip(
                 schemaVersion = RecordedTrip.CURRENT_SCHEMA_VERSION,

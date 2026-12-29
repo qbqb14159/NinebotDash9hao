@@ -258,7 +258,11 @@ class JBDBMSDriver : BMSDriver {
             detectedKind = BMSKind.JBD,
             detectedProtocolLabel = label,
             lastUpdatedMs = nowWallMs,
-            lastUpdatedUptimeSec = uptimeSec
+            lastUpdatedUptimeSec = uptimeSec,
+            powerUpdatedUptimeSec = uptimeSec,
+            socUpdatedUptimeSec = uptimeSec,
+            remainingCapacityUpdatedUptimeSec = uptimeSec,
+            isRemainingCapacityDerivedFromSoc = false
         ).withRefreshedDerivedMetrics()
     }
 
@@ -279,6 +283,7 @@ class JBDBMSDriver : BMSDriver {
         if (cells.isEmpty()) return null
         return telemetry.copy(
             cellVoltagesVolts = cells,
+            cellDeltaSampleTimestamp = nowWallMs / 1000.0,
             cellCount = telemetry.cellCount ?: cells.size,
             detectedKind = BMSKind.JBD,
             lastUpdatedMs = nowWallMs,

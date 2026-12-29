@@ -1311,7 +1311,7 @@ private final class RenderPipeline {
                 if case .connected(let name) = bmsStateSnapshot { return name }
                 return curBmsCfg.deviceNameHint.isEmpty ? nil : curBmsCfg.deviceNameHint
             }()
-            let allowXiaohaBgHold = !curForeground && (curStreaming || bleTransport.isXiaohaBackgroundScanRestricted)
+            let allowXiaohaBgHold = curStreaming && !curForeground && bleTransport.isXiaohaBackgroundScanRestricted
             resolvedBat = batteryResolver.resolve(
                 isDemoMode: false,
                 demoPercent: nil,
@@ -3138,7 +3138,12 @@ final class DashboardController: ObservableObject {
         hasTriggeredInitialUpdateCheck = true
         isCheckingForUpdates = true
         updateStatusText = "正在检查新版本…"
-        let currentVer = currentAppShortVersion
+        let injectedCustomTag = Bundle.main.object(forInfoDictionaryKey: "CustomReleaseTag") as? String
+        let currentVer = AppUpdateChecker.resolveEffectiveCurrentVersion(
+            customReleaseTag: injectedCustomTag,
+            fallbackVersion: currentAppShortVersion
+        )
+        let displayCurrentVer = (currentVer.hasPrefix("v") || currentVer.hasPrefix("V")) ? currentVer : "v\(currentVer)"
 
         Task { [weak self] in
             let result = await AppUpdateChecker.checkLatestRelease(currentVersion: currentVer)
@@ -3154,7 +3159,7 @@ final class DashboardController: ObservableObject {
                         }
                         self.updateStatusText = "发现新版本 \(latest.tagName)"
                         self.appendLog(
-                            "发现新版本 \(latest.tagName)（当前 v\(currentVer)，源：\(latest.sourceName)），请前往 GitHub 下载：\(latest.releaseURL)",
+                            "发现新版本 \(latest.tagName)（当前 \(displayCurrentVer)，源：\(latest.sourceName)），请前往 GitHub 下载：\(latest.releaseURL)",
                             category: "UPD"
                         )
                         UpdateNotificationManager.shared.postUpdateNotification(
@@ -3165,7 +3170,7 @@ final class DashboardController: ObservableObject {
                     } else {
                         self.updateStatusText = "已是最新版本 \(latest.tagName)"
                         self.appendLog(
-                            "版本检测完成（\(latest.sourceName)）：当前 v\(currentVer)，Git 最新 \(latest.tagName)（已是最新）",
+                            "版本检测完成（\(latest.sourceName)）：当前 \(displayCurrentVer)，Git 最新 \(latest.tagName)（已是最新）",
                             category: "UPD"
                         )
                     }

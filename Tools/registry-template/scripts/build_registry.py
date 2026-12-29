@@ -187,6 +187,12 @@ def collect_theme_entry(
             if ap not in selected_rel_paths:
                 selected_rel_paths.append(ap)
         preview_rel = m.get("preview")
+        if isinstance(preview_rel, str):
+            preview_rel = preview_rel.strip() or None
+        if not preview_rel:
+            preview_rel = next((p for p in ("preview.jpg", "preview.jpeg", "preview.png", "preview.webp") if p in all_files), None)
+        if preview_rel and preview_rel not in all_files:
+            raise ValueError(f"Declared preview file missing: {preview_rel}")
         if preview_rel and preview_rel in all_files and preview_rel not in selected_rel_paths:
             selected_rel_paths.append(preview_rel)
     else:
@@ -261,9 +267,10 @@ def collect_theme_entry(
             dims = inspect_image_dims(data)
             if not dims or dims[0] > MAX_IMAGE_DIM or dims[1] > MAX_IMAGE_DIM:
                 raise ValueError(f"Invalid image dimensions: {rel} -> {dims}")
-            total_rgba += dims[0] * dims[1] * 4
-            if total_rgba > MAX_RGBA_BYTES:
-                raise ValueError("Total decoded image RGBA budget exceeds 24 MiB")
+            if rel != preview_rel:
+                total_rgba += dims[0] * dims[1] * 4
+                if total_rgba > MAX_RGBA_BYTES:
+                    raise ValueError("Total decoded image RGBA budget exceeds 24 MiB")
         pkg_bytes += len(data)
         file_digests.append({
             "path": rel,

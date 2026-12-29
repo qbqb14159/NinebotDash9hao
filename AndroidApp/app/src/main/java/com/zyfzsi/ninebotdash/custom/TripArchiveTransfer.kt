@@ -426,6 +426,35 @@ object TripArchiveTransfer {
                 }
 
                 is TripFileReadOutcome.NotFound -> {
+                    if (detectedFormat == "gpx") {
+                        val legacyId = GpxDeterministicFingerprint.legacyV1SessionIdFromTrackPoints(trip.trackPoints)
+                        if (legacyId != null && legacyId != trip.id) {
+                            val legacyOutcome = store.findValidFormalTrip(legacyId)
+                            if (legacyOutcome is TripFileReadOutcome.Valid &&
+                                GpxDeterministicFingerprint.matchesSameTrajectory(trip, legacyOutcome.value)
+                            ) {
+                                if (allowOverwrite) {
+                                    if (bindingState.currentEpoch() != initialBinding.epoch) {
+                                        failedCount += 1
+                                        errors.add("导入期间同步文件夹已切换或解绑，已中止写入($legacyId)")
+                                        break
+                                    }
+                                    try {
+                                        val updatedLegacy = trip.copy(summary = trip.summary.copy(id = legacyId))
+                                        store.save(updatedLegacy, bypassMinimumDistance = true)
+                                        updatedCount += 1
+                                        importedIds.add(legacyId)
+                                    } catch (t: Throwable) {
+                                        failedCount += 1
+                                        errors.add("更新行程失败($legacyId): ${t.message ?: t.javaClass.simpleName}")
+                                    }
+                                } else {
+                                    skippedDuplicateCount += 1
+                                }
+                                continue
+                            }
+                        }
+                    }
                     if (bindingState.currentEpoch() != initialBinding.epoch) {
                         failedCount += 1
                         errors.add("导入期间同步文件夹已切换或解绑，已中止写入(${trip.id})")
@@ -670,7 +699,7 @@ private object GpxTripParser {
         fileName: String?
     ): RecordedTrip {
         val fallbackStart = System.currentTimeMillis() / 1000.0 - rawPoints.size
-        val baseStart = rawPoints.firstOrNull()?.time ?: fallbackStart
+        val resolvedTimestamps = resolveTimestamps(rawPoints.map { it.time }, fallbackStart)
 
         val trackPoints = ArrayList<TripTrackPoint>(rawPoints.size)
         var totalDistanceMeters = 0.0
@@ -691,7 +720,7 @@ private object GpxTripParser {
         var hasPrev = false
 
         rawPoints.forEachIndexed { idx, raw ->
-            val ts = raw.time ?: (baseStart + idx.toDouble())
+            val ts = resolvedTimestamps[idx]
             if (prevSegmentIndex != null && prevSegmentIndex != raw.segmentIndex) {
                 hasPrev = false
                 elevAccumulator.breakContinuity()
@@ -775,7 +804,7 @@ private object GpxTripParser {
                 GpxDeterministicFingerprint.Point(
                     latitude = pt.lat,
                     longitude = pt.lon,
-                    altitudeMeters = pt.ele,
+                    altitudeMeters = if (pt.hasEle) pt.ele else null,
                     timestamp = pt.time
                 )
             }
@@ -835,6 +864,52 @@ private object GpxTripParser {
         )
     }
 
+    private fun resolveTimestamps(rawTimes: List<Double?>, fallbackStart: Double): DoubleArray {
+        val out = DoubleArray(rawTimes.size)
+        if (rawTimes.isEmpty()) return out
+        val firstTimedIdx = rawTimes.indexOfFirst { it != null && it.isFinite() }
+        if (firstTimedIdx < 0) {
+            for (i in rawTimes.indices) out[i] = fallbackStart + i.toDouble()
+            return out
+        }
+        val firstTime = rawTimes[firstTimedIdx]!!
+        for (i in 0 until firstTimedIdx) {
+            out[i] = firstTime - (firstTimedIdx - i).toDouble()
+        }
+        var lastTimedIdx = firstTimedIdx
+        out[firstTimedIdx] = firstTime
+        var i = firstTimedIdx + 1
+        while (i < rawTimes.size) {
+            val t = rawTimes[i]
+            if (t != null && t.isFinite()) {
+                out[i] = t
+                lastTimedIdx = i
+                i += 1
+            } else {
+                var nextTimedIdx = i + 1
+                while (nextTimedIdx < rawTimes.size) {
+                    val nt = rawTimes[nextTimedIdx]
+                    if (nt != null && nt.isFinite()) break
+                    nextTimedIdx += 1
+                }
+                val prevTime = out[lastTimedIdx]
+                val nextTime = if (nextTimedIdx < rawTimes.size) rawTimes[nextTimedIdx] else null
+                if (nextTime != null && nextTime.isFinite() && nextTime > prevTime) {
+                    val span = (nextTimedIdx - lastTimedIdx).toDouble()
+                    for (j in i until nextTimedIdx) {
+                        out[j] = prevTime + (nextTime - prevTime) * (j - lastTimedIdx).toDouble() / span
+                    }
+                } else {
+                    for (j in i until nextTimedIdx) {
+                        out[j] = prevTime + (j - lastTimedIdx).toDouble()
+                    }
+                }
+                i = nextTimedIdx
+            }
+        }
+        return out
+    }
+
     private fun walkElements(parent: Element, visitor: (Element) -> Unit) {
         val children = parent.childNodes
         for (i in 0 until children.length) {
@@ -890,44 +965,77 @@ object GpxDeterministicFingerprint {
     data class Point(
         val latitude: Double,
         val longitude: Double,
-        val altitudeMeters: Double = 0.0,
+        val altitudeMeters: Double? = null,
         val timestamp: Double? = null
     )
 
+    private fun formatFixedHalfEven(value: Double, decimals: Int): String {
+        val clean = if (!value.isFinite() || value == 0.0) 0.0 else value
+        return java.math.BigDecimal.valueOf(clean)
+            .setScale(decimals, java.math.RoundingMode.HALF_EVEN)
+            .toPlainString()
+    }
+
     fun sessionId(points: List<Point>): String {
         if (points.isEmpty()) {
-            return "gpx-${fnv1a64Hex("v2|n=0|")}"
+            return "gpx-empty"
         }
-        val allTimed = points.all { it.timestamp != null && it.timestamp.isFinite() }
-        val raw = if (allTimed) {
-            val first = points.first()
-            val startedAt = first.timestamp!!
-            val endedAt = max(startedAt, points.last().timestamp!!)
-            String.format(
-                Locale.US,
-                "%.5f_%.5f_%.0f_%.0f_%d",
-                first.latitude,
-                first.longitude,
-                startedAt,
-                endedAt,
-                points.size
-            )
-        } else {
-            buildString(points.size * 36 + 16) {
-                append("v2|n=").append(points.size).append('|')
-                points.forEachIndexed { idx, pt ->
-                    if (idx > 0) append(';')
-                    val safeLat = if (pt.latitude.isFinite()) pt.latitude else 0.0
-                    val safeLon = if (pt.longitude.isFinite()) pt.longitude else 0.0
-                    val safeEle = if (pt.altitudeMeters.isFinite()) pt.altitudeMeters else 0.0
-                    val timeStr = pt.timestamp?.takeIf { it.isFinite() }?.let {
-                        String.format(Locale.US, "%.3f", it)
-                    } ?: ""
-                    append(String.format(Locale.US, "%.5f,%.5f,%.1f,%s", safeLat, safeLon, safeEle, timeStr))
-                }
+        val raw = buildString(points.size * 36 + 16) {
+            append("v2|n=").append(points.size).append('|')
+            points.forEachIndexed { idx, pt ->
+                if (idx > 0) append(';')
+                val latStr = formatFixedHalfEven(pt.latitude, 5)
+                val lonStr = formatFixedHalfEven(pt.longitude, 5)
+                val eleStr = pt.altitudeMeters?.takeIf { it.isFinite() }?.let { formatFixedHalfEven(it, 1) } ?: ""
+                val timeStr = pt.timestamp?.takeIf { it.isFinite() }?.let { formatFixedHalfEven(it, 3) } ?: ""
+                append(latStr).append(',').append(lonStr).append(',').append(eleStr).append(',').append(timeStr)
             }
         }
         return "gpx-${fnv1a64Hex(raw)}"
+    }
+
+    fun legacyV1SessionId(points: List<Point>): String? {
+        if (points.isEmpty()) return null
+        if (!points.all { it.timestamp != null && it.timestamp.isFinite() }) return null
+        val first = points.first()
+        val startedAt = first.timestamp!!
+        val endedAt = max(startedAt, points.last().timestamp!!)
+        val legacy = String.format(
+            Locale.US,
+            "%.5f_%.5f_%.0f_%.0f_%d",
+            first.latitude,
+            first.longitude,
+            startedAt,
+            endedAt,
+            points.size
+        )
+        return "gpx-${fnv1a64Hex(legacy)}"
+    }
+
+    fun legacyV1SessionIdFromTrackPoints(points: List<TripTrackPoint>): String? {
+        return legacyV1SessionId(
+            points.map {
+                Point(
+                    latitude = it.latitude,
+                    longitude = it.longitude,
+                    altitudeMeters = it.altitudeMeters,
+                    timestamp = it.timestamp
+                )
+            }
+        )
+    }
+
+    fun matchesSameTrajectory(a: RecordedTrip, b: RecordedTrip): Boolean {
+        if (a.trackPoints.size != b.trackPoints.size || a.trackPoints.isEmpty()) return false
+        for (i in a.trackPoints.indices) {
+            val pa = a.trackPoints[i]
+            val pb = b.trackPoints[i]
+            if (abs(pa.latitude - pb.latitude) > 1e-5) return false
+            if (abs(pa.longitude - pb.longitude) > 1e-5) return false
+            if (abs(pa.altitudeMeters - pb.altitudeMeters) > 0.15) return false
+            if (abs(pa.timestamp - pb.timestamp) > 0.002) return false
+        }
+        return true
     }
 
     internal fun fnv1a64Hex(input: String): String {

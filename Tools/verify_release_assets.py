@@ -321,7 +321,7 @@ def match_paired_release_assets(
 
 
 def parse_sha256_file(sha_path: Path, expected_artifact_name: str) -> str:
-    """Parse `<64-hex>  <exact_paired_filename>` (also tolerating `dist/<exact_paired_filename>` from shasum)."""
+    """Parse `<64-hex>  <exact_paired_filename>` (no `dist/` directory prefix allowed)."""
     raw = sha_path.read_text(encoding="utf-8", errors="strict").strip()
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     if len(lines) != 1:
@@ -333,7 +333,6 @@ def parse_sha256_file(sha_path: Path, expected_artifact_name: str) -> str:
     listed_name = m.group(2).strip()
     allowed_names = {
         expected_artifact_name,
-        f"dist/{expected_artifact_name}",
         f"./{expected_artifact_name}",
     }
     if listed_name not in allowed_names:

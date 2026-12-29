@@ -128,10 +128,11 @@ class JikongBMSDriver : BMSDriver {
         if (startOff >= chunk.size) return telemetry to BMSDecodeResult()
         val incoming = if (startOff == 0) chunk else chunk.copyOfRange(startOff, chunk.size)
 
+        // Preserve 1-3 byte partial buffers so a 4-byte header split across BLE notifications is not dropped.
         val startsWithRsp = incoming.size >= 4 && matchesPrefix(incoming, 0, RESPONSE_HEADER)
         val startsWithCmd = incoming.size >= 4 && matchesPrefix(incoming, 0, COMMAND_HEADER)
         if ((frameBuffer.size >= FRAME_LENGTH && (startsWithRsp || startsWithCmd)) ||
-            (frameBuffer.isNotEmpty() && !(frameBuffer.size >= 4 && matchesPrefix(frameBuffer, 0, RESPONSE_HEADER)))
+            (frameBuffer.size >= 4 && !matchesPrefix(frameBuffer, 0, RESPONSE_HEADER))
         ) {
             frameBuffer = ByteArray(0)
         }

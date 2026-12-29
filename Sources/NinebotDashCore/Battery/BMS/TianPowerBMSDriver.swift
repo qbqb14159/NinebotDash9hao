@@ -129,6 +129,8 @@ public final class TianPowerBMSDriver: BMSDriver {
                 telemetry.detectedProtocolLabel = "天邦达 TianPower"
                 telemetry.lastUpdatedAt = now
                 telemetry.lastUpdatedUptime = uptime
+                telemetry.powerUpdatedUptime = uptime
+                telemetry.socUpdatedUptime = uptime
                 telemetry.refreshDerivedMetrics()
 
                 result.validFrames += 1
@@ -154,13 +156,15 @@ public final class TianPowerBMSDriver: BMSDriver {
                 telemetry.detectedProtocolLabel = "天邦达 TianPower"
                 telemetry.lastUpdatedAt = now
                 telemetry.lastUpdatedUptime = uptime
+                telemetry.remainingCapacityUpdatedUptime = uptime
+                telemetry.isRemainingCapacityDerivedFromSoc = false
 
                 result.validFrames += 1
                 result.telemetryUpdated = true
                 result.detectedKind = .tianpower
                 result.protocolLabel = telemetry.detectedProtocolLabel
             default:
-                result.validFrames += 1
+                result.droppedBytes += frame.count
             }
         }
 

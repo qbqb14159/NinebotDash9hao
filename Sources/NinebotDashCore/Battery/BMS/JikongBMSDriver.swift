@@ -133,11 +133,12 @@ public final class JikongBMSDriver: BMSDriver {
         }
         guard !bytes.isEmpty else { return BMSDecodeResult() }
 
-        // Start of a new response frame (`55 AA EB 90`) or command echo/ready ACK (`AA 55 90 EB`)
+        // Start of a new response frame (`55 AA EB 90`) or command echo/ready ACK (`AA 55 90 EB`).
+        // Preserve 1-3 byte partial buffers so a 4-byte header split across BLE notifications is not dropped.
         let startsWithRsp = bytes.count >= 4 && Array(bytes[0..<4]) == Self.responseHeader
         let startsWithCmd = bytes.count >= 4 && Array(bytes[0..<4]) == Self.commandHeader
         if (frameBuffer.count >= Self.frameLength && (startsWithRsp || startsWithCmd))
-            || (!frameBuffer.isEmpty && !(frameBuffer.count >= 4 && Array(frameBuffer[0..<4]) == Self.responseHeader)) {
+            || (frameBuffer.count >= 4 && Array(frameBuffer[0..<4]) != Self.responseHeader) {
             frameBuffer.removeAll(keepingCapacity: true)
         }
 

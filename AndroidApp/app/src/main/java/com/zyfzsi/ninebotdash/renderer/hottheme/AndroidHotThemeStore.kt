@@ -20,8 +20,18 @@ import java.util.UUID
 class AndroidHotThemeStore(private val baseDir: File) {
     constructor(context: Context) : this(File(context.applicationContext.filesDir, "hot_themes"))
 
+    companion object {
+        private const val TX_NAMESPACE_NAME = ".tx"
+        private const val TX_ID_FILE_NAME = ".install_tx_id"
+    }
+
     private val lock = Any()
+    private val txRootDir = File(baseDir, TX_NAMESPACE_NAME)
+    private val txStagingRootDir = File(txRootDir, "staging")
+    private val txBackupsRootDir = File(txRootDir, "backups")
     private val indexFile = File(baseDir, "installed_index.json")
+    private val indexBackupFile = File(txRootDir, "index.bak")
+    private val indexTmpFile = File(txRootDir, "index.tmp")
     private val installedMap = LinkedHashMap<String, InstalledHotTheme>()
     private val installedOrder = ArrayList<String>()
     private val runtimeInstances = HashMap<String, FluxModuleInstance>()
@@ -30,8 +40,17 @@ class AndroidHotThemeStore(private val baseDir: File) {
 
     var onChange: ((String) -> Unit)? = null
 
+    /** Optional test-only fault hooks for transactional failure & crash-recovery verification. */
+    internal var faultBeforeStagingWrite: (() -> Unit)? = null
+    internal var faultBeforeBackupMove: (() -> Unit)? = null
+    internal var faultBeforeTargetMove: (() -> Unit)? = null
+    internal var faultBeforeIndexCommit: (() -> Unit)? = null
+
     init {
         baseDir.mkdirs()
+        txStagingRootDir.mkdirs()
+        txBackupsRootDir.mkdirs()
+        recoverPendingTransactionsOnStartup()
         loadIndexFromDisk()
     }
 
@@ -207,9 +226,20 @@ class AndroidHotThemeStore(private val baseDir: File) {
         )
         if (smokeErr != null) throw smokeErr
 
-        val stagingDir = File(baseDir, ".stage_${UUID.randomUUID()}")
-        stagingDir.mkdirs()
+        val txId = UUID.randomUUID().toString()
+        val stagingDir = File(txStagingRootDir, txId)
+        val targetDir = themeDir(installId)
+        val backupDir = backupDir(installId)
+
+        // Phase 1: Stage new files inside reserved `.tx/staging/<txId>` without touching targetDir.
         try {
+            txStagingRootDir.mkdirs()
+            txBackupsRootDir.mkdirs()
+            if (!stagingDir.mkdirs() && !stagingDir.isDirectory) {
+                throw java.io.IOException("Failed to create staging directory: ${stagingDir.absolutePath}")
+            }
+            faultBeforeStagingWrite?.invoke()
+            File(stagingDir, TX_ID_FILE_NAME).writeText(txId, Charsets.UTF_8)
             File(stagingDir, "theme.json").writeText(MiniJson.stringify(manifest.toJsonMap()), Charsets.UTF_8)
             File(stagingDir, "theme.swift").writeText(parsed.swiftSource, Charsets.UTF_8)
             parsed.previewData?.let { prev ->
@@ -224,15 +254,48 @@ class AndroidHotThemeStore(private val baseDir: File) {
                     File(assetsDir, "$spriteKey.$safeExt").writeBytes(asset.data)
                 }
             }
+        } catch (t: Throwable) {
+            stagingDir.deleteRecursively()
+            throw t
+        }
 
-            val targetDir = themeDir(installId)
-            if (targetDir.exists()) targetDir.deleteRecursively()
-            if (!stagingDir.renameTo(targetDir)) {
-                stagingDir.copyRecursively(targetDir, overwrite = true)
+        // Phase 2: Atomically move existing targetDir into reserved `.tx/backups/<safeId>`.
+        // Never downgrade to non-atomic copy+delete; abort immediately without touching targetDir on failure.
+        var movedOldToBackup = false
+        if (targetDir.exists()) {
+            if (backupDir.exists()) {
+                val committedTxId = synchronized(lock) { installedMap[installId]?.installTxId }
+                if (isDirectoryCommitted(targetDir, committedTxId)) {
+                    backupDir.deleteRecursively()
+                } else {
+                    stagingDir.deleteRecursively()
+                    throw java.io.IOException("Existing unrecovered backup present for $installId")
+                }
+            }
+            try {
+                faultBeforeBackupMove?.invoke()
+                if (!targetDir.renameTo(backupDir)) {
+                    throw java.io.IOException("Atomic move failed moving targetDir to backupDir: ${targetDir.absolutePath}")
+                }
+                movedOldToBackup = true
+            } catch (t: Throwable) {
                 stagingDir.deleteRecursively()
+                throw t
+            }
+        }
+
+        // Phase 3: Atomically move stagingDir -> targetDir.
+        // Never downgrade to non-atomic copy+delete; on failure restore backupDir atomically without deleting surviving backup.
+        try {
+            faultBeforeTargetMove?.invoke()
+            if (!stagingDir.renameTo(targetDir)) {
+                throw java.io.IOException("Atomic move failed moving stagingDir to targetDir: ${targetDir.absolutePath}")
             }
         } catch (t: Throwable) {
             stagingDir.deleteRecursively()
+            if (movedOldToBackup && !targetDir.exists() && backupDir.exists()) {
+                restoreBackupDirAtomically(backupDir, targetDir)
+            }
             throw t
         }
 
@@ -246,15 +309,46 @@ class AndroidHotThemeStore(private val baseDir: File) {
             commitSha = commitSha,
             sourceSha256 = program.sourceSha256,
             installedAtEpochSec = System.currentTimeMillis() / 1000.0,
-            packageByteSize = parsed.totalPackageBytes
+            packageByteSize = parsed.totalPackageBytes,
+            installTxId = txId
         )
-        synchronized(lock) {
-            if (!installedMap.containsKey(installId)) installedOrder.add(installId)
-            installedMap[installId] = record
-            runtimeInstances[installId] = instance
-            assetFileCache.remove(installId)
-            lastErrors.remove(installId)
-            saveIndexLocked()
+
+        // Phase 4: Commit index durably; roll back in-memory state and atomically restore backupDir on failure.
+        try {
+            synchronized(lock) {
+                val prevRecord = installedMap[installId]
+                val prevOrder = ArrayList(installedOrder)
+                val prevInstance = runtimeInstances[installId]
+                val prevAssets = assetFileCache[installId]
+                val prevError = lastErrors[installId]
+
+                if (prevRecord == null) installedOrder.add(installId)
+                installedMap[installId] = record
+                runtimeInstances[installId] = instance
+                assetFileCache.remove(installId)
+                lastErrors.remove(installId)
+                try {
+                    faultBeforeIndexCommit?.invoke()
+                    saveIndexLockedThrowing()
+                } catch (t: Throwable) {
+                    installedOrder.clear()
+                    installedOrder.addAll(prevOrder)
+                    if (prevRecord != null) installedMap[installId] = prevRecord else installedMap.remove(installId)
+                    if (prevInstance != null) runtimeInstances[installId] = prevInstance else runtimeInstances.remove(installId)
+                    if (prevAssets != null) assetFileCache[installId] = prevAssets
+                    if (prevError != null) lastErrors[installId] = prevError
+                    throw t
+                }
+            }
+        } catch (t: Throwable) {
+            if (targetDir.exists()) targetDir.deleteRecursively()
+            if (movedOldToBackup && !targetDir.exists() && backupDir.exists()) {
+                restoreBackupDirAtomically(backupDir, targetDir)
+            }
+            throw t
+        }
+        if (movedOldToBackup && backupDir.exists()) {
+            backupDir.deleteRecursively()
         }
         onChange?.invoke(installId)
         return record
@@ -273,9 +367,78 @@ class AndroidHotThemeStore(private val baseDir: File) {
         onChange?.invoke(installId)
     }
 
-    private fun themeDir(installId: String): File {
-        val safe = installId.replace('/', '_').replace("..", "_")
-        return File(baseDir, safe)
+    private fun safeDirName(installId: String): String =
+        installId.replace('/', '_').replace("..", "_")
+
+    private fun themeDir(installId: String): File =
+        File(baseDir, safeDirName(installId))
+
+    internal fun backupDir(installId: String): File =
+        File(txBackupsRootDir, safeDirName(installId))
+
+    /** Atomically restores backupDir -> targetDir; never deletes backupDir if move fails. */
+    private fun restoreBackupDirAtomically(backupDir: File, targetDir: File): Boolean =
+        backupDir.renameTo(targetDir)
+
+    private fun readDirectoryTxId(dir: File): String? {
+        val marker = File(dir, TX_ID_FILE_NAME)
+        if (!marker.isFile) return null
+        return runCatching { marker.readText(Charsets.UTF_8).trim().ifEmpty { null } }.getOrNull()
+    }
+
+    private fun isDirectoryCommitted(dir: File, expectedTxId: String?): Boolean {
+        if (expectedTxId.isNullOrEmpty()) return false
+        val actual = readDirectoryTxId(dir) ?: return false
+        return actual == expectedTxId
+    }
+
+    /**
+     * Recovers from interrupted theme replacements or index writes on startup.
+     * Uses explicit transaction IDs (`<themeDir>/.install_tx_id` vs `installed_index.json.installTxId`)
+     * and a reserved `.tx/` namespace so legitimate themes are never mistaken for backups and
+     * same-source asset/manifest upgrades are never falsely treated as committed before index write.
+     */
+    private fun recoverPendingTransactionsOnStartup() {
+        if (!indexFile.isFile && indexBackupFile.isFile) {
+            // Never delete indexBackupFile if atomic restore fails.
+            indexBackupFile.renameTo(indexFile)
+        }
+        if (indexTmpFile.isFile) runCatching { indexTmpFile.delete() }
+
+        // Clean up orphaned staging directories inside reserved `.tx/staging/`.
+        txStagingRootDir.listFiles()?.forEach { entry ->
+            runCatching { entry.deleteRecursively() }
+        }
+
+        val committedTxByDirName = HashMap<String, String?>()
+        if (indexFile.isFile) {
+            val parsed = runCatching { MiniJson.parse(indexFile.readText(Charsets.UTF_8)) as? List<*> }.getOrNull()
+            parsed?.forEach { raw ->
+                val obj = raw as? Map<*, *> ?: return@forEach
+                val id = obj["installId"] as? String ?: return@forEach
+                val txId = (obj["installTxId"] as? String)?.trim()?.ifEmpty { null }
+                committedTxByDirName[safeDirName(id)] = txId
+            }
+        }
+
+        txBackupsRootDir.listFiles()?.forEach { backupEntry ->
+            if (!backupEntry.isDirectory) return@forEach
+            val targetName = backupEntry.name
+            val target = File(baseDir, targetName)
+            if (!target.exists()) {
+                // Never delete backupEntry if restore fails.
+                restoreBackupDirAtomically(backupEntry, target)
+            } else {
+                val committedTxId = committedTxByDirName[targetName]
+                if (isDirectoryCommitted(target, committedTxId)) {
+                    runCatching { backupEntry.deleteRecursively() }
+                } else {
+                    if (runCatching { target.deleteRecursively() }.getOrDefault(false)) {
+                        restoreBackupDirAtomically(backupEntry, target)
+                    }
+                }
+            }
+        }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -303,7 +466,8 @@ class AndroidHotThemeStore(private val baseDir: File) {
                     commitSha = obj["commitSha"] as? String,
                     sourceSha256 = (obj["sourceSha256"] as? String).orEmpty(),
                     installedAtEpochSec = (obj["installedAtEpochSec"] as? Number)?.toDouble() ?: 0.0,
-                    packageByteSize = (obj["packageByteSize"] as? Number)?.toInt() ?: 0
+                    packageByteSize = (obj["packageByteSize"] as? Number)?.toInt() ?: 0,
+                    installTxId = (obj["installTxId"] as? String)?.trim()?.ifEmpty { null }
                 )
                 installedMap[installId] = rec
                 installedOrder.add(installId)
@@ -312,15 +476,35 @@ class AndroidHotThemeStore(private val baseDir: File) {
     }
 
     private fun saveIndexLocked() {
+        runCatching { saveIndexLockedThrowing() }
+    }
+
+    private fun saveIndexLockedThrowing() {
         val list = installedOrder.mapNotNull { installedMap[it]?.toJsonMap() }
-        val tmp = File(baseDir, "installed_index.json.tmp")
-        runCatching {
-            tmp.writeText(MiniJson.stringify(list), Charsets.UTF_8)
-            if (indexFile.exists()) indexFile.delete()
-            if (!tmp.renameTo(indexFile)) {
-                tmp.copyTo(indexFile, overwrite = true)
-                tmp.delete()
+        val payload = MiniJson.stringify(list)
+        if (indexFile.isDirectory) {
+            throw java.io.IOException("HotTheme index path is a directory: ${indexFile.absolutePath}")
+        }
+        txRootDir.mkdirs()
+        val hadIndex = indexFile.isFile
+        if (hadIndex) {
+            indexFile.copyTo(indexBackupFile, overwrite = true)
+        }
+        try {
+            indexTmpFile.writeText(payload, Charsets.UTF_8)
+            if (!indexTmpFile.renameTo(indexFile)) {
+                throw java.io.IOException("Atomic rename failed for HotTheme index: ${indexFile.absolutePath}")
             }
+            if (indexBackupFile.isFile) {
+                runCatching { indexBackupFile.delete() }
+            }
+        } catch (t: Throwable) {
+            runCatching { indexTmpFile.delete() }
+            // Restore indexBackupFile -> indexFile atomically if indexFile was lost; NEVER delete indexBackupFile if restore fails!
+            if (hadIndex && !indexFile.isFile && indexBackupFile.isFile) {
+                indexBackupFile.renameTo(indexFile)
+            }
+            throw t
         }
     }
 

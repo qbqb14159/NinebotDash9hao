@@ -136,7 +136,9 @@ class TianPowerBMSDriver : BMSDriver {
                         detectedKind = BMSKind.TIANPOWER,
                         detectedProtocolLabel = "天邦达 TianPower",
                         lastUpdatedMs = nowWallMs,
-                        lastUpdatedUptimeSec = uptimeSec
+                        lastUpdatedUptimeSec = uptimeSec,
+                        powerUpdatedUptimeSec = uptimeSec,
+                        socUpdatedUptimeSec = uptimeSec
                     ).withRefreshedDerivedMetrics()
                     validFrames += 1
                     telemetryUpdated = true
@@ -161,14 +163,16 @@ class TianPowerBMSDriver : BMSDriver {
                         detectedKind = BMSKind.TIANPOWER,
                         detectedProtocolLabel = "天邦达 TianPower",
                         lastUpdatedMs = nowWallMs,
-                        lastUpdatedUptimeSec = uptimeSec
+                        lastUpdatedUptimeSec = uptimeSec,
+                        remainingCapacityUpdatedUptimeSec = uptimeSec,
+                        isRemainingCapacityDerivedFromSoc = false
                     )
                     validFrames += 1
                     telemetryUpdated = true
                     detectedKind = BMSKind.TIANPOWER
                     protocolLabel = curTelemetry.detectedProtocolLabel
                 }
-                else -> validFrames += 1
+                else -> droppedBytes += frame.size
             }
         }
 

@@ -56,8 +56,19 @@ object LocationPermissionPolicy {
         }
     }
 
-    fun missingForegroundPermissions(sdkInt: Int, grantedPermissions: Set<String>): List<String> =
-        foregroundPermissions(sdkInt).filter { it !in grantedPermissions }
+    fun missingForegroundPermissions(sdkInt: Int, grantedPermissions: Set<String>): List<String> {
+        val missing = foregroundPermissions(sdkInt).filter { it !in grantedPermissions }.toMutableList()
+        // Android 12+ (API 31+) requires requesting ACCESS_COARSE_LOCATION alongside ACCESS_FINE_LOCATION
+        // even when upgrading from approximate to precise location; requesting FINE alone is ignored.
+        if (sdkInt >= Build.VERSION_CODES.S &&
+            Manifest.permission.ACCESS_FINE_LOCATION in missing &&
+            Manifest.permission.ACCESS_COARSE_LOCATION !in missing
+        ) {
+            val fineIdx = missing.indexOf(Manifest.permission.ACCESS_FINE_LOCATION)
+            missing.add(fineIdx + 1, Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+        return missing
+    }
 
     fun isBackgroundLocationGranted(
         sdkInt: Int,

@@ -179,15 +179,23 @@ class TripCloudFolderManager(
      */
     fun bindFolder(treeUri: Uri) {
         val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
-        runCatching {
+        val oldUri = boundTreeUri
+        val takeResult = runCatching {
             appContext.contentResolver.takePersistableUriPermission(treeUri, flags)
-        }.onFailure { err ->
+        }
+        if (takeResult.isFailure) {
+            val err = takeResult.exceptionOrNull()
+            val errMsg = err?.message ?: err?.javaClass?.simpleName ?: "unknown"
             CustomDiagnosticLogStore.shared.log(
                 CustomDiagLevel.WARN,
                 CustomDiagModule.CLOUD_SYNC,
                 "saf_permission_lost",
-                kv = mapOf("stage" to "bind_take_perm", "error" to (err.message ?: err.javaClass.simpleName))
+                kv = mapOf("stage" to "bind_take_perm", "error" to errMsg)
             )
+            _state.update {
+                it.copy(lastSyncError = "无法获取新同步目录的持久读写权限，已保留原绑定：$errMsg")
+            }
+            return
         }
         val displayName = resolveDisplayName(treeUri)
         val newScopeId = currentScopeId(treeUri)
@@ -200,6 +208,11 @@ class TripCloudFolderManager(
                 if (newScopeId != null) putString(KEY_SCOPE_ID, newScopeId) else remove(KEY_SCOPE_ID)
             }
             .apply()
+        if (oldUri != null && oldUri.toString() != treeUri.toString()) {
+            runCatching {
+                appContext.contentResolver.releasePersistableUriPermission(oldUri, flags)
+            }
+        }
         _state.update {
             it.copy(
                 isBound = true,
