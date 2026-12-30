@@ -36,6 +36,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         let accuracyMeters: Double
         let courseDegrees: Double?
         let fixUptime: Double
+        let sampleTimestampSec: TimeInterval
     }
 
     struct LatestGPSSampleMetadata: Sendable {
@@ -57,6 +58,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var tripStartedAt: Date?
     private var lastValidLocation: CLLocation?
     private var previousCallbackLocation: CLLocation?
+    private var latestObservedSampleTimestampSec: TimeInterval?
     private var lastCourseAnchorLocation: CLLocation?
     private var latestValidCoordinate: LiveGPSCoordinate?
     private var latestGPSSample: LatestGPSSampleMetadata?
@@ -86,6 +88,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
     private var lastGPSReport: (uptime: TimeInterval, state: GPSReportState)?
     private var externalVehicleSpeedKmh: Double = 0
     private var externalVehicleSpeedUptime: TimeInterval = 0
+    private var independentWheelSpeedKmh: Double = 0
+    private var independentWheelSpeedUptime: TimeInterval = 0
+    private var lastWatchdogRestartUptime: TimeInterval = -.infinity
     private var watchdogState = BackgroundGPSWatchdogState()
 
     private var loggedFirstIMUSample: Bool = false
@@ -165,7 +170,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             guard hasGPSFix, let coord = latestValidCoordinate else { return nil }
             let age = nowUptime - coord.fixUptime
             guard age.isFinite, age >= -1.0, age <= max(0.5, maxAgeSec) else { return nil }
-            return (coord, latestGPSSample?.sampleTimestampSec)
+            return (coord, coord.sampleTimestampSec)
         }
     }
 
@@ -268,14 +273,27 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         }
     }
 
-    func updateExternalVehicleSpeedKmh(_ speedKmh: Double?, atUptime uptime: TimeInterval) {
+    func updateExternalVehicleSpeedKmh(
+        _ speedKmh: Double?,
+        atUptime uptime: TimeInterval,
+        isIndependentWheelSpeed: Bool = false
+    ) {
         lock.withLock {
             if let s = speedKmh, s.isFinite, s >= 0 {
                 externalVehicleSpeedKmh = s
                 externalVehicleSpeedUptime = uptime
+                if isIndependentWheelSpeed {
+                    independentWheelSpeedKmh = s
+                    independentWheelSpeedUptime = uptime
+                } else {
+                    independentWheelSpeedKmh = 0
+                    independentWheelSpeedUptime = 0
+                }
             } else {
                 externalVehicleSpeedKmh = 0
                 externalVehicleSpeedUptime = 0
+                independentWheelSpeedKmh = 0
+                independentWheelSpeedUptime = 0
             }
         }
     }
@@ -344,6 +362,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             tripStartedAt = Date()
             lastValidLocation = nil
             previousCallbackLocation = nil
+            latestObservedSampleTimestampSec = nil
             lastAcceptedSpeed = nil
             pendingDelta = nil
             lastCourseAnchorLocation = nil
@@ -571,10 +590,23 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
         var recoveryLog: String?
 
         lock.withLock {
+            let sampleTs = loc.timestamp.timeIntervalSince1970
+            let coordValid = CLLocationCoordinate2DIsValid(loc.coordinate)
+                && !(abs(loc.coordinate.latitude) < 1e-6 && abs(loc.coordinate.longitude) < 1e-6)
+            let hasValidSystemSpeed = loc.speed.isFinite
+                && loc.speed >= 1.5
+                && loc.speedAccuracy.isFinite
+                && loc.speedAccuracy >= 0.0
+                && loc.speedAccuracy <= 5.0
             recoveryLog = watchdogState.recordLocationCallback(
                 receivedAt: uptime,
                 accuracyMeters: acc,
-                fixAgeSeconds: fixAge,
+                fixAgeSeconds: age,
+                sampleTimestampSec: sampleTs,
+                latitude: coordValid ? loc.coordinate.latitude : nil,
+                longitude: coordValid ? loc.coordinate.longitude : nil,
+                isCoordinateValid: coordValid,
+                hasValidSystemSpeed: hasValidSystemSpeed,
                 consumeRecoveryLog: true
             )
             // Keep both legs of a jump observable even if the first leg broke speed continuity.
@@ -584,6 +616,18 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 distance = loc.distance(from: prev)
             }
             let sameAnchor = lastValidLocation === previousCallbackLocation
+            let isOutOfOrderSample = latestObservedSampleTimestampSec.map { sampleTs <= $0 } ?? false
+            let isFreshAgeForState = age.isFinite && (-1.0...5.0).contains(age)
+            let estimatedSampleUptime = uptime - max(0.0, age)
+            let isPreRestartCache = lastWatchdogRestartUptime.isFinite
+                && estimatedSampleUptime < (lastWatchdogRestartUptime - 0.05)
+            // Do not let out-of-order, stale, or pre-restart cached callbacks overwrite/clear fresher state.
+            if isOutOfOrderSample || !isFreshAgeForState || isPreRestartCache {
+                decision = SpeedDecision(reason: isOutOfOrderSample ? "time_order" : "fix_age")
+                reportedFusedKmh = fusion.speedKmh
+                return
+            }
+            latestObservedSampleTimestampSec = sampleTs
             previousCallbackLocation = loc
             fusion.expireGPSOnlySpeed(atUptime: uptime)
             reportedFusedKmh = fusion.speedKmh
@@ -712,13 +756,16 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 }
                 lastValidLocation = loc
             }
-            latestValidCoordinate = LiveGPSCoordinate(
-                latitude: loc.coordinate.latitude,
-                longitude: loc.coordinate.longitude,
-                accuracyMeters: acc,
-                courseDegrees: reliableCourseDeg,
-                fixUptime: max(0.0, uptime - max(0.0, fixAge))
-            )
+            if decision.reason != "fix_age" && decision.reason != "time_order" {
+                latestValidCoordinate = LiveGPSCoordinate(
+                    latitude: loc.coordinate.latitude,
+                    longitude: loc.coordinate.longitude,
+                    accuracyMeters: acc,
+                    courseDegrees: reliableCourseDeg,
+                    fixUptime: max(0.0, uptime - max(0.0, fixAge)),
+                    sampleTimestampSec: sampleTs
+                )
+            }
 
             if uptime - lastHistoryRecordedAt >= 0.4 || speedHistory.isEmpty {
                 lastHistoryRecordedAt = uptime
@@ -817,6 +864,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             latestGPSSample = nil
             lastValidLocation = nil
             previousCallbackLocation = nil
+            latestObservedSampleTimestampSec = nil
             lastAcceptedSpeed = nil
             pendingDelta = nil
             lastCourseAnchorLocation = nil
@@ -923,7 +971,7 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             }
         }
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 5.0, repeating: 5.0, leeway: .seconds(1))
+        timer.schedule(deadline: .now() + 3.0, repeating: 3.0, leeway: .milliseconds(500))
         timer.setEventHandler { [weak self] in
             self?.checkBackgroundLocationStallOnMain()
         }
@@ -948,6 +996,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             let extMoving = externalVehicleSpeedUptime > 0
                 && (now - externalVehicleSpeedUptime) <= 3.0
                 && externalVehicleSpeedKmh >= 3.0
+            let wheelKmh: Double? = (independentWheelSpeedUptime > 0 && (now - independentWheelSpeedUptime) <= 3.0)
+                ? independentWheelSpeedKmh
+                : nil
             let gpsFresh = hasGPSFix
                 && (latestGPSSample.map { $0.ageSeconds(atUptime: now) <= 3.0 } ?? false)
             let gpsMoving = gpsFresh && fusion.speedKmh >= 3.0
@@ -957,7 +1008,8 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
                 backgroundLocationEnabled: bgEnabled,
                 isLocationUpdating: true,
                 isNavigationActive: navActive,
-                isVehicleMoving: isMoving
+                isVehicleMoving: isMoving,
+                independentWheelSpeedKmh: wheelKmh
             )
         }
 
@@ -965,6 +1017,9 @@ final class LocationMotionProvider: NSObject, CLLocationManagerDelegate {
             onLog?(log)
         }
         if decision.shouldRestartLocation {
+            lock.withLock {
+                lastWatchdogRestartUptime = now
+            }
             locationManager.stopUpdatingLocation()
             locationManager.allowsBackgroundLocationUpdates = bgEnabled
             locationManager.showsBackgroundLocationIndicator = bgEnabled

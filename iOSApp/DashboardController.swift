@@ -459,7 +459,13 @@ private final class RenderPipeline {
                 return nil
             }
         }()
-        sensorProvider.updateExternalVehicleSpeedKmh(watchdogSpeedKmh, atUptime: now)
+        let isIndependentWheelSpeed = arbitratedSnap.telemetrySource == .vehicleBLE
+            || arbitratedSnap.telemetrySource == .externalController
+        sensorProvider.updateExternalVehicleSpeedKmh(
+            watchdogSpeedKmh,
+            atUptime: now,
+            isIndependentWheelSpeed: isIndependentWheelSpeed
+        )
 
         // Decoupled 1 Hz background navigation compute when rendering is paused:
         // drives route progression, off-route reroute, arrival detection & voice guidance with ZERO

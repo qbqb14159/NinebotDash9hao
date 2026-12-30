@@ -753,6 +753,382 @@ final class RideRecordingRemediationTests: XCTestCase {
         XCTAssertNil(dNoDup.diagnosticLog)
     }
 
+    func testWatchdogRejectsStaleCachedFixAfterRestartAndPreservesBackoff() {
+        var wd = BackgroundGPSWatchdogState()
+        wd.reset(at: 100.0)
+        // Fresh sample at t=100 (sampleTimestamp=1000)
+        _ = wd.recordLocationCallback(
+            receivedAt: 100.0, accuracyMeters: 31.77, fixAgeSeconds: 0.08,
+            sampleTimestampSec: 1000.0, latitude: 31.29, longitude: 121.45, hasValidSystemSpeed: false
+        )
+        // 101s~103s: degraded >65m invalid fixes, then 19s silence -> 09:15:40.820 T1 restart
+        _ = wd.recordLocationCallback(
+            receivedAt: 101.0, accuracyMeters: 74.16, fixAgeSeconds: 0.09,
+            sampleTimestampSec: 1001.0, latitude: 31.29, longitude: 121.45, hasValidSystemSpeed: false
+        )
+        _ = wd.recordLocationCallback(
+            receivedAt: 103.0, accuracyMeters: 115.13, fixAgeSeconds: 0.08,
+            sampleTimestampSec: 1003.0, latitude: 31.29, longitude: 121.45, hasValidSystemSpeed: false
+        )
+        let d1 = wd.evaluate(
+            at: 122.0, backgroundLocationEnabled: true, isLocationUpdating: true,
+            isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 23.0
+        )
+        XCTAssertTrue(d1.shouldRestartLocation)
+        XCTAssertEqual(d1.backoffTier, 1)
+
+        // 6ms later: iOS replays stale cached fix (age=22.83s, out-of-order sampleTimestamp=1000.0)
+        // MUST NOT report recovery or clear backoff!
+        let staleLog = wd.recordLocationCallback(
+            receivedAt: 122.006, accuracyMeters: 31.77, fixAgeSeconds: 22.83,
+            sampleTimestampSec: 1000.0, latitude: 31.29, longitude: 121.45, hasValidSystemSpeed: false,
+            consumeRecoveryLog: true
+        )
+        XCTAssertNil(staleLog, "Stale cached fix immediately after restart must never reset watchdog backoff")
+        XCTAssertEqual(wd.backoffTier, 1)
+        XCTAssertEqual(wd.consecutiveRestartCount, 1)
+
+        // 1s later: pre-restart cache with age=4.0s (sampled at 119.0 < restart 122.0) even with monotonic timestamp
+        // MUST NOT clear T1 backoff!
+        let preRestartCacheLog = wd.recordLocationCallback(
+            receivedAt: 123.0, accuracyMeters: 20.0, fixAgeSeconds: 4.0,
+            sampleTimestampSec: 1019.0, latitude: 31.29, longitude: 121.45, hasValidSystemSpeed: false,
+            consumeRecoveryLog: true
+        )
+        XCTAssertNil(preRestartCacheLog, "Pre-restart cached fix (sampled before restart) must not clear backoff")
+        XCTAssertEqual(wd.backoffTier, 1)
+
+        // Future-skewed timestamp (age=-5.0s) must be rejected and never lock out subsequent valid timestamps
+        let futureLog = wd.recordLocationCallback(
+            receivedAt: 124.0, accuracyMeters: 5.0, fixAgeSeconds: -5.0,
+            sampleTimestampSec: 9999.0, latitude: 31.29, longitude: 121.45, hasValidSystemSpeed: true,
+            consumeRecoveryLog: true
+        )
+        XCTAssertNil(futureLog)
+
+        // 20s later (t=142): still within 45s T1 cooldown -> MUST NOT restart again
+        let dSuppressed = wd.evaluate(
+            at: 142.0, backgroundLocationEnabled: true, isLocationUpdating: true,
+            isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 25.0
+        )
+        XCTAssertFalse(dSuppressed.shouldRestartLocation)
+        XCTAssertEqual(dSuppressed.backoffTier, 1)
+
+        // 46s after T1 (t=168): enters T2 restart
+        let d2 = wd.evaluate(
+            at: 168.0, backgroundLocationEnabled: true, isLocationUpdating: true,
+            isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 25.0
+        )
+        XCTAssertTrue(d2.shouldRestartLocation)
+        XCTAssertEqual(d2.backoffTier, 2)
+        XCTAssertEqual(d2.nextRestartCooldownSec, 90.0, accuracy: 1e-6)
+
+        // Genuine fresh post-restart lock (acc=2.26m, age=0.07s, monotonic timestamp) -> recovers cleanly
+        let realRecovery = wd.recordLocationCallback(
+            receivedAt: 175.0, accuracyMeters: 2.26, fixAgeSeconds: 0.07,
+            sampleTimestampSec: 1075.0, latitude: 31.285, longitude: 121.45, hasValidSystemSpeed: true,
+            consumeRecoveryLog: true
+        )
+        XCTAssertNotNil(realRecovery)
+        XCTAssertEqual(wd.backoffTier, 0)
+        XCTAssertEqual(wd.consecutiveRestartCount, 0)
+    }
+
+    func testWatchdogDetectsCoordinateFreezeAfterTeleportAndRecoversOnReal5HzProgress() {
+        var wd = BackgroundGPSWatchdogState()
+        wd.reset(at: 100.0)
+        // Initial anchor at 31.290000, 121.450000
+        _ = wd.recordLocationCallback(
+            receivedAt: 100.0, accuracyMeters: 9.4, fixAgeSeconds: 0.08,
+            sampleTimestampSec: 1000.0, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+
+        // Simulate 2026-12-30 09:13:17: BLE 29 km/h (~8.05 m/s), GPS fires every second with frozen coordinate.
+        // Even if system reports a spurious speed flag while coordinate is frozen, it MUST NOT clear freeze!
+        var restartAt: TimeInterval? = nil
+        for sec in 1...12 {
+            let t = 100.0 + Double(sec)
+            _ = wd.recordLocationCallback(
+                receivedAt: t, accuracyMeters: 9.4 + Double(sec) * 0.4, fixAgeSeconds: 0.08,
+                sampleTimestampSec: 1000.0 + Double(sec),
+                latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: true,
+                consumeRecoveryLog: true
+            )
+            if sec % 3 == 0 {
+                let d = wd.evaluate(
+                    at: t, backgroundLocationEnabled: true, isLocationUpdating: true,
+                    isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 29.0
+                )
+                if d.shouldRestartLocation {
+                    restartAt = t
+                    XCTAssertEqual(d.stallReason, .frozenCoordinate)
+                    XCTAssertEqual(d.backoffTier, 1)
+                    break
+                }
+            }
+        }
+        XCTAssertNotNil(restartAt, "Wheel-verified coordinate freeze must trigger fast restart within ~9-12s")
+        XCTAssertLessThanOrEqual(restartAt ?? 999.0, 112.0)
+        let t1 = restartAt ?? 112.0
+
+        // Single 222m teleport jump at t1+5s, then stays frozen at the jumped location (31.292000, 121.450000).
+        // MUST NOT clear T1 AND MUST trigger T2 once 45s cooldown expires (not masked for 184s by 222m netDist)!
+        let teleportRecovery = wd.recordLocationCallback(
+            receivedAt: t1 + 5.0, accuracyMeters: 21.9, fixAgeSeconds: 0.09,
+            sampleTimestampSec: 1000.0 + (t1 - 100.0) + 5.0,
+            latitude: 31.292000, longitude: 121.450000, hasValidSystemSpeed: false,
+            consumeRecoveryLog: true
+        )
+        XCTAssertNil(teleportRecovery, "Single large teleport jump must not clear freeze state")
+        XCTAssertEqual(wd.backoffTier, 1)
+
+        var t2Triggered = false
+        for offset in stride(from: 6.0, through: 51.0, by: 3.0) {
+            let t = t1 + offset
+            _ = wd.recordLocationCallback(
+                receivedAt: t, accuracyMeters: 22.0, fixAgeSeconds: 0.08,
+                sampleTimestampSec: 1000.0 + (t - 100.0),
+                latitude: 31.292000, longitude: 121.450000, hasValidSystemSpeed: false,
+                consumeRecoveryLog: true
+            )
+            let d = wd.evaluate(
+                at: t, backgroundLocationEnabled: true, isLocationUpdating: true,
+                isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 29.0
+            )
+            if d.shouldRestartLocation {
+                t2Triggered = true
+                XCTAssertEqual(d.stallReason, .frozenCoordinate)
+                XCTAssertEqual(d.backoffTier, 2)
+                XCTAssertGreaterThanOrEqual(offset, 45.0)
+                break
+            }
+        }
+        XCTAssertTrue(t2Triggered, "Continued freezing after a 222m teleport must still trigger T2 after 45s cooldown")
+
+        // Genuine 5 Hz real spatial progress without Doppler speed (1.6m per 0.2s -> 16m over 10 steps) clears freeze cleanly
+        let baseT = t1 + 55.0
+        var recoveredLog: String? = nil
+        for i in 1...12 {
+            let t = baseT + Double(i) * 0.2
+            let lat = 31.292000 + Double(i) * 0.000015 // ~1.67m per step
+            if let log = wd.recordLocationCallback(
+                receivedAt: t, accuracyMeters: 6.0, fixAgeSeconds: 0.05,
+                sampleTimestampSec: 1000.0 + (t - 100.0),
+                latitude: lat, longitude: 121.450000, hasValidSystemSpeed: false,
+                consumeRecoveryLog: true
+            ) {
+                recoveredLog = log
+                break
+            }
+        }
+        XCTAssertNotNil(recoveredLog, "Genuine continuous 5Hz spatial progress without Doppler speed must recover freeze")
+        XCTAssertEqual(wd.backoffTier, 0)
+        XCTAssertEqual(wd.consecutiveRestartCount, 0)
+    }
+
+    func testWatchdogFreezeDetectorDoesNotFalseTriggerOnLowSpeedNoWheelSpeedOrCallbackSilence() {
+        var wd = BackgroundGPSWatchdogState()
+        wd.reset(at: 100.0)
+        _ = wd.recordLocationCallback(
+            receivedAt: 100.0, accuracyMeters: 10.0, fixAgeSeconds: 0.08,
+            sampleTimestampSec: 1000.0, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+
+        // Case 1: Low-speed crawl (5 km/h < 8 km/h) -> never triggers freeze
+        for sec in stride(from: 3.0, through: 21.0, by: 3.0) {
+            let t = 100.0 + sec
+            _ = wd.recordLocationCallback(
+                receivedAt: t, accuracyMeters: 10.0, fixAgeSeconds: 0.08,
+                sampleTimestampSec: 1000.0 + sec, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+            )
+            let d = wd.evaluate(
+                at: t, backgroundLocationEnabled: true, isLocationUpdating: true,
+                isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 5.0
+            )
+            XCTAssertFalse(d.shouldRestartLocation)
+        }
+
+        // Case 2: No independent wheel speed (nil) -> never triggers freeze when callbacks remain fresh & <=65m
+        for sec in stride(from: 24.0, through: 42.0, by: 3.0) {
+            let t = 100.0 + sec
+            _ = wd.recordLocationCallback(
+                receivedAt: t, accuracyMeters: 10.0, fixAgeSeconds: 0.08,
+                sampleTimestampSec: 1000.0 + sec, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+            )
+            let d = wd.evaluate(
+                at: t, backgroundLocationEnabled: true, isLocationUpdating: true,
+                isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: nil
+            )
+            XCTAssertFalse(d.shouldRestartLocation)
+        }
+
+        // Case 3: Complete callback silence in navigation mode (no fresh coord in window)
+        // MUST follow normal 15s + 10s nav stall contract, NOT trigger .frozenCoordinate at 9s!
+        var wdNav = BackgroundGPSWatchdogState()
+        wdNav.reset(at: 200.0)
+        _ = wdNav.recordLocationCallback(
+            receivedAt: 200.0, accuracyMeters: 10.0, fixAgeSeconds: 0.08,
+            sampleTimestampSec: 2000.0, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+        for sec in stride(from: 3.0, through: 15.0, by: 3.0) {
+            let d = wdNav.evaluate(
+                at: 200.0 + sec, backgroundLocationEnabled: true, isLocationUpdating: true,
+                isNavigationActive: true, isVehicleMoving: true, independentWheelSpeedKmh: 30.0
+            )
+            XCTAssertFalse(d.shouldRestartLocation, "Callback silence must not bypass nav 15s+10s via freeze detector")
+        }
+
+        // Case 4: 4s-cadence normal movement (~32m every 4s at 29 km/h) MUST NOT false-trigger freeze!
+        var wd4s = BackgroundGPSWatchdogState()
+        wd4s.reset(at: 300.0)
+        _ = wd4s.recordLocationCallback(
+            receivedAt: 300.0, accuracyMeters: 8.0, fixAgeSeconds: 0.05,
+            sampleTimestampSec: 3000.0, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+        for sec in 1...16 {
+            let t = 300.0 + Double(sec)
+            if sec % 4 == 0 {
+                let lat = 31.290000 + Double(sec / 4) * 0.00029 // ~32m every 4s
+                _ = wd4s.recordLocationCallback(
+                    receivedAt: t, accuracyMeters: 8.0, fixAgeSeconds: 0.05,
+                    sampleTimestampSec: 3000.0 + Double(sec), latitude: lat, longitude: 121.450000, hasValidSystemSpeed: false
+                )
+            }
+            if sec % 3 == 0 {
+                let d = wd4s.evaluate(
+                    at: t, backgroundLocationEnabled: true, isLocationUpdating: true,
+                    isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 29.0
+                )
+                XCTAssertFalse(d.shouldRestartLocation, "Normal 4s-cadence movement must never false-trigger freeze")
+            }
+        }
+
+        // Case 5: First valid fix after 9s silence MUST NOT immediately trigger freeze (requires >=2 stagnant cluster samples)
+        var wdSilentThenGood = BackgroundGPSWatchdogState()
+        wdSilentThenGood.reset(at: 400.0)
+        _ = wdSilentThenGood.recordLocationCallback(
+            receivedAt: 400.0, accuracyMeters: 8.0, fixAgeSeconds: 0.05,
+            sampleTimestampSec: 4000.0, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+        for sec in [3.0, 6.0] {
+            _ = wdSilentThenGood.evaluate(
+                at: 400.0 + sec, backgroundLocationEnabled: true, isLocationUpdating: true,
+                isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 29.0
+            )
+        }
+        _ = wdSilentThenGood.recordLocationCallback(
+            receivedAt: 409.0, accuracyMeters: 5.0, fixAgeSeconds: 0.05,
+            sampleTimestampSec: 4009.0, latitude: 31.290650, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+        let dFirstGood = wdSilentThenGood.evaluate(
+            at: 409.0, backgroundLocationEnabled: true, isLocationUpdating: true,
+            isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 29.0
+        )
+        XCTAssertFalse(dFirstGood.shouldRestartLocation, "First good fix returning after 9s silence must not trigger freeze")
+
+        // Case 6: 70m overspeed jump in 1s (>45m/s, <=80m) followed by continued freeze MUST still trigger T2 after 45s
+        var wd70m = BackgroundGPSWatchdogState()
+        wd70m.reset(at: 500.0)
+        _ = wd70m.recordLocationCallback(
+            receivedAt: 500.0, accuracyMeters: 10.0, fixAgeSeconds: 0.05,
+            sampleTimestampSec: 5000.0, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+        // Trigger T1 freeze at t=512
+        for sec in 1...12 {
+            let t = 500.0 + Double(sec)
+            _ = wd70m.recordLocationCallback(
+                receivedAt: t, accuracyMeters: 10.0, fixAgeSeconds: 0.05,
+                sampleTimestampSec: 5000.0 + Double(sec), latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+            )
+            if sec % 3 == 0 {
+                _ = wd70m.evaluate(
+                    at: t, backgroundLocationEnabled: true, isLocationUpdating: true,
+                    isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 29.0
+                )
+            }
+        }
+        XCTAssertEqual(wd70m.backoffTier, 1)
+        // 1s later: 70m overspeed jump (70m/s > 45m/s), then stays frozen at new coord
+        _ = wd70m.recordLocationCallback(
+            receivedAt: 513.0, accuracyMeters: 12.0, fixAgeSeconds: 0.05,
+            sampleTimestampSec: 5013.0, latitude: 31.290630, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+        var t2After70m = false
+        for offset in stride(from: 15.0, through: 60.0, by: 3.0) {
+            let t = 500.0 + offset
+            _ = wd70m.recordLocationCallback(
+                receivedAt: t, accuracyMeters: 12.0, fixAgeSeconds: 0.05,
+                sampleTimestampSec: 5000.0 + offset, latitude: 31.290630, longitude: 121.450000, hasValidSystemSpeed: false
+            )
+            let d = wd70m.evaluate(
+                at: t, backgroundLocationEnabled: true, isLocationUpdating: true,
+                isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 29.0
+            )
+            if d.shouldRestartLocation {
+                t2After70m = true
+                XCTAssertEqual(d.backoffTier, 2)
+                break
+            }
+        }
+        XCTAssertTrue(t2After70m, "Overspeed 70m jump followed by freeze must not mask T2 restart")
+
+        // Case 7: Invalid coordinate (isCoordinateValid: false) with good accuracy MUST NOT clear ordinary stall backoff
+        var wdInvalidCoord = BackgroundGPSWatchdogState()
+        wdInvalidCoord.reset(at: 600.0)
+        let dStall = wdInvalidCoord.evaluate(
+            at: 616.0, backgroundLocationEnabled: true, isLocationUpdating: true,
+            isNavigationActive: false, isVehicleMoving: true
+        )
+        XCTAssertTrue(dStall.shouldRestartLocation)
+        let badCoordRecovery = wdInvalidCoord.recordLocationCallback(
+            receivedAt: 618.0, accuracyMeters: 5.0, fixAgeSeconds: 0.05,
+            sampleTimestampSec: 6018.0, latitude: nil, longitude: nil, isCoordinateValid: false,
+            consumeRecoveryLog: true
+        )
+        XCTAssertNil(badCoordRecovery, "Invalid coordinate must never clear ordinary stall backoff")
+        XCTAssertEqual(wdInvalidCoord.backoffTier, 1)
+
+        // Case 8: 4s-cadence stagnant coordinate at 29 km/h MUST still trigger T1 freeze and T2 after 45s cooldown
+        var wd4sFrozen = BackgroundGPSWatchdogState()
+        wd4sFrozen.reset(at: 700.0)
+        _ = wd4sFrozen.recordLocationCallback(
+            receivedAt: 700.0, accuracyMeters: 10.0, fixAgeSeconds: 0.08,
+            sampleTimestampSec: 7000.0, latitude: 31.290000, longitude: 121.450000, hasValidSystemSpeed: false
+        )
+        var t1At4s: TimeInterval? = nil
+        var t2At4s: TimeInterval? = nil
+        for sec in 1...66 {
+            let t = 700.0 + Double(sec)
+            if sec % 4 == 0 {
+                _ = wd4sFrozen.recordLocationCallback(
+                    receivedAt: t, accuracyMeters: 10.0, fixAgeSeconds: 0.08,
+                    sampleTimestampSec: 7000.0 + Double(sec), latitude: 31.290000, longitude: 121.450000,
+                    hasValidSystemSpeed: false, consumeRecoveryLog: true
+                )
+            }
+            if sec % 3 == 0 {
+                let d = wd4sFrozen.evaluate(
+                    at: t, backgroundLocationEnabled: true, isLocationUpdating: true,
+                    isNavigationActive: false, isVehicleMoving: true, independentWheelSpeedKmh: 29.0
+                )
+                if d.shouldRestartLocation {
+                    XCTAssertEqual(d.stallReason, .frozenCoordinate)
+                    if t1At4s == nil {
+                        t1At4s = t
+                        XCTAssertEqual(d.backoffTier, 1)
+                    } else if t2At4s == nil {
+                        t2At4s = t
+                        XCTAssertEqual(d.backoffTier, 2)
+                        XCTAssertGreaterThanOrEqual(t - (t1At4s ?? t), 45.0)
+                        break
+                    }
+                }
+            }
+        }
+        XCTAssertNotNil(t1At4s, "4s-cadence stagnant coordinate must trigger T1 freeze restart")
+        XCTAssertNotNil(t2At4s, "4s-cadence stagnant coordinate must trigger T2 after 45s cooldown")
+    }
+
     // MARK: - Suite 9: Exact Real-Log Timeline Replay (NinebotDash-Log-20261224-130728.txt)
 
     func testRealLog20261224TimelineReplay() {

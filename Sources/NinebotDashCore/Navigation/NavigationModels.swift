@@ -572,6 +572,7 @@ public enum BackgroundGPSStallReason: String, Equatable, Sendable {
     case invalidAccuracyOver65m = "invalid_accuracy_over_65m"
     case degradedAccuracyForNav = "degraded_accuracy_for_nav"
     case staleFixAgeForNav = "stale_fix_age_for_nav"
+    case frozenCoordinate = "frozen_coordinate"
 
     public var chineseDescription: String {
         switch self {
@@ -583,6 +584,8 @@ public enum BackgroundGPSStallReason: String, Equatable, Sendable {
             return "精度不足导航门槛(35m<acc≤65m)"
         case .staleFixAgeForNav:
             return "持续过期定位(fixAge>5s)"
+        case .frozenCoordinate:
+            return "移动中坐标冻结(假活)"
         }
     }
 }
@@ -632,13 +635,25 @@ public struct BackgroundGPSWatchdogDecision: Equatable, Sendable {
 /// and resets cleanly upon valid-fix recovery.
 public struct BackgroundGPSWatchdogState: Equatable, Sendable {
     public static let validFixMaxAccuracyMeters: Double = 65.0
+    public static let validFixMaxFixAgeSec: TimeInterval = 5.0
     public static let navUsableMaxAccuracyMeters: Double = 35.0
     public static let navUsableMaxFixAgeSec: TimeInterval = 5.0
-    /// Tiered backoff schedule (seconds): initial stall threshold `15s`, cooldown after 1st restart `45s`,
-    /// cooldown after 2nd+ restart `90s`.
+    public static let freezeDetectMinWheelSpeedKmh: Double = 8.0
+    public static let freezeDetectWindowSec: TimeInterval = 9.0
+    public static let freezeDetectMinExpectedMeters: Double = 25.0
+    public static let freezeDetectMaxNetDisplacementRatio: Double = 0.15
+    public static let freezeDetectMaxNetDisplacementMeters: Double = 5.0
+    public static let freezeRecoveryMinNetMeters: Double = 6.0
+    public static let freezeRecoveryMaxStepMeters: Double = 80.0
+    public static let freezeRecoveryMaxStepSpeedMps: Double = 45.0
+    public static let freezeRecoveryStepMaxGapSec: TimeInterval = 3.0
+    public static let minHardRestartIntervalSec: TimeInterval = 15.0
+    /// Tiered backoff schedule (seconds): initial stall threshold `15s` (or `9s` for wheel-verified coordinate freeze),
+    /// cooldown after 1st restart `45s`, cooldown after 2nd+ restart `90s`.
     public static let defaultBackoffCooldownsSec: [TimeInterval] = [45.0, 90.0]
 
     public var stallThresholdSec: TimeInterval
+    public var freezeThresholdSec: TimeInterval
     public var movingSustainSec: TimeInterval
     public var restartCooldownSec: TimeInterval
     public var restartBackoffCooldownsSec: [TimeInterval]
@@ -650,25 +665,44 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
     public private(set) var lastObservedAccuracyMeters: Double? = nil
     public private(set) var lastObservedFixAgeSec: TimeInterval? = nil
     public private(set) var lastRestartUptime: TimeInterval = -.infinity
+    public private(set) var lastHardRestartUptime: TimeInterval = -.infinity
     public private(set) var lastDiagnosticLogUptime: TimeInterval = -.infinity
     public private(set) var movingWithoutNavFixSinceUptime: TimeInterval? = nil
 
     /// Number of consecutive automatic location restarts since the last valid-fix recovery.
     public private(set) var consecutiveRestartCount: Int = 0
-    /// Current backoff tier (`0` = initial 15s stall threshold, `1` = 45s cooldown, `2+` = 90s cooldown).
+    /// Current backoff tier (`0` = normal, `1` = 45s cooldown, `2+` = 90s cooldown).
     public private(set) var backoffTier: Int = 0
     private var activeStallStartUptime: TimeInterval? = nil
     private var activeStallWasNavigationMode: Bool = false
+    private var activeStallWasFrozenCoordinate: Bool = false
     private var pendingRecoveryDiagnosticLog: String? = nil
+
+    // Monotonic sample guard & wheel-verified coordinate-freeze detector state.
+    private var lastAcceptedSampleTimestampSec: TimeInterval? = nil
+    private var lastEvaluateUptime: TimeInterval? = nil
+    private var freezeWindowStartUptime: TimeInterval? = nil
+    private var freezeIntegratedMeters: Double = 0
+    private var clusterAnchorLat: Double? = nil
+    private var clusterAnchorLon: Double? = nil
+    private var lastFreshCoordLat: Double? = nil
+    private var lastFreshCoordLon: Double? = nil
+    private var lastFreshCoordUptime: TimeInterval? = nil
+    private var lastFreshCoordSampleTs: TimeInterval? = nil
+    private var clusterSampleCount: Int = 0
+    private var clusterPlausibleProgressMeters: Double = 0
+    private var clusterPlausibleStepCount: Int = 0
 
     public init(
         stallThresholdSec: TimeInterval = 15.0,
+        freezeThresholdSec: TimeInterval = BackgroundGPSWatchdogState.freezeDetectWindowSec,
         movingSustainSec: TimeInterval = 10.0,
         restartCooldownSec: TimeInterval = 45.0,
         restartBackoffCooldownsSec: [TimeInterval] = BackgroundGPSWatchdogState.defaultBackoffCooldownsSec,
         diagnosticLogCooldownSec: TimeInterval = 15.0
     ) {
         self.stallThresholdSec = stallThresholdSec
+        self.freezeThresholdSec = max(3.0, freezeThresholdSec)
         self.movingSustainSec = movingSustainSec
         self.restartCooldownSec = restartCooldownSec
         self.restartBackoffCooldownsSec = restartBackoffCooldownsSec.isEmpty
@@ -678,7 +712,7 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
     }
 
     /// Effective cooldown before the next restart based on `consecutiveRestartCount`:
-    /// - 0 restarts yet: 0s (governed by `stallThresholdSec` = 15s)
+    /// - 0 restarts yet: 0s (governed by `stallThresholdSec` = 15s or `freezeThresholdSec` = 9s)
     /// - 1st restart fired (tier 1): 45s
     /// - 2nd+ restart fired (tier 2+): 90s
     public var currentRestartCooldownSec: TimeInterval {
@@ -694,56 +728,242 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
         lastObservedAccuracyMeters = nil
         lastObservedFixAgeSec = nil
         lastRestartUptime = -.infinity
+        lastHardRestartUptime = -.infinity
         movingWithoutNavFixSinceUptime = nil
         consecutiveRestartCount = 0
         backoffTier = 0
         activeStallStartUptime = nil
         activeStallWasNavigationMode = false
+        activeStallWasFrozenCoordinate = false
         pendingRecoveryDiagnosticLog = nil
+        lastAcceptedSampleTimestampSec = nil
+        lastEvaluateUptime = nil
+        resetFreezeWindow(keepAnchor: false)
+    }
+
+    private mutating func resetFreezeWindow(keepAnchor: Bool) {
+        freezeWindowStartUptime = nil
+        freezeIntegratedMeters = 0
+        clusterPlausibleProgressMeters = 0
+        clusterPlausibleStepCount = 0
+        if !keepAnchor {
+            clusterAnchorLat = nil
+            clusterAnchorLon = nil
+            lastFreshCoordLat = nil
+            lastFreshCoordLon = nil
+            lastFreshCoordUptime = nil
+            lastFreshCoordSampleTs = nil
+            clusterSampleCount = 0
+        } else if let lat = lastFreshCoordLat, let lon = lastFreshCoordLon {
+            clusterAnchorLat = lat
+            clusterAnchorLon = lon
+            clusterSampleCount = 1
+        }
     }
 
     /// Records a system location callback across all 3 freshness tiers and performs valid-recovery reset
-    /// when valid/nav-usable fixes resume after a stall/restart cycle.
-    /// Returns a privacy-safe structured recovery diagnostic log (never contains coordinates or device UUIDs)
-    /// when a prior stall recovers.
+    /// when fresh, monotonic, post-restart valid/nav-usable fixes resume after a stall/restart cycle.
+    /// Rejects stale (`fixAge > 5s`), future-skewed (`fixAge < -1s`), out-of-order (`sampleTimestampSec <= prev`),
+    /// or pre-restart cached fixes from clearing backoff.
     @discardableResult
     public mutating func recordLocationCallback(
         receivedAt uptime: TimeInterval,
         accuracyMeters: Double,
         fixAgeSeconds: TimeInterval,
+        sampleTimestampSec: TimeInterval? = nil,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
+        isCoordinateValid: Bool = true,
+        hasValidSystemSpeed: Bool = false,
         consumeRecoveryLog: Bool = false
     ) -> String? {
         guard uptime.isFinite else { return nil }
-        lastSystemCallbackUptime = max(lastSystemCallbackUptime, uptime)
         lastObservedAccuracyMeters = accuracyMeters.isFinite ? accuracyMeters : nil
         lastObservedFixAgeSec = fixAgeSeconds.isFinite ? fixAgeSeconds : nil
 
-        let isValidFix = accuracyMeters.isFinite
+        let isFreshAge = fixAgeSeconds.isFinite
+            && fixAgeSeconds >= -1.0
+            && fixAgeSeconds <= Self.validFixMaxFixAgeSec
+        let isFutureSkewed = fixAgeSeconds.isFinite && fixAgeSeconds < -1.0
+        let isMonotonicTimestamp: Bool = {
+            guard let ts = sampleTimestampSec, ts.isFinite else { return true }
+            if let prev = lastAcceptedSampleTimestampSec, ts <= prev {
+                return false
+            }
+            return true
+        }()
+
+        // Reject out-of-order cached fixes and future-skewed timestamps so they never lock the high-water mark.
+        guard isMonotonicTimestamp && !isFutureSkewed else {
+            return nil
+        }
+
+        let estimatedSampleUptime = uptime - max(0.0, fixAgeSeconds)
+        let isPreRestartCache = lastHardRestartUptime.isFinite
+            && estimatedSampleUptime < (lastHardRestartUptime - 0.05)
+
+        // Only advance system callback clock when not a pre-restart cache replay.
+        if !isPreRestartCache {
+            lastSystemCallbackUptime = max(lastSystemCallbackUptime, uptime)
+        }
+        if isFreshAge, let ts = sampleTimestampSec, ts.isFinite {
+            lastAcceptedSampleTimestampSec = max(lastAcceptedSampleTimestampSec ?? ts, ts)
+        }
+
+        // Stale fixes (fixAge > 5s) or pre-restart caches must NEVER refresh valid clocks or clear backoff.
+        guard isFreshAge && !isPreRestartCache else {
+            return nil
+        }
+
+        let hasValidCoord: Bool = {
+            guard isCoordinateValid else { return false }
+            guard let lat = latitude, let lon = longitude else {
+                // Legacy callers that omit lat/lon rely on `isCoordinateValid`.
+                return latitude == nil && longitude == nil
+            }
+            guard lat.isFinite, lon.isFinite,
+                  lat >= -90.0, lat <= 90.0, lon >= -180.0, lon <= 180.0,
+                  !(abs(lat) < 1e-6 && abs(lon) < 1e-6) else { return false }
+            return true
+        }()
+
+        let isValidFix = hasValidCoord
+            && accuracyMeters.isFinite
             && accuracyMeters >= 0.0
             && accuracyMeters <= Self.validFixMaxAccuracyMeters
         if isValidFix {
             lastValidFixUptime = max(lastValidFixUptime, uptime)
         }
 
-        let isNavUsableFix = accuracyMeters.isFinite
+        let isNavUsableFix = hasValidCoord
+            && accuracyMeters.isFinite
             && accuracyMeters >= 0.0
             && accuracyMeters <= Self.navUsableMaxAccuracyMeters
-            && fixAgeSeconds.isFinite
-            && fixAgeSeconds >= -1.0
             && fixAgeSeconds <= Self.navUsableMaxFixAgeSec
         if isNavUsableFix {
             lastNavUsableFixUptime = max(lastNavUsableFixUptime, uptime)
             movingWithoutNavFixSinceUptime = nil
         }
 
-        // Valid-recovery reset: clear backoff tier and consecutive restart count once fresh valid fix returns.
+        // Track genuine spatial progress within the current position cluster.
+        // Never allow Doppler speed alone (e.g. 0 km/h or inconsistent reading) to veto a frozen coordinate.
+        var confirmedMovementProgress = false
+        let hasExplicitCoord = hasValidCoord && latitude != nil && longitude != nil
+
+        if isValidFix && hasExplicitCoord, let lat = latitude, let lon = longitude {
+            if let prevLat = lastFreshCoordLat, let prevLon = lastFreshCoordLon,
+               let prevUptime = lastFreshCoordUptime {
+                let sampleDt: TimeInterval = {
+                    if let ts = sampleTimestampSec, let prevTs = lastFreshCoordSampleTs,
+                       ts.isFinite, prevTs.isFinite, ts > prevTs {
+                        return ts - prevTs
+                    }
+                    return uptime - prevUptime
+                }()
+                let step = GeoCoordMath.haversineMeters(
+                    NavigationGeoPoint(latitude: prevLat, longitude: prevLon),
+                    NavigationGeoPoint(latitude: lat, longitude: lon)
+                )
+                let stepSpeedMps = (sampleDt.isFinite && sampleDt > 0 && step.isFinite) ? (step / sampleDt) : .infinity
+                let isTeleportJump = !step.isFinite
+                    || step > Self.freezeRecoveryMaxStepMeters
+                    || stepSpeedMps > Self.freezeRecoveryMaxStepSpeedMps
+
+                if isTeleportJump {
+                    // Isolate any teleport jump (>80m OR >45m/s, e.g. 70m in 1s): rebase cluster anchor
+                    // so continued freezing at the jumped location is detected immediately without clearing
+                    // freeze duration or backoff.
+                    clusterAnchorLat = lat
+                    clusterAnchorLon = lon
+                    clusterSampleCount = 1
+                    clusterPlausibleProgressMeters = 0
+                    clusterPlausibleStepCount = 0
+                } else if sampleDt > Self.freezeRecoveryStepMaxGapSec {
+                    if step >= Self.freezeRecoveryMinNetMeters {
+                        // Long callback gap (>3s) with genuine plausible travel (e.g. 4s-cadence moving fixes):
+                        // rebase cluster anchor and restart the freeze window cleanly.
+                        clusterAnchorLat = lat
+                        clusterAnchorLon = lon
+                        clusterSampleCount = 1
+                        clusterPlausibleProgressMeters = 0
+                        clusterPlausibleStepCount = 0
+                        confirmedMovementProgress = true
+                        freezeWindowStartUptime = nil
+                        freezeIntegratedMeters = 0
+                    } else if sampleDt <= 10.0 {
+                        // Slow-cadence (e.g. 4s) stagnant sample at the same spot: keep cluster anchor & count!
+                        clusterSampleCount += 1
+                    } else {
+                        // Genuine prolonged silence (>10s) followed by first returning fix: start a fresh cluster.
+                        clusterAnchorLat = lat
+                        clusterAnchorLon = lon
+                        clusterSampleCount = 1
+                        clusterPlausibleProgressMeters = 0
+                        clusterPlausibleStepCount = 0
+                    }
+                } else {
+                    clusterSampleCount += 1
+                    if step > 0.3 {
+                        clusterPlausibleProgressMeters += step
+                        clusterPlausibleStepCount += 1
+                    }
+                }
+            } else {
+                clusterAnchorLat = lat
+                clusterAnchorLon = lon
+                clusterSampleCount = 1
+                clusterPlausibleProgressMeters = 0
+                clusterPlausibleStepCount = 0
+            }
+
+            lastFreshCoordLat = lat
+            lastFreshCoordLon = lon
+            lastFreshCoordUptime = uptime
+            lastFreshCoordSampleTs = sampleTimestampSec
+
+            if !confirmedMovementProgress, let aLat = clusterAnchorLat, let aLon = clusterAnchorLon {
+                let netDist = GeoCoordMath.haversineMeters(
+                    NavigationGeoPoint(latitude: aLat, longitude: aLon),
+                    NavigationGeoPoint(latitude: lat, longitude: lon)
+                )
+                // Recovery checks real forward spatial progress from the current cluster anchor (capped so long
+                // freeze history never forces hundreds of meters of travel before clearing backoff).
+                let requiredNet = activeStallWasFrozenCoordinate
+                    ? Self.freezeRecoveryMinNetMeters
+                    : max(
+                        Self.freezeRecoveryMinNetMeters,
+                        min(20.0, freezeIntegratedMeters * Self.freezeDetectMaxNetDisplacementRatio)
+                    )
+                // Require genuine spatial progress (works for both 1 Hz and 5 Hz short steps, and alternating double steps):
+                // either net displacement >= threshold with >= 2 plausible steps, OR valid Doppler speed + plausible progress >= 6m.
+                let spatialProgressOk = netDist.isFinite
+                    && netDist >= requiredNet
+                    && clusterPlausibleProgressMeters >= Self.freezeRecoveryMinNetMeters
+                    && (clusterPlausibleStepCount >= 2 || (hasValidSystemSpeed && accuracyMeters <= Self.navUsableMaxAccuracyMeters))
+                if spatialProgressOk {
+                    confirmedMovementProgress = true
+                    clusterAnchorLat = lat
+                    clusterAnchorLon = lon
+                    clusterSampleCount = 1
+                    clusterPlausibleProgressMeters = 0
+                    clusterPlausibleStepCount = 0
+                    freezeWindowStartUptime = nil
+                    freezeIntegratedMeters = 0
+                }
+            }
+        }
+
+        // Valid-recovery reset: clear backoff tier and consecutive restart count once genuine fresh fix returns.
         let recovered: Bool = {
             guard consecutiveRestartCount > 0 || activeStallStartUptime != nil else { return false }
-            if activeStallWasNavigationMode {
-                return isNavUsableFix
-            } else {
-                return isValidFix
+            if activeStallWasNavigationMode && !isNavUsableFix {
+                return false
             }
+            if activeStallWasFrozenCoordinate {
+                // Recovery from a coordinate freeze requires an explicit valid coordinate with confirmed spatial movement progress.
+                return isValidFix && hasExplicitCoord && confirmedMovementProgress
+            }
+            return isValidFix
         }()
 
         if recovered {
@@ -755,6 +975,7 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
             lastRestartUptime = -.infinity
             activeStallStartUptime = nil
             activeStallWasNavigationMode = false
+            activeStallWasFrozenCoordinate = false
             let recoveryMsg = String(
                 format: "定位Watchdog已恢复有效回调（恢复状态=已恢复 | 断流时长=%.1fs | 原退避档位=T%d | 累计重启=%d次 | 注：根因属待验证假设）",
                 stallDur,
@@ -773,16 +994,27 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
         backgroundLocationEnabled: Bool,
         isLocationUpdating: Bool,
         isNavigationActive: Bool,
-        isVehicleMoving: Bool
+        isVehicleMoving: Bool,
+        independentWheelSpeedKmh: Double? = nil
     ) -> BackgroundGPSWatchdogDecision {
         guard now.isFinite, isLocationUpdating else {
             movingWithoutNavFixSinceUptime = nil
+            lastEvaluateUptime = nil
+            resetFreezeWindow(keepAnchor: false)
             return BackgroundGPSWatchdogDecision(backoffTier: backoffTier)
         }
 
         if lastSystemCallbackUptime <= 0 { lastSystemCallbackUptime = now }
         if lastValidFixUptime <= 0 { lastValidFixUptime = now }
         if lastNavUsableFixUptime <= 0 { lastNavUsableFixUptime = now }
+
+        let evalDt: TimeInterval = {
+            defer { lastEvaluateUptime = now }
+            guard let prev = lastEvaluateUptime else { return 0 }
+            let delta = now - prev
+            guard delta.isFinite, delta > 0 else { return 0 }
+            return min(delta, 5.0)
+        }()
 
         if let pendingRecovery = pendingRecoveryDiagnosticLog {
             pendingRecoveryDiagnosticLog = nil
@@ -801,40 +1033,97 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
         // Never restart repeatedly during normal stationary stops.
         guard isVehicleMoving else {
             movingWithoutNavFixSinceUptime = nil
+            resetFreezeWindow(keepAnchor: activeStallWasFrozenCoordinate)
             return BackgroundGPSWatchdogDecision(backoffTier: backoffTier)
+        }
+
+        // Update independent wheel-speed integration for fast coordinate-freeze detection.
+        // Requires fresh coordinate callbacks inside the window so complete callback silence still follows
+        // the normal callback-stall contract instead of bypassing navigation 15s + 10s thresholds.
+        var isCoordinateFrozen = false
+        var freezeDurationSec: TimeInterval = 0
+        if let wheelKmh = independentWheelSpeedKmh,
+           wheelKmh.isFinite,
+           wheelKmh >= Self.freezeDetectMinWheelSpeedKmh {
+            if freezeWindowStartUptime == nil {
+                freezeWindowStartUptime = now
+                freezeIntegratedMeters = 0
+            } else if evalDt > 0 {
+                freezeIntegratedMeters += (wheelKmh / 3.6) * evalDt
+            }
+            if let start = freezeWindowStartUptime {
+                freezeDurationSec = max(0.0, now - start)
+            }
+            let hasFreshCoordInWindow = lastFreshCoordUptime.map {
+                $0 >= (freezeWindowStartUptime ?? .infinity) && (now - $0) <= Self.validFixMaxFixAgeSec
+            } ?? false
+
+            if hasFreshCoordInWindow
+                && clusterSampleCount >= 2
+                && freezeDurationSec >= freezeThresholdSec
+                && freezeIntegratedMeters >= Self.freezeDetectMinExpectedMeters,
+               let aLat = clusterAnchorLat, let aLon = clusterAnchorLon,
+               let cLat = lastFreshCoordLat, let cLon = lastFreshCoordLon {
+                let netDist = GeoCoordMath.haversineMeters(
+                    NavigationGeoPoint(latitude: aLat, longitude: aLon),
+                    NavigationGeoPoint(latitude: cLat, longitude: cLon)
+                )
+                let maxAllowedNet = max(
+                    Self.freezeDetectMaxNetDisplacementMeters,
+                    freezeIntegratedMeters * Self.freezeDetectMaxNetDisplacementRatio
+                )
+                if netDist.isFinite && netDist < maxAllowedNet {
+                    isCoordinateFrozen = true
+                }
+            }
+        } else {
+            resetFreezeWindow(keepAnchor: true)
         }
 
         let callbackAge = max(0.0, now - lastSystemCallbackUptime)
         let validFixAge = max(0.0, now - lastValidFixUptime)
         let navFixAge = max(0.0, now - lastNavUsableFixUptime)
 
-        // Mode 1: Active navigation while moving — monitor all three tiers (callback / <=65m valid / <=35m & <=5s nav-usable).
+        let hardCooldownRemaining: TimeInterval = lastHardRestartUptime.isFinite
+            ? max(0.0, Self.minHardRestartIntervalSec - (now - lastHardRestartUptime))
+            : 0.0
+        let hardCooldownSatisfied = hardCooldownRemaining <= 0.0
+
+        // Mode 1: Active navigation while moving — monitor all freshness tiers plus wheel-verified coordinate freeze.
         if isNavigationActive {
-            guard navFixAge > stallThresholdSec else {
+            let navTimedOut = navFixAge > stallThresholdSec
+            guard navTimedOut || isCoordinateFrozen else {
                 movingWithoutNavFixSinceUptime = nil
                 return BackgroundGPSWatchdogDecision(backoffTier: backoffTier)
             }
 
-            if movingWithoutNavFixSinceUptime == nil {
-                movingWithoutNavFixSinceUptime = now
-            }
-            let movingStalledDur = now - (movingWithoutNavFixSinceUptime ?? now)
-            guard movingStalledDur >= movingSustainSec else {
-                return BackgroundGPSWatchdogDecision(backoffTier: backoffTier, stallDurationSec: navFixAge)
+            if !isCoordinateFrozen {
+                if movingWithoutNavFixSinceUptime == nil {
+                    movingWithoutNavFixSinceUptime = now
+                }
+                let movingStalledDur = now - (movingWithoutNavFixSinceUptime ?? now)
+                guard movingStalledDur >= movingSustainSec else {
+                    return BackgroundGPSWatchdogDecision(backoffTier: backoffTier, stallDurationSec: navFixAge)
+                }
             }
 
+            let effectiveStallDur = isCoordinateFrozen ? freezeDurationSec : navFixAge
             if activeStallStartUptime == nil {
-                activeStallStartUptime = max(0.0, now - navFixAge)
+                activeStallStartUptime = max(0.0, now - effectiveStallDur)
                 activeStallWasNavigationMode = true
             }
-            let reason = classifyNavStallReason(
-                callbackAge: callbackAge,
-                validFixAge: validFixAge
+            if isCoordinateFrozen {
+                activeStallWasFrozenCoordinate = true
+            }
+            let reason: BackgroundGPSStallReason = isCoordinateFrozen
+                ? .frozenCoordinate
+                : classifyNavStallReason(callbackAge: callbackAge, validFixAge: validFixAge)
+            let requiredCooldown = max(currentRestartCooldownSec, hardCooldownSatisfied ? 0.0 : Self.minHardRestartIntervalSec)
+            let canRestart = hardCooldownSatisfied && (
+                consecutiveRestartCount == 0
+                    || !lastRestartUptime.isFinite
+                    || (now - lastRestartUptime) >= currentRestartCooldownSec
             )
-            let requiredCooldown = currentRestartCooldownSec
-            let canRestart = consecutiveRestartCount == 0
-                || !lastRestartUptime.isFinite
-                || (now - lastRestartUptime) >= requiredCooldown
             let canLog = !lastDiagnosticLogUptime.isFinite || (now - lastDiagnosticLogUptime) >= diagnosticLogCooldownSec
 
             if canRestart {
@@ -842,6 +1131,7 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
                 backoffTier = min(consecutiveRestartCount, restartBackoffCooldownsSec.count)
                 let nextCooldown = currentRestartCooldownSec
                 lastRestartUptime = now
+                lastHardRestartUptime = now
                 lastDiagnosticLogUptime = now
                 movingWithoutNavFixSinceUptime = now
                 let msg = formatDiagnosticMessage(
@@ -859,7 +1149,7 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
                     stallReason: reason,
                     backoffTier: backoffTier,
                     nextRestartCooldownSec: nextCooldown,
-                    stallDurationSec: navFixAge
+                    stallDurationSec: effectiveStallDur
                 )
             }
 
@@ -880,7 +1170,7 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
                     stallReason: reason,
                     backoffTier: backoffTier,
                     nextRestartCooldownSec: requiredCooldown,
-                    stallDurationSec: navFixAge
+                    stallDurationSec: effectiveStallDur
                 )
             }
 
@@ -890,24 +1180,45 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
                 stallReason: reason,
                 backoffTier: backoffTier,
                 nextRestartCooldownSec: requiredCooldown,
-                stallDurationSec: navFixAge
+                stallDurationSec: effectiveStallDur
             )
         }
 
-        // Mode 2: Non-navigation background projection/ride while moving — monitor complete system callback stall.
+        // Mode 2: Non-navigation background projection/ride while moving —
+        // monitor callback stall, sustained >65m invalid fixes, and wheel-verified coordinate freeze.
         movingWithoutNavFixSinceUptime = nil
-        guard backgroundLocationEnabled, callbackAge > stallThresholdSec else {
+        let bgCallbackStalled = callbackAge > stallThresholdSec
+        let bgValidFixStalled = validFixAge > stallThresholdSec
+        guard backgroundLocationEnabled && (bgCallbackStalled || bgValidFixStalled || isCoordinateFrozen) else {
             return BackgroundGPSWatchdogDecision(backoffTier: backoffTier)
         }
 
+        let stallReason: BackgroundGPSStallReason
+        let effectiveStallDur: TimeInterval
+        if bgCallbackStalled {
+            stallReason = .noSystemCallback
+            effectiveStallDur = callbackAge
+        } else if bgValidFixStalled {
+            stallReason = .invalidAccuracyOver65m
+            effectiveStallDur = validFixAge
+        } else {
+            stallReason = .frozenCoordinate
+            effectiveStallDur = freezeDurationSec
+        }
+
         if activeStallStartUptime == nil {
-            activeStallStartUptime = max(0.0, now - callbackAge)
+            activeStallStartUptime = max(0.0, now - effectiveStallDur)
             activeStallWasNavigationMode = false
         }
-        let requiredCooldown = currentRestartCooldownSec
-        let canRestart = consecutiveRestartCount == 0
-            || !lastRestartUptime.isFinite
-            || (now - lastRestartUptime) >= requiredCooldown
+        if stallReason == .frozenCoordinate {
+            activeStallWasFrozenCoordinate = true
+        }
+        let requiredCooldown = max(currentRestartCooldownSec, hardCooldownSatisfied ? 0.0 : Self.minHardRestartIntervalSec)
+        let canRestart = hardCooldownSatisfied && (
+            consecutiveRestartCount == 0
+                || !lastRestartUptime.isFinite
+                || (now - lastRestartUptime) >= currentRestartCooldownSec
+        )
         let canLog = !lastDiagnosticLogUptime.isFinite || (now - lastDiagnosticLogUptime) >= diagnosticLogCooldownSec
 
         guard canRestart else {
@@ -915,8 +1226,9 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
             if canLog {
                 lastDiagnosticLogUptime = now
                 cooldownMsg = String(
-                    format: "后台定位持续无回调（断流=%.1fs | 退避档位=T%d 冷却%.0fs中暂不重启 | 状态=断流中 | 注：根因属待验证假设）",
-                    callbackAge,
+                    format: "后台定位持续异常（原因=%@ | 持续=%.1fs | 退避档位=T%d 冷却%.0fs中暂不重启 | 状态=断流中 | 注：根因属待验证假设）",
+                    stallReason.chineseDescription,
+                    effectiveStallDur,
                     backoffTier,
                     requiredCooldown
                 )
@@ -924,10 +1236,10 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
             return BackgroundGPSWatchdogDecision(
                 shouldRestartLocation: false,
                 diagnosticLog: cooldownMsg,
-                stallReason: .noSystemCallback,
+                stallReason: stallReason,
                 backoffTier: backoffTier,
                 nextRestartCooldownSec: requiredCooldown,
-                stallDurationSec: callbackAge
+                stallDurationSec: effectiveStallDur
             )
         }
 
@@ -935,20 +1247,22 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
         backoffTier = min(consecutiveRestartCount, restartBackoffCooldownsSec.count)
         let nextCooldown = currentRestartCooldownSec
         lastRestartUptime = now
+        lastHardRestartUptime = now
         lastDiagnosticLogUptime = now
         let msg = String(
-            format: "后台定位疑似断流（断流=%.1fs 无回调 | 退避档位=T%d 下次冷却=%.0fs | 状态=触发重启 | 注：根因属待验证假设），自动重启位置更新",
-            callbackAge,
+            format: "后台定位疑似异常（原因=%@ | 持续=%.1fs | 退避档位=T%d 下次冷却=%.0fs | 状态=触发重启 | 注：根因属待验证假设），自动重启位置更新",
+            stallReason.chineseDescription,
+            effectiveStallDur,
             backoffTier,
             nextCooldown
         )
         return BackgroundGPSWatchdogDecision(
             shouldRestartLocation: true,
             diagnosticLog: msg,
-            stallReason: .noSystemCallback,
+            stallReason: stallReason,
             backoffTier: backoffTier,
             nextRestartCooldownSec: nextCooldown,
-            stallDurationSec: callbackAge
+            stallDurationSec: effectiveStallDur
         )
     }
 
@@ -959,11 +1273,14 @@ public struct BackgroundGPSWatchdogState: Equatable, Sendable {
         if callbackAge > stallThresholdSec {
             return .noSystemCallback
         }
-        if validFixAge > stallThresholdSec {
+        if let acc = lastObservedAccuracyMeters, (!acc.isFinite || acc < 0 || acc > Self.validFixMaxAccuracyMeters) {
             return .invalidAccuracyOver65m
         }
         if let age = lastObservedFixAgeSec, age > Self.navUsableMaxFixAgeSec {
             return .staleFixAgeForNav
+        }
+        if validFixAge > stallThresholdSec {
+            return .invalidAccuracyOver65m
         }
         if let acc = lastObservedAccuracyMeters, acc > Self.navUsableMaxAccuracyMeters {
             return .degradedAccuracyForNav
